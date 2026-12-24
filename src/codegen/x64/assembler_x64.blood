@@ -1,0 +1,775 @@
+/// Port of V8 src/codegen/x64/assembler-x64.h, src/codegen/x64/assembler-x64-inl.h, src/codegen/x64/assembler-x64.cc
+///
+/// The assembler's state, prefix and operand encoding, labels, jumps, alignment and finishing. The
+/// instructions are in the other `assembler_x64_*.blood` files, translated from the same V8 files.
+namespace v8.codegen.x64
+
+/// Mandatory prefix bits of VEX and EVEX.
+const kNoPrefix: u8 = 0
+const k66: u8 = 1
+const kF3: u8 = 2
+const kF2: u8 = 3
+/// Opcode maps.
+const k0F: u8 = 1
+const k0F38: u8 = 2
+const k0F3A: u8 = 3
+const kMap5: u8 = 5
+const kMap6: u8 = 6
+const kW0: u8 = 0
+const kWIG: u8 = 0
+const kW1: u8 = 0x80
+const kL128: u8 = 0
+const kL256: u8 = 4
+const kRex2Map0: u8 = 0
+const kRex2Map1: u8 = 0x80
+const kFlagUpdate: u8 = 0
+const kNoFlagUpdate: u8 = 4
+const kOldDataDest: u8 = 0
+const kNewDataDest: u8 = 0x10
+
+/// Longest instruction the processor accepts.
+pub const MAX_INSTRUCTION_LENGTH: u32 = 15
+
+/// x64 assembler. The macro assembler's methods are defined on the same type.
+pub struct Assembler {
+    pub base: v8.codegen.AssemblerBase
+    /// Labels on 64-bit immediates that later moves of the same constant can load from.
+    constants: Map<(i64, u8), v8.codegen.Label>
+    /// Offsets of absolute references into the code itself.
+    pub internal_reference_positions: Vec<i32>
+    pub jump_table_info: v8.codegen.JumpTableInfoWriter
+    pub masm: MacroState
+}
+
+pub fn Assembler.new(options: v8.codegen.AssemblerOptions) -> Assembler {
+    let a = Assembler {
+        base: v8.codegen.AssemblerBase.new(options)
+        constants: Map.new()
+        internal_reference_positions: []
+        jump_table_info: v8.codegen.JumpTableInfoWriter.new()
+        masm: MacroState {}
+    }
+    a.base.enabled_cpu_features = options.cpu_features
+    a
+}
+
+/// Whether the code may use `f`.
+@inline pub fn Assembler.supports(a: Assembler, f: v8.codegen.CpuFeature) -> bool { a.base.enabled_cpu_features.has(f) }
+
+/// Offset of the next instruction.
+@inline pub fn Assembler.pc_offset(a: Assembler) -> i32 { a.base.pc_offset() }
+/// Bytes emitted since `l` was bound.
+pub fn Assembler.size_of_code_generated_since(a: Assembler, l: v8.codegen.Label) -> i32 { a.pc_offset() - a.base.label_position(l) }
+
+@inline fn Assembler.e(mut a: Assembler, value: u8) { a.base.buf.push(value) }
+@inline fn Assembler.e16(mut a: Assembler, value: u16) { a.base.dw(value) }
+@inline fn Assembler.e32(mut a: Assembler, value: u32) { a.base.dd(value) }
+@inline fn Assembler.e64(mut a: Assembler, value: u64) { a.base.dq(value) }
+
+/// Raw data.
+pub fn Assembler.db(mut a: Assembler, value: u8) { a.e(value) }
+pub fn Assembler.dd(mut a: Assembler, value: u32) { a.e32(value) }
+pub fn Assembler.dq(mut a: Assembler, value: u64) { a.e64(value) }
+
+/// Emits an immediate operand and its relocation entry.
+fn Assembler.emit_imm(mut a: Assembler, x: Operand) {
+    if !x.mode.is_no_info() { a.base.record_reloc_info(x.mode, 0) }
+    if x.class == .Imm64 { a.e64(x.bits) } else { a.e32(x.bits.to_u32()) }
+}
+
+@inline fn Operand.is_rax(op: Operand) -> bool { op.class == .Gp && op.code == 0 }
+@inline fn Operand.rex2(op: Operand) -> u8 { op.rex >> 4 }
+@inline fn Operand.rex1(op: Operand) -> u8 { op.rex & 3 }
+/// Whether the operand as a register operand needs the REX2 prefix.
+@inline fn Operand.reg_needs_rex2(op: Operand) -> bool { op.class == .Gp && op.code >= 16 }
+
+@inline fn Assembler.emit_legacy_map_escape(mut a: Assembler, map: u8) { if map == kRex2Map1 { a.e(0x0f) } }
+
+fn Assembler.emit_rex2_prefix(mut a: Assembler, reg: Operand, rm: Operand, map: u8, w: u8) {
+    a.e(0xd5)
+    let r4 = if reg.class == .Gp { reg.bit4() } else { 0u8 }
+    a.e(map | r4 << 6 | rm.rex2() << 4 | w | reg.high_bit() << 2 | rm.rex1())
+}
+@inline fn Assembler.emit_rex_64_0(mut a: Assembler) { a.e(0x48) }
+@inline fn Assembler.emit_rex_64_1(mut a: Assembler, rm: Operand) { a.e(0x48 | rm.rex1()) }
+@inline fn Assembler.emit_rex_64_2(mut a: Assembler, reg: Operand, rm: Operand) { a.e(0x48 | reg.high_bit() << 2 | rm.rex1()) }
+@inline fn Assembler.emit_rex_32_2(mut a: Assembler, reg: Operand, rm: Operand) { a.e(0x40 | reg.high_bit() << 2 | rm.rex1()) }
+@inline fn Assembler.emit_optional_rex_32_2(mut a: Assembler, reg: Operand, rm: Operand) {
+    let bits = reg.high_bit() << 2 | rm.rex1()
+    if bits != 0 { a.e(0x40 | bits) }
+}
+
+fn Assembler.emit_rex2_64_1(mut a: Assembler, rm: Operand, map: u8) { a.emit_rex2_prefix(rax.op(), rm, map, 8) }
+
+fn Assembler.emit_rex2_or_rex_64_0(mut a: Assembler, map: u8) {
+    a.emit_rex_64_0()
+    a.emit_legacy_map_escape(map)
+}
+fn Assembler.emit_rex2_or_rex_64_2(mut a: Assembler, reg: Operand, rm: Operand, map: u8) {
+    if reg.reg_needs_rex2() || rm.rex2() != 0 {
+        a.emit_rex2_prefix(reg, rm, map, 8)
+        return
+    }
+    a.emit_rex_64_2(reg, rm)
+    a.emit_legacy_map_escape(map)
+}
+fn Assembler.emit_rex2_or_rex_64_1(mut a: Assembler, rm: Operand, map: u8) { a.emit_rex2_or_rex_64_2(rax.op(), rm, map) }
+fn Assembler.emit_rex2_or_rex_32_2(mut a: Assembler, reg: Operand, rm: Operand, map: u8) {
+    if reg.reg_needs_rex2() || rm.rex2() != 0 {
+        a.emit_rex2_prefix(reg, rm, map, 0)
+        return
+    }
+    a.emit_rex_32_2(reg, rm)
+    a.emit_legacy_map_escape(map)
+}
+fn Assembler.emit_optional_rex2_or_rex_32_2(mut a: Assembler, reg: Operand, rm: Operand, map: u8) {
+    if reg.reg_needs_rex2() || rm.rex2() != 0 {
+        a.emit_rex2_prefix(reg, rm, map, 0)
+        return
+    }
+    a.emit_optional_rex_32_2(reg, rm)
+    a.emit_legacy_map_escape(map)
+}
+fn Assembler.emit_optional_rex2_or_rex_32_1(mut a: Assembler, rm: Operand, map: u8) {
+    a.emit_optional_rex2_or_rex_32_2(rax.op(), rm, map)
+}
+fn Assembler.emit_rex2_or_rex_2(mut a: Assembler, reg: Operand, rm: Operand, size: u8, map: u8) {
+    if size == 8 { a.emit_rex2_or_rex_64_2(reg, rm, map) } else { a.emit_optional_rex2_or_rex_32_2(reg, rm, map) }
+}
+fn Assembler.emit_rex2_or_rex_1(mut a: Assembler, rm: Operand, size: u8, map: u8) { a.emit_rex2_or_rex_2(rax.op(), rm, size, map) }
+fn Assembler.emit_rex2_or_rex_0(mut a: Assembler, size: u8, map: u8) {
+    if size == 8 { a.emit_rex_64_0() }
+    a.emit_legacy_map_escape(map)
+}
+/// Prefix of an instruction on byte registers: spl, bpl, sil and dil need an otherwise empty REX.
+fn Assembler.emit_rex2_or_optional_rex_8_2(mut a: Assembler, reg: Operand, rm: Operand, map: u8) {
+    if reg.is_byte_register() && rm.is_byte_register() {
+        a.emit_optional_rex2_or_rex_32_2(reg, rm, map)
+    } else {
+        a.emit_rex2_or_rex_32_2(reg, rm, map)
+    }
+}
+fn Assembler.emit_rex2_or_optional_rex_8_1(mut a: Assembler, rm: Operand, map: u8) {
+    a.emit_rex2_or_optional_rex_8_2(rax.op(), rm, map)
+}
+/// Only `rm` is a byte register.
+fn Assembler.emit_rex2_or_optional_rex_8_rm(mut a: Assembler, reg: Operand, rm: Operand, map: u8) {
+    if rm.is_byte_register() { a.emit_optional_rex2_or_rex_32_2(reg, rm, map) } else { a.emit_rex2_or_rex_32_2(reg, rm, map) }
+}
+
+/// ModR/M, SIB and displacement of `rm` with `code` in the reg field.
+fn Assembler.emit_operand(mut a: Assembler, code: u8, rm: Operand) {
+    if rm.class == .Label {
+        a.emit_label_operand(code, v8.codegen.Label { id: rm.label }, rm.addend)
+        return
+    }
+    v8.codegen.check(rm.class != .Imm && rm.class != .Imm64, "immediate where a register or memory operand belongs")
+    a.e(rm.bits.to_u8() | code << 3)
+    if rm.len == 1 { return }
+    let rest = rm.bits >> 8
+    for _ in 1u8..rm.len {
+        a.e(rest.to_u8())
+        rest = rest >> 8
+    }
+}
+/// Emits a 32-bit field that will hold the distance to `l`.
+fn Assembler.emit_label_disp32(mut a: Assembler, l: v8.codegen.Label, addend: i32) {
+    let state = a.base.label(l)
+    let current = a.pc_offset()
+    if state.is_bound() {
+        a.e32((state.position() - current - 4 + addend).to_u32())
+        return
+    }
+    a.e32((if state.is_linked() { state.position() } else { current }).to_u32())
+    a.base.link(l, current, .Far)
+}
+/// `[rip + label]`. An unbound label is linked through its displacement field.
+fn Assembler.emit_label_operand(mut a: Assembler, code: u8, l: v8.codegen.Label, addend: i8) {
+    v8.codegen.check(addend == 0 || a.base.is_bound(l), "addend on a label that is not bound")
+    a.e(5 | code << 3)
+    a.emit_label_disp32(l, addend.to_i32())
+}
+
+fn Assembler.emit_vex_prefix(mut a: Assembler, reg: Operand, vreg: Operand, rm: Operand, l: u8, pp: u8, mm: u8, w: u8) {
+    v8.codegen.check((reg.code | vreg.code | rm.code) < 16 && rm.rex2() == 0, "register needs EVEX")
+    if rm.rex1() != 0 || mm != k0F || w != kW0 {
+        a.e(0xc4)
+        a.e(~(reg.high_bit() << 2 | rm.rex1()) << 5 | mm)
+        a.e(w | (~vreg.code & 0xf) << 3 | l | pp)
+    } else {
+        a.e(0xc5)
+        a.e(~(reg.high_bit() << 4 | vreg.code) << 3 | l | pp)
+    }
+}
+
+/// How the displacement of an EVEX memory operand is scaled.
+@derive(Copy, Eq) enum TupleType { TUPLE, Full, FullMem, Mem128, Tuple1_Scalar_b, Tuple1_Scalar_w, Tuple1_Scalar, Tuple1_Fixed_32, Tuple1_Fixed_64, Tuple2, Half, HalfMem, QuarterMem, Movddup }
+
+fn tuple_type_to_n(t: TupleType, w: u8, vlen: i32) -> i32 {
+    let elt = if w == kW0 { 4 } else { 8 }
+    match t {
+        .TUPLE => 0,
+        .Full | .FullMem => vlen,
+        .Half | .HalfMem => vlen / 2,
+        .QuarterMem => vlen / 4,
+        .Mem128 => 16,
+        .Tuple1_Scalar_b => 1,
+        .Tuple1_Scalar_w => 2,
+        .Tuple1_Scalar => elt,
+        .Tuple1_Fixed_32 => 4,
+        .Tuple1_Fixed_64 => 8,
+        .Tuple2 => 2 * elt,
+        .Movddup => if vlen == 16 { 8 } else { vlen / 2 },
+    }
+}
+
+fn Assembler.emit_evex_prefix(mut a: Assembler, reg: Operand, vreg: Operand, rm: Operand, l: u8, pp: u8, mm: u8, w: u8, mask: u8, z: u8) {
+    v8.codegen.check(z == 0 || mask != 0, "zero-masking needs a mask register")
+    a.e(0x62)
+    a.e((~reg.high_bit() & 1) << 7 | (~rm.rex1() & 3) << 5 | (~reg.bit4() & 1) << 4 | (rm.rex2() & 1) << 3 | mm)
+    a.e(w | (~vreg.code & 0xf) << 3 | (~rm.rex2() & 2) << 1 | pp)
+    a.e(z | l << 3 | (if vreg.code >= 16 { 0u8 } else { 8 }) | mask)
+}
+fn any_ymm(dst: Operand, src1: Operand, src2: Operand) -> bool {
+    dst.class == .Ymm || src1.class == .Ymm || src2.class == .Ymm
+}
+fn Assembler.vinstr_evex(mut a: Assembler, op: u8, dst: Operand, src1: Operand, src2: Operand, pp: u8, m: u8, w: u8, tuple: TupleType, mask: u8, z: u8) {
+    let wide = any_ymm(dst, src1, src2)
+    a.emit_evex_prefix(dst, src1, src2, if wide { kL256 } else { kL128 }, pp, m, w, mask, z)
+    a.e(op)
+    a.emit_operand(dst.low_bits(), src2.to_evex_cd8(tuple_type_to_n(tuple, w, if wide { 32 } else { 16 })))
+}
+/// VEX instruction; 256 bits wide if an operand is a YMM register.
+fn Assembler.vinstr(mut a: Assembler, op: u8, dst: Operand, src1: Operand, src2: Operand, pp: u8, m: u8, w: u8) {
+    a.emit_vex_prefix(dst, src1, src2, if any_ymm(dst, src1, src2) { kL256 } else { kL128 }, pp, m, w)
+    a.e(op)
+    a.emit_operand(dst.low_bits(), src2)
+}
+fn Assembler.fma_instr(mut a: Assembler, op: u8, dst: Operand, src1: Operand, src2: Operand, l: u8, pp: u8, m: u8, w: u8) {
+    a.emit_vex_prefix(dst, src1, src2, l, pp, m, w)
+    a.e(op)
+    a.emit_operand(dst.low_bits(), src2)
+}
+
+/// APX: legacy instruction in the EVEX space (map 4).
+fn Assembler.emit_legacy_extended_evex_prefix(mut a: Assembler, dst: Operand, src1: Operand, src2: Operand, pp: u8, w: u8, nf: u8, nd: u8) {
+    a.emit_extended_evex_byte1(src1, src2)
+    a.e(w | (~dst.code & 0xf) << 3 | (~src2.rex2() & 2) << 1 | pp)
+    a.e(nd | (if dst.code < 16 { 8u8 } else { 0 }) | nf)
+}
+fn Assembler.emit_extended_evex_byte1(mut a: Assembler, src1: Operand, src2: Operand) {
+    a.e(0x62)
+    a.e((~src1.high_bit() & 1) << 7 | (~src2.rex1() & 3) << 5 | (~src1.bit4() & 1) << 4 | (src2.rex2() & 1) << 3 | 4)
+}
+fn Assembler.emit_legacy_extended_evex_prefix_ccmp_ctest(mut a: Assembler, src1: Operand, src2: Operand, pp: u8, w: u8, dcc: OszcFlags, scc: Condition) {
+    a.emit_extended_evex_byte1(src1, src2)
+    a.e(w | dcc.bits << 3 | (~src2.rex2() & 2) << 1 | pp)
+    a.e(scc.code)
+}
+
+/// Label whose 64-bit field holds `data`, if constants of this mode are shared.
+fn Assembler.constant_label(mut a: Assembler, data: i64, mode: v8.codegen.RelocMode) -> Option<v8.codegen.Label> {
+    if !a.base.options.partial_constant_pool { return .None }
+    if mode != v8.codegen.RelocMode.NO_INFO && mode != v8.codegen.RelocMode.EXTERNAL_REFERENCE && mode != v8.codegen.RelocMode.OFF_HEAP_TARGET { return .None }
+    let key = (data, mode.id)
+    if a.constants.lookup(key) is .Some(l) { return .Some(l) }
+    let l = a.base.new_label()
+    a.constants.insert(key, l)
+    .Some(l)
+}
+/// `mov r64, imm64`, or a load of the same constant from an earlier `mov`.
+fn Assembler.emit_mov_imm64(mut a: Assembler, dst: Operand, value: Operand, size: u8) {
+    let label = a.constant_label(value.bits.to_i64(), value.mode)
+    if label is .Some(l) {
+        if a.base.is_bound(l) {
+            a.op_emit_mov(dst, mem_label(l, 0), size)
+            return
+        }
+    }
+    a.emit_rex2_or_rex_1(dst, size, kRex2Map0)
+    a.e(0xb8 | dst.low_bits())
+    if label is .Some(l) { a.bind(l) }
+    a.emit_imm(value)
+}
+/// `movabs dst, value` with the full 64-bit immediate, never shared.
+pub fn Assembler.movq_imm64(mut a: Assembler, dst: Register, value: i64) {
+    a.emit_rex2_or_rex_1(dst.op(), 8, kRex2Map0)
+    a.e(0xb8 | dst.op().low_bits())
+    a.e64(value.to_u64())
+}
+/// Loads a heap number that is allocated when the code is installed.
+pub fn Assembler.movq_heap_number(mut a: Assembler, dst: Register, value: f64) {
+    a.emit_rex2_or_rex_1(dst.op(), 8, kRex2Map0)
+    a.e(0xb8 | dst.op().low_bits())
+    a.base.request_heap_number(value)
+    a.emit_imm(imm64_reloc(0, v8.codegen.RelocMode.FULL_EMBEDDED_OBJECT).op())
+}
+/// `mov dst, imm64` of an object; the code holds its index in `CodeDesc.embedded_objects`.
+pub fn Assembler.movq_object(mut a: Assembler, dst: Register, object: u64) {
+    let index = a.base.add_embedded_object(object)
+    a.emit_rex2_or_rex_1(dst.op(), 8, kRex2Map0)
+    a.e(0xb8 | dst.op().low_bits())
+    a.emit_imm(imm64_reloc(index.to_i64(), v8.codegen.RelocMode.FULL_EMBEDDED_OBJECT).op())
+}
+/// `mov rax, [address]` with a 64-bit address.
+pub fn Assembler.load_rax(mut a: Assembler, address: u64, mode: v8.codegen.RelocMode) {
+    a.e(0x48)
+    a.e(0xa1)
+    a.emit_imm(imm64_reloc(address.to_i64(), mode).op())
+}
+/// `mov [address], rax` with a 64-bit address.
+pub fn Assembler.store_rax(mut a: Assembler, address: u64, mode: v8.codegen.RelocMode) {
+    a.e(0x48)
+    a.e(0xa3)
+    a.emit_imm(imm64_reloc(address.to_i64(), mode).op())
+}
+/// Stores the distance from the end of this instruction to `label`.
+pub fn Assembler.movl_label(mut a: Assembler, dst: Operand, label: v8.codegen.Label) {
+    a.emit_optional_rex2_or_rex_32_1(dst, kRex2Map0)
+    a.e(0xc7)
+    a.emit_operand(0, dst)
+    a.emit_label_disp32(label, 0)
+}
+/// Emits the 64-bit address of `label`; until the code is installed it is relative to the code's start.
+pub fn Assembler.dq_label(mut a: Assembler, label: v8.codegen.Label) {
+    a.base.record_reloc_info(v8.codegen.RelocMode.INTERNAL_REFERENCE, 0)
+    let state = a.base.label(label)
+    if state.is_bound() {
+        a.internal_reference_positions.push(a.pc_offset())
+        a.e64(state.position().to_u64())
+        return
+    }
+    a.e32(0)
+    let current = a.pc_offset()
+    a.e32((if state.is_linked() { state.position() } else { current }).to_u32())
+    a.base.link(label, current, .Far)
+}
+pub fn Assembler.pushq_imm32(mut a: Assembler, value: i32) {
+    a.e(0x68)
+    a.e32(value.to_u32())
+}
+/// `sub rsp, imm32` that always has a 32-bit immediate.
+pub fn Assembler.sub_sp_32(mut a: Assembler, value: u32) {
+    a.emit_rex2_or_rex_64_0(kRex2Map0)
+    a.e(0x81)
+    a.emit_operand(5, rsp.op())
+    a.e32(value)
+}
+/// Returns and pops `bytes` bytes.
+pub fn Assembler.ret(mut a: Assembler, bytes: u16) {
+    if bytes == 0 {
+        a.e(0xc3)
+    } else {
+        a.e(0xc2)
+        a.e16(bytes)
+    }
+}
+pub fn Assembler.vzeroupper(mut a: Assembler) {
+    a.e(0xc5)
+    a.e(0xf8)
+    a.e(0x77)
+}
+/// APX: jump to a 64-bit absolute address.
+pub fn Assembler.jmpabs(mut a: Assembler, target: Immediate64) {
+    a.emit_rex2_prefix(rax.op(), rax.op(), kRex2Map0, 0)
+    a.e(0xa1)
+    a.emit_imm(target.op())
+}
+
+pub fn Assembler.new_label(mut a: Assembler) -> v8.codegen.Label { a.base.new_label() }
+/// Binds `l` to the current position.
+pub fn Assembler.bind(mut a: Assembler, l: v8.codegen.Label) { a.bind_to(l, a.pc_offset()) }
+
+/// Points a use of a label at `current` to `pos`.
+fn Assembler.fix_far_use(mut a: Assembler, current: i32, pos: i32) {
+    if current >= 4 && a.base.long_at(current - 4) == 0 {
+        // The upper half of an internal reference that `dq_label` emitted.
+        a.base.long_at_put(current - 4, pos)
+        a.base.long_at_put(current, 0)
+        a.internal_reference_positions.push(current - 4)
+    } else {
+        a.base.long_at_put(current, pos - (current + 4))
+    }
+}
+fn Assembler.fix_near_use(mut a: Assembler, at: i32, pos: i32) {
+    let disp = pos - (at + 1)
+    v8.codegen.check(v8.codegen.is_int8(disp.to_i64()), "near jump out of range")
+    a.base.set_byte_at(at, disp.to_u8())
+}
+
+/// Binds `l` to `pos`, which is not after the current position, and resolves its uses.
+pub fn Assembler.bind_to(mut a: Assembler, l: v8.codegen.Label, pos: i32) {
+    let state = a.base.label(l)
+    v8.codegen.check(!state.is_bound(), "label bound twice")
+    v8.codegen.check(pos >= 0 && pos <= a.pc_offset(), "label bound outside of the code")
+    if state.is_linked() {
+        let current = state.position()
+        let next = a.base.long_at(current)
+        while next != current {
+            a.fix_far_use(current, pos)
+            current = next
+            next = a.base.long_at(next)
+        }
+        a.fix_far_use(current, pos)
+    }
+    while state.is_near_linked() {
+        let at = state.near_position()
+        let to_next = a.base.byte_at(at).to_i8().to_i32()
+        a.fix_near_use(at, pos)
+        if to_next < 0 { state.link_to(at + to_next, .Near) } else { state.unuse_near() }
+    }
+    if a.base.has_jump_opt && a.base.jump_opt.optimizing {
+        if a.base.jump_opt.label_farjmp_maps.lookup(l) is .Some(uses) {
+            for at in uses { a.fix_near_use(at, pos) }
+            a.base.jump_opt.label_farjmp_maps.remove(l)
+        }
+    }
+    state.bind_to(pos)
+    a.base.labels[l.id.to_u64()] = state
+}
+
+/// Emits the one-byte distance to an unbound label.
+fn Assembler.emit_near_link(mut a: Assembler, l: v8.codegen.Label) {
+    let state = a.base.label(l)
+    let at = a.pc_offset()
+    let disp = if state.is_near_linked() { state.near_position() - at } else { 0 }
+    v8.codegen.check(v8.codegen.is_int8(disp.to_i64()), "near jumps to one label too far apart")
+    a.base.link(l, at, .Near)
+    a.e(disp.to_u8())
+}
+
+fn Assembler.is_optimizable_farjmp(a: Assembler, index: i32) -> bool {
+    if a.base.predictable_code_size { return false }
+    let .Some(info) = a.base.jump_opt.may_optimizable_farjmp.lookup(index) else { return false }
+    let dest = info.pos + info.opcode_size + 4 + info.distance
+    let align = a.base.jump_opt.max_align_in_range(info.pos, dest)
+    if align == 0 { return true }
+    let increase = (info.pos - a.pc_offset() + info.opcode_size - 1 + 3) % align
+    v8.codegen.is_int8((info.distance + increase).to_i64())
+}
+/// Handles a far jump under jump optimization. Returns true if it was emitted as a near jump with
+/// `short_opcode`.
+fn Assembler.optimize_farjmp(mut a: Assembler, l: v8.codegen.Label, short_opcode: u8, opcode_size: i32) -> bool {
+    if a.base.jump_opt.optimizing {
+        let index = a.base.jump_opt.farjmp_num
+        a.base.jump_opt.farjmp_num = index + 1
+        if a.is_optimizable_farjmp(index) {
+            a.e(short_opcode)
+            let uses = a.base.jump_opt.label_farjmp_maps.lookup(l) ?? []
+            uses.push(a.pc_offset())
+            a.base.jump_opt.label_farjmp_maps.insert(l, uses)
+            a.e(0)
+            return true
+        }
+    } else {
+        a.base.jump_opt.farjmps.push(v8.codegen.JumpInfo { pos: a.pc_offset(), opcode_size, distance: 0 })
+    }
+    false
+}
+/// End of the collecting pass: picks the far jumps whose distance fits in a byte.
+fn Assembler.finalize_jump_optimization_info(mut a: Assembler) {
+    if !a.base.has_jump_opt || a.base.jump_opt.optimizing || !a.base.jump_opt.may_optimizable_farjmp.is_empty() { return }
+    for i in 0..a.base.jump_opt.farjmps.len() {
+        let info = a.base.jump_opt.farjmps[i]
+        let disp = a.base.long_at(info.pos + info.opcode_size)
+        if v8.codegen.is_int8(disp.to_i64()) {
+            info.distance = disp
+            a.base.jump_opt.may_optimizable_farjmp.insert(i.to_i32(), info)
+            a.base.jump_opt.optimizable = true
+        }
+    }
+}
+
+/// Jumps to `l` if `cc` holds.
+pub fn Assembler.j_d(mut a: Assembler, cc: Condition, l: v8.codegen.Label, distance: v8.codegen.Distance) {
+    let state = a.base.label(l)
+    if state.is_bound() {
+        let offs = state.position() - a.pc_offset()
+        if v8.codegen.is_int8((offs - 2).to_i64()) && !a.base.predictable_code_size {
+            a.e(0x70 | cc.code)
+            a.e((offs - 2).to_u8())
+        } else {
+            a.e(0x0f)
+            a.e(0x80 | cc.code)
+            a.e32((offs - 6).to_u32())
+        }
+    } else if distance == .Near {
+        a.e(0x70 | cc.code)
+        a.emit_near_link(l)
+    } else {
+        if a.base.has_jump_opt && a.optimize_farjmp(l, 0x70 | cc.code, 2) { return }
+        a.e(0x0f)
+        a.e(0x80 | cc.code)
+        a.emit_label_disp32(l, 0)
+    }
+}
+pub fn Assembler.j(mut a: Assembler, cc: Condition, l: v8.codegen.Label) { a.j_d(cc, l, .Far) }
+pub fn Assembler.j_near(mut a: Assembler, cc: Condition, l: v8.codegen.Label) { a.j_d(cc, l, .Near) }
+/// Jumps to an address the caller already made relative.
+pub fn Assembler.j_entry(mut a: Assembler, cc: Condition, entry: i32, mode: v8.codegen.RelocMode) {
+    a.e(0x0f)
+    a.e(0x80 | cc.code)
+    a.base.record_reloc_info(mode, 0)
+    a.e32(entry.to_u32())
+}
+/// Jumps to a code object, given by its opaque identity.
+pub fn Assembler.j_code(mut a: Assembler, cc: Condition, target: u64, mode: v8.codegen.RelocMode) {
+    let index = a.base.add_code_target(target)
+    a.j_entry(cc, index.to_i32(), mode)
+}
+pub fn Assembler.near_j(mut a: Assembler, cc: Condition, disp: i32, mode: v8.codegen.RelocMode) {
+    a.e(0x0f)
+    a.e(0x80 | cc.code)
+    if !mode.is_no_info() { a.base.record_reloc_info(mode, 0) }
+    a.e32(disp.to_u32())
+}
+/// Jumps by `offset` bytes from the start of this instruction.
+pub fn Assembler.jmp_rel(mut a: Assembler, offset: i32) {
+    if v8.codegen.is_int8((offset - 2).to_i64()) && !a.base.predictable_code_size {
+        a.e(0xeb)
+        a.e((offset - 2).to_u8())
+    } else {
+        a.e(0xe9)
+        a.e32((offset - 5).to_u32())
+    }
+}
+pub fn Assembler.jmp_d(mut a: Assembler, l: v8.codegen.Label, distance: v8.codegen.Distance) {
+    let state = a.base.label(l)
+    if state.is_bound() {
+        a.jmp_rel(state.position() - a.pc_offset())
+        return
+    }
+    if distance == .Near {
+        a.e(0xeb)
+        a.emit_near_link(l)
+        return
+    }
+    if a.base.has_jump_opt && a.optimize_farjmp(l, 0xeb, 1) { return }
+    a.e(0xe9)
+    a.emit_label_disp32(l, 0)
+}
+pub fn Assembler.jmp(mut a: Assembler, l: v8.codegen.Label) { a.jmp_d(l, .Far) }
+pub fn Assembler.jmp_near(mut a: Assembler, l: v8.codegen.Label) { a.jmp_d(l, .Near) }
+pub fn Assembler.jmp_code(mut a: Assembler, target: u64, mode: v8.codegen.RelocMode) {
+    a.e(0xe9)
+    a.base.record_reloc_info(mode, 0)
+    let index = a.base.add_code_target(target)
+    a.e32(index)
+}
+/// Jumps to the address in a register or memory operand.
+pub fn Assembler.jmp_indirect<D: RegMem>(mut a: Assembler, target: D) {
+    let target = target.loc()
+    a.emit_optional_rex2_or_rex_32_1(target, kRex2Map0)
+    a.e(0xff)
+    a.emit_operand(4, target)
+}
+pub fn Assembler.near_jmp(mut a: Assembler, disp: i32, mode: v8.codegen.RelocMode) {
+    a.e(0xe9)
+    if !mode.is_no_info() { a.base.record_reloc_info(mode, 0) }
+    a.e32(disp.to_u32())
+}
+pub fn Assembler.near_call(mut a: Assembler, disp: i32, mode: v8.codegen.RelocMode) {
+    a.e(0xe8)
+    a.base.record_reloc_info(mode, 0)
+    a.e32(disp.to_u32())
+}
+pub fn Assembler.call_label(mut a: Assembler, l: v8.codegen.Label) {
+    a.e(0xe8)
+    a.emit_label_disp32(l, 0)
+}
+/// Calls a code object, given by its opaque identity.
+pub fn Assembler.call_code(mut a: Assembler, target: u64, mode: v8.codegen.RelocMode) {
+    a.e(0xe8)
+    a.base.record_reloc_info(mode, 0)
+    let index = a.base.add_code_target(target)
+    a.e32(index)
+}
+/// Calls the address in a register or memory operand.
+pub fn Assembler.call_indirect<D: RegMem>(mut a: Assembler, target: D) {
+    let target = target.loc()
+    a.emit_optional_rex2_or_rex_32_1(target, kRex2Map0)
+    a.e(0xff)
+    a.emit_operand(2, target)
+}
+
+/// `n` bytes of the recommended multi-byte no-ops.
+pub fn Assembler.nop_bytes(mut a: Assembler, n: u32) {
+    let rest = n
+    while rest > 0 {
+        let k = std.num.min(rest, 9)
+        let sequence: [u8] = match k {
+            1 => [0x90],
+            2 => [0x66, 0x90],
+            3 => [0x0f, 0x1f, 0x00],
+            4 => [0x0f, 0x1f, 0x40, 0x00],
+            5 => [0x0f, 0x1f, 0x44, 0x00, 0x00],
+            6 => [0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00],
+            7 => [0x0f, 0x1f, 0x80, 0x00, 0x00, 0x00, 0x00],
+            8 => [0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
+            _ => [0x66, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
+        }
+        for b in sequence { a.e(b) }
+        rest -= k
+    }
+}
+/// Pads with no-ops up to a multiple of `m`, a power of two.
+pub fn Assembler.align(mut a: Assembler, m: u32) {
+    v8.codegen.check(m > 0 && m & (m - 1) == 0, "alignment is not a power of two")
+    let past = a.pc_offset().to_u32() & (m - 1)
+    if past != 0 { a.nop_bytes(m - past) }
+}
+/// Keeps a jump of `size` bytes from crossing or ending at a 32-byte boundary (Intel JCC erratum).
+fn Assembler.align_for_jcc_erratum(mut a: Assembler, size: u32) {
+    if a.base.has_jump_opt { return }
+    let delta = 32 - (a.pc_offset().to_u32() & 31)
+    if delta <= size { a.nop_bytes(delta) }
+}
+fn Assembler.note_alignment(mut a: Assembler, size: i32) {
+    if a.base.has_jump_opt && !a.base.jump_opt.optimizing { a.base.jump_opt.align_pos_size.push((a.pc_offset(), size)) }
+}
+pub fn Assembler.code_target_align(mut a: Assembler) {
+    a.align(16)
+    a.note_alignment(16)
+}
+pub fn Assembler.switch_target_align(mut a: Assembler) { a.code_target_align() }
+pub fn Assembler.branch_target_align(_a: Assembler) {}
+pub fn Assembler.loop_header_align(mut a: Assembler) {
+    a.align(64)
+    a.note_alignment(64)
+}
+/// `jmp` / `j` placed for the JCC erratum.
+pub fn Assembler.aligned_jmp(mut a: Assembler, l: v8.codegen.Label, distance: v8.codegen.Distance) {
+    a.align_for_jcc_erratum(if distance == .Far { 6 } else { 2 })
+    a.jmp_d(l, distance)
+}
+pub fn Assembler.aligned_j(mut a: Assembler, cc: Condition, l: v8.codegen.Label, distance: v8.codegen.Distance) {
+    a.align_for_jcc_erratum(if distance == .Far { 6 } else { 2 })
+    a.j_d(cc, l, distance)
+}
+
+/// A slot of a jump table: the distance from `table_pos` to a bound label.
+pub fn Assembler.write_builtin_jump_table_entry(mut a: Assembler, label: v8.codegen.Label, table_pos: i32) {
+    let target = a.base.label_position(label)
+    a.jump_table_info.add(a.pc_offset().to_u32(), target)
+    a.e32((target - table_pos).to_u32())
+}
+
+/// Whether the bytes at the start of `code` are a no-op.
+pub fn is_nop(code: [u8]) -> bool {
+    let i = 0u64
+    while code[i] == 0x66 { i += 1 }
+    code[i] == 0x90 || code[i] == 0x0f && code[i + 1] == 0x1f
+}
+pub fn is_jmp_rel(code: [u8]) -> bool { code[0] == 0xeb || code[0] == 0xe9 }
+
+/// Appends the metadata and returns the finished code.
+pub fn Assembler.get_code(mut a: Assembler, safepoint_table: Option<u32>, handler_table: Option<u32>) -> v8.codegen.CodeDesc {
+    a.finalize_jump_optimization_info()
+    a.base.data_align(v8.codegen.METADATA_ALIGNMENT)
+    let comments = a.pc_offset().to_u32()
+    let _ = a.base.write_code_comments()
+    let jump_tables = a.pc_offset().to_u32()
+    let writer = std.mem.replace(mut a.jump_table_info, v8.codegen.JumpTableInfoWriter.new())
+    if writer.entry_count() > 0 { writer.emit(mut a) }
+    let handler = handler_table ?? comments
+    a.base.take_code(v8.codegen.CodeLayout {
+        safepoint_table: safepoint_table ?? handler
+        handler_table: handler
+        constant_pool: comments
+        code_comments: comments
+        jump_table_info: jump_tables
+    })
+}
+
+impl v8.codegen.AssemblerInterface for Assembler {
+    fn position(a: Assembler) -> u32 { a.pc_offset().to_u32() }
+    fn emit_u8(mut a: Assembler, value: u8) { a.e(value) }
+    fn emit_u32(mut a: Assembler, value: u32) { a.e32(value) }
+    fn patch_u32(mut a: Assembler, at: u32, value: u32) { a.base.long_at_put(at.to_i32(), value.to_i32()) }
+    fn align_code(mut a: Assembler, alignment: u32) { a.align(alignment) }
+    fn align_data(mut a: Assembler, alignment: u32) { a.base.data_align(alignment) }
+    fn comment(mut a: Assembler, text: str) { a.base.record_comment(text) }
+    fn make_label(mut a: Assembler) -> v8.codegen.Label { a.new_label() }
+    fn bind_label(mut a: Assembler, label: v8.codegen.Label) { a.bind(label) }
+    fn jump(mut a: Assembler, label: v8.codegen.Label, distance: v8.codegen.Distance) { a.jmp_d(label, distance) }
+    fn finish(mut a: Assembler, safepoint_table: Option<u32>, handler_table: Option<u32>) -> v8.codegen.CodeDesc {
+        a.get_code(safepoint_table, handler_table)
+    }
+}
+
+/// Relocation entries that depend on where the code is (`RelocInfo::kApplyMask`).
+pub fn apply_mask() -> u32 {
+    v8.codegen.RelocMode.CODE_TARGET.mask() | v8.codegen.RelocMode.NEAR_BUILTIN_ENTRY.mask()
+        | v8.codegen.RelocMode.INTERNAL_REFERENCE.mask() | v8.codegen.RelocMode.WASM_STUB_CALL.mask()
+}
+
+/// Values the relocation entries of a `CodeDesc` stand for.
+pub struct RelocValues {
+    /// Tagged pointers of `CodeDesc.embedded_objects`.
+    pub objects: Vec<u64> = []
+    /// Entry addresses of `CodeDesc.code_targets`.
+    pub code_targets: Vec<u64> = []
+    /// Tagged pointers of the numbers in `CodeDesc.heap_number_requests`.
+    pub heap_numbers: Vec<u64> = []
+    /// Entry address of each builtin, by the id that near calls hold.
+    pub builtins: Vec<u64> = []
+}
+
+fn relative(target: u64, address: u64, pc: u64) -> u32 {
+    let disp = target.to_i64() - (address + pc + 4).to_i64()
+    v8.codegen.check(v8.codegen.is_int32(disp), "call target out of reach")
+    disp.to_u32()
+}
+
+/// Turns the bytes of `desc`, copied to `code`, into code that runs at `address`: replaces the indexes of
+/// objects, code targets, builtins and heap numbers and makes internal references absolute.
+pub fn relocate(mut code: [u8], desc: v8.codegen.CodeDesc, address: u64, values: RelocValues) {
+    let requests = desc.heap_number_requests.len()
+    let next_request = 0u64
+    let it = v8.codegen.RelocIterator.new(desc.reloc_info, v8.codegen.ALL_RELOC_MODES_MASK)
+    while !it.done {
+        let pc = it.info.pc.to_u64()
+        let mode = it.info.mode
+        if mode == v8.codegen.RelocMode.FULL_EMBEDDED_OBJECT {
+            if next_request < requests && desc.heap_number_requests[next_request].offset == it.info.pc {
+                v8.codegen.write_u64(mut code, pc, values.heap_numbers[next_request])
+                next_request += 1
+            } else {
+                v8.codegen.write_u64(mut code, pc, values.objects[v8.codegen.read_u64(code, pc)])
+            }
+        } else if mode == v8.codegen.RelocMode.CODE_TARGET {
+            let index = v8.codegen.read_u32(code, pc).to_u64()
+            v8.codegen.write_u32(mut code, pc, relative(values.code_targets[index], address, pc))
+        } else if mode == v8.codegen.RelocMode.NEAR_BUILTIN_ENTRY {
+            let index = v8.codegen.read_u32(code, pc).to_u64()
+            v8.codegen.write_u32(mut code, pc, relative(values.builtins[index], address, pc))
+        } else if mode == v8.codegen.RelocMode.INTERNAL_REFERENCE {
+            v8.codegen.write_u64(mut code, pc, v8.codegen.read_u64(code, pc) + address)
+        }
+        it.next(desc.reloc_info)
+    }
+}
+
+/// Adjusts installed code that moved by `delta` bytes (`RelocInfo::apply`).
+@overflow(wrap)
+pub fn apply_delta(mut code: [u8], reloc_table: [u8], delta: i64) {
+    let it = v8.codegen.RelocIterator.new(reloc_table, apply_mask())
+    while !it.done {
+        let pc = it.info.pc.to_u64()
+        if it.info.mode == v8.codegen.RelocMode.INTERNAL_REFERENCE {
+            v8.codegen.write_u64(mut code, pc, v8.codegen.read_u64(code, pc) + delta.to_u64())
+        } else {
+            v8.codegen.write_u32(mut code, pc, v8.codegen.read_u32(code, pc) - delta.to_u32())
+        }
+        it.next(reloc_table)
+    }
+}
+
+/// Target of the rel32 field at `pc` of code installed at `address`.
+@overflow(wrap)
+pub fn target_address_at(code: [u8], address: u64, pc: u64) -> u64 {
+    address + pc + 4 + v8.codegen.read_i32(code, pc).to_i64().to_u64()
+}
+pub fn set_target_address_at(mut code: [u8], address: u64, pc: u64, target: u64) {
+    v8.codegen.write_u32(mut code, pc, relative(target, address, pc))
+}

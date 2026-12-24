@@ -1,0 +1,111 @@
+/// Port of V8 src/codegen/register-configuration.h, src/codegen/register-configuration.cc
+namespace v8.codegen
+
+pub const MAX_GENERAL_REGISTERS: u32 = 32
+pub const MAX_FP_REGISTERS: u32 = 32
+
+/// How float, double and SIMD registers share storage. x64 uses `Overlap`: each contains the narrower one.
+@derive(Copy, Eq) pub enum AliasingKind { Overlap, Combine, Independent }
+
+/// Floating point representations, narrowest first; general purpose values are `Word`.
+@derive(Copy, Eq) pub enum RegisterRepresentation { Word, Float32, Float64, Simd128, Simd256 }
+
+/// Registers of one class.
+pub struct RegisterClass { pub count: u32, pub allocatable: Vec<i32>, pub allocatable_mask: u32 }
+
+fn RegisterClass.new(count: u32, allocatable: [i32]) -> RegisterClass {
+    let mask = 0u32
+    for code in allocatable { mask = mask | 1u32 << code.to_u32() }
+    RegisterClass { count, allocatable: [c for c in allocatable], allocatable_mask: mask }
+}
+
+pub fn RegisterClass.is_allocatable(c: RegisterClass, code: i32) -> bool { c.allocatable_mask >> code.to_u32() & 1 != 0 }
+
+/// Which registers a register allocator may use.
+pub struct RegisterConfiguration {
+    pub fp_aliasing: AliasingKind
+    pub general: RegisterClass
+    pub float: RegisterClass
+    pub double: RegisterClass
+    pub simd128: RegisterClass
+    pub simd256: RegisterClass
+}
+
+/// `independent_simd128` is used with `Independent` aliasing only.
+pub fn RegisterConfiguration.new(fp_aliasing: AliasingKind, general_count: u32, general: [i32], double_count: u32, double: [i32], simd128_count: u32, independent_simd128: [i32]) -> RegisterConfiguration {
+    check(general_count <= MAX_GENERAL_REGISTERS && double_count <= MAX_FP_REGISTERS, "too many registers")
+    let doubles = RegisterClass.new(double_count, double)
+    let words = RegisterClass.new(general_count, general)
+    match fp_aliasing {
+        .Overlap => RegisterConfiguration {
+            fp_aliasing
+            general: words
+            float: RegisterClass.new(double_count, double)
+            double: doubles
+            simd128: RegisterClass.new(double_count, double)
+            simd256: RegisterClass.new(double_count, double)
+        },
+        .Combine => {
+            let float_codes: Vec<i32> = []
+            for code in double {
+                if code * 2 >= MAX_FP_REGISTERS.to_i32() { continue }
+                float_codes.push(code * 2)
+                float_codes.push(code * 2 + 1)
+            }
+            let simd_codes: Vec<i32> = []
+            let last = double[0] / 2
+            for i in 1..double.len() {
+                let next = double[i] / 2
+                check(next >= last, "double registers out of order")
+                if next == last { simd_codes.push(next) }
+                last = next
+            }
+            RegisterConfiguration {
+                fp_aliasing
+                general: words
+                float: RegisterClass.new(std.num.min(double_count * 2, MAX_FP_REGISTERS), float_codes)
+                double: doubles
+                simd128: RegisterClass.new(double_count / 2, simd_codes)
+                simd256: RegisterClass.new(0, [])
+            }
+        }
+        .Independent => RegisterConfiguration {
+            fp_aliasing
+            general: words
+            float: RegisterClass.new(double_count, double)
+            double: doubles
+            simd128: RegisterClass.new(simd128_count, independent_simd128)
+            simd256: RegisterClass.new(0, [])
+        },
+    }
+}
+
+/// Same configuration with only the general registers of `mask` allocatable.
+pub fn RegisterConfiguration.restrict_general_registers(c: RegisterConfiguration, mask: u32) -> RegisterConfiguration {
+    let out = c.clone()
+    let codes = [code for code in c.general.allocatable if mask >> code.to_u32() & 1 != 0]
+    out.general = RegisterClass.new(c.general.count, codes)
+    out
+}
+
+fn RegisterRepresentation.rank(r: RegisterRepresentation) -> u32 {
+    match r { .Word => 0, .Float32 => 1, .Float64 => 2, .Simd128 => 3, .Simd256 => 4 }
+}
+
+/// First code and number of the `target` registers that share storage with register `index` of `source`.
+pub fn aliases(kind: AliasingKind, source: RegisterRepresentation, index: i32, target: RegisterRepresentation) -> (i32, i32) {
+    if kind != .Combine || target == .Word || source == target { return (index, 1) }
+    let s = source.rank()
+    let t = target.rank()
+    if s > t {
+        let shift = s - t
+        let base = index * (1i32 << shift.to_i32())
+        if base >= MAX_FP_REGISTERS.to_i32() { return (0, 0) }
+        return (base, 1i32 << shift.to_i32())
+    }
+    (index >> (t - s).to_i32(), 1)
+}
+pub fn are_aliases(kind: AliasingKind, rep: RegisterRepresentation, index: i32, other_rep: RegisterRepresentation, other_index: i32) -> bool {
+    let (base, count) = aliases(kind, rep, index, other_rep)
+    base <= other_index && other_index < base + count
+}

@@ -1,0 +1,263 @@
+/// Port of V8 src/codegen/reloc-info.h, src/codegen/reloc-info.cc, src/codegen/reloc-info-inl.h
+///
+/// Relocation information: where in a piece of machine code an address, object or builtin is
+/// embedded. The byte format is V8's: entries are written backwards from the end of the table.
+/// Positions are offsets from the first instruction; accessors take the code bytes and the address
+/// the code runs at.
+namespace v8.codegen
+
+/// Kind of a relocation entry (V8's `RelocInfo::Mode`).
+@derive(Copy, Eq, Hash) pub struct RelocMode { pub id: u8 }
+
+pub const RelocMode.NO_INFO: RelocMode = RelocMode { id: 0 }
+pub const RelocMode.CODE_TARGET: RelocMode = RelocMode { id: 1 }
+pub const RelocMode.RELATIVE_CODE_TARGET: RelocMode = RelocMode { id: 2 }
+pub const RelocMode.COMPRESSED_EMBEDDED_OBJECT: RelocMode = RelocMode { id: 3 }
+pub const RelocMode.FULL_EMBEDDED_OBJECT: RelocMode = RelocMode { id: 4 }
+pub const RelocMode.JS_DISPATCH_HANDLE: RelocMode = RelocMode { id: 5 }
+pub const RelocMode.WASM_CALL: RelocMode = RelocMode { id: 6 }
+pub const RelocMode.WASM_STUB_CALL: RelocMode = RelocMode { id: 7 }
+pub const RelocMode.WASM_CODE_POINTER_TABLE_ENTRY: RelocMode = RelocMode { id: 8 }
+pub const RelocMode.WASM_CANONICAL_SIG_ID: RelocMode = RelocMode { id: 9 }
+pub const RelocMode.WASM_EFFECT_HANDLER_SLICE: RelocMode = RelocMode { id: 10 }
+pub const RelocMode.EXTERNAL_REFERENCE: RelocMode = RelocMode { id: 11 }
+pub const RelocMode.INTERNAL_REFERENCE: RelocMode = RelocMode { id: 12 }
+pub const RelocMode.INTERNAL_REFERENCE_ENCODED: RelocMode = RelocMode { id: 13 }
+pub const RelocMode.OFF_HEAP_TARGET: RelocMode = RelocMode { id: 14 }
+pub const RelocMode.NEAR_BUILTIN_ENTRY: RelocMode = RelocMode { id: 15 }
+pub const RelocMode.CONST_POOL: RelocMode = RelocMode { id: 16 }
+pub const RelocMode.VENEER_POOL: RelocMode = RelocMode { id: 17 }
+pub const RelocMode.DEOPT_SCRIPT_OFFSET: RelocMode = RelocMode { id: 18 }
+pub const RelocMode.DEOPT_INLINING_ID: RelocMode = RelocMode { id: 19 }
+pub const RelocMode.DEOPT_REASON: RelocMode = RelocMode { id: 20 }
+pub const RelocMode.DEOPT_ID: RelocMode = RelocMode { id: 21 }
+pub const RelocMode.DEOPT_NODE_ID: RelocMode = RelocMode { id: 22 }
+pub const RelocMode.PC_JUMP: RelocMode = RelocMode { id: 23 }
+
+/// Number of modes, `PC_JUMP` included.
+pub const NUMBER_OF_RELOC_MODES: u8 = 24
+/// Most bytes one entry takes.
+pub const RELOC_ENTRY_MAX_SIZE: u64 = 15
+/// Mask that accepts every mode.
+pub const ALL_RELOC_MODES_MASK: u32 = 0xffff_ffff
+
+const TAG_BITS: u32 = 2
+const TAG_MASK: u8 = 3
+const LONG_TAG_MASK: u8 = 63
+const EMBEDDED_OBJECT_TAG: u8 = 0
+const CODE_TARGET_TAG: u8 = 1
+const WASM_STUB_CALL_TAG: u8 = 2
+const DEFAULT_TAG: u8 = 3
+const SMALL_PC_DELTA_BITS: u32 = 6
+const SMALL_PC_DELTA_MASK: u32 = 63
+
+pub fn RelocMode.is_real(m: RelocMode) -> bool { m.id >= RelocMode.CODE_TARGET.id && m.id <= RelocMode.VENEER_POOL.id }
+pub fn RelocMode.is_gc(m: RelocMode) -> bool { m.id <= RelocMode.JS_DISPATCH_HANDLE.id }
+pub fn RelocMode.is_shareable(m: RelocMode) -> bool { m.is_no_info() || m.id >= RelocMode.WASM_CALL.id }
+@inline pub fn RelocMode.is_no_info(m: RelocMode) -> bool { m.id == 0 }
+pub fn RelocMode.is_code_target(m: RelocMode) -> bool { m == RelocMode.CODE_TARGET }
+pub fn RelocMode.is_code_target_mode(m: RelocMode) -> bool { m.id <= RelocMode.RELATIVE_CODE_TARGET.id }
+pub fn RelocMode.is_embedded_object(m: RelocMode) -> bool {
+    m == RelocMode.COMPRESSED_EMBEDDED_OBJECT || m == RelocMode.FULL_EMBEDDED_OBJECT
+}
+pub fn RelocMode.is_deopt(m: RelocMode) -> bool {
+    m.id >= RelocMode.DEOPT_SCRIPT_OFFSET.id && m.id <= RelocMode.DEOPT_NODE_ID.id
+}
+pub fn RelocMode.is_builtin_entry(m: RelocMode) -> bool {
+    m == RelocMode.OFF_HEAP_TARGET || m == RelocMode.NEAR_BUILTIN_ENTRY
+}
+/// Modes the serializer alone needs.
+pub fn RelocMode.is_only_for_serializer(m: RelocMode) -> bool {
+    m == RelocMode.EXTERNAL_REFERENCE || m == RelocMode.OFF_HEAP_TARGET
+}
+/// Entries that carry a 32-bit value after the position.
+fn RelocMode.has_int_data(m: RelocMode) -> bool {
+    m == RelocMode.CONST_POOL || m == RelocMode.VENEER_POOL || m == RelocMode.DEOPT_ID
+        || m == RelocMode.DEOPT_SCRIPT_OFFSET || m == RelocMode.DEOPT_INLINING_ID || m == RelocMode.DEOPT_NODE_ID
+}
+/// The bit of `m` in a mode mask.
+@inline pub fn RelocMode.mask(m: RelocMode) -> u32 { 1u32 << m.id.to_u32() }
+
+/// Every mode that describes bytes of the code itself.
+pub fn all_real_modes_mask() -> u32 { (1u32 << (RelocMode.VENEER_POOL.id + 1).to_u32()) - RelocMode.CODE_TARGET.mask() }
+pub fn embedded_object_mode_mask() -> u32 {
+    RelocMode.FULL_EMBEDDED_OBJECT.mask() | RelocMode.COMPRESSED_EMBEDDED_OBJECT.mask()
+}
+/// Modes to visit after code generation; `apply_mask` is the architecture's own set.
+pub fn post_codegen_relocation_mask(apply_mask: u32) -> u32 {
+    RelocMode.CODE_TARGET.mask() | embedded_object_mode_mask() | RelocMode.NEAR_BUILTIN_ENTRY.mask()
+        | RelocMode.WASM_STUB_CALL.mask() | RelocMode.RELATIVE_CODE_TARGET.mask()
+        | RelocMode.JS_DISPATCH_HANDLE.mask() | apply_mask
+}
+
+/// Name used by the disassembler.
+pub fn RelocMode.name(m: RelocMode) -> str {
+    match m.id {
+        0 => "no reloc",
+        1 => "code target",
+        2 => "relative code target",
+        3 => "compressed embedded object",
+        4 => "full embedded object",
+        5 => "js dispatch handle",
+        6 => "internal wasm call",
+        7 => "wasm stub call",
+        8 => "wasm code pointer table entry",
+        9 => "wasm canonical signature id",
+        10 => "wasm effect handler slice",
+        11 => "external reference",
+        12 => "internal reference",
+        13 => "encoded internal reference",
+        14 => "off heap target",
+        15 => "near builtin entry",
+        16 => "constant pool",
+        17 => "veneer pool",
+        18 => "deopt script offset",
+        19 => "deopt inlining id",
+        20 => "deopt reason",
+        21 => "deopt index",
+        22 => "deopt node id",
+        _ => "unknown relocation type",
+    }
+}
+
+/// One relocation entry; `pc` is the offset of the embedded field from the first instruction.
+@derive(Copy, Eq) pub struct RelocInfo { pub pc: u32, pub mode: RelocMode, pub data: i32 }
+
+/// Appends entries. `bytes` holds them in writing order; `table()` gives V8's reversed layout.
+pub struct RelocInfoWriter { pub bytes: Vec<u8>, pub last_pc: u32 }
+
+pub fn RelocInfoWriter.new() -> RelocInfoWriter { RelocInfoWriter { bytes: [], last_pc: 0 } }
+
+fn RelocInfoWriter.write_mode(mut w: RelocInfoWriter, mode: RelocMode) { w.bytes.push(mode.id << 2 | DEFAULT_TAG) }
+
+fn RelocInfoWriter.write_long_pc_jump(mut w: RelocInfoWriter, pc_delta: u32) -> u32 {
+    if pc_delta <= SMALL_PC_DELTA_MASK { return pc_delta }
+    w.write_mode(RelocMode.PC_JUMP)
+    let jump = pc_delta >> SMALL_PC_DELTA_BITS
+    while jump >= 128 {
+        w.bytes.push(jump.to_u8() | 0x80)
+        jump = jump >> 7
+    }
+    w.bytes.push(jump.to_u8())
+    pc_delta & SMALL_PC_DELTA_MASK
+}
+
+fn RelocInfoWriter.write_short_tagged_pc(mut w: RelocInfoWriter, pc_delta: u32, tag: u8) {
+    let rest = w.write_long_pc_jump(pc_delta)
+    w.bytes.push(rest.to_u8() << 2 | tag)
+}
+
+/// Adds `info`; entries must come in ascending `pc` order.
+pub fn RelocInfoWriter.write(mut w: RelocInfoWriter, info: RelocInfo) {
+    check(info.pc >= w.last_pc, "relocation entries out of order")
+    let pc_delta = info.pc - w.last_pc
+    if info.mode == RelocMode.FULL_EMBEDDED_OBJECT {
+        w.write_short_tagged_pc(pc_delta, EMBEDDED_OBJECT_TAG)
+    } else if info.mode == RelocMode.CODE_TARGET {
+        w.write_short_tagged_pc(pc_delta, CODE_TARGET_TAG)
+    } else if info.mode == RelocMode.WASM_STUB_CALL {
+        w.write_short_tagged_pc(pc_delta, WASM_STUB_CALL_TAG)
+    } else {
+        let rest = w.write_long_pc_jump(pc_delta)
+        w.write_mode(info.mode)
+        w.bytes.push(rest.to_u8())
+        if info.mode == RelocMode.DEOPT_REASON {
+            check(info.data >= 0 && info.data < 256, "deopt reason out of range")
+            w.bytes.push(info.data.to_u8())
+        } else if info.mode.has_int_data() {
+            let number = info.data.to_u32()
+            for i in 0u32..4 { w.bytes.push((number >> (i * 8)).to_u8()) }
+        }
+    }
+    w.last_pc = info.pc
+}
+
+/// The finished table, last entry first, as V8 stores it.
+pub fn RelocInfoWriter.table(w: RelocInfoWriter) -> Vec<u8> {
+    let n = w.bytes.len()
+    [w.bytes[n - 1 - i] for i in 0..n]
+}
+
+/// Walks a relocation table (`table`) and yields the entries whose mode is in `mode_mask`.
+@derive(Copy) pub struct RelocIterator { pub pos: u64, pub mode_mask: u32, pub done: bool, pub info: RelocInfo }
+
+/// Positioned on the first matching entry.
+pub fn RelocIterator.new(table: [u8], mode_mask: u32) -> RelocIterator {
+    let it = RelocIterator {
+        pos: if mode_mask == 0 { 0 } else { table.len() },
+        mode_mask,
+        done: false,
+        info: RelocInfo { pc: 0, mode: RelocMode.NO_INFO, data: 0 },
+    }
+    it.next(table)
+    it
+}
+
+fn RelocIterator.take(mut it: RelocIterator, table: [u8]) -> u8 {
+    it.pos -= 1
+    table[it.pos]
+}
+
+fn RelocIterator.set_mode(mut it: RelocIterator, mode: RelocMode) -> bool {
+    if it.mode_mask & mode.mask() == 0 { return false }
+    it.info.mode = mode
+    true
+}
+
+/// Moves to the next matching entry or sets `done`.
+pub fn RelocIterator.next(mut it: RelocIterator, table: [u8]) {
+    while it.pos > 0 {
+        let byte = it.take(table)
+        let tag = byte & TAG_MASK
+        if tag != DEFAULT_TAG {
+            it.info.pc += (byte >> 2).to_u32()
+            let mode = if tag == EMBEDDED_OBJECT_TAG { RelocMode.FULL_EMBEDDED_OBJECT }
+                else if tag == CODE_TARGET_TAG { RelocMode.CODE_TARGET }
+                else { RelocMode.WASM_STUB_CALL }
+            if it.set_mode(mode) { return }
+            continue
+        }
+        let mode = RelocMode { id: byte >> 2 & LONG_TAG_MASK }
+        if mode == RelocMode.PC_JUMP {
+            let jump = 0u32
+            let shift = 0u32
+            loop {
+                let part = it.take(table)
+                jump = jump | (part & 0x7f).to_u32() << shift
+                if part & 0x80 == 0 { break }
+                shift += 7
+            }
+            it.info.pc += jump << SMALL_PC_DELTA_BITS
+            continue
+        }
+        it.info.pc += it.take(table).to_u32()
+        if mode == RelocMode.DEOPT_REASON {
+            let reason = it.take(table)
+            if it.set_mode(mode) {
+                it.info.data = reason.to_i32()
+                return
+            }
+        } else if mode.has_int_data() {
+            let number = 0u32
+            for i in 0u32..4 { number = number | it.take(table).to_u32() << (i * 8) }
+            if it.set_mode(mode) {
+                it.info.data = number.to_i32()
+                return
+            }
+        } else if it.set_mode(mode) {
+            return
+        }
+    }
+    it.done = true
+}
+
+/// Every entry of `table` whose mode is in `mode_mask`, in ascending `pc` order.
+pub fn reloc_entries(table: [u8], mode_mask: u32) -> Vec<RelocInfo> {
+    let out: Vec<RelocInfo> = []
+    let it = RelocIterator.new(table, mode_mask)
+    while !it.done {
+        out.push(it.info)
+        it.next(table)
+    }
+    out
+}

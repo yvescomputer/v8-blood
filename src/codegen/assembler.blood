@@ -1,0 +1,265 @@
+/// Port of V8 src/codegen/assembler.h, src/codegen/assembler.cc, src/codegen/assembler-inl.h, src/codegen/assembler-arch.h
+///
+/// The part of an assembler that does not depend on the target. V8's `AssemblerBase` is a base
+/// class; here every architecture's assembler has a field `base: AssemblerBase` and implements
+/// `AssemblerInterface`, which is all the table writers and shared code generators use.
+namespace v8.codegen
+
+/// What a target assembler offers to architecture-independent code.
+pub trait AssemblerInterface {
+    /// Offset of the next instruction.
+    fn position(a: Self) -> u32
+    fn emit_u8(mut a: Self, value: u8)
+    fn emit_u32(mut a: Self, value: u32)
+    /// Overwrites the word at `at`.
+    fn patch_u32(mut a: Self, at: u32, value: u32)
+    /// Pads with instructions that do nothing.
+    fn align_code(mut a: Self, alignment: u32)
+    /// Pads with bytes that must not run.
+    fn align_data(mut a: Self, alignment: u32)
+    fn comment(mut a: Self, text: str)
+    fn make_label(mut a: Self) -> Label
+    fn bind_label(mut a: Self, label: Label)
+    fn jump(mut a: Self, label: Label, distance: Distance)
+    /// Ends code generation. `safepoint_table` and `handler_table` are the offsets of tables already
+    /// emitted, or `.None`.
+    fn finish(mut a: Self, safepoint_table: Option<u32>, handler_table: Option<u32>) -> CodeDesc
+}
+
+/// How a call to a builtin is emitted (V8's `BuiltinCallJumpMode`).
+@derive(Copy, Eq) pub enum BuiltinCallJumpMode { Absolute, PcRelative, Indirect, ForMksnapshot }
+
+@derive(Copy) pub struct AssemblerOptions {
+    /// Record entries only the serializer needs.
+    pub record_reloc_info_for_serialization: bool = true
+    /// Address external references relative to the root register.
+    pub enable_root_relative_access: bool = false
+    /// Generate code that works in any isolate.
+    pub isolate_independent_code: bool = false
+    pub builtin_call_jump_mode: BuiltinCallJumpMode = BuiltinCallJumpMode.Absolute
+    pub use_pc_relative_calls_and_jumps_for_mksnapshot: bool = false
+    pub generating_embedded_builtin: bool = false
+    /// Start of the code range, 0 without one.
+    pub code_range_base: u64 = 0
+    pub emit_code_comments: bool = false
+    pub is_wasm: bool = false
+    /// Extra checks in generated code (`--debug-code`).
+    pub debug_code: bool = false
+    /// CPU features the code may use, from the target's probe. Empty: the architecture's baseline.
+    pub cpu_features: CpuFeatureSet = CpuFeatureSet {}
+    /// Share 64-bit constants through labels (`--partial-constant-pool`).
+    pub partial_constant_pool: bool = true
+}
+
+/// A heap number the code embeds; it is allocated when the code is installed.
+@derive(Copy, Eq) pub struct HeapNumberRequest { pub value: f64, pub offset: u32 }
+
+@derive(Copy, Eq) pub struct JumpInfo { pub pos: i32, pub opcode_size: i32, pub distance: i32 }
+
+/// State of the two-pass optimization that shortens far jumps: the first pass collects jumps, the second
+/// emits the ones that fit in a byte as near jumps.
+pub struct JumpOptimizationInfo {
+    pub optimizing: bool = false
+    pub optimizable: bool = false
+    pub hash_code: u64 = 0
+    /// Alignments as (position, size), by ascending position.
+    pub align_pos_size: Vec<(i32, i32)> = []
+    pub farjmp_num: i32 = 0
+    pub farjmps: Vec<JumpInfo> = []
+    /// Far jumps that may become near ones, by jump number.
+    pub may_optimizable_farjmp: Map<i32, JumpInfo> = Map.new()
+    /// One-byte displacements to patch when a label is bound.
+    pub label_farjmp_maps: Map<Label, Vec<i32>> = Map.new()
+}
+
+pub fn JumpOptimizationInfo.new() -> JumpOptimizationInfo { JumpOptimizationInfo {} }
+pub fn JumpOptimizationInfo.is_collecting(j: JumpOptimizationInfo) -> bool { !j.optimizing }
+pub fn JumpOptimizationInfo.set_optimizing(mut j: JumpOptimizationInfo) {
+    check(j.optimizable, "jump optimization without candidates")
+    j.optimizing = true
+}
+/// Largest alignment at a position in `(from, to]`.
+pub fn JumpOptimizationInfo.max_align_in_range(j: JumpOptimizationInfo, from: i32, to: i32) -> i32 {
+    let best = 0
+    for (pos, size) in j.align_pos_size { if pos > from && pos <= to && size > best { best = size } }
+    best
+}
+
+pub struct AssemblerBase {
+    /// The instructions emitted so far.
+    pub buf: Vec<u8>
+    pub reloc: RelocInfoWriter
+    pub labels: Vec<LabelState>
+    pub options: AssemblerOptions
+    pub enabled_cpu_features: CpuFeatureSet
+    /// Do not pick shorter encodings by distance.
+    pub predictable_code_size: bool
+    /// Whether `jump_opt` is in use.
+    pub has_jump_opt: bool
+    pub jump_opt: JumpOptimizationInfo
+    pub comments: CodeCommentsWriter
+    pub comment_depth: u32
+    pub code_targets: Vec<u64>
+    pub embedded_objects: Vec<u64>
+    embedded_objects_map: Map<u64, u32>
+    pub heap_number_requests: Vec<HeapNumberRequest>
+    /// JSDispatchHandle and argument count of the calls through the dispatch table.
+    pub js_dispatch_handles: Vec<(u32, u16)>
+}
+
+pub fn AssemblerBase.new(options: AssemblerOptions) -> AssemblerBase {
+    AssemblerBase {
+        buf: Vec.with_capacity<u8>(4096)
+        reloc: RelocInfoWriter.new()
+        labels: []
+        options
+        enabled_cpu_features: CpuFeatureSet {}
+        predictable_code_size: false
+        has_jump_opt: false
+        jump_opt: JumpOptimizationInfo.new()
+        comments: CodeCommentsWriter.new()
+        comment_depth: 0
+        code_targets: []
+        embedded_objects: []
+        embedded_objects_map: Map.new()
+        heap_number_requests: []
+        js_dispatch_handles: []
+    }
+}
+
+@inline pub fn AssemblerBase.pc_offset(a: AssemblerBase) -> i32 { a.buf.len().to_i32() }
+@inline pub fn AssemblerBase.is_enabled(a: AssemblerBase, f: CpuFeature) -> bool { a.enabled_cpu_features.has(f) }
+
+@inline pub fn AssemblerBase.db(mut a: AssemblerBase, value: u8) { a.buf.push(value) }
+pub fn AssemblerBase.dw(mut a: AssemblerBase, value: u16) {
+    a.buf.push(value.to_u8())
+    a.buf.push((value >> 8).to_u8())
+}
+pub fn AssemblerBase.dd(mut a: AssemblerBase, value: u32) {
+    a.buf.push(value.to_u8())
+    a.buf.push((value >> 8).to_u8())
+    a.buf.push((value >> 16).to_u8())
+    a.buf.push((value >> 24).to_u8())
+}
+pub fn AssemblerBase.dq(mut a: AssemblerBase, value: u64) {
+    a.dd(value.to_u32())
+    a.dd((value >> 32).to_u32())
+}
+pub fn AssemblerBase.byte_at(a: AssemblerBase, pos: i32) -> u8 { a.buf[pos.to_u64()] }
+pub fn AssemblerBase.set_byte_at(mut a: AssemblerBase, pos: i32, value: u8) { a.buf[pos.to_u64()] = value }
+pub fn AssemblerBase.long_at(a: AssemblerBase, pos: i32) -> i32 { read_i32(a.buf, pos.to_u64()) }
+pub fn AssemblerBase.long_at_put(mut a: AssemblerBase, pos: i32, value: i32) {
+    let at = pos.to_u64()
+    let v = value.to_u32()
+    a.buf[at] = v.to_u8()
+    a.buf[at + 1] = (v >> 8).to_u8()
+    a.buf[at + 2] = (v >> 16).to_u8()
+    a.buf[at + 3] = (v >> 24).to_u8()
+}
+
+/// Pads with `int3` up to a multiple of `m`, a power of two.
+pub fn AssemblerBase.data_align(mut a: AssemblerBase, m: u32) {
+    check(m >= 2 && m & (m - 1) == 0, "alignment is not a power of two")
+    while a.buf.len().to_u32() & (m - 1) != 0 { a.db(0xcc) }
+}
+
+pub fn AssemblerBase.new_label(mut a: AssemblerBase) -> Label {
+    a.labels.push(LabelState {})
+    Label { id: a.labels.len().to_u32() - 1 }
+}
+@inline pub fn AssemblerBase.label(a: AssemblerBase, l: Label) -> LabelState { a.labels[l.id.to_u64()] }
+pub fn AssemblerBase.link(mut a: AssemblerBase, l: Label, pos: i32, distance: Distance) {
+    let state = a.labels[l.id.to_u64()]
+    state.link_to(pos, distance)
+    a.labels[l.id.to_u64()] = state
+}
+pub fn AssemblerBase.is_bound(a: AssemblerBase, l: Label) -> bool { a.label(l).is_bound() }
+/// Position of a bound label.
+pub fn AssemblerBase.label_position(a: AssemblerBase, l: Label) -> i32 {
+    check(a.is_bound(l), "label is not bound")
+    a.label(l).position()
+}
+
+/// Whether entries of `mode` are kept.
+pub fn AssemblerBase.should_record(a: AssemblerBase, mode: RelocMode) -> bool {
+    !mode.is_only_for_serializer() || a.options.record_reloc_info_for_serialization || a.options.debug_code
+}
+/// Adds a relocation entry for the field that starts here.
+pub fn AssemblerBase.record_reloc_info(mut a: AssemblerBase, mode: RelocMode, data: i32) {
+    if !a.should_record(mode) { return }
+    a.reloc.write(RelocInfo { pc: a.buf.len().to_u32(), mode, data })
+}
+
+/// Records why the deoptimization that follows happens. `script_offset < 0`: position unknown.
+pub fn AssemblerBase.record_deopt_reason(mut a: AssemblerBase, reason: u8, node_id: u32, position: SourcePosition, id: i32) {
+    if position.is_known() {
+        a.record_reloc_info(RelocMode.DEOPT_SCRIPT_OFFSET, position.script_offset())
+        a.record_reloc_info(RelocMode.DEOPT_INLINING_ID, position.inlining_id())
+    }
+    a.record_reloc_info(RelocMode.DEOPT_REASON, reason.to_i32())
+    a.record_reloc_info(RelocMode.DEOPT_ID, id)
+    if a.options.debug_code { a.record_reloc_info(RelocMode.DEOPT_NODE_ID, node_id.to_i32()) }
+}
+
+/// Index of a code target; consecutive uses of one target share the index.
+pub fn AssemblerBase.add_code_target(mut a: AssemblerBase, target: u64) -> u32 {
+    let n = a.code_targets.len()
+    if n > 0 && target != 0 && a.code_targets[n - 1] == target { return n.to_u32() - 1 }
+    a.code_targets.push(target)
+    n.to_u32()
+}
+/// Index of an embedded object. `object` is an opaque identity such as a handle's address.
+pub fn AssemblerBase.add_embedded_object(mut a: AssemblerBase, object: u64) -> u32 {
+    let n = a.embedded_objects.len().to_u32()
+    if object != 0 {
+        if a.embedded_objects_map.lookup(object) is .Some(index) { return index }
+        a.embedded_objects_map.insert(object, n)
+    }
+    a.embedded_objects.push(object)
+    n
+}
+pub fn AssemblerBase.request_heap_number(mut a: AssemblerBase, value: f64) {
+    a.heap_number_requests.push(HeapNumberRequest { value, offset: a.buf.len().to_u32() })
+}
+pub fn AssemblerBase.record_js_dispatch_handle(mut a: AssemblerBase, handle: u32, argument_count: u16) {
+    a.js_dispatch_handles.push((handle, argument_count))
+}
+
+/// Adds a comment for the disassembler if comments are on.
+pub fn AssemblerBase.record_comment(mut a: AssemblerBase, text: str) {
+    if a.options.emit_code_comments { a.comments.add(a.buf.len().to_u32(), text.clone()) }
+}
+/// Opens a commented block; blocks nest.
+pub fn AssemblerBase.open_comment(mut a: AssemblerBase, text: str) {
+    if !a.options.emit_code_comments { return }
+    let line = ""
+    for _ in 0..a.comment_depth { line.push("  ") }
+    line.push("[ ")
+    line.push(text)
+    a.comment_depth += 1
+    a.record_comment(line)
+}
+pub fn AssemblerBase.close_comment(mut a: AssemblerBase) {
+    if !a.options.emit_code_comments { return }
+    a.comment_depth -= 1
+    let line = ""
+    for _ in 0..a.comment_depth { line.push("  ") }
+    line.push("]")
+    a.record_comment(line)
+}
+/// Appends the comments section and returns its size.
+pub fn AssemblerBase.write_code_comments(mut a: AssemblerBase) -> u32 {
+    let section = a.comments.section()
+    for b in section { a.db(b) }
+    section.len().to_u32()
+}
+
+/// Moves the code, relocation table and referenced values out of the assembler.
+pub fn AssemblerBase.take_code(mut a: AssemblerBase, layout: CodeLayout) -> CodeDesc {
+    let table = a.reloc.table()
+    let desc = CodeDesc.from_layout(std.mem.replace(mut a.buf, []), layout, table)
+    desc.embedded_objects = std.mem.replace(mut a.embedded_objects, [])
+    desc.code_targets = std.mem.replace(mut a.code_targets, [])
+    desc.heap_number_requests = std.mem.replace(mut a.heap_number_requests, [])
+    desc
+}

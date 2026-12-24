@@ -1,0 +1,118 @@
+/// Port of V8 src/codegen/source-position-table.h, src/codegen/source-position-table.cc
+///
+/// Maps code offsets to source positions. An entry is two variable-length numbers: a header
+/// (offset delta, statement, breakable and absolute bits) and the zigzag-coded position delta.
+namespace v8.codegen
+
+/// Code offset of the entry that stands for the function's start.
+pub const FUNCTION_ENTRY_BYTECODE_OFFSET: i32 = -1
+
+@derive(Copy, Eq) pub struct PositionTableEntry {
+    pub source_position: i64 = 0
+    pub code_offset: i32 = FUNCTION_ENTRY_BYTECODE_OFFSET
+    pub is_statement: bool = false
+    pub is_breakable: bool = true
+}
+
+fn encode_uint(mut bytes: Vec<u8>, value: u64) {
+    let rest = value
+    while rest > 127 {
+        bytes.push(rest.to_u8() | 0x80)
+        rest = rest >> 7
+    }
+    bytes.push(rest.to_u8())
+}
+
+@overflow(wrap)
+fn encode_int(mut bytes: Vec<u8>, value: i64) {
+    encode_uint(mut bytes, value.to_u64() << 1 ^ (value >> 63).to_u64())
+}
+
+fn encode_entry(mut bytes: Vec<u8>, entry: PositionTableEntry, previous: PositionTableEntry) {
+    check(previous.code_offset <= entry.code_offset, "source positions out of order")
+    let delta = (entry.code_offset.to_i64() - previous.code_offset.to_i64()).to_u64()
+    let absolute = SourcePosition.from_raw(entry.source_position.to_u64()).is_external()
+    let position = if absolute { entry.source_position } else { entry.source_position - previous.source_position }
+    let header = delta << 3 | (if absolute { 4u64 } else { 0 }) | (if entry.is_breakable { 2u64 } else { 0 })
+        | (if entry.is_statement { 1u64 } else { 0 })
+    encode_uint(mut bytes, header)
+    encode_int(mut bytes, position)
+}
+
+fn decode_uint(bytes: [u8], mut index: u64) -> u64 {
+    let out = 0u64
+    let shift = 0u32
+    loop {
+        let b = bytes[index]
+        index += 1
+        out = out | (b & 0x7f).to_u64() << shift
+        if b & 0x80 == 0 { break }
+        shift += 7
+    }
+    out
+}
+
+@overflow(wrap)
+fn decode_int(bytes: [u8], mut index: u64) -> i64 {
+    let z = decode_uint(bytes, mut index)
+    (z >> 1).to_i64() ^ -(z & 1).to_i64()
+}
+
+pub struct SourcePositionTableBuilder { pub omit: bool, pub bytes: Vec<u8>, pub previous: PositionTableEntry }
+
+/// With `omit`, positions are dropped (V8's `OMIT_SOURCE_POSITIONS`).
+pub fn SourcePositionTableBuilder.new(omit: bool) -> SourcePositionTableBuilder {
+    SourcePositionTableBuilder { omit, bytes: [], previous: PositionTableEntry {} }
+}
+pub fn SourcePositionTableBuilder.add_position(mut b: SourcePositionTableBuilder, code_offset: i32, position: SourcePosition, is_statement: bool, is_breakable: bool) {
+    if b.omit { return }
+    check(position.is_known(), "unknown source position")
+    let entry = PositionTableEntry { source_position: position.raw.to_i64(), code_offset, is_statement, is_breakable }
+    encode_entry(mut b.bytes, entry, b.previous)
+    b.previous = entry
+}
+/// The encoded table.
+pub fn SourcePositionTableBuilder.table(b: SourcePositionTableBuilder) -> Vec<u8> { b.bytes.clone() }
+
+@derive(Copy, Eq) pub enum PositionFilter { JavaScriptOnly, ExternalOnly, All }
+
+/// Walks a table. The struct is also V8's `IndexAndPositionState`: copy it to save a place.
+@derive(Copy) pub struct SourcePositionTableIterator {
+    pub index: u64
+    pub done: bool
+    pub current: PositionTableEntry
+    pub filter: PositionFilter
+}
+
+/// Starts at the first entry that passes `filter`; the function entry is skipped unless `with_function_entry`.
+pub fn SourcePositionTableIterator.new(table: [u8], filter: PositionFilter, with_function_entry: bool) -> SourcePositionTableIterator {
+    let it = SourcePositionTableIterator { index: 0, done: false, current: PositionTableEntry {}, filter }
+    it.advance(table)
+    if !with_function_entry && !it.done && it.current.code_offset == FUNCTION_ENTRY_BYTECODE_OFFSET { it.advance(table) }
+    it
+}
+pub fn SourcePositionTableIterator.source_position(it: SourcePositionTableIterator) -> SourcePosition {
+    SourcePosition.from_raw(it.current.source_position.to_u64())
+}
+pub fn SourcePositionTableIterator.advance(mut it: SourcePositionTableIterator, table: [u8]) {
+    while !it.done {
+        if it.index >= table.len() {
+            it.done = true
+            return
+        }
+        let header = decode_uint(table, mut it.index)
+        it.current.code_offset += (header >> 3 & 0xffff_ffff).to_i32()
+        let position = decode_int(table, mut it.index)
+        if header & 4 == 0 { position += it.current.source_position }
+        it.current.source_position = position
+        it.current.is_statement = header & 1 != 0
+        it.current.is_breakable = header & 2 != 0
+        let external = it.source_position().is_external()
+        let wanted = match it.filter {
+            .All => true,
+            .JavaScriptOnly => !external,
+            .ExternalOnly => external,
+        }
+        if wanted { return }
+    }
+}
