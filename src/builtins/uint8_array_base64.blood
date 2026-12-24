@@ -1,0 +1,209 @@
+/// Uint8Array.fromBase64, setFromBase64, toBase64 and the same for hex.
+/// Port of the base64 and hex builtins of V8 src/builtins/builtins-typed-array.cc and of the portable loops of src/objects/simd.cc.
+/// The decoder of base64 is in base64.blood.
+namespace v8
+
+fn install_uint8_array_text(iso: Iso, native: Val) needs { Rt } {
+    let e = entry_id()
+    let f = ctx_get(native, NC_UINT8_ARRAY_FUN)
+    ctx_set(iso, native, NC_SET_UINT8_ARRAY_RESULT_MAP, create_result_map(iso, native, [iso.root(R_READ_STRING), iso.root(R_WRITTEN_STRING)]))
+    let _ = install_function(iso, f, "fromBase64", Sys.entry(e, |i, a| js(i, try uint8_array_from_base64(i, a))), 1, false)
+    let _ = install_function(iso, f, "fromHex", Sys.entry(e, |i, a| js(i, try uint8_array_from_hex(i, a))), 1, false)
+    let p = function_prototype(f)
+    let _ = install_function(iso, p, "toBase64", Sys.entry(e, |i, a| js(i, try uint8_array_to_base64(i, a))), 0, false)
+    let _ = install_function(iso, p, "setFromBase64", Sys.entry(e, |i, a| js(i, try uint8_array_set_from_base64(i, a))), 1, false)
+    let _ = install_function(iso, p, "toHex", Sys.entry(e, |i, a| js(i, try uint8_array_to_hex(i, a))), 0, false)
+    let _ = install_function(iso, p, "setFromHex", Sys.entry(e, |i, a| js(i, try uint8_array_set_from_hex(i, a))), 1, false)
+}
+
+/// The receiver of the methods, which only take arrays of this one kind
+fn uint8_receiver(iso: Iso, a: Args, method: str) -> Val needs { Rt } fails { JsThrow } {
+    let r = a.receiver()
+    if is_js_typed_array(r) && non_rab_gsab_kind(js_elements_kind(r)) == UINT8_ELEMENTS { r } else { type_error<Val>(iso, .IncompatibleMethodReceiver, [new_string(iso, method), r])? }
+}
+fn check_buffer_mutable(iso: Iso, r: Val, method: str) needs { Rt } fails { JsThrow } {
+    if buffer_flag(view_buffer(r), BUFFER_IS_IMMUTABLE) { type_error<()>(iso, .TypedArrayImmutableBufferErrorOperation, [new_string(iso, method)])? }
+}
+fn valid_uint8_length(iso: Iso, r: Val, method: str) -> u64 needs { Rt } fails { JsThrow } {
+    let n = valid_typed_length(r, false)
+    if n == OUT_OF_BOUNDS { throw_invalid_typed_array<u64>(iso, false, method)? } else { n }
+}
+/// The first argument, flat
+fn text_input(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let s = a.arg(iso, 0)
+    if is_string(s) { flatten(iso, s) } else { type_error<Val>(iso, .ArgumentIsNonString, [iso.root(R_INPUT_STRING)])? }
+}
+/// Factory::NewJSUint8ArraySetFromResult
+fn new_set_result(iso: Iso, read: u64, written: u64) -> Val needs { Rt } {
+    let r = new_js_object_from_map(iso, nc(iso, NC_SET_UINT8_ARRAY_RESULT_MAP))
+    store_field(iso, r, JS_OBJECT_SIZE, number_from_u64(iso, read))
+    store_field(iso, r, JS_OBJECT_SIZE + 8, number_from_u64(iso, written))
+    r
+}
+
+// ---- options
+
+/// GetOptionsObject, and undefined instead of an object without prototype
+fn options_object(iso: Iso, v: Val) -> Val needs { Rt } fails { JsThrow } { if v == iso.undefined() || is_js_receiver(v) { v } else { type_error<Val>(iso, .InvalidArgument, [])? } }
+/// ReadFromOptionsBag and MapOptionToEnum: which of the names the option is. The first one is the default.
+fn text_option(iso: Iso, options: Val, name: Val, names: [str]) -> u64 needs { Rt } fails { JsThrow } {
+    if options == iso.undefined() { return 0 }
+    let v = get_named(iso, options, name)?
+    if v == iso.undefined() { return 0 }
+    if is_string(v) { for i in 0..names.len() { if string_is(flatten(iso, v), names[i]) { return i } } }
+    type_error<u64>(iso, .InvalidOption, [v])?
+}
+/// HandleOptionsBag
+fn base64_options(iso: Iso, v: Val) -> Base64Options needs { Rt } fails { JsThrow } {
+    let options = options_object(iso, v)?
+    let url = text_option(iso, options, iso.root(R_ALPHABET_STRING), ["base64", "base64url"])? == 1
+    let last = text_option(iso, options, iso.root(R_LAST_CHUNK_HANDLING_STRING), ["loose", "strict", "stop-before-partial"])?
+    Base64Options { url: url, last: if last == 0 { .Loose } else if last == 1 { .Strict } else { .StopBeforePartial } }
+}
+
+// ---- base64
+
+fn throw_base64_error<T>(iso: Iso, e: Base64Error) -> T needs { Rt } fails { JsThrow } {
+    syntax_error<T>(iso, match e {
+        .Remainder => .Base64InputRemainder,
+        .ExtraBits => .Base64ExtraBits,
+        _ => .InvalidBase64Character,
+    }, [])?
+}
+fn syntax_error<T>(iso: Iso, template: v8.common.MessageTemplate, args: [Val]) -> T needs { Rt } fails { JsThrow } {
+    throw(iso, new_error(iso, NC_SYNTAX_ERROR_FUNCTION, template, args))?
+    fail JsThrow {}
+}
+fn base64_character(x: u32, url: bool) -> u8 {
+    (if x < 26 { x + 0x41 } else if x < 52 { x - 26 + 0x61 } else if x < 62 { x - 52 + 0x30 } else if x == 62 { if url { 0x2du32 } else { 0x2bu32 } } else if url { 0x5fu32 } else { 0x2fu32 }).to_u8()
+}
+/// A new Uint8Array whose memory is not in the heap, as V8 makes it
+fn new_uint8_array(iso: Iso, n: u64, method: str) -> Val needs { Rt } fails { JsThrow } {
+    let b = new_array_buffer(iso, n, false) ?? NO_VAL
+    if b == NO_VAL { return range_error<Val>(iso, .OutOfMemory, [new_string(iso, method)])? }
+    new_typed_array(iso, UINT8_ELEMENTS, b, 0, .Some(n))
+}
+/// Uint8ArrayFromBase64
+fn uint8_array_from_base64(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let s = text_input(iso, a)?
+    let o = base64_options(iso, a.arg(iso, 1))?
+    let chars = flat_chars(s)
+    let rest = chars.len % 4
+    let room = chars.len / 4 * 3 + (if rest <= 1 { 0 } else { rest - 1 })
+    let memory = Sys.calloc(room + 1, 1)
+    if memory == 0 { return range_error<Val>(iso, .OutOfMemory, [new_string(iso, "Uint8Array.fromBase64")])? }
+    let r = decode_base64_chunk(chars, o, memory, room)
+    keep_alive(s)
+    if !base64_ok(r) {
+        Sys.free(memory)
+        return throw_base64_error<Val>(iso, r.error)?
+    }
+    let new = try new_uint8_array(iso, r.written, "Uint8Array.fromBase64")
+    if new is .Ok(v) { copy_bytes(typed_data(v), memory, r.written) }
+    Sys.free(memory)
+    new?
+}
+/// Uint8ArrayPrototypeSetFromBase64
+fn uint8_array_set_from_base64(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let method = "Uint8Array.prototype.setFromBase64"
+    let u = uint8_receiver(iso, a, method)?
+    check_buffer_mutable(iso, u, method)?
+    let s = text_input(iso, a)?
+    let o = base64_options(iso, a.arg(iso, 1))?
+    let n = valid_uint8_length(iso, u, method)?
+    if n == 0 { return new_set_result(iso, 0, 0) }
+    let r = decode_base64_chunk(flat_chars(s), o, typed_data(u), n)
+    keep_alive(s)
+    keep_alive(u)
+    if base64_ok(r) || r.error is .OutputTooSmall { new_set_result(iso, r.read, r.written) } else { throw_base64_error<Val>(iso, r.error)? }
+}
+/// Uint8ArrayPrototypeToBase64
+fn uint8_array_to_base64(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let method = "Uint8Array.prototype.toBase64"
+    let u = uint8_receiver(iso, a, method)?
+    let options = options_object(iso, a.arg(iso, 0))?
+    let url = text_option(iso, options, iso.root(R_ALPHABET_STRING), ["base64", "base64url"])? == 1
+    let padding = options == iso.undefined() || !boolean_value(iso, get_named(iso, options, intern(iso, "omitPadding"))?)
+    let n = valid_uint8_length(iso, u, method)?
+    let rest = n % 3
+    let length = n / 3 * 4 + (if rest == 0 { 0 } else if padding { 4 } else { rest + 1 })
+    if length > STRING_MAX_LENGTH { return type_error<Val>(iso, .InvalidStringLength, [])? }
+    if length == 0 { return iso.root(R_EMPTY_STRING) }
+    let r = new_raw_one_byte_string(iso, length)
+    let to = flat_chars(r).addr
+    let from = typed_data(u)
+    let i: u64 = 0
+    while i < n {
+        // Three bytes make four characters. The missing bytes at the end are zero, and the characters without any bit are padding.
+        let have = std.num.min(n - i, 3)
+        let x = ld8(from + i).to_u32() << 16
+        if have > 1 { x |= ld8(from + i + 1).to_u32() << 8 }
+        if have > 2 { x |= ld8(from + i + 2).to_u32() }
+        for k in 0..4u32 {
+            if k.to_u64() <= have { st8(to, base64_character((x >> (18 - 6 * k)) & 63, url)) } else if padding { st8(to, 0x3d) } else { continue }
+            to += 1
+        }
+        i += 3
+    }
+    keep_alive(u)
+    keep_alive(r)
+    r
+}
+
+// ---- hex
+
+fn hex_digit_value(c: u32) -> u32 {
+    if c >= 0x30 && c <= 0x39 { return c - 0x30 }
+    if c >= 0x61 && c <= 0x66 { return c - 0x61 + 10 }
+    if c >= 0x41 && c <= 0x46 { return c - 0x41 + 10 }
+    16
+}
+fn hex_character(x: u32) -> u8 { (if x < 10 { x + 0x30 } else { x - 10 + 0x61 }).to_u8() }
+/// ArrayBufferFromHex: false for a character that is no digit. The bytes before it are written.
+fn from_hex(s: Chars, to: u64, n: u64) -> bool needs { std.Unsafe } {
+    for i in 0..n {
+        let high = hex_digit_value(s.at(i * 2).to_u32())
+        let low = hex_digit_value(s.at(i * 2 + 1).to_u32())
+        if high == 16 || low == 16 { return false }
+        st8(to + i, (high * 16 + low).to_u8())
+    }
+    true
+}
+fn throw_invalid_hex(iso: Iso) -> Val needs { Rt } fails { JsThrow } { syntax_error<Val>(iso, .InvalidHexString, [])? }
+/// Uint8ArrayFromHex
+fn uint8_array_from_hex(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let s = text_input(iso, a)?
+    let n = str_len(s)
+    if n % 2 != 0 { return throw_invalid_hex(iso)? }
+    let new = new_uint8_array(iso, n / 2, "Uint8Array.fromHex")?
+    if from_hex(flat_chars(s), typed_data(new), n / 2) { new } else { throw_invalid_hex(iso)? }
+}
+/// Uint8ArrayPrototypeSetFromHex
+fn uint8_array_set_from_hex(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let method = "Uint8Array.prototype.setFromHex"
+    let u = uint8_receiver(iso, a, method)?
+    check_buffer_mutable(iso, u, method)?
+    let s = text_input(iso, a)?
+    let n = valid_uint8_length(iso, u, method)?
+    if str_len(s) % 2 != 0 { return throw_invalid_hex(iso)? }
+    if n == 0 { return new_set_result(iso, 0, 0) }
+    let count = std.num.min(str_len(s) / 2, n)
+    if from_hex(flat_chars(s), typed_data(u), count) { new_set_result(iso, count * 2, count) } else { throw_invalid_hex(iso)? }
+}
+/// Uint8ArrayPrototypeToHex
+fn uint8_array_to_hex(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let method = "Uint8Array.prototype.toHex"
+    let u = uint8_receiver(iso, a, method)?
+    let n = valid_uint8_length(iso, u, method)?
+    if n > STRING_MAX_LENGTH / 2 { return type_error<Val>(iso, .InvalidStringLength, [])? }
+    if n == 0 { return iso.root(R_EMPTY_STRING) }
+    let r = new_raw_one_byte_string(iso, n * 2)
+    let to = flat_chars(r).addr
+    for i in 0..n {
+        let x = ld8(typed_data(u) + i).to_u32()
+        st8(to + i * 2, hex_character(x >> 4))
+        st8(to + i * 2 + 1, hex_character(x & 15))
+    }
+    keep_alive(r)
+    r
+}

@@ -1,4 +1,253 @@
-/// The runtime functions of V8 src/runtime/runtime-scopes.cc. Nothing of them is ported yet.
+/// Contexts, declarations and variables that are looked up by name.
+/// Port of V8 src/runtime/runtime-scopes.cc
 namespace v8
 
-pub fn install_scopes_runtime(iso: Iso) needs { Rt } {}
+fn throw_const_assign_error(iso: Iso, a: RuntimeArgs) -> Val needs { Rt } fails { JsThrow } { type_error<Val>(iso, .ConstAssign, [])? }
+fn throw_using_assign_error(iso: Iso, a: RuntimeArgs) -> Val needs { Rt } fails { JsThrow } { type_error<Val>(iso, .UsingAssign, [])? }
+fn throw_await_using_assign_error(iso: Iso, a: RuntimeArgs) -> Val needs { Rt } fails { JsThrow } { type_error<Val>(iso, .AwaitUsingAssign, [])? }
+fn throw_expect_an_object_with_using(iso: Iso, a: RuntimeArgs) -> Val needs { Rt } fails { JsThrow } { type_error<Val>(iso, .ExpectAnObjectWithUsing, [])? }
+
+/// ThrowRedeclarationError
+fn redeclaration_error(iso: Iso, name: Val, is_type_error: bool) -> Val needs { Rt } fails { JsThrow } {
+    if is_type_error { type_error<Val>(iso, .VarRedeclaration, [name])? } else { syntax_error<Val>(iso, .VarRedeclaration, [name])? }
+}
+/// IsLexicalVariableMode
+fn is_lexical_mode(m: u32) -> bool { m <= MODE_AWAIT_USING }
+
+/// DeclareGlobal: declares a var or function on the global object.
+fn declare_global(iso: Iso, global: Val, name: Val, value: Val, attributes0: u32, is_var: bool, is_type_error: bool) -> Val needs { Rt } fails { JsThrow } {
+    let table = nc(iso, NC_SCRIPT_CONTEXT_TABLE)
+    let r = script_context_table_lookup(iso, table, name)
+    // ES#sec-globaldeclarationinstantiation 6.a: if envRec.HasLexicalDeclaration(name) is true, throw a SyntaxError.
+    if r.context_index != NOT_FOUND && is_lexical_mode(r.info.mode()) { return redeclaration_error(iso, name, false)? }
+    // Do the lookup own properties only, see ES5 erratum.
+    let attributes = attributes0
+    let l = lookup_own(iso, global, key_of_name(iso, name))
+    let old = l.attributes()?
+    if l.is_found() {
+        // The name was declared before; check for conflicting re-declarations. If we get here, we have some kind of var declaration.
+        if is_var { return iso.undefined() }
+        if old & DONT_DELETE != 0 {
+            // Only allow reconfiguring globals to functions in user code (no natives).
+            // Check whether we can reconfigure a property into a function.
+            if old & READ_ONLY != 0 || old & DONT_ENUM != 0 || l.state is .Accessor { return redeclaration_error(iso, name, is_type_error)? }
+            // If the existing property is not configurable, keep its attributes.
+            attributes = old
+        }
+        // If the current state is ACCESSOR, this could mean it's an AccessorInfo type property. We are not allowed to call into such setters
+        // during global function declaration since this would break e.g., onload.
+        if l.state is .Accessor { l.delete() }
+    }
+    if !is_var { l.restart() }
+    // Define or redefine own property.
+    let _ = l.define_data(value, attributes, .ByLanguageMode, false, false, false)?
+    iso.undefined()
+}
+/// Runtime_DeclareModuleExports
+fn declare_module_exports(iso: Iso, a: RuntimeArgs) -> Val needs { Rt } fails { JsThrow } {
+    let declarations = a.arg(0)
+    let cells = function_closure_cells(a.arg(1))
+    let context = iso.root(R_CURRENT_CONTEXT)
+    let exports = ctx_get(context, EXTENSION_INDEX).f(SOURCE_TEXT_MODULE_REGULAR_EXPORTS)
+    let i: u64 = 0
+    while i < fa_len(declarations) {
+        let d = fa_get(declarations, i)
+        let index = d
+        let value = iso.root(R_TDZ_HOLE_VALUE)
+        if d.is_heap() {
+            value = new_closure(iso, d, context, fa_get(cells, fa_get(declarations, i + 1).usmi()))
+            index = fa_get(declarations, i + 2)
+            i += 2
+        }
+        store_field(iso, fa_get(exports, index.usmi() - 1), CELL_MAYBE_VALUE, value)
+        i += 1
+    }
+    iso.undefined()
+}
+/// Runtime_DeclareGlobals
+fn declare_globals(iso: Iso, a: RuntimeArgs) -> Val needs { Rt } fails { JsThrow } {
+    let declarations = a.arg(0)
+    let f = a.arg(1)
+    let global = nc(iso, EXTENSION_INDEX)
+    let context = iso.root(R_CURRENT_CONTEXT)
+    let cells = function_closure_cells(f)
+    let script = function_shared(f).f(SHARED_FUNCTION_INFO_SCRIPT)
+    // ES#sec-functiondeclarationinstantiation: a script's declarations cannot be deleted, those of eval can.
+    let attributes = if script_flags(script) & 1 != 0 { NONE } else { DONT_DELETE }
+    let i: u64 = 0
+    // Traverse the name/value pairs and set the properties.
+    while i < fa_len(declarations) {
+        let d = fa_get(declarations, i)
+        i += 1
+        if is_string(d) {
+            let _ = declare_global(iso, global, d, iso.undefined(), attributes, true, false)?
+            continue
+        }
+        let value = new_closure(iso, d, context, fa_get(cells, fa_get(declarations, i).usmi()))
+        i += 1
+        let _ = declare_global(iso, global, sfi_name(iso, d), value, attributes, false, false)?
+    }
+    iso.undefined()
+}
+/// DeclareEvalHelper: a var or function of a sloppy eval in a function.
+fn declare_eval(iso: Iso, name: Val, value: Val) -> Val needs { Rt } fails { JsThrow } {
+    // Declarations are always made in a function, native, eval, or script context, or a declaration block scope. Since this is called
+    // from eval, the context passed is the context of the caller, which may be some nested context and not the declaration context.
+    let c = declaration_context(iso.root(R_CURRENT_CONTEXT))
+    if instance_type(c) == MODULE_CONTEXT_TYPE { return eval_error(iso, name)? }
+    let is_var = value == iso.undefined()
+    let r = context_lookup(iso, c, name, false, false)?
+    if r.attributes != ABSENT && is_js_global_object(r.holder) { return declare_global(iso, r.holder, name, value, NONE, is_var, true)? }
+    let native = context_native_context(c)
+    if is_native_context(c) || instance_type(c) == SCRIPT_CONTEXT_TYPE { return declare_global(iso, ctx_get(native, EXTENSION_INDEX), name, value, NONE, is_var, true)? }
+    let object = NO_VAL
+    let s = ctx_scope_info(c)
+    if r.attributes != ABSENT {
+        // The name was declared before; check for conflicting re-declarations.
+        if is_lexical_mode(r.mode) || r.attributes & READ_ONLY != 0 || r.index != NOT_FOUND && instance_type(c) == FUNCTION_CONTEXT_TYPE && si_flags(s) & SI_HAS_SIMPLE_PARAMETERS == 0 { return redeclaration_error(iso, name, false)? }
+        // Skip var re-declarations.
+        if is_var { return iso.undefined() }
+        if r.index != NOT_FOUND {
+            context_store(iso, c, r.index, value)
+            return iso.undefined()
+        }
+        object = r.holder
+    } else if ctx_extension(iso, c) != iso.undefined() && is_js_object(ctx_extension(iso, c)) {
+        // Sloppy varblock and function contexts might not have an extension object yet. Sloppy eval will never have an extension object, as
+        // vars are hoisted out, and lets are known statically.
+        object = ctx_extension(iso, c)
+    } else if si_flags(s) & SI_HAS_CONTEXT_EXTENSION_SLOT != 0 {
+        object = new_js_object(iso, nc(iso, NC_CONTEXT_EXTENSION_FUNCTION))
+        ctx_set(iso, c, EXTENSION_INDEX, object)
+        si_mark_some_context_has_extension(iso, s)
+    } else { return eval_error(iso, name)? }
+    let _ = set_own_property(iso, object, key_of_name(iso, name), value, NONE)?
+    iso.undefined()
+}
+fn eval_error(iso: Iso, name: Val) -> Val needs { Rt } fails { JsThrow } {
+    throw(iso, new_error(iso, NC_EVAL_ERROR_FUNCTION, .VarNotAllowedInEvalScope, [name]))?
+    fail JsThrow {}
+}
+fn declare_eval_function(iso: Iso, a: RuntimeArgs) -> Val needs { Rt } fails { JsThrow } { declare_eval(iso, a.arg(0), a.arg(1))? }
+fn declare_eval_var(iso: Iso, a: RuntimeArgs) -> Val needs { Rt } fails { JsThrow } { declare_eval(iso, a.arg(0), iso.undefined())? }
+
+// ---- contexts
+
+fn runtime_new_closure(iso: Iso, a: RuntimeArgs) -> Val needs { Rt } fails { JsThrow } { new_closure(iso, a.arg(0), iso.root(R_CURRENT_CONTEXT), a.arg(1)) }
+fn runtime_new_function_context(iso: Iso, a: RuntimeArgs) -> Val needs { Rt } fails { JsThrow } { new_function_context(iso, iso.root(R_CURRENT_CONTEXT), a.arg(0)) }
+fn push_with_context(iso: Iso, a: RuntimeArgs) -> Val needs { Rt } fails { JsThrow } { new_with_context(iso, iso.root(R_CURRENT_CONTEXT), a.arg(1), a.arg(0)) }
+fn push_catch_context(iso: Iso, a: RuntimeArgs) -> Val needs { Rt } fails { JsThrow } { new_catch_context(iso, iso.root(R_CURRENT_CONTEXT), a.arg(1), a.arg(0)) }
+fn push_block_context(iso: Iso, a: RuntimeArgs) -> Val needs { Rt } fails { JsThrow } { new_block_context(iso, iso.root(R_CURRENT_CONTEXT), a.arg(0)) }
+
+// ---- lookup slots: variables of with and of functions that call eval
+
+/// SourceTextModule::LoadVariable and GetCell
+pub fn module_cell(module: Val, cell_index: i32) -> Val needs { std.Unsafe } {
+    if cell_index > 0 { fa_get(module.f(SOURCE_TEXT_MODULE_REGULAR_EXPORTS), (cell_index - 1).to_u64()) } else { fa_get(module.f(SOURCE_TEXT_MODULE_REGULAR_IMPORTS), (-cell_index - 1).to_u64()) }
+}
+fn delete_lookup_slot(iso: Iso, a: RuntimeArgs) -> Val needs { Rt } fails { JsThrow } {
+    let name = a.arg(0)
+    let r = context_lookup(iso, iso.root(R_CURRENT_CONTEXT), name, true, true)?
+    // If the slot was not found the result is true.
+    if r.holder == NO_VAL { return iso.boolean(true) }
+    // If the slot was found in a context or in module imports and exports, it should be DONT_DELETE.
+    if is_context(r.holder) || !is_js_receiver(r.holder) { return iso.boolean(false) }
+    // The slot was found in a JSReceiver, either a context extension object, the global object, or the subject of a with.
+    iso.boolean(delete_property(iso, r.holder, key_of_name(iso, name), .ReturnFalse)?)
+}
+struct LoadedSlot { value: Val, receiver: Val }
+/// LoadLookupSlot: the value, and the receiver if it is called.
+fn load_lookup_slot(iso: Iso, name: Val, throws: bool) -> LoadedSlot needs { Rt } fails { JsThrow } {
+    let r = context_lookup(iso, iso.root(R_CURRENT_CONTEXT), name, true, true)?
+    if r.cell_index != 0 {
+        let v = module_cell(r.holder, r.cell_index).f(CELL_MAYBE_VALUE)
+        if v == iso.root(R_TDZ_HOLE_VALUE) { return reference_error<LoadedSlot>(iso, .NotDefined, [name])? }
+        return LoadedSlot { value: v, receiver: iso.undefined() }
+    }
+    if r.index != NOT_FOUND {
+        let v = context_load(iso, r.holder, r.index)
+        // Check for uninitialized bindings.
+        if r.needs_initialization && v == iso.root(R_TDZ_HOLE_VALUE) { return reference_error<LoadedSlot>(iso, .NotDefined, [name])? }
+        return LoadedSlot { value: v, receiver: iso.undefined() }
+    }
+    // Otherwise, if the slot was found the holder is a context extension object, the subject of a with, or a global object. We read the
+    // named property from it.
+    if r.holder != NO_VAL {
+        let v = get_property(iso, r.holder, key_of_name(iso, name))?
+        return LoadedSlot { value: v, receiver: if is_js_global_object(r.holder) || has_type(r.holder, JS_CONTEXT_EXTENSION_OBJECT_TYPE) { iso.undefined() } else { r.holder } }
+    }
+    // The property doesn't exist - throw exception.
+    if throws { return reference_error<LoadedSlot>(iso, .NotDefined, [name])? }
+    // The property doesn't exist - return undefined.
+    LoadedSlot { value: iso.undefined(), receiver: iso.undefined() }
+}
+fn runtime_load_lookup_slot(iso: Iso, a: RuntimeArgs) -> Val needs { Rt } fails { JsThrow } { load_lookup_slot(iso, a.arg(0), true)?.value }
+fn load_lookup_slot_inside_typeof(iso: Iso, a: RuntimeArgs) -> Val needs { Rt } fails { JsThrow } { load_lookup_slot(iso, a.arg(0), false)?.value }
+fn load_lookup_slot_for_call(iso: Iso, a: RuntimeArgs) -> Val needs { Rt } fails { JsThrow } {
+    let r = load_lookup_slot(iso, a.arg(0), true)?
+    runtime_pair(iso, r.value, r.receiver)
+}
+/// StoreLookupSlot
+fn store_lookup_slot(iso: Iso, context: Val, name: Val, value: Val, strict: bool, chain: bool) -> Val needs { Rt } fails { JsThrow } {
+    let r = context_lookup(iso, context, name, chain, true)?
+    if r.cell_index != 0 {
+        let cell = module_cell(r.holder, r.cell_index)
+        if cell.f(CELL_MAYBE_VALUE) == iso.root(R_TDZ_HOLE_VALUE) { return reference_error<Val>(iso, .NotDefined, [name])? }
+        if r.attributes & READ_ONLY != 0 { return type_error<Val>(iso, .ConstAssign, [])? }
+        store_field(iso, cell, CELL_MAYBE_VALUE, value)
+        return value
+    }
+    // The property was found in a context slot.
+    if r.index != NOT_FOUND {
+        if r.needs_initialization && context_load(iso, r.holder, r.index) == iso.root(R_TDZ_HOLE_VALUE) { return reference_error<Val>(iso, .NotDefined, [name])? }
+        if r.attributes & READ_ONLY == 0 { context_store(iso, r.holder, r.index, value) } else if !r.is_sloppy_function_name || strict { return type_error<Val>(iso, .ConstAssign, [])? }
+        return value
+    }
+    // Slow case: the property is not in a context slot. It is either in a context extension object, a property of the subject of a with, or
+    // a global property.
+    let object = r.holder
+    if r.attributes == ABSENT {
+        // If absent in strict mode: throw.
+        if strict { return reference_error<Val>(iso, .NotDefined, [name])? }
+        // If absent in sloppy mode: add the property to the global object.
+        object = ctx_get(context_native_context(context), EXTENSION_INDEX)
+    }
+    let _ = set_property(iso, object, key_of_name(iso, name), value, if strict { .Throw } else { .ReturnFalse })?
+    value
+}
+fn store_lookup_slot_sloppy(iso: Iso, a: RuntimeArgs) -> Val needs { Rt } fails { JsThrow } { store_lookup_slot(iso, iso.root(R_CURRENT_CONTEXT), a.arg(0), a.arg(1), false, true)? }
+fn store_lookup_slot_strict(iso: Iso, a: RuntimeArgs) -> Val needs { Rt } fails { JsThrow } { store_lookup_slot(iso, iso.root(R_CURRENT_CONTEXT), a.arg(0), a.arg(1), true, true)? }
+/// Store into a dynamic declaration context for sloppy-mode block-scoped function hoisting leaking out of an eval.
+fn store_lookup_slot_sloppy_hoisting(iso: Iso, a: RuntimeArgs) -> Val needs { Rt } fails { JsThrow } { store_lookup_slot(iso, declaration_context(iso.root(R_CURRENT_CONTEXT)), a.arg(0), a.arg(1), false, false)? }
+fn store_global_for_repl(iso: Iso, a: RuntimeArgs) -> Val needs { Rt } fails { JsThrow } {
+    let table = nc(iso, NC_SCRIPT_CONTEXT_TABLE)
+    let r = script_context_table_lookup(iso, table, a.arg(0))
+    check(r.context_index != NOT_FOUND, "a variable of a REPL script")
+    context_store(iso, sct_get(table, r.context_index), r.slot_index, a.arg(1))
+    a.arg(1)
+}
+
+pub fn install_scopes_runtime(iso: Iso) needs { Rt } {
+    let e = entry_id()
+    set_runtime_function(iso, RT_THROW_CONST_ASSIGN_ERROR, Sys.runtime_entry(e, |i, move a| js(i, try throw_const_assign_error(i, a))))
+    set_runtime_function(iso, RT_THROW_USING_ASSIGN_ERROR, Sys.runtime_entry(e, |i, move a| js(i, try throw_using_assign_error(i, a))))
+    set_runtime_function(iso, RT_THROW_AWAIT_USING_ASSIGN_ERROR, Sys.runtime_entry(e, |i, move a| js(i, try throw_await_using_assign_error(i, a))))
+    set_runtime_function(iso, RT_THROW_EXPECT_AN_OBJECT_WITH_USING, Sys.runtime_entry(e, |i, move a| js(i, try throw_expect_an_object_with_using(i, a))))
+    set_runtime_function(iso, RT_DECLARE_MODULE_EXPORTS, Sys.runtime_entry(e, |i, move a| js(i, try declare_module_exports(i, a))))
+    set_runtime_function(iso, RT_DECLARE_GLOBALS, Sys.runtime_entry(e, |i, move a| js(i, try declare_globals(i, a))))
+    set_runtime_function(iso, RT_DECLARE_EVAL_FUNCTION, Sys.runtime_entry(e, |i, move a| js(i, try declare_eval_function(i, a))))
+    set_runtime_function(iso, RT_DECLARE_EVAL_VAR, Sys.runtime_entry(e, |i, move a| js(i, try declare_eval_var(i, a))))
+    set_runtime_function(iso, RT_NEW_CLOSURE, Sys.runtime_entry(e, |i, move a| js(i, try runtime_new_closure(i, a))))
+    set_runtime_function(iso, RT_NEW_FUNCTION_CONTEXT, Sys.runtime_entry(e, |i, move a| js(i, try runtime_new_function_context(i, a))))
+    set_runtime_function(iso, RT_PUSH_WITH_CONTEXT, Sys.runtime_entry(e, |i, move a| js(i, try push_with_context(i, a))))
+    set_runtime_function(iso, RT_PUSH_CATCH_CONTEXT, Sys.runtime_entry(e, |i, move a| js(i, try push_catch_context(i, a))))
+    set_runtime_function(iso, RT_PUSH_BLOCK_CONTEXT, Sys.runtime_entry(e, |i, move a| js(i, try push_block_context(i, a))))
+    set_runtime_function(iso, RT_DELETE_LOOKUP_SLOT, Sys.runtime_entry(e, |i, move a| js(i, try delete_lookup_slot(i, a))))
+    set_runtime_function(iso, RT_LOAD_LOOKUP_SLOT, Sys.runtime_entry(e, |i, move a| js(i, try runtime_load_lookup_slot(i, a))))
+    set_runtime_function(iso, RT_LOAD_LOOKUP_SLOT_INSIDE_TYPEOF, Sys.runtime_entry(e, |i, move a| js(i, try load_lookup_slot_inside_typeof(i, a))))
+    set_runtime_function(iso, RT_LOAD_LOOKUP_SLOT_FOR_CALL, Sys.runtime_entry(e, |i, move a| js(i, try load_lookup_slot_for_call(i, a))))
+    set_runtime_function(iso, RT_STORE_LOOKUP_SLOT_SLOPPY, Sys.runtime_entry(e, |i, move a| js(i, try store_lookup_slot_sloppy(i, a))))
+    set_runtime_function(iso, RT_STORE_LOOKUP_SLOT_STRICT, Sys.runtime_entry(e, |i, move a| js(i, try store_lookup_slot_strict(i, a))))
+    set_runtime_function(iso, RT_STORE_LOOKUP_SLOT_SLOPPY_HOISTING, Sys.runtime_entry(e, |i, move a| js(i, try store_lookup_slot_sloppy_hoisting(i, a))))
+    set_runtime_function(iso, RT_STORE_GLOBAL_NO_HOLE_CHECK_FOR_REPL_LET_OR_CONST, Sys.runtime_entry(e, |i, move a| js(i, try store_global_for_repl(i, a))))
+}

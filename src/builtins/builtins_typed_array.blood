@@ -1,4 +1,315 @@
-/// The builtins of the typed arrays. Nothing of them is ported yet; V8 has them in builtins-typed-array.cc, builtins-typed-array-gen.cc, typed-array*.tq of src/builtins.
+/// %TypedArray% and the constructors of typed arrays: installing everything, making arrays, the checks that all methods start with,
+/// the getters, "from" and "of".
+/// Port of V8 src/builtins/builtins-typed-array-gen.cc, src/builtins/typed-array.tq, src/builtins/typed-array-createtypedarray.tq,
+/// src/builtins/typed-array-from.tq and src/builtins/typed-array-of.tq
 namespace v8
 
-pub fn install_typed_array_builtins(iso: Iso, native: Val, global: Val) needs { Rt } {}
+/// The function data of the builtin TypedArrayPrototypeValues
+pub const ISO_TYPED_ARRAY_VALUES_BUILTIN: u64 = 1000
+
+pub fn install_typed_array_builtins(iso: Iso, native: Val, global: Val) needs { Rt } {
+    let e = entry_id()
+    let f = ctx_get(native, NC_TYPED_ARRAY_FUN)
+    set_builtin_code(iso, f, Sys.entry(e, |i, a| js(i, try typed_array_base_constructor(i))))
+    install_species_getter(iso, f)
+    let _ = install_function(iso, f, "of", Sys.entry(e, |i, a| js(i, try typed_array_of(i, a))), 0, false)
+    let _ = install_function(iso, f, "from", Sys.entry(e, |i, a| js(i, try typed_array_from(i, a))), 1, false)
+    let p = function_prototype(f)
+    install_getter(iso, p, "buffer", Sys.entry(e, |i, a| js(i, try typed_array_buffer(i, a))))
+    install_getter(iso, p, "byteLength", Sys.entry(e, |i, a| js(i, try typed_array_byte_length(i, a))))
+    install_getter(iso, p, "byteOffset", Sys.entry(e, |i, a| js(i, try typed_array_byte_offset(i, a))))
+    install_getter(iso, p, "length", Sys.entry(e, |i, a| js(i, try typed_array_length(i, a))))
+    install_accessor(iso, p, iso.root(R_TO_STRING_TAG_SYMBOL), "[Symbol.toStringTag]", Sys.entry(e, |i, a| js(i, .Ok(typed_array_to_string_tag(i, a)))), BUILTIN_ILLEGAL)
+    install_typed_array_iteration(iso, p)
+    let constructor = Sys.entry(e, |i, a| js(i, try typed_array_constructor(i, a)))
+    for kind in UINT8_ELEMENTS..=FLOAT16_ELEMENTS { set_builtin_code(iso, ctx_get(native, typed_array_fun_slot(kind)), constructor) }
+    install_uint8_array_text(iso, native)
+}
+
+// ---- checks
+
+/// LoadJSTypedArrayLengthAndValidate: OUT_OF_BOUNDS for an array that is detached or out of bounds, or that is to be written and can't be.
+pub fn valid_typed_length(a: Val, write: bool) -> u64 needs { Rt } {
+    let b = view_buffer(a)
+    if buffer_flag(b, BUFFER_WAS_DETACHED) || (write && buffer_flag(b, BUFFER_IS_IMMUTABLE)) { return OUT_OF_BOUNDS }
+    typed_length_or_out_of_bounds(a)
+}
+pub fn throw_invalid_typed_array<T>(iso: Iso, write: bool, method: str) -> T needs { Rt } fails { JsThrow } { type_error<T>(iso, if write { .TypedArrayValidateWriteErrorOperation } else { .TypedArrayValidateErrorOperation }, [new_string(iso, method)])? }
+/// ValidateTypedArrayAndGetLength
+pub fn validated_typed_length(iso: Iso, v: Val, method: str, write: bool) -> u64 needs { Rt } fails { JsThrow } {
+    if !is_js_typed_array(v) { return type_error<u64>(iso, .IncompatibleMethodReceiver, [new_string(iso, method), v])? }
+    let n = valid_typed_length(v, write)
+    if n == OUT_OF_BOUNDS { throw_invalid_typed_array<u64>(iso, write, method)? } else { n }
+}
+/// EnsureValidAndReadLength after a cast, and JSTypedArray::Validate: the same with another error for what is no typed array
+pub fn typed_receiver_length(iso: Iso, v: Val, method: str, write: bool) -> u64 needs { Rt } fails { JsThrow } {
+    if !is_js_typed_array(v) { return type_error<u64>(iso, .NotTypedArray, [])? }
+    let n = valid_typed_length(v, write)
+    if n == OUT_OF_BOUNDS { throw_invalid_typed_array<u64>(iso, write, method)? } else { n }
+}
+
+// ---- making typed arrays
+
+/// TypedArrayBaseConstructor
+fn typed_array_base_constructor(iso: Iso) -> Val needs { Rt } fails { JsThrow } { type_error<Val>(iso, .ConstructAbstractClass, [new_string(iso, "TypedArray")])? }
+/// TypedArrayConstructor
+fn typed_array_constructor(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    if !a.is_construct(iso) { return type_error<Val>(iso, .ConstructorNotFunction, [function_name(iso, a.target())])? }
+    create_typed_array(iso, a.target(), a.new_target(), a.arg(iso, 0), a.arg(iso, 1), a.arg(iso, 2))?
+}
+/// ToIndex: None where V8 jumps to IfRangeError
+pub fn try_to_index(iso: Iso, v: Val) -> Option<u64> needs { Rt } fails { JsThrow } {
+    if v == iso.undefined() { return .Some(0) }
+    let x = integer_argument(iso, v)?
+    if x < 0.0 || x > 9007199254740991.0 { .None } else { .Some(x.to_u64()) }
+}
+/// CreateTypedArray
+pub fn create_typed_array(iso: Iso, target: Val, new_target: Val, arg1: Val, arg2: Val, arg3: Val) -> Val needs { Rt } fails { JsThrow } {
+    if has_type(arg1, JS_ARRAY_BUFFER_TYPE) { return construct_by_array_buffer(iso, target, new_target, arg1, arg2, arg3)? }
+    if is_js_typed_array(arg1) {
+        // ConstructByTypedArray
+        let n = valid_typed_length(arg1, false)
+        return construct_by_array_like(iso, derived_map(iso, target, new_target)?, arg1, if n == OUT_OF_BOUNDS { 0 } else { n })?
+    }
+    if is_js_receiver(arg1) {
+        // ConstructByJSReceiver
+        let method = get_iterator_method(iso, arg1)?
+        if is_null_or_undefined(iso, method) {
+            let n = length_of_array_like(iso, arg1)?
+            return construct_by_array_like(iso, derived_map(iso, target, new_target)?, arg1, n)?
+        }
+        if !is_callable(method) { return type_error<Val>(iso, .FirstArgumentIteratorSymbolNonCallable, [new_string(iso, "TypedArray's constructor")])? }
+        // ConstructByIterable
+        let list = arg1
+        if !(is_number_array(arg1) && is_original_array_values(iso, method)) { list = iterable_to_list(iso, arg1, method)?.to_js_array(iso) }
+        return construct_by_array_like(iso, derived_map(iso, target, new_target)?, list, js_array_len(list))?
+    }
+    // ConstructByLength
+    let length = try_to_index(iso, arg1)? ?? NOT_FOUND
+    if length != NOT_FOUND {
+        let m = derived_map(iso, target, new_target)?
+        let a = allocate_typed_array(iso, m, length)?
+        if a != NO_VAL { return a }
+    }
+    range_error<Val>(iso, .InvalidTypedArrayLength, [arg1])?
+}
+/// An array of numbers: its elements can be read without side effects.
+fn is_number_array(v: Val) -> bool needs { std.Unsafe } { is_js_array(v) && (is_smi_kind(js_elements_kind(v)) || is_double_kind(js_elements_kind(v))) }
+/// Whether `method` is Array.prototype.values, and the iterators that it makes are the original ones
+fn is_original_array_values(iso: Iso, method: Val) -> bool needs { std.Unsafe } { is_protector_intact(iso, R_ARRAY_ITERATOR_PROTECTOR) && is_js_function(method) && builtin_data(method) == builtin_data(nc(iso, NC_ARRAY_VALUES_ITERATOR)) }
+/// TypedArrayInitialize: NO_VAL if the length is too much for any array.
+fn allocate_typed_array(iso: Iso, m: Val, length: u64) -> Val needs { Rt } fails { JsThrow } {
+    if length > MAX_ARRAY_BUFFER_LENGTH >> elements_kind_shift(map_elements_kind(m)) { return NO_VAL }
+    let a = new_typed_array_of_length_from_map(iso, m, length) ?? NO_VAL
+    if a == NO_VAL { range_error<Val>(iso, .ArrayBufferAllocationFailed, [])? } else { a }
+}
+/// ConstructByArrayLike
+fn construct_by_array_like(iso: Iso, m: Val, source: Val, length: u64) -> Val needs { Rt } fails { JsThrow } {
+    let a = allocate_typed_array(iso, m, length)?
+    if a == NO_VAL { return range_error<Val>(iso, .InvalidTypedArrayLength, [number_from_u64(iso, length)])? }
+    if is_js_typed_array(source) {
+        // Getting the prototype can have detached or shrunk the source.
+        if valid_typed_length(source, false) == OUT_OF_BOUNDS { return throw_invalid_typed_array<Val>(iso, false, "Construct")? }
+        if is_bigint_typed_kind(js_elements_kind(source)) != is_bigint_typed_kind(map_elements_kind(m)) { return type_error<Val>(iso, .BigIntMixedTypes, [])? }
+    }
+    if length > 0 { typed_copy_elements(iso, source, a, length, 0)? }
+    a
+}
+/// JSFunction::GetDerivedRabGsabTypedArrayMap
+fn derived_rab_gsab_map(iso: Iso, target: Val, new_target: Val) -> Val needs { Rt } fails { JsThrow } {
+    let m = derived_map(iso, target, new_target)?
+    if new_target == nc(iso, typed_array_fun_slot(map_elements_kind(m))) { return nc(iso, rab_gsab_typed_array_map_slot(map_elements_kind(m))) }
+    // This only happens when subclassing. The map is not cached: every array gets its own.
+    let copy = map_copy(iso, m, SPECIAL_TRANSITION)
+    map_set_elements_kind(copy, rab_gsab_kind(map_elements_kind(m)))
+    copy
+}
+/// ConstructByArrayBuffer
+fn construct_by_array_buffer(iso: Iso, target: Val, new_target: Val, buffer: Val, offset_arg: Val, length: Val) -> Val needs { Rt } fails { JsThrow } {
+    let resizable = buffer_flag(buffer, BUFFER_IS_RESIZABLE)
+    let tracking = resizable && length == iso.undefined()
+    let m = if resizable && (!buffer_flag(buffer, BUFFER_IS_SHARED) || tracking) { derived_rab_gsab_map(iso, target, new_target)? } else { derived_map(iso, target, new_target)? }
+    let shift = elements_kind_shift(map_elements_kind(m))
+    let unaligned = (1 << shift) - 1
+    let offset = try_to_index(iso, offset_arg)? ?? NOT_FOUND
+    if offset == NOT_FOUND { return range_error<Val>(iso, .InvalidOffset, [offset_arg])? }
+    if offset & unaligned != 0 { return throw_invalid_alignment(iso, m, "start offset")? }
+    let n = try_to_index(iso, length)? ?? NOT_FOUND
+    if n == NOT_FOUND { return range_error<Val>(iso, .InvalidTypedArrayLength, [length])? }
+    if buffer_flag(buffer, BUFFER_WAS_DETACHED) { return type_error<Val>(iso, .TypedArrayDetachedErrorOperation, [new_string(iso, "Construct")])? }
+    let whole = buffer_byte_length(buffer)
+    if length == iso.undefined() {
+        if !tracking && whole & unaligned != 0 { return throw_invalid_alignment(iso, m, "byte length")? }
+        if whole < offset { return range_error<Val>(iso, .InvalidOffset, [offset_arg])? }
+        n = (whole - offset) >> shift
+    } else if n > MAX_ARRAY_BUFFER_LENGTH >> shift || whole < n << shift || offset > whole - (n << shift) {
+        return range_error<Val>(iso, .InvalidTypedArrayLength, [length])?
+    }
+    new_typed_array_from_map(iso, m, buffer, offset, if tracking { .None } else { .Some(n) })
+}
+/// Runtime_ThrowInvalidTypedArrayAlignment
+fn throw_invalid_alignment(iso: Iso, m: Val, problem: str) -> Val needs { Rt } fails { JsThrow } {
+    let kind = map_elements_kind(m)
+    range_error<Val>(iso, .InvalidTypedArrayAlignment, [new_string(iso, problem), new_string(iso, typed_array_name(kind)), smi_u(1 << elements_kind_shift(kind))])?
+}
+/// ElementsKindToType
+pub fn typed_array_name(kind: u8) -> str {
+    match non_rab_gsab_kind(kind) {
+        UINT8_ELEMENTS => "Uint8Array",
+        INT8_ELEMENTS => "Int8Array",
+        UINT16_ELEMENTS => "Uint16Array",
+        INT16_ELEMENTS => "Int16Array",
+        UINT32_ELEMENTS => "Uint32Array",
+        INT32_ELEMENTS => "Int32Array",
+        BIGUINT64_ELEMENTS => "BigUint64Array",
+        BIGINT64_ELEMENTS => "BigInt64Array",
+        UINT8_CLAMPED_ELEMENTS => "Uint8ClampedArray",
+        FLOAT32_ELEMENTS => "Float32Array",
+        FLOAT64_ELEMENTS => "Float64Array",
+        _ => "Float16Array",
+    }
+}
+/// TypedArrayCreateByLength
+pub fn typed_array_create_by_length(iso: Iso, constructor: Val, length: u64, method: str) -> Val needs { Rt } fails { JsThrow } {
+    let a = construct(iso, constructor, [number_from_u64(iso, length)], constructor)?
+    let n = validated_typed_length(iso, a, method, true)?
+    if n < length { type_error<Val>(iso, .TypedArrayTooShort, [])? } else { a }
+}
+/// TypedArraySpeciesCreateMaybeOOB. V8's callers validate the result, for writing if they asked for that.
+fn typed_array_species_create(iso: Iso, method: str, a: Val, args: [Val], write: bool) -> Val needs { Rt } fails { JsThrow } {
+    let default = nc(iso, typed_array_fun_slot(js_elements_kind(a)))
+    let p = map_prototype(a.map())
+    if p.is_heap() && p != iso.null() && map_prototype(p.map()) == nc(iso, NC_TYPED_ARRAY_PROTOTYPE) && is_protector_intact(iso, R_TYPED_ARRAY_SPECIES_PROTECTOR) {
+        let u = iso.undefined()
+        return create_typed_array(iso, default, default, args[0], if args.len() > 1 { args[1] } else { u }, if args.len() > 2 { args[2] } else { u })?
+    }
+    let constructor = species_constructor(iso, a, default)?
+    let new = construct(iso, constructor, args, constructor)?
+    // PartiallyValidateTypedArrayMaybeOOB
+    if !is_js_typed_array(new) { return type_error<Val>(iso, .IncompatibleMethodReceiver, [new_string(iso, method), new])? }
+    let b = view_buffer(new)
+    if buffer_flag(b, BUFFER_WAS_DETACHED) || (write && buffer_flag(b, BUFFER_IS_IMMUTABLE)) { throw_invalid_typed_array<Val>(iso, write, method)? } else { new }
+}
+/// TypedArraySpeciesCreateByLength
+pub fn typed_array_species_create_by_length(iso: Iso, method: str, a: Val, length: u64) -> Val needs { Rt } fails { JsThrow } {
+    let new = typed_array_species_create(iso, method, a, [number_from_u64(iso, length)], true)?
+    let n = valid_typed_length(new, false)
+    if n == OUT_OF_BOUNDS || n < length { type_error<Val>(iso, .TypedArrayTooShort, [])? } else { new }
+}
+/// TypedArraySpeciesCreateByBuffer. `length` is undefined for an array that follows its buffer.
+pub fn typed_array_species_create_by_buffer(iso: Iso, method: str, a: Val, buffer: Val, offset: u64, length: Val) -> Val needs { Rt } fails { JsThrow } {
+    let at = number_from_u64(iso, offset)
+    if length == iso.undefined() { typed_array_species_create(iso, method, a, [buffer, at], false)? } else { typed_array_species_create(iso, method, a, [buffer, at, length], false)? }
+}
+/// TypedArrayCreateSameType
+pub fn typed_array_create_same_type(iso: Iso, a: Val, length: u64) -> Val needs { Rt } fails { JsThrow } {
+    let f = nc(iso, typed_array_fun_slot(js_elements_kind(a)))
+    create_typed_array(iso, f, f, number_from_u64(iso, length), iso.undefined(), iso.undefined())?
+}
+
+// ---- writing elements
+
+/// PrepareValueForWriteToTypedArray: the conversion, which can run JavaScript.
+pub fn to_typed_value(iso: Iso, kind: u8, v: Val) -> Val needs { Rt } fails { JsThrow } { if is_bigint_typed_kind(kind) { to_bigint(iso, v)? } else { to_number(iso, v)? } }
+/// StoreJSAny: converts a value and stores it. An index that is out of bounds by then is ignored.
+pub fn typed_store_any(iso: Iso, a: Val, i: u64, v: Val) needs { Rt } fails { JsThrow } {
+    let x = to_typed_value(iso, js_elements_kind(a), v)?
+    let n = valid_typed_length(a, true)
+    if n != OUT_OF_BOUNDS && i < n { typed_set(a, i, x) }
+}
+/// TypedElementsAccessor::CopyElementsHandleImpl: the first `length` elements of any object go to `offset`.
+pub fn typed_copy_elements(iso: Iso, source: Val, to: Val, length: u64, offset: u64) needs { Rt } fails { JsThrow } {
+    if length == 0 { return }
+    let bigint = is_bigint_typed_kind(js_elements_kind(to))
+    if is_js_typed_array(source) {
+        if is_bigint_typed_kind(js_elements_kind(source)) == bigint && length + offset <= typed_length(source) { return typed_copy(source, 0, to, offset, length) }
+    } else if !bigint && is_number_array(source) && length <= js_array_len(source) && has_plain_holes(iso, source) {
+        // TryCopyElementsFastNumber
+        for i in 0..length {
+            let v = fast_element(iso, source, i)
+            typed_set(to, offset + i, if v == iso.the_hole() { iso.undefined() } else { v })
+        }
+        return
+    }
+    for i in 0..length { typed_store_any(iso, to, offset + i, get_property(iso, source, key_of_index(i))?)? }
+}
+/// The opposite of HoleyPrototypeLookupRequired
+fn has_plain_holes(iso: Iso, a: Val) -> bool needs { std.Unsafe } {
+    let kind = js_elements_kind(a)
+    if kind == PACKED_SMI_ELEMENTS || kind == PACKED_DOUBLE_ELEMENTS { return true }
+    map_prototype(a.map()) == nc(iso, NC_INITIAL_ARRAY_PROTOTYPE) && is_protector_intact(iso, R_NO_ELEMENTS_PROTECTOR)
+}
+
+// ---- getters
+
+fn typed_getter_receiver(iso: Iso, a: Args, method: str) -> Val needs { Rt } fails { JsThrow } {
+    let r = a.receiver()
+    if is_js_typed_array(r) { r } else { type_error<Val>(iso, .IncompatibleMethodReceiver, [new_string(iso, method), r])? }
+}
+/// TypedArrayPrototypeBuffer
+fn typed_array_buffer(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } { typed_array_get_buffer(iso, typed_getter_receiver(iso, a, "get %TypedArray%.prototype.buffer")?) }
+/// TypedArrayPrototypeByteLength
+fn typed_array_byte_length(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let r = typed_getter_receiver(iso, a, "get TypedArray.prototype.byteLength")?
+    number_from_u64(iso, typed_length(r) << elements_kind_shift(js_elements_kind(r)))
+}
+/// TypedArrayPrototypeByteOffset
+fn typed_array_byte_offset(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let r = typed_getter_receiver(iso, a, "get TypedArray.prototype.byteOffset")?
+    if valid_typed_length(r, false) == OUT_OF_BOUNDS { SMI_ZERO } else { number_from_u64(iso, r.u64_at(JS_ARRAY_BUFFER_VIEW_RAW_BYTE_OFFSET)) }
+}
+/// TypedArrayPrototypeLength
+fn typed_array_length(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } { number_from_u64(iso, typed_length(typed_getter_receiver(iso, a, "get TypedArray.prototype.length")?)) }
+/// TypedArrayPrototypeToStringTag
+fn typed_array_to_string_tag(iso: Iso, a: Args) -> Val needs { Rt } {
+    let r = a.receiver()
+    if is_js_typed_array(r) { intern(iso, typed_array_name(js_elements_kind(r))) } else { iso.undefined() }
+}
+
+// ---- %TypedArray%.of and %TypedArray%.from
+
+/// TypedArrayOf
+fn typed_array_of(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    if !is_constructor(a.receiver()) { return type_error<Val>(iso, .NotConstructor, [a.receiver()])? }
+    let n = a.count()
+    let new = typed_array_create_by_length(iso, a.receiver(), n, "%TypedArray%.of")?
+    for i in 0..n { typed_store_any(iso, new, i, a.arg(iso, i))? }
+    new
+}
+/// TypedArrayFrom
+fn typed_array_from(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let source = a.arg(iso, 0)
+    let f = a.arg(iso, 1)
+    let mapping = f != iso.undefined()
+    if !is_constructor(a.receiver()) { return type_error<Val>(iso, .NotConstructor, [a.receiver()])? }
+    if mapping && !is_callable(f) { return throw_called_non_callable<Val>(iso, f)? }
+    let method = get_iterator_method(iso, source)?
+    let values = source
+    let n: u64 = 0
+    if is_null_or_undefined(iso, method) {
+        values = to_object(iso, source, NO_VAL)?
+        n = length_of_array_like(iso, values)?
+    } else if !is_callable(method) {
+        return type_error<Val>(iso, .FirstArgumentIteratorSymbolNonCallable, [new_string(iso, "%TypedArray%.from")])?
+    } else if !mapping && is_number_array(source) && is_original_array_values(iso, method) {
+        n = js_array_len(source)
+    } else if !mapping && is_js_typed_array(source) && valid_typed_length(source, false) != OUT_OF_BOUNDS && is_protector_intact(iso, R_ARRAY_ITERATOR_PROTECTOR) && is_js_function(method) && builtin_data(method).bits == iso.g(ISO_TYPED_ARRAY_VALUES_BUILTIN) {
+        n = typed_length(source)
+    } else if !mapping && has_type(source, JS_SET_TYPE) && is_original_set_iteration(iso, source) && is_js_function(method) && builtin_data(method).bits == iso.g(ISO_SET_VALUES_BUILTIN) {
+        values = set_to_list(iso, source)
+        n = js_array_len(values)
+    } else {
+        values = iterable_to_list(iso, source, method)?.to_js_array(iso)
+        n = js_array_len(values)
+    }
+    let new = typed_array_create_by_length(iso, a.receiver(), n, "%TypedArray%.from")?
+    if !mapping {
+        typed_copy_elements(iso, values, new, n, 0)?
+        return new
+    }
+    for i in 0..n {
+        let v = get_property(iso, values, key_of_index(i))?
+        typed_store_any(iso, new, i, call(iso, f, a.arg(iso, 2), [v, number_from_u64(iso, i)])?)?
+    }
+    new
+}

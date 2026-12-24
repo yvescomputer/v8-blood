@@ -95,7 +95,7 @@ pub fn array_buffer_set_detach_key(iso: Iso, b: Val, key: Val) needs { Rt } {
 }
 /// JSArrayBuffer::Detach
 pub fn array_buffer_detach(iso: Iso, b: Val, maybe_key: Option<Val>) needs { Rt } fails { JsThrow } {
-    let key = if has_detach_key(b) { b.f(JS_ARRAY_BUFFER_VIEWS_OR_DETACH_KEY).f(CELL_MAYBE_VALUE) } else { iso.undefined() }
+    let key = array_buffer_detach_key(iso, b)
     let given = maybe_key ?? iso.undefined()
     let mismatch = if key != iso.undefined() { maybe_key is .None || !strict_equals(given, key) } else { given != iso.undefined() }
     if mismatch { return type_error<()>(iso, .ArrayBufferDetachKeyDoesntMatch, [])? }
@@ -103,6 +103,20 @@ pub fn array_buffer_detach(iso: Iso, b: Val, maybe_key: Option<Val>) needs { Rt 
     if buffer_flag(b, BUFFER_WAS_DETACHED) || !buffer_flag(b, BUFFER_IS_DETACHABLE) { return }
     detach_internal(iso, b)
 }
+/// What ArrayBuffer.prototype.transfer does when the length stays: detaches `b` and gives its memory to a new buffer.
+pub fn array_buffer_move_store(iso: Iso, b: Val) -> Val needs { Rt } fails { JsThrow } {
+    let to = new_buffer_object(iso, false)
+    setup_array_buffer(iso, to, false, false, 0, 0, NO_VIEW)
+    let store = b.u64_at(JS_ARRAY_BUFFER_BACKING_STORE)
+    // Hold the memory while neither buffer owns it.
+    if store != 0 { st(store - 16, ld(store - 16) + 1) }
+    array_buffer_detach(iso, b, .None)?
+    setup_array_buffer(iso, to, false, false, store, 0, NO_VIEW)
+    if store != 0 { st(store - 16, ld(store - 16) - 1) }
+    to
+}
+/// JSArrayBuffer::DetachKey, for the check whether there is one
+pub fn array_buffer_detach_key(iso: Iso, b: Val) -> Val needs { std.Unsafe } { if has_detach_key(b) { b.f(JS_ARRAY_BUFFER_VIEWS_OR_DETACH_KEY).f(CELL_MAYBE_VALUE) } else { iso.undefined() } }
 /// JSArrayBuffer::DetachInternal
 fn detach_internal(iso: Iso, b: Val) needs { Rt } {
     let store = b.u64_at(JS_ARRAY_BUFFER_BACKING_STORE)
@@ -209,31 +223,38 @@ priv fn set_view_flags(v: Val, length_tracking: bool, rab: bool) needs { std.Uns
 /// Factory::NewJSTypedArray. `length` is None for one that follows the length of its buffer.
 pub fn new_typed_array(iso: Iso, kind: u8, buffer: Val, offset: u64, length: Option<u64>) -> Val needs { Rt } {
     let native = native_context(iso)
-    let tracking = length is .None
     let rab = buffer_flag(buffer, BUFFER_IS_RESIZABLE) && !buffer_flag(buffer, BUFFER_IS_SHARED)
-    let m = if rab || tracking { ctx_get(native, rab_gsab_typed_array_map_slot(kind)) } else { function_initial_map(ctx_get(native, typed_array_fun_slot(kind))) }
-    let shift = elements_kind_shift(kind)
+    let m = if rab || length is .None { ctx_get(native, rab_gsab_typed_array_map_slot(kind)) } else { function_initial_map(ctx_get(native, typed_array_fun_slot(kind))) }
+    new_typed_array_from_map(iso, m, buffer, offset, length)
+}
+/// AllocateTypedArray on a buffer, with a map that a subclass can have made. The kind of its elements has to suit the buffer.
+pub fn new_typed_array_from_map(iso: Iso, m: Val, buffer: Val, offset: u64, length: Option<u64>) -> Val needs { Rt } {
+    let rab = buffer_flag(buffer, BUFFER_IS_RESIZABLE) && !buffer_flag(buffer, BUFFER_IS_SHARED)
+    let shift = elements_kind_shift(map_elements_kind(m))
     let n = length ?? 0
     check(n <= MAX_ARRAY_BUFFER_LENGTH >> shift && offset & ((1 << shift) - 1) == 0, "the length and alignment of a typed array")
     let a = new_array_buffer_view(iso, m, iso.root(R_EMPTY_BYTE_ARRAY), buffer, offset, n << shift)
     a.set_u64(JS_TYPED_ARRAY_RAW_LENGTH, n)
     a.set_u64(JS_TYPED_ARRAY_EXTERNAL_POINTER, buffer.u64_at(JS_ARRAY_BUFFER_BACKING_STORE) + offset)
-    set_view_flags(a, tracking, rab)
+    set_view_flags(a, length is .None, rab)
     a
 }
 /// Factory::NewJSTypedArrayWithData, without the data: zeros. Small ones have their elements on the heap. None if there is no memory.
 pub fn new_typed_array_of_length(iso: Iso, kind: u8, length: u64) -> Option<Val> needs { Rt } {
-    let shift = elements_kind_shift(kind)
+    new_typed_array_of_length_from_map(iso, function_initial_map(ctx_get(native_context(iso), typed_array_fun_slot(kind))), length)
+}
+/// TypedArrayInitialize
+pub fn new_typed_array_of_length_from_map(iso: Iso, m: Val, length: u64) -> Option<Val> needs { Rt } {
+    let shift = elements_kind_shift(map_elements_kind(m))
     if length > MAX_ARRAY_BUFFER_LENGTH >> shift { return .None }
     let bytes = length << shift
     if bytes > MAX_TYPED_ARRAY_IN_HEAP || bytes == 0 {
         let b = new_array_buffer(iso, bytes, false)
         return match b {
-            .Some(buffer) => .Some(new_typed_array(iso, kind, buffer, 0, .Some(length))),
+            .Some(buffer) => .Some(new_typed_array_from_map(iso, m, buffer, 0, .Some(length))),
             .None => .None,
         }
     }
-    let m = function_initial_map(ctx_get(native_context(iso), typed_array_fun_slot(kind)))
     let buffer = new_buffer_object(iso, false)
     setup_array_buffer(iso, buffer, false, false, 0, 0, NO_VIEW)
     let elements = new_byte_array(iso, bytes)
@@ -264,11 +285,15 @@ pub fn typed_array_get_buffer(iso: Iso, a: Val) -> Val needs { Rt } {
 /// Factory::NewJSDataViewOrRabGsabDataView. `length` is None for one that follows the length of its buffer.
 pub fn new_data_view(iso: Iso, buffer: Val, offset: u64, length: Option<u64>) -> Val needs { Rt } {
     let native = native_context(iso)
-    let tracking = length is .None
     let rab = buffer_flag(buffer, BUFFER_IS_RESIZABLE) && !buffer_flag(buffer, BUFFER_IS_SHARED)
-    let m = if rab || tracking { ctx_get(native, NC_JS_RAB_GSAB_DATA_VIEW_MAP) } else { function_initial_map(ctx_get(native, NC_DATA_VIEW_FUN)) }
+    let m = if rab || length is .None { ctx_get(native, NC_JS_RAB_GSAB_DATA_VIEW_MAP) } else { function_initial_map(ctx_get(native, NC_DATA_VIEW_FUN)) }
+    new_data_view_from_map(iso, m, buffer, offset, length)
+}
+/// The same with a map that a subclass can have made
+pub fn new_data_view_from_map(iso: Iso, m: Val, buffer: Val, offset: u64, length: Option<u64>) -> Val needs { Rt } {
+    let rab = buffer_flag(buffer, BUFFER_IS_RESIZABLE) && !buffer_flag(buffer, BUFFER_IS_SHARED)
     let v = new_array_buffer_view(iso, m, iso.empty_fixed_array(), buffer, offset, length ?? 0)
     v.set_u64(JS_DATA_VIEW_DATA_POINTER, buffer.u64_at(JS_ARRAY_BUFFER_BACKING_STORE) + offset)
-    set_view_flags(v, tracking, rab)
+    set_view_flags(v, length is .None, rab)
     v
 }

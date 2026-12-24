@@ -1,0 +1,167 @@
+/// Comparisons that record the types of their operands in the bytecode.
+/// Port of V8 src/codegen/code-stub-assembler.cc (RelationalComparison, Equal, StrictEqual, GenerateEqual_Same with feedback)
+///
+/// Bits are those of COMPARE_FEEDBACK_BITS. The interpreter records what was collected also when a comparison throws.
+namespace v8
+
+const CF_SIGNED_SMALL: u16 = 1
+const CF_NUMBER: u16 = 3
+const CF_BOOLEAN: u16 = 4
+const CF_NUMBER_OR_ODDBALL: u16 = 0xf
+const CF_NULL_OR_UNDEFINED: u16 = 8
+const CF_ODDBALL: u16 = 0xc
+const CF_INTERNALIZED_STRING: u16 = 0x10
+const CF_STRING: u16 = 0x30
+const CF_STRING_OR_ODDBALL: u16 = 0x3c
+const CF_SYMBOL: u16 = 0x40
+const CF_BIGINT64: u16 = 0x80
+const CF_BIGINT: u16 = 0x180
+const CF_RECEIVER: u16 = 0x200
+const CF_RECEIVER_OR_NULL_OR_UNDEFINED: u16 = 0x208
+const CF_ANY: u16 = 0x3ff
+
+/// UpdateEmbeddedFeedback<CompareOperationFeedback>
+@inline(always)
+pub fn record_compare(at: u64, bits: u16) needs { std.Unsafe } {
+    let i = ld8(at)
+    let old = if i <= COMPARE_ANY { COMPARE_FEEDBACK_BITS[i.to_u64()] } else { CF_ANY }
+    if old & bits != bits { st8(at, compare_feedback_index(old | bits)) }
+}
+/// The same for kSignedSmall, which every index from 4 to 7 covers.
+@inline(always)
+@overflow(wrap)
+pub fn record_compare_small(at: u64) needs { std.Unsafe } { if ld8(at) - 4 > 3 { record_compare(at, CF_SIGNED_SMALL) } }
+
+/// CollectFeedbackForString
+@inline(always)
+fn string_compare_feedback(t: u16) -> u16 { if t & NOT_INTERNALIZED_TAG == 0 { CF_INTERNALIZED_STRING } else { CF_STRING } }
+fn bigint_compare_feedback(a: Val, b: Val) -> u16 needs { std.Unsafe } { if is_small_bigint(a) && is_small_bigint(b) { CF_BIGINT64 } else { CF_BIGINT } }
+
+/// RelationalComparison
+@inline(never)
+pub fn relational_comparison(iso: Iso, op: u64, a: Val, b: Val, at: u64) -> Val needs { Rt } fails { JsThrow } {
+    if is_number(a) && is_number(b) {
+        record_compare(at, if a.is_smi() && b.is_smi() { CF_SIGNED_SMALL } else { CF_NUMBER })
+        let x = number_value(a)
+        let y = number_value(b)
+        return iso.boolean(match op {
+            OP_LESS_THAN => x < y,
+            OP_LESS_THAN_OR_EQUAL => x <= y,
+            OP_GREATER_THAN => x > y,
+            _ => x >= y,
+        })
+    }
+    if is_string(a) && is_string(b) {
+        record_compare(at, CF_STRING)
+    } else if is_bigint(a) && is_bigint(b) {
+        record_compare(at, bigint_compare_feedback(a, b))
+    } else {
+        let an = is_number(a) || is_oddball(a)
+        let bn = is_number(b) || is_oddball(b)
+        record_compare(at, if an && bn { if is_oddball(a) && is_oddball(b) { CF_ODDBALL } else { CF_NUMBER_OR_ODDBALL } } else { CF_ANY })
+    }
+    iso.boolean(order_to_bool(op, compare(iso, a, b)?))
+}
+
+/// GenerateEqual_Same
+fn same_value_feedback(iso: Iso, a: Val) -> u16 needs { std.Unsafe } {
+    if a.is_smi() { return CF_SIGNED_SMALL }
+    let t = instance_type(a)
+    if t == HEAP_NUMBER_TYPE { return CF_NUMBER }
+    if t < FIRST_NONSTRING_TYPE { return string_compare_feedback(t) }
+    if is_js_receiver_type(t) { return CF_RECEIVER }
+    if t == ODDBALL_TYPE { return if is_boolean(iso, a) { CF_BOOLEAN } else { CF_NULL_OR_UNDEFINED } }
+    if t == BIG_INT_TYPE { return bigint_compare_feedback(a, a) }
+    CF_SYMBOL
+}
+/// StrictEqual
+@inline(never)
+pub fn strict_equal_with_feedback(iso: Iso, a: Val, b: Val, at: u64) -> bool needs { Rt } {
+    if a == b {
+        record_compare(at, same_value_feedback(iso, a))
+        return !(a.is_heap() && instance_type(a) == HEAP_NUMBER_TYPE && number_value(a).is_nan())
+    }
+    if is_number(a) {
+        if !is_number(b) {
+            record_compare(at, CF_ANY)
+            return false
+        }
+        record_compare(at, if a.is_smi() && b.is_smi() { CF_SIGNED_SMALL } else { CF_NUMBER })
+        return number_value(a) == number_value(b)
+    }
+    if b.is_smi() {
+        record_compare(at, CF_ANY)
+        return false
+    }
+    let ta = instance_type(a)
+    let tb = instance_type(b)
+    if ta < FIRST_NONSTRING_TYPE {
+        if tb < FIRST_NONSTRING_TYPE {
+            record_compare(at, string_compare_feedback(ta) | string_compare_feedback(tb))
+            // Two internalized strings that are not the same object differ.
+            if (ta | tb) & NOT_INTERNALIZED_TAG == 0 { return false }
+            return string_equals(iso, a, b)
+        }
+        record_compare(at, if tb == ODDBALL_TYPE { CF_STRING_OR_ODDBALL } else { CF_ANY })
+        return false
+    }
+    if ta == BIG_INT_TYPE {
+        if tb != BIG_INT_TYPE {
+            record_compare(at, CF_ANY)
+            return false
+        }
+        record_compare(at, bigint_compare_feedback(a, b))
+        return bigint_equal(a, b)
+    }
+    let bits = if is_js_receiver_type(ta) {
+        if is_js_receiver_type(tb) { CF_RECEIVER } else if tb == ODDBALL_TYPE && !is_boolean(iso, b) { CF_RECEIVER_OR_NULL_OR_UNDEFINED } else { CF_ANY }
+    } else if ta == ODDBALL_TYPE {
+        if tb < FIRST_NONSTRING_TYPE { CF_STRING_OR_ODDBALL } else if is_boolean(iso, a) || tb < ODDBALL_TYPE { CF_ANY } else { CF_RECEIVER_OR_NULL_OR_UNDEFINED }
+    } else if tb == SYMBOL_TYPE { CF_SYMBOL } else { CF_ANY }
+    record_compare(at, bits)
+    false
+}
+/// Equal. The comparison itself is that of Object::Equals; what each step of V8's loop adds to the feedback is collected before it.
+@inline(never)
+pub fn equal_with_feedback(iso: Iso, a: Val, b: Val, at: u64) -> bool needs { Rt } fails { JsThrow } {
+    if a == b { return strict_equal_with_feedback(iso, a, b, at) }
+    if is_number(a) && is_number(b) {
+        record_compare(at, if a.is_smi() && b.is_smi() { CF_SIGNED_SMALL } else { CF_NUMBER })
+        return number_value(a) == number_value(b)
+    }
+    record_compare(at, equal_feedback(iso, a, b))
+    loose_equals(iso, a, b)?
+}
+fn equal_feedback(iso: Iso, a: Val, b: Val) -> u16 needs { std.Unsafe } {
+    // The loop swaps a Smi, and whatever a string or a symbol meets, to the left.
+    if b.is_smi() || (!a.is_smi() && is_string(a) && !is_string(b)) || (!a.is_smi() && is_symbol(a) && is_js_receiver(b)) { return equal_feedback_ordered(iso, b, a) }
+    equal_feedback_ordered(iso, a, b)
+}
+fn equal_feedback_ordered(iso: Iso, a: Val, b: Val) -> u16 needs { std.Unsafe } {
+    let tb = instance_type(b)
+    if a.is_smi() || instance_type(a) == HEAP_NUMBER_TYPE {
+        let own = if a.is_smi() { CF_SIGNED_SMALL } else { CF_NUMBER }
+        if tb < FIRST_NONSTRING_TYPE { return own | string_compare_feedback(tb) }
+        if tb == ODDBALL_TYPE { return own | (if is_boolean(iso, b) { CF_BOOLEAN | CF_SIGNED_SMALL } else { CF_ODDBALL }) }
+        if tb == BIG_INT_TYPE { return if a.is_smi() { own | CF_BIGINT } else { CF_ANY } }
+        if is_js_receiver_type(tb) { return if a.is_smi() { own | CF_RECEIVER } else { CF_ANY } }
+        return CF_ANY
+    }
+    let ta = instance_type(a)
+    if ta < FIRST_NONSTRING_TYPE { return string_compare_feedback(ta) | string_compare_feedback(tb) }
+    if ta == BIG_INT_TYPE { return if tb == BIG_INT_TYPE { bigint_compare_feedback(a, b) } else { CF_ANY } }
+    if ta == ODDBALL_TYPE {
+        if is_boolean(iso, a) {
+            if b.map() == a.map() { return CF_BOOLEAN }
+            // The boolean becomes a Smi, and the loop goes on with it.
+            return CF_BOOLEAN | equal_feedback(iso, a.f(ODDBALL_TO_NUMBER), b)
+        }
+        if is_undetectable(iso, b) { return CF_RECEIVER_OR_NULL_OR_UNDEFINED }
+        if tb == HEAP_NUMBER_TYPE { return CF_NULL_OR_UNDEFINED | CF_NUMBER }
+        if tb == ODDBALL_TYPE { return CF_ODDBALL }
+        return if is_js_receiver_type(tb) { CF_RECEIVER_OR_NULL_OR_UNDEFINED } else { CF_ANY }
+    }
+    if ta == SYMBOL_TYPE { return if tb == SYMBOL_TYPE { CF_SYMBOL } else { CF_ANY } }
+    if is_js_receiver_type(tb) { return CF_RECEIVER }
+    if is_undetectable(iso, b) { CF_RECEIVER_OR_NULL_OR_UNDEFINED } else { CF_ANY }
+}

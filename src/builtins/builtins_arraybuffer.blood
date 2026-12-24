@@ -1,4 +1,196 @@
-/// The builtins of ArrayBuffer and SharedArrayBuffer. Nothing of them is ported yet; V8 has them in builtins-arraybuffer.cc, arraybuffer.tq of src/builtins.
+/// ArrayBuffer and SharedArrayBuffer.
+/// Port of V8 src/builtins/builtins-arraybuffer.cc and src/builtins/arraybuffer.tq
 namespace v8
 
-pub fn install_arraybuffer_builtins(iso: Iso, native: Val, global: Val) needs { Rt } {}
+pub fn install_arraybuffer_builtins(iso: Iso, native: Val, global: Val) needs { Rt } {
+    let e = entry_id()
+    let f = ctx_get(native, NC_ARRAY_BUFFER_FUN)
+    let code = Sys.entry(e, |i, a| js(i, try array_buffer_constructor(i, a)))
+    set_builtin_code(iso, f, code)
+    let _ = install_function(iso, f, "isView", Sys.entry(e, |i, a| js(i, .Ok(i.boolean(is_array_buffer_view(a.arg(i, 0)))))), 1, true)
+    install_species_getter(iso, f)
+    set_builtin_code(iso, ctx_get(native, NC_ARRAY_BUFFER_NOINIT_FUN), Sys.entry(e, |i, a| js(i, try array_buffer_constructor_do_not_initialize(i, a))))
+    let p = function_prototype(f)
+    install_getter(iso, p, "byteLength", Sys.entry(e, |i, a| js(i, try buffer_get_byte_length(i, a, false, "get ArrayBuffer.prototype.byteLength"))))
+    let _ = install_function(iso, p, "slice", Sys.entry(e, |i, a| js(i, try buffer_slice(i, a, "ArrayBuffer.prototype.slice", false, false))), 2, true)
+    install_getter(iso, p, "maxByteLength", Sys.entry(e, |i, a| js(i, try buffer_get_max_byte_length(i, a, false, "get ArrayBuffer.prototype.maxByteLength"))))
+    install_getter(iso, p, "resizable", Sys.entry(e, |i, a| js(i, try buffer_get_flag(i, a, false, BUFFER_IS_RESIZABLE, "get ArrayBuffer.prototype.resizable"))))
+    let _ = install_function(iso, p, "resize", Sys.entry(e, |i, a| js(i, try buffer_resize(i, a, "ArrayBuffer.prototype.resize", false))), 1, true)
+    let _ = install_function(iso, p, "transfer", Sys.entry(e, |i, a| js(i, try buffer_transfer(i, a, .Preserve, "ArrayBuffer.prototype.transfer"))), 0, false)
+    let _ = install_function(iso, p, "transferToFixedLength", Sys.entry(e, |i, a| js(i, try buffer_transfer(i, a, .FixedLength, "ArrayBuffer.prototype.transferToFixedLength"))), 0, false)
+    install_getter(iso, p, "detached", Sys.entry(e, |i, a| js(i, try buffer_get_flag(i, a, false, BUFFER_WAS_DETACHED, "get ArrayBuffer.prototype.detached"))))
+    if flag(iso, FLAG_JS_IMMUTABLE_ARRAYBUFFER) {
+        install_getter(iso, p, "immutable", Sys.entry(e, |i, a| js(i, try buffer_get_flag(i, a, false, BUFFER_IS_IMMUTABLE, "get ArrayBuffer.prototype.immutable"))))
+        let _ = install_function(iso, p, "transferToImmutable", Sys.entry(e, |i, a| js(i, try buffer_transfer(i, a, .Immutable, "ArrayBuffer.prototype.transferToImmutable"))), 0, false)
+        let _ = install_function(iso, p, "sliceToImmutable", Sys.entry(e, |i, a| js(i, try buffer_slice(i, a, "ArrayBuffer.prototype.sliceToImmutable", false, true))), 2, true)
+    }
+
+    let g = ctx_get(native, NC_SHARED_ARRAY_BUFFER_FUN)
+    set_builtin_code(iso, g, code)
+    install_species_getter(iso, g)
+    let q = function_prototype(g)
+    install_getter(iso, q, "byteLength", Sys.entry(e, |i, a| js(i, try buffer_get_byte_length(i, a, true, "get SharedArrayBuffer.prototype.byteLength"))))
+    let _ = install_function(iso, q, "slice", Sys.entry(e, |i, a| js(i, try buffer_slice(i, a, "SharedArrayBuffer.prototype.slice", true, false))), 2, true)
+    install_getter(iso, q, "maxByteLength", Sys.entry(e, |i, a| js(i, try buffer_get_max_byte_length(i, a, true, "get SharedArrayBuffer.prototype.maxByteLength"))))
+    install_getter(iso, q, "growable", Sys.entry(e, |i, a| js(i, try buffer_get_flag(i, a, true, BUFFER_IS_RESIZABLE, "get SharedArrayBuffer.prototype.growable"))))
+    let _ = install_function(iso, q, "grow", Sys.entry(e, |i, a| js(i, try buffer_resize(i, a, "SharedArrayBuffer.prototype.grow", true))), 1, true)
+}
+/// SimpleInstallGetter
+pub fn install_getter(iso: Iso, target: Val, name: str, getter: u64) needs { Rt } { install_accessor(iso, target, intern(iso, name), name, getter, BUILTIN_ILLEGAL) }
+/// IsJSArrayBufferView
+pub fn is_array_buffer_view(v: Val) -> bool needs { std.Unsafe } { is_js_typed_array(v) || is_data_view(v) }
+pub fn is_data_view(v: Val) -> bool needs { std.Unsafe } { has_type(v, JS_DATA_VIEW_TYPE) || has_type(v, JS_RAB_GSAB_DATA_VIEW_TYPE) }
+
+/// CHECK_RECEIVER and CHECK_SHARED: the receiver, which has to be a buffer that is `shared` or not.
+fn receiver_buffer(iso: Iso, a: Args, shared: bool, method: str) -> Val needs { Rt } fails { JsThrow } {
+    let b = receiver_of_type(iso, a, JS_ARRAY_BUFFER_TYPE, method)?
+    check_shared(iso, b, shared, method)?
+    b
+}
+fn check_shared(iso: Iso, b: Val, shared: bool, method: str) needs { Rt } fails { JsThrow } {
+    if buffer_flag(b, BUFFER_IS_SHARED) != shared { return type_error<()>(iso, .IncompatibleMethodReceiver, [new_string(iso, method), b])? }
+}
+fn check_not_detached(iso: Iso, b: Val, method: str) needs { Rt } fails { JsThrow } {
+    if buffer_flag(b, BUFFER_WAS_DETACHED) { return type_error<()>(iso, .TypedArrayDetachedErrorOperation, [new_string(iso, method)])? }
+}
+fn check_mutable(iso: Iso, b: Val, method: str) needs { Rt } fails { JsThrow } {
+    if buffer_flag(b, BUFFER_IS_IMMUTABLE) { return type_error<()>(iso, .TypedArrayImmutableBufferErrorOperation, [new_string(iso, method)])? }
+}
+
+/// ArrayBufferPrototypeGetByteLength and SharedArrayBufferPrototypeGetByteLength
+fn buffer_get_byte_length(iso: Iso, a: Args, shared: bool, method: str) -> Val needs { Rt } fails { JsThrow } { number_from_u64(iso, buffer_byte_length(receiver_buffer(iso, a, shared, method)?)) }
+/// ArrayBufferPrototypeGetMaxByteLength and SharedArrayBufferPrototypeGetMaxByteLength
+fn buffer_get_max_byte_length(iso: Iso, a: Args, shared: bool, method: str) -> Val needs { Rt } fails { JsThrow } {
+    let b = receiver_buffer(iso, a, shared, method)?
+    if buffer_flag(b, BUFFER_WAS_DETACHED) { return SMI_ZERO }
+    number_from_u64(iso, if buffer_flag(b, BUFFER_IS_RESIZABLE) || shared { b.u64_at(JS_ARRAY_BUFFER_RAW_MAX_BYTE_LENGTH) } else { buffer_byte_length(b) })
+}
+/// The getters resizable, growable, detached and immutable
+fn buffer_get_flag(iso: Iso, a: Args, shared: bool, which: u32, method: str) -> Val needs { Rt } fails { JsThrow } { iso.boolean(buffer_flag(receiver_buffer(iso, a, shared, method)?, which)) }
+
+/// A length in bytes that comes from ToInteger, or None if it is no size_t or more than a buffer can have.
+fn buffer_size(x: f64) -> Option<u64> { if x >= 0.0 && x <= 9007199254740991.0 { .Some(x.to_u64()) } else { .None } }
+
+/// ArrayBufferConstructor
+fn array_buffer_constructor(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let target = a.target()
+    if !a.is_construct(iso) { return type_error<Val>(iso, .ConstructorNotFunction, [sfi_name(iso, function_shared(target))])? }
+    let length = number_value(to_integer(iso, a.arg(iso, 0))?)
+    if length < 0.0 { return range_error<Val>(iso, .InvalidArrayBufferLength, [])? }
+    // ReadFromOptionsBag
+    let max = if is_js_receiver(a.arg(iso, 1)) { get_named(iso, a.arg(iso, 1), iso.root(R_MAX_BYTE_LENGTH_STRING))? } else { iso.undefined() }
+    if max == iso.undefined() { return construct_buffer(iso, target, a.new_target(), length, .None)? }
+    let most = number_value(to_integer(iso, max)?)
+    if length > most { return range_error<Val>(iso, .InvalidArrayBufferMaxLength, [])? }
+    construct_buffer(iso, target, a.new_target(), length, .Some(most))?
+}
+/// ConstructBuffer
+fn construct_buffer(iso: Iso, target: Val, new_target: Val, length: f64, max: Option<f64>) -> Val needs { Rt } fails { JsThrow } {
+    // V8 allocates the memory first, but nobody can tell: what is wrong with it is only thrown when there is an object.
+    let b = new_object_for(iso, target, new_target)?
+    let shared = target != ctx_get(function_native_context(target), NC_ARRAY_BUFFER_FUN)
+    let bytes = buffer_size(length) ?? NOT_FOUND
+    let most: Option<u64> = match max {
+        .Some(m) => .Some(buffer_size(m) ?? NOT_FOUND),
+        .None => .None,
+    }
+    let wrong_max = most == .Some(NOT_FOUND)
+    let ok = init_array_buffer(iso, b, if bytes == NOT_FOUND || wrong_max { 0 } else { bytes }, if wrong_max { .None } else { most }, shared)
+    if bytes == NOT_FOUND { return range_error<Val>(iso, .InvalidArrayBufferLength, [])? }
+    if wrong_max { return range_error<Val>(iso, .InvalidArrayBufferMaxLength, [])? }
+    if !ok { return range_error<Val>(iso, .ArrayBufferAllocationFailed, [])? }
+    b
+}
+/// ArrayBufferConstructor_DoNotInitialize. All memory of buffers is zero here.
+fn array_buffer_constructor_do_not_initialize(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let f = nc(iso, NC_ARRAY_BUFFER_FUN)
+    construct_buffer(iso, f, f, number_value(a.arg(iso, 0)), .None)?
+}
+
+/// SliceHelper
+fn buffer_slice(iso: Iso, a: Args, method: str, shared: bool, immutable: bool) -> Val needs { Rt } fails { JsThrow } {
+    let b = receiver_buffer(iso, a, shared, method)?
+    if !shared { check_not_detached(iso, b, method)? }
+    let len = buffer_byte_length(b)
+    let first = clamp_relative(integer_argument(iso, a.arg(iso, 0))?, len)
+    let last = relative_index(iso, a.arg(iso, 1), len, len)?
+    let new_len = if last > first { last - first } else { 0 }
+    let default_ctor = nc(iso, if shared { NC_SHARED_ARRAY_BUFFER_FUN } else { NC_ARRAY_BUFFER_FUN })
+    let ctor = if immutable { default_ctor } else { species_constructor(iso, b, default_ctor)? }
+    let new = construct(iso, ctor, [number_from_u64(iso, new_len)], ctor)?
+    if !has_type(new, JS_ARRAY_BUFFER_TYPE) { return type_error<Val>(iso, .IncompatibleMethodReceiver, [new_string(iso, method), new])? }
+    check_shared(iso, new, shared, method)?
+    if immutable {
+        array_buffer_make_immutable(iso, new)
+        check_not_detached(iso, b, method)?
+        if buffer_byte_length(b) < last { return range_error<Val>(iso, .InvalidArrayBufferLength, [])? }
+    } else {
+        if !shared {
+            check_not_detached(iso, new, method)?
+            check_mutable(iso, new, method)?
+        }
+        let same_memory = shared && buffer_store(new) == buffer_store(b) && buffer_store(b) != 0
+        if new == b || same_memory { return type_error<Val>(iso, if shared { .SharedArrayBufferSpeciesThis } else { .ArrayBufferSpeciesThis }, [])? }
+        if buffer_byte_length(new) < new_len { return type_error<Val>(iso, if shared { .SharedArrayBufferTooShort } else { .ArrayBufferTooShort }, [])? }
+        if !shared { check_not_detached(iso, b, method)? }
+    }
+    // The constructor can have made a resizable buffer shorter.
+    let have = buffer_byte_length(b)
+    if first < have && new_len > 0 { copy_bytes(buffer_store(new), buffer_store(b) + first, std.num.min(new_len, have - first)) }
+    new
+}
+/// JSArrayBuffer::backing_store
+pub fn buffer_store(b: Val) -> u64 needs { std.Unsafe } { b.u64_at(JS_ARRAY_BUFFER_BACKING_STORE) }
+
+/// ResizeHelper
+fn buffer_resize(iso: Iso, a: Args, method: str, shared: bool) -> Val needs { Rt } fails { JsThrow } {
+    let b = receiver_of_type(iso, a, JS_ARRAY_BUFFER_TYPE, method)?
+    if !buffer_flag(b, BUFFER_IS_RESIZABLE) { return type_error<Val>(iso, .IncompatibleMethodReceiver, [new_string(iso, method), b])? }
+    check_shared(iso, b, shared, method)?
+    let length = number_value(to_integer(iso, a.arg(iso, 0))?)
+    if !shared {
+        check_not_detached(iso, b, method)?
+        check_mutable(iso, b, method)?
+    }
+    let done = match buffer_size(length) {
+        .Some(n) => array_buffer_resize(iso, b, n),
+        .None => false,
+    }
+    if done { iso.undefined() } else { range_error<Val>(iso, .InvalidArrayBufferResizeLength, [new_string(iso, method)])? }
+}
+
+/// PreserveResizability
+@derive(Copy, Eq)
+enum TransferTo { FixedLength, Preserve, Immutable }
+/// ArrayBufferTransfer
+fn buffer_transfer(iso: Iso, a: Args, to: TransferTo, method: str) -> Val needs { Rt } fails { JsThrow } {
+    let b = receiver_buffer(iso, a, false, method)?
+    let length = buffer_byte_length(b)
+    if a.arg(iso, 0) != iso.undefined() {
+        let x = number_value(to_integer(iso, a.arg(iso, 0))?)
+        if x < 0.0 { return range_error<Val>(iso, .InvalidArrayBufferLength, [])? }
+        length = buffer_size(x) ?? NOT_FOUND
+        if length == NOT_FOUND { return range_error<Val>(iso, .InvalidArrayBufferResizeLength, [new_string(iso, method)])? }
+    }
+    check_not_detached(iso, b, method)?
+    check_mutable(iso, b, method)?
+    let resizable = to == .Preserve && buffer_flag(b, BUFFER_IS_RESIZABLE)
+    if array_buffer_detach_key(iso, b) != iso.undefined() || !buffer_flag(b, BUFFER_IS_DETACHABLE) { return type_error<Val>(iso, .DataCloneErrorNonDetachableArrayBuffer, [])? }
+    let old = buffer_byte_length(b)
+    let result = iso.undefined()
+    if buffer_store(b) != 0 && !buffer_flag(b, BUFFER_IS_RESIZABLE) && length == old {
+        // The memory changes hands.
+        result = array_buffer_move_store(iso, b)?
+    } else {
+        let max = b.u64_at(JS_ARRAY_BUFFER_RAW_MAX_BYTE_LENGTH)
+        if resizable && length > max { return range_error<Val>(iso, .InvalidArrayBufferLength, [])? }
+        let made = if resizable { new_resizable_array_buffer(iso, length, max, false) } else { new_array_buffer(iso, length, false) }
+        result = made ?? NO_VAL
+        if result == NO_VAL { return range_error<Val>(iso, .ArrayBufferAllocationFailed, [])? }
+        let count = std.num.min(length, old)
+        if count > 0 { copy_bytes(buffer_store(result), buffer_store(b), count) }
+        array_buffer_detach(iso, b, .None)?
+    }
+    if to == .Immutable { array_buffer_make_immutable(iso, result) }
+    result
+}

@@ -1,0 +1,253 @@
+/// The methods of %TypedArray%.prototype that call a function for the elements, and the iterators and sorting.
+/// Port of V8 src/builtins/typed-array-{entries,every,filter,find,findindex,findlast,findlastindex,foreach,keys,reduce,reduceright,some,
+/// sort,to-sorted,values}.tq, TypedArrayPrototypeMap of src/builtins/builtins-array-gen.cc, and Runtime_TypedArraySortFast
+namespace v8
+
+/// Everything on %TypedArray%.prototype from "entries" on, in the order of the bootstrapper
+fn install_typed_array_iteration(iso: Iso, p: Val) needs { Rt } {
+    let e = entry_id()
+    let _ = install_function(iso, p, "entries", Sys.entry(e, |i, a| js(i, try typed_array_iterator(i, a, ITERATE_ENTRIES, "%TypedArray%.prototype.entries"))), 0, true)
+    let _ = install_function(iso, p, "keys", Sys.entry(e, |i, a| js(i, try typed_array_iterator(i, a, ITERATE_KEYS, "%TypedArray%.prototype.keys"))), 0, true)
+    let values = install_function(iso, p, "values", Sys.entry(e, |i, a| js(i, try typed_array_iterator(i, a, ITERATE_VALUES, "%TypedArray%.prototype.values"))), 0, true)
+    iso.s(ISO_TYPED_ARRAY_VALUES_BUILTIN, builtin_data(values).bits)
+    add_property(iso, p, iso.root(R_ITERATOR_SYMBOL), values, DONT_ENUM)
+    for (name, entry, len, adapt) in [
+        ("at", Sys.entry(e, |i, a| js(i, try typed_array_at(i, a))), 1u64, true),
+        ("copyWithin", Sys.entry(e, |i, a| js(i, try typed_array_copy_within(i, a))), 2u64, false),
+        ("every", Sys.entry(e, |i, a| js(i, try typed_array_every(i, a))), 1u64, false),
+        ("fill", Sys.entry(e, |i, a| js(i, try typed_array_fill(i, a))), 1u64, false),
+        ("filter", Sys.entry(e, |i, a| js(i, try typed_array_filter(i, a))), 1u64, false),
+        ("find", Sys.entry(e, |i, a| js(i, try typed_array_search(i, a, false, false, "%TypedArray%.prototype.find"))), 1u64, false),
+        ("findIndex", Sys.entry(e, |i, a| js(i, try typed_array_search(i, a, false, true, "%TypedArray%.prototype.findIndex"))), 1u64, false),
+        ("findLast", Sys.entry(e, |i, a| js(i, try typed_array_search(i, a, true, false, "%TypedArray%.prototype.findLast"))), 1u64, false),
+        ("findLastIndex", Sys.entry(e, |i, a| js(i, try typed_array_search(i, a, true, true, "%TypedArray%.prototype.findLastIndex"))), 1u64, false),
+        ("forEach", Sys.entry(e, |i, a| js(i, try typed_array_for_each(i, a))), 1u64, false),
+        ("includes", Sys.entry(e, |i, a| js(i, try typed_array_includes(i, a))), 1u64, false),
+        ("indexOf", Sys.entry(e, |i, a| js(i, try typed_array_index_of(i, a))), 1u64, false),
+        ("join", Sys.entry(e, |i, a| js(i, try typed_array_join(i, a))), 1u64, false),
+        ("lastIndexOf", Sys.entry(e, |i, a| js(i, try typed_array_last_index_of(i, a))), 1u64, false),
+        ("map", Sys.entry(e, |i, a| js(i, try typed_array_map(i, a))), 1u64, false),
+        ("reverse", Sys.entry(e, |i, a| js(i, try typed_array_reverse(i, a))), 0u64, false),
+        ("reduce", Sys.entry(e, |i, a| js(i, try typed_array_reduce(i, a, false))), 1u64, false),
+        ("reduceRight", Sys.entry(e, |i, a| js(i, try typed_array_reduce(i, a, true))), 1u64, false),
+        ("set", Sys.entry(e, |i, a| js(i, try typed_array_set(i, a))), 1u64, false),
+        ("slice", Sys.entry(e, |i, a| js(i, try typed_array_slice(i, a))), 2u64, false),
+        ("some", Sys.entry(e, |i, a| js(i, try typed_array_some(i, a))), 1u64, false),
+        ("sort", Sys.entry(e, |i, a| js(i, try typed_array_sort(i, a, true))), 1u64, false),
+        ("subarray", Sys.entry(e, |i, a| js(i, try typed_array_subarray(i, a))), 2u64, false),
+        ("toReversed", Sys.entry(e, |i, a| js(i, try typed_array_to_reversed(i, a))), 0u64, false),
+        ("toSorted", Sys.entry(e, |i, a| js(i, try typed_array_sort(i, a, false))), 1u64, false),
+        ("with", Sys.entry(e, |i, a| js(i, try typed_array_with(i, a))), 2u64, true),
+        ("toLocaleString", Sys.entry(e, |i, a| js(i, try typed_array_to_locale_string(i, a))), 0u64, false),
+    ] {
+        let _ = install_function(iso, p, name, entry, len, adapt)
+    }
+    add_property(iso, p, iso.root(R_TOSTRING_STRING), get_data_property(iso, nc(iso, NC_INITIAL_ARRAY_PROTOTYPE), iso.root(R_TOSTRING_STRING)), DONT_ENUM)
+}
+/// TypedArrayPrototypeEntries, Keys and Values
+fn typed_array_iterator(iso: Iso, a: Args, kind: i32, method: str) -> Val needs { Rt } fails { JsThrow } {
+    let r = a.receiver()
+    if kind == ITERATE_KEYS && is_js_typed_array(r) && valid_typed_length(r, false) == OUT_OF_BOUNDS { return type_error<Val>(iso, .TypedArrayDetachedErrorOperation, [new_string(iso, method)])? }
+    let _ = typed_receiver_length(iso, r, method, false)?
+    create_array_iterator(iso, r, kind)
+}
+
+/// What the methods start with: the array, its length, the function, and `this` for the function.
+@derive(Copy)
+struct TypedCalls { o: Val, n: u64, f: Val, this: Val }
+fn typed_calls(iso: Iso, a: Args, method: str) -> TypedCalls needs { Rt } fails { JsThrow } {
+    let n = typed_receiver_length(iso, a.receiver(), method, false)?
+    let f = a.arg(iso, 0)
+    if !is_callable(f) { return throw_called_non_callable<TypedCalls>(iso, f)? }
+    TypedCalls { o: a.receiver(), n: n, f: f, this: a.arg(iso, 1) }
+}
+/// AttachedJSTypedArrayWitness: the element, or undefined if the function has detached or shrunk the array.
+fn TypedCalls.load(c: TypedCalls, iso: Iso, k: u64) -> Val needs { Rt } { if k < typed_length(c.o) { typed_get(iso, c.o, k) } else { iso.undefined() } }
+fn TypedCalls.run(c: TypedCalls, iso: Iso, v: Val, k: u64) -> Val needs { Rt } fails { JsThrow } { call(iso, c.f, c.this, [v, number_from_u64(iso, k), c.o])? }
+fn TypedCalls.run_test(c: TypedCalls, iso: Iso, v: Val, k: u64) -> bool needs { Rt } fails { JsThrow } { boolean_value(iso, c.run(iso, v, k)?) }
+
+/// TypedArrayPrototypeForEach
+fn typed_array_for_each(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let c = typed_calls(iso, a, "%TypedArray%.prototype.forEach")?
+    for k in 0..c.n { let _ = c.run(iso, c.load(iso, k), k)? }
+    iso.undefined()
+}
+/// TypedArrayPrototypeEvery
+fn typed_array_every(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let c = typed_calls(iso, a, "%TypedArray%.prototype.every")?
+    for k in 0..c.n { if !c.run_test(iso, c.load(iso, k), k)? { return iso.boolean(false) } }
+    iso.boolean(true)
+}
+/// TypedArrayPrototypeSome
+fn typed_array_some(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let c = typed_calls(iso, a, "%TypedArray%.prototype.some")?
+    for k in 0..c.n { if c.run_test(iso, c.load(iso, k), k)? { return iso.boolean(true) } }
+    iso.boolean(false)
+}
+/// TypedArrayPrototypeFind, FindIndex, FindLast and FindLastIndex
+fn typed_array_search(iso: Iso, a: Args, last: bool, index: bool, method: str) -> Val needs { Rt } fails { JsThrow } {
+    let c = typed_calls(iso, a, method)?
+    for i in 0..c.n {
+        let k = if last { c.n - 1 - i } else { i }
+        let v = c.load(iso, k)
+        if c.run_test(iso, v, k)? { return if index { number_from_u64(iso, k) } else { v } }
+    }
+    if index { smi(-1) } else { iso.undefined() }
+}
+/// TypedArrayPrototypeFilter
+fn typed_array_filter(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let method = "%TypedArray%.prototype.filter"
+    let c = typed_calls(iso, a, method)?
+    let kept = new_value_list(iso)
+    for k in 0..c.n {
+        let v = c.load(iso, k)
+        if c.run_test(iso, v, k)? { kept.add(iso, v) }
+    }
+    let new = typed_array_species_create_by_length(iso, method, c.o, kept.len)?
+    typed_copy_elements(iso, kept.to_js_array(iso), new, kept.len, 0)?
+    new
+}
+/// TypedArrayPrototypeMap
+fn typed_array_map(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let method = "%TypedArray%.prototype.map"
+    let _ = typed_receiver_length(iso, a.receiver(), method, false)?
+    if !is_callable(a.arg(iso, 0)) { return type_error<Val>(iso, .CalledNonCallable, [a.arg(iso, 0)])? }
+    let c = typed_calls(iso, a, method)?
+    let kind = js_elements_kind(c.o)
+    let new = typed_array_species_create_by_length(iso, method, c.o, c.n)?
+    let same = js_elements_kind(new) == kind
+    for k in 0..c.n {
+        let v = c.run(iso, c.load(iso, k), k)?
+        if !same {
+            let _ = set_property(iso, new, key_of_index(k), v, .Throw)?
+            continue
+        }
+        let x = to_typed_value(iso, kind, v)?
+        let n = valid_typed_length(new, true)
+        if n == OUT_OF_BOUNDS || k >= n { return throw_invalid_typed_array<Val>(iso, true, method)? }
+        typed_set(new, k, x)
+    }
+    new
+}
+/// TypedArrayPrototypeReduce and ReduceRight
+fn typed_array_reduce(iso: Iso, a: Args, right: bool) -> Val needs { Rt } fails { JsThrow } {
+    let method = if right { "%TypedArray%.prototype.reduceRight" } else { "%TypedArray%.prototype.reduce" }
+    let r = a.receiver()
+    // V8 has another message for "reduce" alone.
+    if !right && is_js_typed_array(r) && valid_typed_length(r, false) == OUT_OF_BOUNDS { return type_error<Val>(iso, .TypedArrayDetachedErrorOperation, [new_string(iso, method)])? }
+    let c = typed_calls(iso, a, method)?
+    let acc = if a.count() >= 2 { a.arg(iso, 1) } else { iso.the_hole() }
+    for i in 0..c.n {
+        let k = if right { c.n - 1 - i } else { i }
+        let v = c.load(iso, k)
+        acc = if acc == iso.the_hole() { v } else { call(iso, c.f, iso.undefined(), [acc, v, number_from_u64(iso, k), c.o])? }
+    }
+    if acc == iso.the_hole() { type_error<Val>(iso, .ReduceNoInitial, [])? } else { acc }
+}
+
+// ---- sorting
+
+/// TypedArrayPrototypeSort and TypedArrayPrototypeToSorted
+fn typed_array_sort(iso: Iso, a: Args, in_place: bool) -> Val needs { Rt } fails { JsThrow } {
+    let f = a.arg(iso, 0)
+    if f != iso.undefined() && !is_callable(f) { return type_error<Val>(iso, .BadSortComparisonFunction, [f])? }
+    let o = a.receiver()
+    let n = validated_typed_length(iso, o, if in_place { "%TypedArray%.prototype.sort" } else { "%TypedArray%.prototype.toSorted" }, in_place)?
+    if !in_place {
+        let same = typed_array_create_same_type(iso, o, n)?
+        typed_copy(o, 0, same, 0, n)
+        o = same
+    }
+    // TypedArraySortCommon
+    if n < 2 { return o }
+    if f == iso.undefined() {
+        typed_sort_fast(o)
+        return o
+    }
+    if n > FIXED_ARRAY_MAX_LENGTH { return type_error<Val>(iso, .TypedArrayTooLargeToSort, [])? }
+    let work1 = new_fixed_array(iso, n)
+    let work2 = new_fixed_array(iso, n)
+    for i in 0..n {
+        let v = typed_get(iso, o, i)
+        fa_set(iso, work1, i, v)
+        fa_set(iso, work2, i, v)
+    }
+    typed_merge_sort(iso, f, work2, 0, n, work1)?
+    // The function can have detached or shrunk the array.
+    for i in 0..std.num.min(n, typed_length(o)) { typed_set(o, i, fa_get(work1, i)) }
+    o
+}
+/// TypedArrayMergeSort
+fn typed_merge_sort(iso: Iso, f: Val, source: Val, from: u64, to: u64, target: Val) needs { Rt } fails { JsThrow } {
+    let middle = from + (to - from) / 2
+    // The recursive calls swap source and target.
+    if middle - from > 1 { typed_merge_sort(iso, f, target, from, middle, source)? }
+    if to - middle > 1 { typed_merge_sort(iso, f, target, middle, to, source)? }
+    // TypedArrayMerge
+    let left = from
+    let right = middle
+    for i in from..to {
+        if left < middle && (right >= to || typed_compare(iso, f, fa_get(source, left), fa_get(source, right))? <= 0.0) {
+            fa_set(iso, target, i, fa_get(source, left))
+            left += 1
+        } else {
+            fa_set(iso, target, i, fa_get(source, right))
+            right += 1
+        }
+    }
+}
+/// CallCompare
+fn typed_compare(iso: Iso, f: Val, a: Val, b: Val) -> f64 needs { Rt } fails { JsThrow } {
+    let x = number_value(to_number(iso, call(iso, f, iso.undefined(), [a, b])?)?)
+    if x != x { 0.0 } else { x }
+}
+/// Runtime_TypedArraySortFast: by the numeric value, -0 before 0 and NaN at the end. The elements are turned into keys with the order of
+/// unsigned integers.
+pub fn typed_sort_fast(a: Val) needs { Rt } {
+    let kind = non_rab_gsab_kind(js_elements_kind(a))
+    let size = 1 << elements_kind_shift(kind)
+    let bits = size * 8
+    let data = typed_data(a)
+    let n = typed_length(a)
+    let top: u64 = 1 << (bits - 1)
+    let mask: u64 = if size == 8 { ~0 } else { (1 << bits) - 1 }
+    let float = kind == FLOAT16_ELEMENTS || kind == FLOAT32_ELEMENTS || kind == FLOAT64_ELEMENTS
+    let signed = kind == INT8_ELEMENTS || kind == INT16_ELEMENTS || kind == INT32_ELEMENTS || kind == BIGINT64_ELEMENTS
+    let infinity: u64 = match kind {
+        FLOAT16_ELEMENTS => 0x7c00,
+        FLOAT32_ELEMENTS => 0x7f80_0000,
+        _ => 0x7ff0_0000_0000_0000,
+    }
+    let keys: Vec<u64> = []
+    let nans: Vec<u64> = []
+    for i in 0..n {
+        let x = typed_load_bits(data + i * size, size)
+        if float {
+            if x & (top - 1) > infinity { nans.push(x) } else { keys.push(if x & top != 0 { ~x & mask } else { x | top }) }
+        } else { keys.push(if signed { x ^ top } else { x }) }
+    }
+    keys.sort()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        typed_store_bits(data + i * size, size, if float { if k & top != 0 { k & (top - 1) } else { ~k & mask } } else if signed { k ^ top } else { k })
+    }
+    for i in 0..nans.len() { typed_store_bits(data + (keys.len() + i) * size, size, nans[i]) }
+    keep_alive(a)
+}
+/// The bits of an element of `size` bytes
+pub fn typed_load_bits(p: u64, size: u64) -> u64 needs { std.Unsafe } {
+    match size {
+        1 => ld8(p).to_u64(),
+        2 => ld16(p).to_u64(),
+        4 => ld32(p).to_u64(),
+        _ => ld(p),
+    }
+}
+pub fn typed_store_bits(p: u64, size: u64, x: u64) needs { std.Unsafe } {
+    match size {
+        1 => st8(p, (x & 0xff).to_u8()),
+        2 => st16(p, (x & 0xffff).to_u16()),
+        4 => st32(p, (x & 0xffff_ffff).to_u32()),
+        _ => st(p, x),
+    }
+}

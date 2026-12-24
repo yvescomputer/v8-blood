@@ -35,13 +35,20 @@ const quote = (s) => '"' + s.replace(/[\\"]/g, '\\$&').replace(/\$/g, '$$$$').re
 const PER_TEST = 60;
 for (const area of process.argv.slice(2)) {
   const programs = readFileSync(join(root, 'tools/builtins/cases', area + '.js'), 'utf8').split('\n').filter((l) => l !== '' && !l.startsWith('//'));
-  const cases = programs.map((source) => {
-    const own = source.indexOf(' //= ');
-    if (own >= 0) return [source.slice(0, own), source.slice(own + 5)];
+  const cases = [];
+  for (const line of programs) {
+    // "PROGRAM //=> RESULT" is for what the ported V8, which is newer, does differently from this Node.
+    const [source, given] = line.split(/ \/\/=>? /);
+    if (given !== undefined) { cases.push([source, given]); continue; }
     let result;
-    try { result = show((0, eval)(source)); } catch (e) { result = 'throws ' + show(e); }
-    return [source, result];
-  });
+    try {
+      const v = (0, eval)(source);
+      // What the microtasks do to the value is shown too.
+      await new Promise(setImmediate);
+      result = show(v);
+    } catch (e) { result = 'throws ' + show(e); }
+    cases.push([source, result]);
+  }
   let out = `/// The cases of tools/builtins/cases/${area}.js with the results of Node ${process.versions.node}, written by tools/builtins/gen_cases.mjs.\nnamespace v8\n`;
   for (let i = 0; i < cases.length; i += PER_TEST) {
     const part = i / PER_TEST + 1;
