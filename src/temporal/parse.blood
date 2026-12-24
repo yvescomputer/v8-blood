@@ -1,0 +1,481 @@
+/// Strings with dates, times, durations and time zones: the grammar of RFC 9557 as the specification of Temporal narrows it.
+/// See iso.blood for where this comes from. The messages are those of the Rust library ixdtf.
+namespace v8.temporal
+
+const ENDED: str = "Parsing ended abruptly."
+const NOT_ALL: str = "Unexpected character found after parsing was completed."
+const BAD_YEAR: str = "Invalid character while parsing year value."
+const BAD_EXTENDED_YEAR: str = "Invalid character while parsing extended year value."
+const BAD_MONTH: str = "Invalid character while parsing month value."
+const BAD_DAY: str = "Invalid character while parsing day value."
+const BAD_DATE_SEPARATOR: str = "Invalid character while parsing date separator."
+const BAD_TIME_SEPARATOR: str = "Invalid character while parsing time separator."
+const BAD_HOUR: str = "Invalid character while parsing hour value."
+const BAD_MINUTE: str = "Invalid character while parsing minute/second value in (0, 59] range."
+const BAD_SECOND: str = "Invalid character while parsing second value in (0, 60] range."
+const BAD_FRACTION: str = "Invalid character while parsing fraction part value."
+const LONG_FRACTION: str = "Fractional time exceeds nine digits."
+const BAD_ZONE_START: str = "Invalid time zone leading character."
+const BAD_ZONE_NAME: str = "Invalid IANA time zone character after '/'."
+const BAD_ANNOTATION_KEY: str = "Invalid annotation key character."
+const BAD_ANNOTATION_VALUE: str = "Invalid annotation value character."
+
+/// ISO String Time Zone Parse Record, and the offset at the end of the time
+@derive(Copy, Eq)
+pub enum ParsedOffset { None, Utc, Numeric { nanoseconds: i64, has_seconds: bool } }
+
+/// ISO Date-Time Parse Record
+pub struct ParsedIso {
+    date: IsoDate
+    has_date: bool
+    /// None for the start of the day
+    time: Option<IsoTime>
+    offset: ParsedOffset
+    /// The text of the time zone annotation; empty if there is none
+    zone: str
+    /// The first calendar annotation; empty if there is none
+    calendar: str
+}
+
+struct Reader { s: str, at: u64 }
+
+fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+fn is_alpha(c: u8) -> bool { (c | 32) >= 'a' && (c | 32) <= 'z' }
+/// 0 at the end
+fn Reader.peek(r: Reader) -> u8 { r.ahead(0) }
+fn Reader.ahead(r: Reader, n: u64) -> u8 { if r.at + n < r.s.len() { r.s.byte(r.at + n) } else { 0 } }
+fn Reader.at_end(r: Reader) -> bool { r.at >= r.s.len() }
+fn Reader.take(mut r: Reader, c: u8) -> bool {
+    if r.peek() != c || r.at_end() { return false }
+    r.at += 1
+    true
+}
+fn Reader.close(r: Reader) fails { TemporalError } { if !r.at_end() { fail range_failure(NOT_ALL) } }
+/// A number of exactly `n` digits
+fn Reader.digits(mut r: Reader, n: u64, message: str) -> i64 fails { TemporalError } {
+    let v: i64 = 0
+    for _i in 0..n {
+        if r.at_end() { fail range_failure(ENDED) }
+        let c = r.peek()
+        if !is_digit(c) { fail range_failure(message) }
+        v = v * 10 + (c - '0').to_i64()
+        r.at += 1
+    }
+    v
+}
+/// DateYear
+fn Reader.year(mut r: Reader) -> i64 fails { TemporalError } {
+    let c = r.peek()
+    if c != '+' && c != '-' { return r.digits(4, BAD_YEAR)? }
+    r.at += 1
+    let y = r.digits(6, BAD_EXTENDED_YEAR)?
+    if c == '-' && y == 0 { fail range_failure(BAD_EXTENDED_YEAR) }
+    if c == '-' { -y } else { y }
+}
+fn Reader.month(mut r: Reader) -> i64 fails { TemporalError } {
+    let m = r.digits(2, BAD_MONTH)?
+    if m < 1 || m > 12 { fail range_failure("Parsed month value not in a valid range.") }
+    m
+}
+/// Date
+fn Reader.date(mut r: Reader) -> IsoDate fails { TemporalError } {
+    let year = r.year()?
+    let is_extended = r.take('-')
+    let month = r.month()?
+    if r.take('-') != is_extended { fail range_failure(BAD_DATE_SEPARATOR) }
+    let day = r.digits(2, BAD_DAY)?
+    if !is_valid_date(year, month, day) { fail range_failure("Parsed day value not in a valid range.") }
+    IsoDate { year, month, day }
+}
+/// DateSpecYearMonth
+fn Reader.year_month(mut r: Reader) -> IsoDate fails { TemporalError } {
+    let year = r.year()?
+    let _ = r.take('-')
+    IsoDate { year, month: r.month()?, day: 1 }
+}
+/// DateSpecMonthDay. The year is a leap year.
+fn Reader.month_day(mut r: Reader) -> IsoDate fails { TemporalError } {
+    if r.peek() == '-' {
+        if r.ahead(1) != '-' { fail range_failure("MonthDay must begin with a month or '--'") }
+        r.at += 2
+    }
+    let month = r.month()?
+    let _ = r.take('-')
+    let day = r.digits(2, BAD_DAY)?
+    if !is_valid_date(1972, month, day) { fail range_failure("MonthDay was not valid.") }
+    IsoDate { year: 1972, month, day }
+}
+/// The digits after a decimal separator as nanoseconds
+fn Reader.fraction(mut r: Reader) -> i64 fails { TemporalError } {
+    if r.peek() != '.' && r.peek() != ',' { return 0 }
+    r.at += 1
+    if !is_digit(r.peek()) { fail range_failure(BAD_FRACTION) }
+    let v: i64 = 0
+    let n: u64 = 0
+    while is_digit(r.peek()) {
+        if n == 9 { fail range_failure(LONG_FRACTION) }
+        v = v * 10 + (r.peek() - '0').to_i64()
+        n += 1
+        r.at += 1
+    }
+    while n < 9 {
+        v *= 10
+        n += 1
+    }
+    v
+}
+fn Reader.hour(mut r: Reader) -> i64 fails { TemporalError } {
+    let h = r.digits(2, BAD_HOUR)?
+    if h > 23 { fail range_failure(BAD_HOUR) }
+    h
+}
+fn Reader.minute(mut r: Reader) -> i64 fails { TemporalError } {
+    let m = r.digits(2, BAD_MINUTE)?
+    if m > 59 { fail range_failure(BAD_MINUTE) }
+    m
+}
+/// Time. A leap second counts as the second before it.
+fn Reader.time(mut r: Reader) -> IsoTime fails { TemporalError } {
+    let hour = r.hour()?
+    let is_extended = r.take(':')
+    if !is_extended && !is_digit(r.peek()) { return IsoTime { hour } }
+    let minute = r.minute()?
+    if r.peek() != ':' && !is_digit(r.peek()) { return IsoTime { hour, minute } }
+    if r.take(':') != is_extended { fail range_failure(BAD_TIME_SEPARATOR) }
+    let second = r.digits(2, BAD_SECOND)?
+    if second > 60 { fail range_failure(BAD_SECOND) }
+    let ns = r.fraction()?
+    IsoTime { hour, minute, second: std.num.min(second, 59), millisecond: ns / 1_000_000, microsecond: ns / 1000 % 1000, nanosecond: ns % 1000 }
+}
+/// UTCOffset
+fn Reader.numeric_offset(mut r: Reader) -> ParsedOffset fails { TemporalError } {
+    let c = r.peek()
+    if c != '+' && c != '-' { fail range_failure("UTC offset needs a sign") }
+    r.at += 1
+    let seconds = r.hour()? * 3600
+    let ns: i64 = 0
+    let has_seconds = false
+    let is_extended = r.take(':')
+    if is_extended || is_digit(r.peek()) {
+        seconds += r.minute()? * 60
+        if (is_extended && r.peek() == ':') || (!is_extended && is_digit(r.peek())) {
+            let _ = r.take(':')
+            has_seconds = true
+            seconds += r.minute()?
+            ns = r.fraction()?
+        }
+    }
+    let v = seconds * NS_PER_SECOND + ns
+    .Numeric { nanoseconds: if c == '-' { -v } else { v }, has_seconds }
+}
+fn Reader.offset(mut r: Reader) -> ParsedOffset fails { TemporalError } {
+    if r.peek() | 32 == 'z' {
+        r.at += 1
+        return .Utc
+    }
+    if r.peek() == '+' || r.peek() == '-' { return r.numeric_offset()? }
+    .None
+}
+/// TimeZoneIANAName: parts with a slash between them
+fn Reader.zone_name(mut r: Reader) fails { TemporalError } {
+    loop {
+        let c = r.peek()
+        if !is_alpha(c) && c != '.' && c != '_' { fail range_failure(if r.at_end() { ENDED } else { BAD_ZONE_START }) }
+        r.at += 1
+        loop {
+            let d = r.peek()
+            if !is_alpha(d) && !is_digit(d) && d != '.' && d != '_' && d != '+' && d != '-' { break }
+            r.at += 1
+        }
+        if !r.take('/') { return }
+    }
+}
+/// TimeZoneIdentifier: a name, or an offset with no more than minutes
+fn Reader.zone_identifier(mut r: Reader) -> str fails { TemporalError } {
+    let start = r.at
+    if r.peek() == '+' || r.peek() == '-' {
+        if r.numeric_offset()? is .Numeric { has_seconds, .. } { if has_seconds { fail range_failure("Offset must be minute precision") } }
+    } else {
+        r.zone_name()?
+    }
+    r.s[start..r.at].clone()
+}
+/// Whether the annotation at the reader is a key with a value, and not a time zone
+fn Reader.is_key_value(r: Reader) -> bool {
+    let i: u64 = if r.ahead(1) == '!' { 2 } else { 1 }
+    loop {
+        let c = r.ahead(i)
+        if c == '=' { return true }
+        if c == ']' || c == 0 { return false }
+        i += 1
+    }
+}
+/// TimeZoneAnnotation and Annotations
+fn Reader.annotations(mut r: Reader, mut into: ParsedIso) fails { TemporalError } {
+    if r.peek() == '[' && !r.is_key_value() {
+        r.at += 1
+        let _ = r.take('!')
+        into.zone = r.zone_identifier()?
+        if !r.take(']') { fail range_failure(if r.at_end() { ENDED } else { BAD_ZONE_NAME }) }
+    }
+    let calendars: u64 = 0
+    let has_critical = false
+    while r.take('[') {
+        let is_critical = r.take('!')
+        let start = r.at
+        let first = r.peek()
+        if !(first >= 'a' && first <= 'z') && first != '_' { fail range_failure("Invalid annotation key leading character.") }
+        while (r.peek() >= 'a' && r.peek() <= 'z') || r.peek() == '_' || r.peek() == '-' || is_digit(r.peek()) { r.at += 1 }
+        let key = r.s[start..r.at].clone()
+        if !r.take('=') { fail range_failure(BAD_ANNOTATION_KEY) }
+        let value_start = r.at
+        loop {
+            let from = r.at
+            while is_alpha(r.peek()) || is_digit(r.peek()) { r.at += 1 }
+            if r.at == from { fail range_failure(if from == value_start { BAD_ANNOTATION_VALUE } else { "Expected annotation value character must exist after hyphen." }) }
+            if !r.take('-') { break }
+        }
+        let value = r.s[value_start..r.at].clone()
+        if !r.take(']') { fail range_failure(BAD_ANNOTATION_VALUE) }
+        if key == "u-ca" {
+            calendars += 1
+            if is_critical { has_critical = true }
+            if calendars == 1 { into.calendar = value }
+            if calendars > 1 && has_critical { fail range_failure("Duplicate calendar value with critical flag found.") }
+        } else if is_critical {
+            fail range_failure("Unrecognized annoation is marked as critical.")
+        }
+    }
+}
+fn new_parsed(date: IsoDate, has_date: bool) -> ParsedIso { ParsedIso { date, has_date, time: .None, offset: .None, zone: "", calendar: "" } }
+
+/// AnnotatedDateTime. Z is allowed.
+pub fn parse_date_time(s: str) -> ParsedIso fails { TemporalError } {
+    let r = Reader { s: s.clone(), at: 0 }
+    let p = new_parsed(r.date()?, true)
+    if r.peek() | 32 == 't' || r.peek() == ' ' {
+        r.at += 1
+        p.time = .Some(r.time()?)
+        p.offset = r.offset()?
+    }
+    r.annotations(mut p)?
+    r.close()?
+    p
+}
+/// For what has no use for the instant: AnnotatedDateTime[~Zoned]
+pub fn parse_plain_date_time(s: str, message: str) -> ParsedIso fails { TemporalError } {
+    let p = parse_date_time(s)?
+    if p.offset is .Utc { fail range_failure(message) }
+    p
+}
+/// TemporalInstantString
+pub fn parse_instant(s: str) -> Wide fails { TemporalError } {
+    let p = parse_date_time(s)?
+    let offset = match p.offset {
+        .None => fail range_failure("Required fields missing from Instant string."),
+        .Utc => 0,
+        .Numeric { nanoseconds, .. } => nanoseconds,
+    }
+    let d = IsoDateTime { date: p.date, time: p.time ?? MIDNIGHT }
+    check_instant(d.utc_nanoseconds().sub(wide(offset)))?
+}
+
+/// AnnotatedYearMonth or AnnotatedMonthDay
+fn parse_short(s: str, is_year_month: bool) -> ParsedIso fails { TemporalError } {
+    let r = Reader { s: s.clone(), at: 0 }
+    let p = new_parsed(if is_year_month { r.year_month()? } else { r.month_day()? }, true)
+    r.annotations(mut p)?
+    r.close()?
+    if !p.calendar.is_empty() && !is_iso_calendar(p.calendar) { fail range_failure("YearMonth/MonthDay formats only allowed for ISO calendar.") }
+    p
+}
+/// TemporalYearMonthString or TemporalMonthDayString
+pub fn parse_partial_date(s: str, is_year_month: bool) -> ParsedIso fails { TemporalError } {
+    match (try parse_date_time(s)) {
+        .Ok(p) => {
+            if !(p.offset is .Utc) { return p }
+            // What is wrong is said by the shorter form.
+            let _ = parse_short(s, is_year_month)?
+            fail range_failure("UTC designator is not valid for DateTime parsing.")
+        }
+        .Err(_) => parse_short(s, is_year_month)?,
+    }
+}
+fn parse_annotated_time(s: str) -> ParsedIso fails { TemporalError } {
+    let r = Reader { s: s.clone(), at: 0 }
+    let has_designator = r.peek() | 32 == 't'
+    if has_designator { r.at += 1 }
+    let p = new_parsed(IsoDate { year: 1970, month: 1, day: 1 }, false)
+    p.time = .Some(r.time()?)
+    p.offset = r.offset()?
+    r.annotations(mut p)?
+    r.close()?
+    if has_designator { return p }
+    // Without the T, the time must not look like a date without a year or a day.
+    if (try parse_short(s, true)) is .Ok(_) { fail range_failure("Time is ambiguous with YearMonth") }
+    if (try parse_short(s, false)) is .Ok(_) { fail range_failure("Time is ambiguous with MonthDay") }
+    p
+}
+/// TemporalTimeString
+pub fn parse_time(s: str) -> IsoTime fails { TemporalError } {
+    let p = match (try parse_date_time(s)) {
+        .Ok(p) => p,
+        .Err(_) => parse_annotated_time(s)?,
+    }
+    if p.offset is .Utc { fail range_failure("UTC designator is not valid for plain date/time parsing.") }
+    match p.time {
+        .Some(t) => t,
+        .None => fail range_failure("PlainTime can only be parsed from strings with a time component."),
+    }
+}
+/// The forms of ISO strings, any of which can give a calendar or a time zone
+fn parse_any(s: str) -> Option<ParsedIso> {
+    if (try parse_date_time(s)) is .Ok(p) { return .Some(p) }
+    if (try parse_annotated_time(s)) is .Ok(p) { return .Some(p) }
+    if (try parse_short(s, true)) is .Ok(p) { return .Some(p) }
+    if (try parse_short(s, false)) is .Ok(p) { return .Some(p) }
+    .None
+}
+
+// ---- calendars
+
+pub fn is_iso_calendar(s: str) -> bool { std.text.ascii_lower_str(s) == "iso8601" }
+/// AvailableCalendars, but for iso8601
+const OTHER_CALENDARS: [str; 17] = [
+    "buddhist", "chinese", "coptic", "dangi", "ethioaa", "ethiopic", "ethiopic-amete-alem", "gregory", "hebrew", "indian", "islamic-civil", "islamic-tbla"
+    "islamic-umalqura", "islamicc", "japanese", "persian", "roc"
+]
+/// CanonicalizeCalendar. Only the calendar of ISO 8601 is ported.
+pub fn check_calendar(s: str) fails { TemporalError } {
+    if is_iso_calendar(s) { return }
+    let lower = std.text.ascii_lower_str(s)
+    for c in OTHER_CALENDARS { if c == lower { fail TemporalError { kind: .Unported, message: "the calendar ${lower} in Temporal" } } }
+    fail range_failure("unknown calendar")
+}
+/// ParseTemporalCalendarString and CanonicalizeCalendar
+pub fn check_calendar_string(s: str) fails { TemporalError } {
+    if parse_any(s) is .Some(p) {
+        if p.calendar.is_empty() { return }
+        check_other_calendar(p.calendar)?
+        return
+    }
+    check_other_calendar(s)?
+}
+fn check_other_calendar(s: str) fails { TemporalError } {
+    if (try check_calendar(s)) is .Err(e) { fail if e.kind is .Unported { e } else { range_failure("Invalid calendar string") } }
+}
+
+// ---- time zones
+
+/// ParseTimeZoneIdentifier for a string that is nothing else: a name, or an offset in minutes
+@derive(Eq)
+pub enum ZoneText { Name(str), Minutes(i64) }
+
+pub fn parse_zone_identifier(s: str) -> ZoneText fails { TemporalError } {
+    let r = Reader { s: s.clone(), at: 0 }
+    let _ = r.zone_identifier()?
+    r.close()?
+    zone_text(s)?
+}
+/// `s` is what `zone_identifier` has read.
+fn zone_text(s: str) -> ZoneText fails { TemporalError } {
+    let r = Reader { s: s.clone(), at: 0 }
+    if r.offset()? is .Numeric { nanoseconds, .. } { return .Minutes(nanoseconds / (60 * NS_PER_SECOND)) }
+    .Name(s.clone())
+}
+pub fn ParsedIso.zone_text(p: ParsedIso) -> ZoneText fails { TemporalError } { zone_text(p.zone)? }
+/// ParseTemporalTimeZoneString
+pub fn parse_zone_string(s: str) -> ZoneText fails { TemporalError } {
+    if (try parse_zone_identifier(s)) is .Ok(z) { return z }
+    let bad = "Not a valid time zone string"
+    let .Some(p) = parse_any(s) else { fail range_failure(bad) }
+    if !p.zone.is_empty() { return zone_text(p.zone)? }
+    match p.offset {
+        .None => fail range_failure(bad),
+        .Utc => .Name("UTC"),
+        .Numeric { nanoseconds, has_seconds } => {
+            if has_seconds { fail range_failure(bad) }
+            .Minutes(nanoseconds / (60 * NS_PER_SECOND))
+        }
+    }
+}
+/// ParseDateTimeUTCOffset
+pub fn parse_offset(s: str) -> i64 fails { TemporalError } {
+    let r = Reader { s: s.clone(), at: 0 }
+    let p = r.numeric_offset()?
+    r.close()?
+    if p is .Numeric { nanoseconds, .. } { nanoseconds } else { 0 }
+}
+
+// ---- durations
+
+/// ParseTemporalDurationString
+pub fn parse_duration(s: str) -> Duration fails { TemporalError } {
+    let r = Reader { s: s.clone(), at: 0 }
+    if r.at_end() { fail range_failure(ENDED) }
+    let is_negative = r.peek() == '-'
+    if is_negative || r.peek() == '+' { r.at += 1 }
+    if r.peek() | 32 != 'p' { fail range_failure("Invalid duration designator.") }
+    r.at += 1
+    if r.at_end() { fail range_failure(ENDED) }
+    let d = Duration.zero()
+    // The unit has to come after this one.
+    let next: u64 = 0
+    while is_digit(r.peek()) {
+        let v = r.duration_number()?
+        let unit: u64 = match r.peek() | 32 {
+            'y' => 0,
+            'm' => 1,
+            'w' => 2,
+            'd' => 3,
+            _ => fail range_failure(ENDED),
+        }
+        if unit < next { fail range_failure("Invalid date duration part order.") }
+        r.at += 1
+        d.values[unit] = v
+        next = unit + 1
+    }
+    if r.peek() | 32 == 't' {
+        r.at += 1
+        if !is_digit(r.peek()) { fail range_failure("Invalid time duration designator.") }
+        next = 4
+        while is_digit(r.peek()) {
+            let v = r.duration_number()?
+            let has_fraction = r.peek() == '.' || r.peek() == ','
+            let fraction = r.fraction()?
+            let unit: u64 = match r.peek() | 32 {
+                'h' => 4,
+                'm' => 5,
+                's' => 6,
+                _ => fail range_failure(ENDED),
+            }
+            if unit < next { fail range_failure("Invalid time duration part order.") }
+            r.at += 1
+            d.values[unit] = v
+            next = unit + 1
+            if has_fraction {
+                // The rest in nanoseconds, which divides evenly but for the last digits of hours
+                let ns = wide_product(fraction, UNITS[unit].nanoseconds()).divide(wide(NS_PER_SECOND)).quotient.to_i64()
+                for i in unit + 1..10 {
+                    let size = UNITS[i].nanoseconds()
+                    d.values[i] = (ns / size).to_f64()
+                    ns %= size
+                }
+                break
+            }
+        }
+    }
+    r.close()?
+    (if is_negative { d.negated() } else { d }).validate()?
+}
+fn Reader.duration_number(mut r: Reader) -> f64 fails { TemporalError } {
+    let start = r.at
+    while is_digit(r.peek()) { r.at += 1 }
+    // Whatever needs more digits than this is out of range.
+    let v = ZERO_WIDE
+    for i in start..r.at {
+        v = v.times(10).add(wide((r.s.byte(i) - '0').to_i64()))
+        if v.hi != 0 { fail range_failure("Provided Duration field value exceeds supported range.") }
+    }
+    v.to_f64()
+}

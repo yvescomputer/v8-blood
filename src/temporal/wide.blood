@@ -1,0 +1,137 @@
+/// Integers of 128 bits: nanoseconds since the epoch and lengths of time, which need up to 84 bits, and their products.
+/// Part of what V8 gets from the Rust library temporal_rs, which is not in the reference clone.
+namespace v8.temporal
+
+/// Two's complement
+@derive(Copy, Eq)
+pub struct Wide { hi: i64, lo: u64 }
+
+pub const ZERO_WIDE: Wide = Wide { hi: 0, lo: 0 }
+
+@inline
+pub fn wide(x: i64) -> Wide { Wide { hi: x >> 63, lo: x.to_u64() } }
+@overflow(wrap)
+pub fn Wide.add(a: Wide, b: Wide) -> Wide {
+    let lo = a.lo + b.lo
+    Wide { hi: a.hi + b.hi + (if lo < a.lo { 1 } else { 0 }), lo }
+}
+@overflow(wrap)
+pub fn Wide.neg(a: Wide) -> Wide { Wide { hi: ~a.hi, lo: ~a.lo }.add(Wide { hi: 0, lo: 1 }) }
+pub fn Wide.sub(a: Wide, b: Wide) -> Wide { a.add(b.neg()) }
+pub fn Wide.sign(a: Wide) -> i64 { if a.hi < 0 { -1 } else if a.hi == 0 && a.lo == 0 { 0 } else { 1 } }
+pub fn Wide.is_zero(a: Wide) -> bool { a.hi == 0 && a.lo == 0 }
+pub fn Wide.abs(a: Wide) -> Wide { if a.hi < 0 { a.neg() } else { a } }
+/// -1, 0 or 1
+pub fn Wide.compare(a: Wide, b: Wide) -> i64 {
+    if a.hi != b.hi { return if a.hi < b.hi { -1 } else { 1 } }
+    if a.lo == b.lo { 0 } else if a.lo < b.lo { -1 } else { 1 }
+}
+pub fn Wide.is_less(a: Wide, b: Wide) -> bool { a.compare(b) < 0 }
+/// The product, which has to fit
+@overflow(wrap)
+pub fn Wide.mul(a: Wide, b: Wide) -> Wide {
+    let x = a.abs()
+    let y = b.abs()
+    let r = Wide { hi: (x.lo.mul_hi(y.lo) + (x.hi.to_u64()) * y.lo + x.lo * (y.hi.to_u64())).to_i64(), lo: x.lo * y.lo }
+    if (a.hi < 0) != (b.hi < 0) { r.neg() } else { r }
+}
+pub fn Wide.times(a: Wide, n: i64) -> Wide { a.mul(wide(n)) }
+pub fn wide_product(a: i64, b: i64) -> Wide { wide(a).mul(wide(b)) }
+/// A value that is known to fit in 64 bits
+pub fn Wide.to_i64(a: Wide) -> i64 { a.lo.to_i64() }
+pub fn Wide.fits_i64(a: Wide) -> bool { a.hi == (a.lo.to_i64()) >> 63 }
+
+fn Wide.bit_length(a: Wide) -> u64 { if a.hi != 0 { 128 - (a.hi.to_u64()).leading_zeros() } else { 64 - a.lo.leading_zeros() } }
+@overflow(wrap)
+fn Wide.shift_left(a: Wide, n: u64) -> Wide {
+    if n == 0 { return a }
+    if n >= 64 { return Wide { hi: (a.lo << (n - 64)).to_i64(), lo: 0 } }
+    Wide { hi: (a.hi << n.to_i64()) | ((a.lo >> (64 - n)).to_i64()), lo: a.lo << n }
+}
+fn Wide.half(a: Wide) -> Wide { Wide { hi: a.hi >> 1, lo: (a.lo >> 1) | ((a.hi.to_u64()) << 63) } }
+
+/// Quotient, rounded toward zero, and remainder, which has the sign of `a`
+pub struct Division { quotient: Wide, remainder: Wide }
+/// `b` is positive.
+@overflow(wrap)
+pub fn Wide.divide(a: Wide, b: Wide) -> Division {
+    if a.hi < 0 {
+        let d = a.neg().divide(b)
+        return Division { quotient: d.quotient.neg(), remainder: d.remainder.neg() }
+    }
+    if a.hi == 0 && b.hi == 0 { return Division { quotient: Wide { hi: 0, lo: a.lo / b.lo }, remainder: Wide { hi: 0, lo: a.lo % b.lo } } }
+    if a.is_less(b) { return Division { quotient: ZERO_WIDE, remainder: a } }
+    let n = a.bit_length() - b.bit_length()
+    let divisor = b.shift_left(n)
+    let rest = a
+    let q = ZERO_WIDE
+    for i in 0..n + 1 {
+        q = q.shift_left(1)
+        if !rest.is_less(divisor) {
+            rest = rest.sub(divisor)
+            q.lo |= 1
+        }
+        divisor = divisor.half()
+    }
+    Division { quotient: q, remainder: rest }
+}
+pub fn Wide.divide_floor(a: Wide, b: Wide) -> Division {
+    let d = a.divide(b)
+    if d.remainder.hi >= 0 { return d }
+    Division { quotient: d.quotient.sub(wide(1)), remainder: d.remainder.add(b) }
+}
+
+/// The nearest double to a/b, with ties to even. `b` is positive.
+pub fn Wide.divide_to_f64(a: Wide, b: Wide) -> f64 {
+    if a.hi < 0 { return -a.neg().divide_to_f64(b) }
+    if a.is_zero() { return 0.0 }
+    let d = a.divide(b)
+    // 54 bits of the quotient and one that tells whether there is more decide how to round. Further bits come from the remainder.
+    let q = d.quotient
+    let rest = d.remainder
+    let exponent: i32 = 0
+    while q.bit_length() < 55 {
+        if rest.is_zero() { break }
+        q = q.shift_left(1)
+        rest = rest.shift_left(1)
+        exponent -= 1
+        if !rest.is_less(b) {
+            rest = rest.sub(b)
+            q.lo |= 1
+        }
+    }
+    let sticky = !rest.is_zero()
+    while q.bit_length() > 55 {
+        if q.lo & 1 != 0 { sticky = true }
+        q = q.half()
+        exponent += 1
+    }
+    let m = q.lo
+    if q.bit_length() > 53 {
+        let cut = q.bit_length() - 53
+        let low = m & ((1u64 << cut) - 1)
+        let tie = 1u64 << (cut - 1)
+        m = m >> cut
+        exponent += cut.to_i32()
+        if low > tie || (low == tie && (sticky || m & 1 != 0)) { m += 1 }
+    }
+    let r = m.to_f64()
+    // Powers of two are exact.
+    while exponent > 0 {
+        r *= 2.0
+        exponent -= 1
+    }
+    while exponent < 0 {
+        r *= 0.5
+        exponent += 1
+    }
+    r
+}
+pub fn Wide.to_f64(a: Wide) -> f64 { a.divide_to_f64(wide(1)) }
+/// An integral double below 2^127
+pub fn wide_from_f64(x: f64) -> Wide {
+    if x < 0.0 { return wide_from_f64(-x).neg() }
+    if x < 9007199254740992.0 { return wide(x.to_i64()) }
+    let bits = x.to_bits()
+    Wide { hi: 0, lo: (bits & 0xf_ffff_ffff_ffff) | 0x10_0000_0000_0000 }.shift_left(((bits >> 52) & 0x7ff) - 1075)
+}

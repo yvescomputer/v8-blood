@@ -10,7 +10,7 @@ import argparse, concurrent.futures, os, re, resource, subprocess, sys, tempfile
 
 ROOT = os.environ.get('TEST262') or os.path.expanduser('~/Projects/v8-blood-refs/test262')
 # What the engine does not have: other specifications, and what V8 itself leaves behind flags.
-SKIP = {'Temporal', 'ShadowRealm', 'Intl', 'tail-call-optimization', 'IsHTMLDDA', 'import-defer', 'source-phase-imports'}
+SKIP = {'ShadowRealm', 'Intl', 'tail-call-optimization', 'IsHTMLDDA', 'import-defer', 'source-phase-imports'}
 
 
 def meta(text):

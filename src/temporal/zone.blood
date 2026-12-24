@@ -1,0 +1,161 @@
+/// Time zones: an offset in minutes, or a zone of the IANA database with its rules. How local times and instants belong together.
+/// See iso.blood for where this comes from.
+namespace v8.temporal
+
+pub struct Zone {
+    /// The normalized identifier
+    id: str
+    /// The primary identifier: that of the zone to which this may be a link
+    primary: str
+    /// The offset of a zone that is only an offset
+    offset: i64
+    /// None for an offset
+    rules: Option<v8.date.TimeZone>
+}
+
+@derive(Copy, Eq)
+pub enum Disambiguation { Compatible, Earlier, Later, Reject }
+@derive(Copy, Eq)
+pub enum OffsetOption { Prefer, Use, Ignore, Reject }
+
+pub fn Zone.of_minutes(minutes: i64) -> Zone { Zone { id: format_offset_minutes(minutes), primary: "", offset: minutes * 60 * NS_PER_SECOND, rules: .None } }
+pub fn Zone.named(id: str, primary: str, rules: v8.date.TimeZone) -> Zone {
+    Zone { id: id.clone(), primary: primary.clone(), offset: 0, rules: .Some(rules.clone()) }
+}
+/// TimeZoneEquals
+pub fn Zone.equals(a: Zone, b: Zone) -> bool {
+    if a.id == b.id { return true }
+    if a.rules is .None || b.rules is .None { return false }
+    a.primary == b.primary
+}
+fn floor_seconds_of(ns: Wide) -> i64 { ns.divide_floor(wide(NS_PER_SECOND)).quotient.to_i64() }
+/// GetOffsetNanosecondsFor
+pub fn Zone.offset_at(z: Zone, ns: Wide) -> i64 {
+    match z.rules {
+        .Some(rules) => rules.offset_seconds(floor_seconds_of(ns)) * NS_PER_SECOND,
+        .None => z.offset,
+    }
+}
+/// GetISODateTimeFor
+pub fn Zone.date_time_at(z: Zone, ns: Wide) -> IsoDateTime { date_time_of_utc_nanoseconds(ns.add(wide(z.offset_at(ns)))) }
+
+/// GetNamedTimeZoneEpochNanoseconds: the instants that have this local time, earliest first
+fn instants_of(z: Zone, d: IsoDateTime) -> Vec<Wide> {
+    let utc = d.utc_nanoseconds()
+    let .Some(rules) = z.rules else { return [utc.sub(wide(z.offset))] }
+    // Every offset that is in use within a day around it may be the one.
+    let from = floor_seconds_of(utc) - 86400
+    let offsets: Vec<i64> = [rules.offset_seconds(from)]
+    let at = from
+    while rules.next_offset_change(at) is .Some(next) {
+        if next > from + 2 * 86400 { break }
+        let offset = rules.offset_seconds(next)
+        if !offsets.contains(offset) { offsets.push(offset) }
+        at = next
+    }
+    let r: Vec<Wide> = []
+    // The larger the offset, the earlier the instant.
+    offsets.sort_by_key({ o => -o })
+    for o in offsets {
+        let ns = utc.sub(wide(o * NS_PER_SECOND))
+        if rules.offset_seconds(floor_seconds_of(ns)) == o { r.push(ns) }
+    }
+    r
+}
+/// GetPossibleEpochNanoseconds
+pub fn Zone.possible_instants(z: Zone, d: IsoDateTime) -> Vec<Wide> fails { TemporalError } {
+    // CheckISODaysRange
+    if d.date.epoch_days().abs() > MAX_INSTANT_DAYS { fail range_failure(NOT_IN_INSTANT_LIMITS) }
+    let r = instants_of(z, d)
+    for ns in r { let _ = check_instant(ns)? }
+    r
+}
+/// DisambiguatePossibleEpochNanoseconds
+fn Zone.disambiguate(z: Zone, possible: [Wide], d: IsoDateTime, by: Disambiguation) -> Wide fails { TemporalError } {
+    let n = possible.len()
+    if n == 1 { return possible[0] }
+    if by is .Reject { fail range_failure("Rejecting ambiguous time zones.") }
+    if n > 0 { return if by is .Later { possible[n - 1] } else { possible[0] } }
+    // The local time is skipped: move it by the length of the gap.
+    let utc = d.utc_nanoseconds()
+    let before = z.offset_at(check_instant(utc.sub(wide(NS_PER_DAY)))?)
+    let after = z.offset_at(check_instant(utc.add(wide(NS_PER_DAY)))?)
+    let gap = after - before
+    let (days, time) = d.time.add(wide(if by is .Earlier { -gap } else { gap }))
+    let moved = z.possible_instants(IsoDateTime { date: d.date.add_days(days), time })?
+    if moved.len() == 0 { fail range_failure("Offsets could not be determined without disambiguation") }
+    if by is .Earlier { moved[0] } else { moved[moved.len() - 1] }
+}
+/// GetEpochNanosecondsFor
+pub fn Zone.instant_of(z: Zone, d: IsoDateTime, by: Disambiguation) -> Wide fails { TemporalError } { z.disambiguate(z.possible_instants(d)?, d, by)? }
+/// GetStartOfDay
+pub fn Zone.start_of_day(z: Zone, date: IsoDate) -> Wide fails { TemporalError } {
+    let d = IsoDateTime { date, time: MIDNIGHT }
+    let possible = z.possible_instants(d)?
+    if possible.len() > 0 { return possible[0] }
+    // Midnight is skipped: the day starts with the change of the offset, which comes after the same time with the offset of the day before.
+    let utc = d.utc_nanoseconds()
+    let .Some(rules) = z.rules else { return utc }
+    let before = rules.offset_seconds(floor_seconds_of(utc) - 86400)
+    match rules.previous_offset_change(floor_seconds_of(utc) - before + 1) {
+        .Some(t) => check_instant(wide_product(t, NS_PER_SECOND))?,
+        .None => fail range_failure(NOT_IN_INSTANT_LIMITS),
+    }
+}
+/// GetNamedTimeZoneNextTransition and GetNamedTimeZonePreviousTransition
+pub fn Zone.transition(z: Zone, ns: Wide, is_next: bool) -> Option<Wide> {
+    let .Some(rules) = z.rules else { return .None }
+    let t = if is_next {
+        rules.next_offset_change(floor_seconds_of(ns))?
+    } else {
+        let d = ns.divide_floor(wide(NS_PER_SECOND))
+        // Strictly before `ns`
+        rules.previous_offset_change(d.quotient.to_i64() + (if d.remainder.is_zero() { 0 } else { 1 }))?
+    }
+    let r = wide_product(t, NS_PER_SECOND)
+    if is_valid_instant(r) { .Some(r) } else { .None }
+}
+
+/// What a string or an object says about the offset
+@derive(Copy, Eq)
+pub enum OffsetBehaviour {
+    /// Nothing: the time is that on a clock there.
+    Wall
+    /// The time is in UTC (Z).
+    Exact
+    Given { offset: i64 }
+}
+/// InterpretISODateTimeOffset. No time means the start of the day. Offsets in strings may be rounded to minutes.
+pub fn Zone.interpret(z: Zone, date: IsoDate, time0: Option<IsoTime>, behaviour: OffsetBehaviour, by: Disambiguation, option: OffsetOption, match_minutes: bool) -> Wide fails { TemporalError } {
+    let .Some(time) = time0 else { return z.start_of_day(date)? }
+    let d = IsoDateTime { date, time }
+    let offset = match behaviour {
+        .Wall => return z.instant_of(d, by)?,
+        .Exact => 0,
+        .Given { offset } => offset,
+    }
+    if option is .Ignore && !(behaviour is .Exact) { return z.instant_of(d, by)? }
+    if behaviour is .Exact || option is .Use {
+        let ns = d.utc_nanoseconds().sub(wide(offset))
+        if date_time_of_utc_nanoseconds(ns).date.epoch_days().abs() > MAX_INSTANT_DAYS { fail range_failure(NOT_IN_INSTANT_LIMITS) }
+        return check_instant(ns)?
+    }
+    let possible = z.possible_instants(d)?
+    let utc = d.utc_nanoseconds()
+    for candidate in possible {
+        let its = utc.sub(candidate)
+        if its == wide(offset) { return candidate }
+        if match_minutes && round_to_increment(its, wide(60 * NS_PER_SECOND), .HalfExpand) == wide(offset) { return candidate }
+    }
+    if option is .Reject { fail range_failure("Offsets could not be determined without disambiguation") }
+    z.disambiguate(possible, d, by)?
+}
+
+/// AddZonedDateTime
+pub fn Zone.add(z: Zone, ns: Wide, by: InternalDuration, overflow: Overflow) -> Wide fails { TemporalError } {
+    if by.date.sign() == 0 { return check_instant(ns.add(by.time))? }
+    let d = z.date_time_at(ns)
+    let moved = IsoDateTime { date: d.date.add(by.date, overflow)?, time: d.time }
+    moved.check_limits()?
+    check_instant(z.instant_of(moved, .Compatible)?.add(by.time))?
+}

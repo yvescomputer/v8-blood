@@ -1,0 +1,196 @@
+/// Durations: records, balancing, sums, and dates plus durations.
+/// See iso.blood for where this comes from.
+namespace v8.temporal
+
+pub const INVALID_DURATION: str = "Duration was not valid."
+
+/// The fields of a Temporal.Duration, largest unit first. They are integers.
+@derive(Copy, Eq)
+pub struct Duration { values: [f64; 10] }
+
+pub fn Duration.zero() -> Duration { Duration { values: [0.0; 10] } }
+pub fn Duration.get(d: Duration, u: Unit) -> f64 { d.values[u.index()] }
+
+/// The part of a duration with the units of the calendar
+@derive(Copy, Eq)
+pub struct DateDuration { years: i64 = 0, months: i64 = 0, weeks: i64 = 0, days: i64 = 0 }
+/// Internal Duration Record
+@derive(Copy, Eq)
+pub struct InternalDuration { date: DateDuration, time: Wide }
+
+pub const NO_DATE_DURATION: DateDuration = DateDuration {}
+/// maxTimeDuration: 2^53 seconds less a nanosecond
+pub fn max_time_duration() -> Wide { wide_product(9007199254740992, NS_PER_SECOND).sub(wide(1)) }
+fn check_time_duration(t: Wide) -> Wide fails { TemporalError } {
+    if max_time_duration().is_less(t.abs()) { fail range_failure(INVALID_DURATION) }
+    t
+}
+
+/// DurationSign
+pub fn Duration.sign(d: Duration) -> i64 {
+    for i in 0..10u64 { if d.values[i] != 0.0 { return if d.values[i] < 0.0 { -1 } else { 1 } } }
+    0
+}
+/// IsValidDuration
+pub fn Duration.is_valid(d: Duration) -> bool {
+    let sign = d.sign()
+    for i in 0..10u64 {
+        let v = d.values[i]
+        if !v.is_finite() || (v < 0.0 && sign > 0) || (v > 0.0 && sign < 0) { return false }
+    }
+    for i in 0..3u64 { if d.values[i].abs() >= 4294967296.0 { return false } }
+    for i in 3..10u64 {
+        // Before the exact sum, exclude what does not fit in 128 bits.
+        if d.values[i].abs() * UNITS[i].nanoseconds().to_f64() > 1e25 { return false }
+    }
+    !max_time_duration().is_less(d.time_with_days().abs())
+}
+/// CreateTemporalDuration, but for the object
+pub fn Duration.validate(d: Duration) -> Duration fails { TemporalError } {
+    if !d.is_valid() { fail range_failure(INVALID_DURATION) }
+    // There is no negative zero.
+    let r = d
+    for i in 0..10u64 { r.values[i] += 0.0 }
+    r
+}
+pub fn Duration.negated(d: Duration) -> Duration {
+    let r = d
+    for i in 0..10u64 { r.values[i] = 0.0 - d.values[i] }
+    r
+}
+pub fn Duration.abs(d: Duration) -> Duration { if d.sign() < 0 { d.negated() } else { d } }
+/// DefaultTemporalLargestUnit
+pub fn Duration.largest_unit(d: Duration) -> Unit {
+    for i in 0..9u64 { if d.values[i] != 0.0 { return UNITS[i] } }
+    .Nanosecond
+}
+fn Duration.time_from(d: Duration, first: u64) -> Wide {
+    let sum = ZERO_WIDE
+    for i in first..10 { sum = sum.add(wide_from_f64(d.values[i]).times(UNITS[i].nanoseconds())) }
+    sum
+}
+/// TimeDurationFromComponents
+pub fn Duration.time(d: Duration) -> Wide { d.time_from(4) }
+fn Duration.time_with_days(d: Duration) -> Wide { d.time_from(3) }
+
+/// ToInternalDurationRecord
+pub fn Duration.internal(d: Duration) -> InternalDuration {
+    InternalDuration { date: DateDuration { years: d.values[0].to_i64(), months: d.values[1].to_i64(), weeks: d.values[2].to_i64(), days: d.values[3].to_i64() }, time: d.time() }
+}
+/// ToInternalDurationRecordWith24HourDays
+pub fn Duration.internal_24_hour_days(d: Duration) -> InternalDuration {
+    let r = d.internal()
+    r.date.days = 0
+    r.time = d.time_with_days()
+    r
+}
+/// ToDateDurationRecordWithoutTime
+pub fn Duration.date_without_time(d: Duration) -> DateDuration {
+    let r = d.internal_24_hour_days()
+    r.date.days = r.time.divide(wide(NS_PER_DAY)).quotient.to_i64()
+    r.date
+}
+/// TemporalDurationFromInternal
+pub fn InternalDuration.to_duration(d: InternalDuration, largest: Unit) -> Duration fails { TemporalError } {
+    let sign = if d.time.sign() < 0 { -1.0 } else { 1.0 }
+    let rest = d.time.abs()
+    let r = Duration.zero()
+    let first = std.num.max(largest.index(), 3)
+    for i in first..9 {
+        let q = rest.divide(wide(UNITS[i].nanoseconds()))
+        r.values[i] = q.quotient.to_f64() * sign
+        rest = q.remainder
+    }
+    r.values[9] = rest.to_f64() * sign
+    r.values[0] = d.date.years.to_f64()
+    r.values[1] = d.date.months.to_f64()
+    r.values[2] = d.date.weeks.to_f64()
+    r.values[3] += d.date.days.to_f64()
+    r.validate()?
+}
+
+/// DateDurationSign
+pub fn DateDuration.sign(d: DateDuration) -> i64 {
+    for v in [d.years, d.months, d.weeks, d.days] { if v != 0 { return if v < 0 { -1 } else { 1 } } }
+    0
+}
+/// InternalDurationSign
+pub fn InternalDuration.sign(d: InternalDuration) -> i64 {
+    let s = d.date.sign()
+    if s == 0 { d.time.sign() } else { s }
+}
+/// Add24HourDaysToTimeDuration
+pub fn add_24_hour_days(t: Wide, days: i64) -> Wide fails { TemporalError } { check_time_duration(t.add(wide_product(days, NS_PER_DAY)))? }
+
+/// AddDurations
+pub fn add_durations(a: Duration, b: Duration) -> Duration fails { TemporalError } {
+    let largest = a.largest_unit().larger(b.largest_unit())
+    if largest.is_calendar() { fail range_failure("Largest unit cannot be a calendar unit when adding two durations.") }
+    let time = check_time_duration(a.time_with_days().add(b.time_with_days()))?
+    InternalDuration { date: NO_DATE_DURATION, time }.to_duration(largest)?
+}
+/// RoundTimeDuration
+pub fn round_time_duration(t: Wide, increment: i64, unit: Unit, mode: RoundingMode) -> Wide fails { TemporalError } {
+    check_time_duration(round_to_increment(t, wide_product(increment, unit.nanoseconds()), mode))?
+}
+
+// ---- dates and durations
+
+/// CalendarDateAdd of the ISO 8601 calendar
+pub fn IsoDate.add(d: IsoDate, by: DateDuration, overflow: Overflow) -> IsoDate fails { TemporalError } {
+    let (y, m) = balance_year_month(d.year + by.years, d.month + by.months)
+    let r = regulate_date(y, m, d.day, overflow)?.add_days(by.days + 7 * by.weeks)
+    r.check_limits()?
+    r
+}
+/// ISODateSurpasses
+fn surpasses(sign: i64, y: i64, m: i64, d: i64, to: IsoDate) -> bool { sign * IsoDate { year: y, month: m, day: d }.compare(to) > 0 }
+/// CalendarDateUntil of the ISO 8601 calendar
+pub fn IsoDate.until(a: IsoDate, b: IsoDate, largest: Unit) -> DateDuration {
+    let sign = b.compare(a)
+    if sign == 0 { return NO_DATE_DURATION }
+    let r = DateDuration {}
+    if largest is .Year {
+        let years = b.year - a.year
+        if years != 0 { years -= sign }
+        while !surpasses(sign, a.year + years, a.month, a.day, b) {
+            r.years = years
+            years += sign
+        }
+    }
+    if largest is .Year | .Month {
+        let months = (b.year - a.year - r.years) * 12 + b.month - a.month
+        // At least one, and one less than what the difference of the numbers says.
+        months = if months * sign > 1 { months - sign } else { sign }
+        loop {
+            let (y, m) = balance_year_month(a.year + r.years, a.month + months)
+            if surpasses(sign, y, m, a.day, b) { break }
+            r.months = months
+            months += sign
+        }
+    }
+    let (y, m) = balance_year_month(a.year + r.years, a.month + r.months)
+    r.days = b.epoch_days() - constrain_date(y, m, a.day).epoch_days()
+    if largest is .Week {
+        r.weeks = r.days / 7
+        r.days = r.days % 7
+    }
+    r
+}
+/// DifferenceTime
+pub fn IsoTime.until(a: IsoTime, b: IsoTime) -> Wide { wide(b.nanoseconds() - a.nanoseconds()) }
+/// DifferenceISODateTime
+pub fn IsoDateTime.until(a: IsoDateTime, b: IsoDateTime, largest: Unit) -> InternalDuration fails { TemporalError } {
+    let time = a.time.until(b.time)
+    let adjusted = b.date
+    if time.sign() != 0 && time.sign() == a.date.compare(b.date) {
+        adjusted = adjusted.add_days(time.sign())
+        time = add_24_hour_days(time, -time.sign())?
+    }
+    let date = a.date.until(adjusted, largest.larger(.Day))
+    if !largest.is_date() {
+        time = add_24_hour_days(time, date.days)?
+        date.days = 0
+    }
+    InternalDuration { date, time }
+}

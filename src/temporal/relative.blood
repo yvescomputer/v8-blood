@@ -1,0 +1,316 @@
+/// Differences and rounding that depend on where in the calendar they start: RoundRelativeDuration, TotalRelativeDuration and what uses them.
+/// See iso.blood for where this comes from.
+namespace v8.temporal
+
+/// How a difference is rounded
+@derive(Copy, Eq)
+pub struct Rounding { largest: Unit, increment: i64, smallest: Unit, mode: RoundingMode }
+
+fn Rounding.is_exact(r: Rounding) -> bool { r.smallest is .Nanosecond && r.increment == 1 }
+
+/// What a duration is relative to: a local time, and its instant. Without a zone, that is as if it were UTC.
+struct Origin { at: IsoDateTime, instant: Wide, zone: Option<Zone> }
+
+fn Origin.instant_of(o: Origin, date: IsoDate, time: IsoTime) -> Wide fails { TemporalError } {
+    let d = IsoDateTime { date, time }
+    match o.zone {
+        .Some(z) => z.instant_of(d, .Compatible)?,
+        .None => d.utc_nanoseconds(),
+    }
+}
+/// The instant of the origin's time on the day that is `by` later
+fn Origin.after(o: Origin, by: DateDuration) -> Wide fails { TemporalError } { o.instant_of(o.at.date.add(by, .Constrain)?, o.at.time)? }
+
+/// Duration Nudge Result Record
+struct Nudge { duration: InternalDuration, instant: Wide, did_expand: bool, total: f64 }
+
+/// ComputeNudgeWindow: the two candidates and their instants
+struct Window { r1: i64, r2: i64, start: Wide, end: Wide, start_duration: DateDuration, end_duration: DateDuration }
+
+fn truncate_to(x: i64, increment: i64) -> i64 { x / increment * increment }
+
+fn nudge_window(o: Origin, sign: i64, d: DateDuration, increment: i64, unit: Unit, is_shifted: bool) -> Window fails { TemporalError } {
+    let step = increment * sign
+    let start = NO_DATE_DURATION
+    let end = NO_DATE_DURATION
+    let r1: i64 = 0
+    match unit {
+        .Year => {
+            r1 = truncate_to(d.years, increment) + (if is_shifted { step } else { 0 })
+            start.years = r1
+            end.years = r1 + step
+        }
+        .Month => {
+            r1 = truncate_to(d.months, increment) + (if is_shifted { step } else { 0 })
+            start = DateDuration { years: d.years, months: r1 }
+            end = DateDuration { years: d.years, months: r1 + step }
+        }
+        .Week => {
+            let from = o.at.date.add(DateDuration { years: d.years, months: d.months }, .Constrain)?
+            let weeks = from.until(from.add_days(d.days), .Week).weeks
+            r1 = truncate_to(d.weeks + weeks, increment) + (if is_shifted { step } else { 0 })
+            start = DateDuration { years: d.years, months: d.months, weeks: r1 }
+            end = DateDuration { years: d.years, months: d.months, weeks: r1 + step }
+        }
+        _ => {
+            r1 = truncate_to(d.days, increment) + (if is_shifted { step } else { 0 })
+            start = DateDuration { years: d.years, months: d.months, weeks: d.weeks, days: r1 }
+            end = DateDuration { years: d.years, months: d.months, weeks: d.weeks, days: r1 + step }
+        }
+    }
+    Window {
+        r1, r2: r1 + step, start: if start.sign() == 0 { o.instant } else { o.after(start)? }, end: o.after(end)?, start_duration: start, end_duration: end
+    }
+}
+/// NudgeToCalendarUnit
+fn nudge_to_calendar_unit(o: Origin, sign: i64, duration: InternalDuration, destination: Wide, increment: i64, unit: Unit, mode: RoundingMode) -> Nudge fails { TemporalError } {
+    let w = nudge_window(o, sign, duration.date, increment, unit, false)?
+    let expanded = false
+    if destination.sub(w.start).sign() == -sign || w.end.sub(destination).sign() == -sign {
+        w = nudge_window(o, sign, duration.date, increment, unit, true)?
+        expanded = true
+    }
+    let whole = w.end.sub(w.start).abs()
+    if whole.is_zero() { fail range_failure("The window to round in is empty.") }
+    let part = destination.sub(w.start).abs()
+    let is_away = if part == whole {
+        true
+    } else if part.is_zero() {
+        false
+    } else {
+        mode.goes_away(sign < 0, part.times(2).compare(whole), (w.r1 / increment) % 2 != 0)
+    }
+    // r1 + part / whole * increment * sign, exact
+    let total = whole.times(w.r1).add(part.times(increment * sign)).divide_to_f64(whole)
+    if is_away {
+        return Nudge { duration: InternalDuration { date: w.end_duration, time: ZERO_WIDE }, instant: w.end, did_expand: true, total }
+    }
+    Nudge { duration: InternalDuration { date: w.start_duration, time: ZERO_WIDE }, instant: w.start, did_expand: expanded, total }
+}
+/// NudgeToZonedTime
+fn nudge_to_zoned_time(o: Origin, sign: i64, duration: InternalDuration, increment: i64, unit: Unit, mode: RoundingMode) -> Nudge fails { TemporalError } {
+    let date = o.at.date.add(duration.date, .Constrain)?
+    let start = o.instant_of(date, o.at.time)?
+    let end = o.instant_of(date.add_days(sign), o.at.time)?
+    let day = end.sub(start)
+    if day.sign() != sign { fail range_failure("The time zone has no such day.") }
+    let step = wide_product(increment, unit.nanoseconds())
+    let time = round_to_increment(duration.time, step, mode)
+    let beyond = time.sub(day)
+    if beyond.sign() != -sign {
+        time = round_to_increment(beyond, step, mode)
+        let d = duration.date
+        d.days += sign
+        return Nudge { duration: InternalDuration { date: d, time }, instant: end.add(time), did_expand: true, total: 0.0 }
+    }
+    Nudge { duration: InternalDuration { date: duration.date, time }, instant: start.add(time), did_expand: false, total: 0.0 }
+}
+/// NudgeToDayOrTime
+fn nudge_to_day_or_time(duration: InternalDuration, destination: Wide, largest: Unit, increment: i64, unit: Unit, mode: RoundingMode) -> Nudge fails { TemporalError } {
+    let time = add_24_hour_days(duration.time, duration.date.days)?
+    let rounded = round_to_increment(time, wide_product(increment, unit.nanoseconds()), mode)
+    let day = wide(NS_PER_DAY)
+    let days = rounded.divide(day)
+    let day_delta = days.quotient.sub(time.divide(day).quotient).sign()
+    let d = duration.date
+    d.days = 0
+    let rest = rounded
+    if largest.is_date() {
+        d.days = days.quotient.to_i64()
+        rest = days.remainder
+    }
+    let did_expand = if day_delta < 0 { time.sign() < 0 } else { day_delta > 0 && time.sign() > 0 }
+    Nudge { duration: InternalDuration { date: d, time: rest }, instant: destination.add(rounded.sub(time)), did_expand, total: 0.0 }
+}
+/// BubbleRelativeDuration: after rounding, smaller units may fill a larger one.
+fn bubble(o: Origin, sign: i64, duration: InternalDuration, nudged: Wide, largest: Unit, smallest: Unit) -> InternalDuration fails { TemporalError } {
+    let r = duration
+    let i = smallest.index()
+    while i > largest.index() {
+        i -= 1
+        let unit = UNITS[i]
+        if unit is .Week && !(largest is .Week) { continue }
+        let d = r.date
+        let end = match unit {
+            .Year => DateDuration { years: d.years + sign },
+            .Month => DateDuration { years: d.years, months: d.months + sign },
+            _ => DateDuration { years: d.years, months: d.months, weeks: d.weeks + sign },
+        }
+        if nudged.sub(o.after(end)?).sign() == -sign { break }
+        r = InternalDuration { date: end, time: ZERO_WIDE }
+    }
+    r
+}
+/// RoundRelativeDuration
+fn round_relative(o: Origin, duration: InternalDuration, destination: Wide, how: Rounding) -> InternalDuration fails { TemporalError } {
+    let sign = if duration.sign() < 0 { -1 } else { 1 }
+    let n = if how.smallest.is_calendar() || (o.zone is .Some(_) && how.smallest is .Day) {
+        nudge_to_calendar_unit(o, sign, duration, destination, how.increment, how.smallest, how.mode)?
+    } else if o.zone is .Some(_) {
+        nudge_to_zoned_time(o, sign, duration, how.increment, how.smallest, how.mode)?
+    } else {
+        nudge_to_day_or_time(duration, destination, how.largest, how.increment, how.smallest, how.mode)?
+    }
+    if n.did_expand && !(how.smallest is .Week) {
+        return bubble(o, sign, n.duration, n.instant, how.largest, how.smallest.larger(.Day))?
+    }
+    n.duration
+}
+/// TotalTimeDuration
+pub fn total_time(t: Wide, unit: Unit) -> f64 { t.divide_to_f64(wide(unit.nanoseconds())) }
+/// TotalRelativeDuration
+fn total_relative(o: Origin, duration: InternalDuration, destination: Wide, unit: Unit) -> f64 fails { TemporalError } {
+    if unit.is_calendar() || (o.zone is .Some(_) && unit is .Day) {
+        return nudge_to_calendar_unit(o, if duration.sign() < 0 { -1 } else { 1 }, duration, destination, 1, unit, .Trunc)?.total
+    }
+    total_time(add_24_hour_days(duration.time, duration.date.days)?, unit)
+}
+
+// ---- differences
+
+const NO_DURATION: InternalDuration = InternalDuration { date: NO_DATE_DURATION, time: ZERO_WIDE }
+
+/// DifferencePlainDateTimeWithRounding
+pub fn difference_date_times(a: IsoDateTime, b: IsoDateTime, how: Rounding) -> InternalDuration fails { TemporalError } {
+    if a.compare(b) == 0 { return NO_DURATION }
+    a.check_limits()?
+    b.check_limits()?
+    let d = a.until(b, how.largest)?
+    if how.is_exact() { return d }
+    round_relative(Origin { at: a, instant: a.utc_nanoseconds(), zone: .None }, d, b.utc_nanoseconds(), how)?
+}
+/// DifferencePlainDateTimeWithTotal
+pub fn total_of_date_times(a: IsoDateTime, b: IsoDateTime, unit: Unit) -> f64 fails { TemporalError } {
+    if a.compare(b) == 0 { return 0.0 }
+    a.check_limits()?
+    b.check_limits()?
+    let d = a.until(b, unit)?
+    if unit is .Nanosecond { return d.time.to_f64() }
+    total_relative(Origin { at: a, instant: a.utc_nanoseconds(), zone: .None }, d, b.utc_nanoseconds(), unit)?
+}
+/// DifferenceInstant
+pub fn difference_instants(a: Wide, b: Wide, how: Rounding) -> InternalDuration fails { TemporalError } {
+    InternalDuration { date: NO_DATE_DURATION, time: round_time_duration(b.sub(a), how.increment, how.smallest, how.mode)? }
+}
+/// DifferenceZonedDateTime
+fn difference_zoned(a: Wide, b: Wide, z: Zone, largest: Unit) -> InternalDuration fails { TemporalError } {
+    if a == b { return NO_DURATION }
+    let from = z.date_time_at(a)
+    let to = z.date_time_at(b)
+    if from.date == to.date { return InternalDuration { date: NO_DATE_DURATION, time: b.sub(a) } }
+    let sign = b.sub(a).sign()
+    let correction: i64 = if from.time.until(to.time).sign() == -sign { 1 } else { 0 }
+    let maximum: i64 = if sign > 0 { 2 } else { 1 }
+    while correction <= maximum {
+        let day = to.date.add_days(-correction * sign)
+        let time = b.sub(z.instant_of(IsoDateTime { date: day, time: from.time }, .Compatible)?)
+        if time.sign() != -sign { return InternalDuration { date: from.date.until(day, largest.larger(.Day)), time } }
+        correction += 1
+    }
+    fail range_failure("The time zone has no day for the difference.")
+}
+/// DifferenceZonedDateTimeWithRounding
+pub fn difference_zoned_date_times(a: Wide, b: Wide, z: Zone, how: Rounding) -> InternalDuration fails { TemporalError } {
+    if !how.largest.is_date() { return difference_instants(a, b, how)? }
+    let d = difference_zoned(a, b, z, how.largest)?
+    if how.is_exact() { return d }
+    round_relative(Origin { at: z.date_time_at(a), instant: a, zone: .Some(z.clone()) }, d, b, how)?
+}
+/// DifferenceZonedDateTimeWithTotal
+pub fn total_of_zoned_date_times(a: Wide, b: Wide, z: Zone, unit: Unit) -> f64 fails { TemporalError } {
+    if !unit.is_date() { return total_time(b.sub(a), unit) }
+    total_relative(Origin { at: z.date_time_at(a), instant: a, zone: .Some(z.clone()) }, difference_zoned(a, b, z, unit)?, b, unit)?
+}
+/// DifferenceTemporalPlainDate, and of the first days of months for DifferenceTemporalPlainYearMonth
+pub fn difference_dates(a: IsoDate, b: IsoDate, how: Rounding, is_year_month: bool) -> InternalDuration fails { TemporalError } {
+    if a == b { return NO_DURATION }
+    let d = InternalDuration { date: a.until(b, how.largest), time: ZERO_WIDE }
+    if is_year_month {
+        a.check_limits()?
+        b.check_limits()?
+        d.date.weeks = 0
+        d.date.days = 0
+    }
+    if how.increment == 1 && (how.smallest is .Day || (is_year_month && how.smallest is .Month)) { return d }
+    let from = IsoDateTime { date: a, time: MIDNIGHT }
+    round_relative(Origin { at: from, instant: from.utc_nanoseconds(), zone: .None }, d, IsoDateTime { date: b, time: MIDNIGHT }.utc_nanoseconds(), how)?
+}
+
+// ---- durations relative to a date
+
+/// The option `relativeTo`
+pub enum RelativeTo { Nothing, Date(IsoDate), Zoned { instant: Wide, zone: Zone } }
+
+const NEEDS_RELATIVE_TO: str = ""
+
+/// Where a duration ends that starts at the start of a day, with days of 24 hours
+fn end_after(from: IsoDate, d: Duration) -> IsoDateTime fails { TemporalError } {
+    let i = d.internal_24_hour_days()
+    let (days, time) = MIDNIGHT.add(i.time)
+    i.date.days = days
+    IsoDateTime { date: from.add(i.date, .Constrain)?, time }
+}
+/// Temporal.Duration.prototype.round, after its options are read. At least one unit is there.
+pub fn Duration.round(d: Duration, largest0: Option<Unit>, smallest0: Option<Unit>, increment: i64, mode: RoundingMode, relative_to: RelativeTo) -> Duration fails { TemporalError } {
+    if largest0 is .None && smallest0 is .None { fail range_failure("smallestUnit and largestUnit cannot both be None.") }
+    let smallest = smallest0 ?? Unit.Nanosecond
+    let existing = d.largest_unit()
+    let largest = largest0 ?? existing.larger(smallest)
+    if largest.larger(smallest) != largest { fail range_failure("smallestUnit is larger than largestUnit.") }
+    if smallest.maximum_increment() is .Some(maximum) { validate_increment(increment, maximum, false)? }
+    if increment > 1 && largest != smallest && smallest.is_date() {
+        fail range_failure("roundingIncrement > 1 and largest_unit is not smallest_unit and smallest_unit is date")
+    }
+    let how = Rounding { largest, increment, smallest, mode }
+    match relative_to {
+        .Zoned { instant, zone } => {
+            let end = zone.add(instant, d.internal(), .Constrain)?
+            // Hours are balanced to no more than days, whose length may differ.
+            return difference_zoned_date_times(instant, end, zone, how)?.to_duration(if largest.is_date() { .Hour } else { largest })?
+        }
+        .Date(from) => return difference_date_times(IsoDateTime { date: from, time: MIDNIGHT }, end_after(from, d)?, how)?.to_duration(largest)?,
+        .Nothing => {}
+    }
+    if existing.is_calendar() || largest.is_calendar() { fail range_failure("largestUnit when rounding Duration was not the largest provided unit") }
+    let i = d.internal_24_hour_days()
+    if smallest is .Day {
+        let days = round_to_increment(i.time, wide_product(increment, NS_PER_DAY), mode).divide(wide(NS_PER_DAY)).quotient
+        i = InternalDuration { date: DateDuration { days: days.to_i64() }, time: ZERO_WIDE }
+    } else {
+        i.time = round_time_duration(i.time, increment, smallest, mode)?
+    }
+    i.to_duration(largest)?
+}
+/// Temporal.Duration.prototype.total, after its options are read
+pub fn Duration.total(d: Duration, unit: Unit, relative_to: RelativeTo) -> f64 fails { TemporalError } {
+    match relative_to {
+        .Zoned { instant, zone } => total_of_zoned_date_times(instant, zone.add(instant, d.internal(), .Constrain)?, zone, unit)?,
+        .Date(from) => total_of_date_times(IsoDateTime { date: from, time: MIDNIGHT }, end_after(from, d)?, unit)?,
+        .Nothing => {
+            if d.largest_unit().is_calendar() || unit.is_calendar() { fail range_failure(NEEDS_RELATIVE_TO) }
+            total_time(d.internal_24_hour_days().time, unit)
+        }
+    }
+}
+/// DateDurationDays: a duration of dates as days
+fn DateDuration.days_from(d: DateDuration, from: IsoDate) -> i64 fails { TemporalError } {
+    let without_days = DateDuration { years: d.years, months: d.months, weeks: d.weeks }
+    if without_days.sign() == 0 { return d.days }
+    d.days + from.add(without_days, .Constrain)?.epoch_days() - from.epoch_days()
+}
+/// Temporal.Duration.compare, after its options are read
+pub fn Duration.compare(a: Duration, b: Duration, relative_to: RelativeTo) -> i64 fails { TemporalError } {
+    if a == b { return 0 }
+    let x = a.internal()
+    let y = b.internal()
+    let has_calendar_units = a.largest_unit().is_calendar() || b.largest_unit().is_calendar()
+    if relative_to is .Zoned { instant, zone } {
+        if a.largest_unit().is_date() || b.largest_unit().is_date() { return zone.add(instant, x, .Constrain)?.compare(zone.add(instant, y, .Constrain)?) }
+    }
+    if has_calendar_units {
+        let .Date(from) = relative_to else { fail range_failure(NEEDS_RELATIVE_TO) }
+        x.date.days = x.date.days_from(from)?
+        y.date.days = y.date.days_from(from)?
+    }
+    add_24_hour_days(x.time, x.date.days)?.compare(add_24_hour_days(y.time, y.date.days)?)
+}
