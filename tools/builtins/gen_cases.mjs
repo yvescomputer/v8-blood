@@ -42,6 +42,7 @@ for (const area of process.argv.slice(2)) {
       const v = (0, eval)(source);
       // What the microtasks do to the value is shown too.
       await new Promise(setImmediate);
+      if (source.includes('waitAsync')) await new Promise((r) => setTimeout(r, 340));
       result = show(v);
     } catch (e) { result = 'throws ' + show(e); }
     cases.push([source, result]);
