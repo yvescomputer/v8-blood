@@ -541,3 +541,270 @@ test "macro assembler x64: CallApiFunctionAndReturn" {
         f.release()
     } }
 }
+
+/// Runs `emit`-ed code that ends in rax between the entry and exit code of the model.
+fn FakeIsolate.run(f: FakeIsolate, r: v8.codegen.CodeRange, mut a: Assembler, x: u64, y: u64) -> u64 needs { v8.codegen.CodeVm, std.Unsafe, Generated } fails { v8.codegen.CodeSpaceExhausted } {
+    exit_code(mut a)
+    let fp = install(r, mut a)?
+    let result = Generated.call2(fp, x, y)
+    r.free(fp)
+    result
+}
+
+test "macro assembler x64: calls through the dispatch table" {
+    if false { let _ = masm_eight(0, 0, 0, 0, 0, 0, 0, 0); let _ = masm_runtime(0, 0, 0); let _ = masm_api(0); let _ = masm_delete_extensions(0) }
+    provide { std.Unsafe } { provide { v8.codegen.CodeVm, Generated, MasmCallbacks } {
+        let r = v8.codegen.CodeRange.reserve(0x1_0000, 0)?
+        defer r.release()
+        let f = FakeIsolate.new()
+        f.install_c_entry(r)?
+        // The target adds up its registers.
+        let c = f.masm()
+        c.leaq(rax, mem_indexed(rdi, rax, times_1, 0))
+        c.addq(rax, rdx)
+        c.ret(0)
+        let target = install(r, mut c)?
+        let function = f.object(f.old() + 0x4000, 0x40a)
+        f.put(function - 1 + 24, 7 << 8)
+        let table = f.old() + 0x8000
+        f.set(0x130, table)
+        f.put(table + 7 * 32, target)
+        f.put(table + 7 * 32 + 16, 3)
+        for kind in 0i32..3 {
+            let a = f.masm()
+            a.base.options.builtin_call_jump_mode = .Indirect
+            entry_code(mut a)
+            a.masm.has_frame = true
+            a.movl(rax, imm(100))
+            a.movl(rdx, imm(20))
+            match kind {
+                0 => a.CallJSFunction(rdi, 3)
+                1 => a.CallJSDispatchEntry(7 << 8)
+                _ => {
+                    // The runtime function runs in between and the call's registers come back.
+                    let start = a.new_label()
+                    let after = a.new_label()
+                    a.call_label(start)
+                    a.jmp(after)
+                    a.bind(start)
+                    a.masm.has_frame = false
+                    a.GenerateTailCallToReturnedCode(RuntimeFunction { entry: v8.codegen.ExternalReference.at(MasmCallbacks.runtime().raw()), nargs: 1 })
+                    a.bind(after)
+                }
+            }
+            assert f.run(r, mut a, function, 0)? == function + 120
+        }
+        assert f.get(LOG) == 1 && f.get(LOG + 64) == function
+        // A wrong number of parameters stops the program.
+        let b = f.masm(true)
+        b.masm.trap_on_abort = false
+        b.masm.hard_abort = true
+        b.masm.runtime.abort_with_reason = install_abort_stub(r, f.base + 0x500)?
+        b.pushq(kRootRegister)
+        b.InitializeRootRegister()
+        b.movq(r8, rdi)
+        save_stack_for_abort(mut b, f.base + 0x500)
+        let inner = b.new_label()
+        b.movq(rcx, imm64((f.base + 0x500).to_i64()))
+        b.call_label(inner)
+        b.popq(kRootRegister)
+        b.ret(0)
+        b.bind(inner)
+        b.movq(mem(rcx, 0), rsp)
+        b.movq(rdi, r8)
+        b.CallJSFunction(rdi, 4)
+        b.ret(0)
+        assert Generated.call1(install(r, mut b)?, function) == 1000 + v8.codegen.AbortReason.JSSignatureMismatch.id().to_u64()
+        f.release()
+    } }
+}
+
+test "macro assembler x64: jumps, ranges and counters" {
+    provide { std.Unsafe } { provide { v8.codegen.CodeVm, Generated } {
+        let r = v8.codegen.CodeRange.reserve(0x1_0000, 0)?
+        defer r.release()
+        let f = FakeIsolate.new()
+        // JumpIf and its relatives against the comparison itself.
+        for kind in 0i32..7 {
+            let a = f.masm()
+            entry_code(mut a)
+            let yes = a.new_label()
+            let done = a.new_label()
+            match kind {
+                0 => a.JumpIfEqual(rdi, 5, yes)
+                1 => a.JumpIfLessThan(rdi, 5, yes)
+                2 => a.JumpIfUnsignedLessThan(rdi, 5, yes)
+                3 => a.JumpIfIsInRange(rdi, 3, 5, yes)
+                4 => a.JumpIfIsInRange(rdi, 0, 5, yes)
+                5 => { a.Cmp(rdi, 0); a.j(equal, yes) }
+                _ => { a.Cmpb(rdi, 5); a.j(equal, yes) }
+            }
+            a.xorl(rax, rax)
+            a.jmp(done)
+            a.bind(yes)
+            a.movl(rax, imm(1))
+            a.bind(done)
+            exit_code(mut a)
+            let fp = install(r, mut a)?
+            for x in [0i32, 1, 2, 3, 4, 5, 6, -1, 0x105] {
+                let u = x.to_u32()
+                let expected = match kind { 0 => x == 5, 1 => x < 5, 2 => u < 5, 3 => u >= 3 && u <= 5, 4 => u <= 5, 5 => x == 0, _ => x & 0xff == 5 }
+                assert Generated.call1(fp, u.to_u64()) == if expected { 1 } else { 0 }
+            }
+        }
+        // Indirect jumps and calls, taken and not taken.
+        let t = f.masm()
+        t.leaq(rax, mem(rdi, 7))
+        t.ret(0)
+        let target = install(r, mut t)?
+        f.set(0x600, target)
+        let mode = v8.codegen.RelocMode.OFF_HEAP_TARGET
+        for kind in 0i32..8 {
+            let a = f.masm()
+            entry_code(mut a)
+            let start = a.new_label()
+            let after = a.new_label()
+            let slot = a.IsolateFieldAsOperand(0x600, "slot")
+            a.movl(rax, imm(1))
+            a.call_label(start)
+            a.jmp(after)
+            a.bind(start)
+            a.cmpq(rdi, imm(10))
+            match kind {
+                0 => a.Jump(slot)
+                1 => a.Jump_if(slot, equal)
+                2 => a.Jump_address(target, mode)
+                3 => a.Jump_address_if(target, mode, equal)
+                4 => a.Call_address(target, mode)
+                5 => a.Call_ref(v8.codegen.ExternalReference.at(target))
+                6 => { a.base.enabled_cpu_features.add(INTEL_ATOM); a.Call(slot) }
+                _ => { a.masm.external_reference_slots.insert(target, 0x600); a.Jump_ref(v8.codegen.ExternalReference.at(target)) }
+            }
+            a.ret(0)
+            a.bind(after)
+            exit_code(mut a)
+            let fp = install(r, mut a)?
+            assert Generated.call1(fp, 10) == 17
+            assert Generated.call1(fp, 11) == if kind == 1 || kind == 3 { 1 } else { 18 }
+        }
+        // Code objects know their first instruction.
+        let code = f.old() + 0x1001
+        f.put(code - 1 + 8, target)
+        for kind in 0i32..3 {
+            let a = f.masm()
+            let after = a.new_label()
+            let start = a.new_label()
+            entry_code(mut a)
+            a.movl(rdi, imm(1))
+            if kind == 0 { a.CallCodeObject(rsi) } else {
+                a.call_label(start)
+                a.jmp(after)
+                a.bind(start)
+                a.JumpCodeObject(rsi, if kind == 1 { .Jump } else { .PushAndReturn })
+            }
+            a.bind(after)
+            assert f.run(r, mut a, 0, code)? == 8
+        }
+        // Counters.
+        let counter = v8.codegen.ExternalReference.at(f.base + 0x700)
+        let quiet = f.masm()
+        quiet.IncrementCounter(counter, 1)
+        assert quiet.pc_offset() == 0
+        let b = f.masm(true)
+        b.masm.native_code_counters = true
+        entry_code(mut b)
+        b.movq(rbp, rsp)
+        b.IncrementCounter(counter, 1)
+        b.IncrementCounter(counter, 9)
+        b.DecrementCounter(counter, 1)
+        b.DecrementCounter(counter, 2)
+        b.AssertFPCRState()
+        b.AlignStackPointer()
+        b.CheckStackAlignment()
+        b.movq(rsp, rbp)
+        b.movl(rax, imm(0x5678))
+        b.DecodeField(rax, 4, 0xff0)
+        assert f.run(r, mut b, 0, 0)? == 0x67
+        assert f.get(0x700) == 7
+        f.release()
+    } }
+}
+
+test "macro assembler x64: prologues, instance types and embedded objects" {
+    provide { std.Unsafe } { provide { v8.codegen.CodeVm, Generated } {
+        let r = v8.codegen.CodeRange.reserve(0x1_0000, 0)?
+        defer r.release()
+        let f = FakeIsolate.new()
+        // A JavaScript frame has the context, the function and the argument count below the frame pointer.
+        let a = f.masm(true)
+        entry_code(mut a)
+        a.movl(rsi, imm(1))
+        a.movl(rdi, imm(2))
+        a.movl(rax, imm(3))
+        a.Prologue()
+        a.movq(rcx, mem(rbp, -8))
+        a.imulq3(rcx, rcx, imm(10))
+        a.addq(rcx, mem(rbp, -16))
+        a.imulq3(rcx, rcx, imm(10))
+        a.addq(rcx, mem(rbp, -24))
+        a.LeaveFrame(v8.codegen.FRAME_INTERPRETED)
+        a.StubPrologue(v8.codegen.FRAME_STUB)
+        a.imulq3(rcx, rcx, imm(1000))
+        a.addq(rcx, mem(rbp, -8))
+        a.LeaveFrame(v8.codegen.FRAME_STUB)
+        a.movq(rax, rcx)
+        assert f.run(r, mut a, 0, 0)? == 123000 + v8.codegen.FRAME_STUB.marker().to_u64()
+        // Instance types.
+        for kind in 0i32..4 {
+            let b = f.masm()
+            entry_code(mut b)
+            let yes = b.new_label()
+            let done = b.new_label()
+            match kind {
+                0 => { b.IsObjectType(rdi, 0x90, rcx); b.j(equal, yes) }
+                1 => { b.IsObjectTypeInRange(rdi, 0x80, 0x90, rcx); b.j(below_equal, yes) }
+                2 => b.JumpIfJSAnyIsNotPrimitive(rdi, rcx, yes)
+                _ => b.JumpIfJSAnyIsPrimitive(rdi, rcx, yes)
+            }
+            b.xorl(rax, rax)
+            b.jmp(done)
+            b.bind(yes)
+            b.movl(rax, imm(1))
+            b.bind(done)
+            exit_code(mut b)
+            let fp = install(r, mut b)?
+            for t in [0x7fi32, 0x80, 0x8f, 0x90, 0x91, 0x3ff, 0x400, 0x41f] {
+                let object = f.object(f.old() + 0x2000, t)
+                let expected = match kind { 0 => t == 0x90, 1 => t >= 0x80 && t <= 0x90, 2 => t >= 0x400, _ => t < 0x400 }
+                assert Generated.call1(fp, object) == if expected { 1 } else { 0 }
+            }
+        }
+        // Handles become pointers when the code is put in place; the start of the code is known to it.
+        let c = f.masm()
+        c.ComputeCodeStartAddress(rdx)
+        c.Move_object(rax, 71)
+        c.Push_object(72)
+        c.popq(rcx)
+        c.addq(rax, rcx)
+        c.Cmp_object(rcx, 72)
+        c.Check(equal, .NoReason)
+        c.MoveNumber(rcx, 3.0)
+        c.sarq(rcx, imm(32))
+        c.addq(rax, rcx)
+        c.MoveNumber(rcx, 0.5)
+        c.addq(rax, rcx)
+        c.subq(rdx, rdi)
+        c.addq(rax, rdx)
+        c.ret(0)
+        let desc = c.get_code(.None, .None)
+        assert desc.embedded_objects == [71u64, 72]
+        assert desc.heap_number_requests.len() == 1
+        let code = desc.buffer.clone()
+        let start = r.install(desc.buffer)?
+        relocate(mut code, desc, start, RelocValues { objects: [0x10_0001, 0x20_0001], heap_numbers: [0x1000_0001] })
+        r.free(start)
+        assert r.install(code)? == start
+        assert Generated.call1(start, start) == 0x1030_0006
+        f.release()
+    } }
+}
