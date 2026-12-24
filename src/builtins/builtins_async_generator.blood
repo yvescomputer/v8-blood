@@ -1,0 +1,134 @@
+/// Async generators: the queue of requests, and what happens at `await`, `yield` and `return`.
+/// Port of V8 src/builtins/builtins-async-generator-gen.cc
+///
+/// Where V8 puts an AsyncResumeTask into the microtask queue for a `yield` of something that is not a promise, a job runs the closure that
+/// V8 uses for promises. V8 resolves the request at once if nothing else is waiting in the queue, which nobody can tell.
+namespace v8
+
+fn first_request(g: Val) -> Val needs { std.Unsafe } { g.f(JS_ASYNC_GENERATOR_OBJECT_QUEUE) }
+fn is_awaiting(g: Val) -> bool needs { std.Unsafe } { g.f(JS_ASYNC_GENERATOR_OBJECT_IS_AWAITING) == smi(1) }
+fn set_awaiting(g: Val, on: bool) needs { Rt } {
+    check(is_awaiting(g) != on, "an async generator awaits one thing at a time")
+    store_init(g, JS_ASYNC_GENERATOR_OBJECT_IS_AWAITING, smi(if on { 1 } else { 0 }))
+}
+/// TakeFirstAsyncGeneratorRequestFromQueue: its promise
+fn take_request(iso: Iso, g: Val) -> Val needs { Rt } {
+    let r = first_request(g)
+    store_field(iso, g, JS_ASYNC_GENERATOR_OBJECT_QUEUE, r.f(ASYNC_GENERATOR_REQUEST_NEXT))
+    r.f(ASYNC_GENERATOR_REQUEST_PROMISE)
+}
+/// AsyncGeneratorEnqueue: next(), return() and throw()
+fn async_generator_enqueue(iso: Iso, a: Args, mode: i32, method: str) -> Val needs { Rt } fails { JsThrow } {
+    let g = a.receiver()
+    let p = new_promise(iso)?
+    if !has_type(g, JS_ASYNC_GENERATOR_OBJECT_TYPE) {
+        reject_promise(iso, p, new_error(iso, NC_TYPE_ERROR_FUNCTION, .IncompatibleMethodReceiver, [intern(iso, method), g]))?
+        return p
+    }
+    let r = new_struct(iso, R_ASYNC_GENERATOR_REQUEST_MAP, ASYNC_GENERATOR_REQUEST_SIZE)
+    store_init(r, ASYNC_GENERATOR_REQUEST_NEXT, iso.undefined())
+    store_init(r, ASYNC_GENERATOR_REQUEST_RESUME_MODE, smi(mode))
+    store_init(r, ASYNC_GENERATOR_REQUEST_VALUE, a.arg(iso, 0))
+    store_init(r, ASYNC_GENERATOR_REQUEST_PROMISE, p)
+    // AddAsyncGeneratorRequestToQueue
+    let last = first_request(g)
+    if last == iso.undefined() { store_field(iso, g, JS_ASYNC_GENERATOR_OBJECT_QUEUE, r) } else {
+        while last.f(ASYNC_GENERATOR_REQUEST_NEXT) != iso.undefined() { last = last.f(ASYNC_GENERATOR_REQUEST_NEXT) }
+        store_field(iso, last, ASYNC_GENERATOR_REQUEST_NEXT, r)
+    }
+    if generator_continuation(g) != GENERATOR_EXECUTING { async_generator_resume_next(iso, g)? }
+    p
+}
+/// AsyncGeneratorResumeNext: goes on with the requests until the generator has to wait, or there are none left.
+pub fn async_generator_resume_next(iso: Iso, g: Val) needs { Rt } fails { JsThrow } {
+    while true {
+        check(generator_continuation(g) != GENERATOR_EXECUTING, "the async generator does not run already")
+        if is_awaiting(g) { return }
+        let next = first_request(g)
+        if next == iso.undefined() { return }
+        let mode = next.f(ASYNC_GENERATOR_REQUEST_RESUME_MODE).smi()
+        let value = next.f(ASYNC_GENERATOR_REQUEST_VALUE)
+        if mode != RESUME_NEXT {
+            if generator_continuation(g) == 0 { generator_set_continuation(g, GENERATOR_CLOSED) }
+            if mode == RESUME_RETURN { return async_generator_return(iso, g, value)? }
+            if generator_continuation(g) == GENERATOR_CLOSED {
+                async_generator_reject(iso, g, value)?
+                continue
+            }
+        } else if generator_continuation(g) == GENERATOR_CLOSED {
+            let _ = async_generator_resolve(iso, g, iso.undefined(), true)?
+            continue
+        }
+        generator_set_resume_mode(g, mode)
+        resume_async(iso, g, value)?
+    }
+}
+/// AsyncGeneratorResolve: settles the first request with an iterator result.
+pub fn async_generator_resolve(iso: Iso, g: Val, value: Val, done: bool) -> Val needs { Rt } fails { JsThrow } {
+    let p = take_request(iso, g)
+    resolve_promise(iso, p, new_iterator_result(iso, value, done))?
+    p
+}
+/// AsyncGeneratorReject
+pub fn async_generator_reject(iso: Iso, g: Val, reason: Val) needs { Rt } fails { JsThrow } {
+    let p = take_request(iso, g)
+    reject_promise(iso, p, reason)?
+}
+/// AsyncGeneratorAwait
+pub fn async_generator_await(iso: Iso, g: Val, value: Val) needs { Rt } fails { JsThrow } {
+    let outer = first_request(g).f(ASYNC_GENERATOR_REQUEST_PROMISE)
+    await_value(iso, g, value, outer, CL_ASYNC_GENERATOR_AWAIT_RESOLVE, CL_ASYNC_GENERATOR_AWAIT_REJECT, true)?
+    set_awaiting(g, true)
+}
+/// AsyncGeneratorYieldWithAwait
+pub fn async_generator_yield_with_await(iso: Iso, g: Val, value: Val) needs { Rt } fails { JsThrow } {
+    let outer = first_request(g).f(ASYNC_GENERATOR_REQUEST_PROMISE)
+    await_value(iso, g, value, outer, CL_ASYNC_GENERATOR_YIELD_WITH_AWAIT_RESOLVE, CL_ASYNC_GENERATOR_AWAIT_REJECT, false)?
+    set_awaiting(g, true)
+}
+/// AsyncGeneratorReturn: `return` awaits its value, in a generator that is suspended at a yield as well as in one that is done.
+fn async_generator_return(iso: Iso, g: Val, value: Val) needs { Rt } fails { JsThrow } {
+    let closed = generator_continuation(g) == GENERATOR_CLOSED
+    set_awaiting(g, true)
+    let outer = first_request(g).f(ASYNC_GENERATOR_REQUEST_PROMISE)
+    let r = if closed { try await_value(iso, g, value, outer, CL_ASYNC_GENERATOR_RETURN_CLOSED_RESOLVE, CL_ASYNC_GENERATOR_RETURN_CLOSED_REJECT, false) } else { try await_value(iso, g, value, outer, CL_ASYNC_GENERATOR_RETURN_RESOLVE, CL_ASYNC_GENERATOR_AWAIT_REJECT, false) }
+    if r is .Err(_) {
+        let e = take_exception(iso)?
+        if closed { let _ = return_closed(iso, g, e, false)? } else { let _ = await_resumed(iso, g, e, RESUME_THROW)? }
+    }
+}
+/// AsyncGeneratorAwaitResume
+fn await_resumed(iso: Iso, g: Val, value: Val, mode: i32) -> Val needs { Rt } fails { JsThrow } {
+    set_awaiting(g, false)
+    generator_set_resume_mode(g, mode)
+    resume_async(iso, g, value)?
+    async_generator_resume_next(iso, g)?
+    iso.undefined()
+}
+/// AsyncGeneratorYieldWithAwaitResolveClosure
+fn yield_resolved(iso: Iso, g: Val, value: Val) -> Val needs { Rt } fails { JsThrow } {
+    set_awaiting(g, false)
+    let _ = async_generator_resolve(iso, g, value, false)?
+    async_generator_resume_next(iso, g)?
+    iso.undefined()
+}
+/// AsyncGeneratorReturnClosedResolveClosure and AsyncGeneratorReturnClosedReject
+fn return_closed(iso: Iso, g: Val, value: Val, resolved: bool) -> Val needs { Rt } fails { JsThrow } {
+    set_awaiting(g, false)
+    if resolved { let _ = async_generator_resolve(iso, g, value, true)? } else { async_generator_reject(iso, g, value)? }
+    async_generator_resume_next(iso, g)?
+    iso.undefined()
+}
+pub fn install_async_generator_builtins(iso: Iso, native: Val) needs { Rt } {
+    let e = entry_id()
+    define_internal_closure(iso, CL_ASYNC_GENERATOR_AWAIT_RESOLVE, Sys.entry(e, |i, a| js(i, try await_resumed(i, awaiting_generator(i), a.arg(i, 0), RESUME_NEXT))), 1)
+    define_internal_closure(iso, CL_ASYNC_GENERATOR_AWAIT_REJECT, Sys.entry(e, |i, a| js(i, try await_resumed(i, awaiting_generator(i), a.arg(i, 0), RESUME_RETHROW))), 1)
+    define_internal_closure(iso, CL_ASYNC_GENERATOR_YIELD_WITH_AWAIT_RESOLVE, Sys.entry(e, |i, a| js(i, try yield_resolved(i, awaiting_generator(i), a.arg(i, 0)))), 1)
+    define_internal_closure(iso, CL_ASYNC_GENERATOR_RETURN_RESOLVE, Sys.entry(e, |i, a| js(i, try await_resumed(i, awaiting_generator(i), a.arg(i, 0), RESUME_RETURN))), 1)
+    define_internal_closure(iso, CL_ASYNC_GENERATOR_RETURN_CLOSED_RESOLVE, Sys.entry(e, |i, a| js(i, try return_closed(i, awaiting_generator(i), a.arg(i, 0), true))), 1)
+    define_internal_closure(iso, CL_ASYNC_GENERATOR_RETURN_CLOSED_REJECT, Sys.entry(e, |i, a| js(i, try return_closed(i, awaiting_generator(i), a.arg(i, 0), false))), 1)
+    let p = ctx_get(native, NC_INITIAL_ASYNC_GENERATOR_PROTOTYPE)
+    let _ = install_function(iso, p, "next", Sys.entry(e, |i, a| js(i, try async_generator_enqueue(i, a, RESUME_NEXT, "[AsyncGenerator].prototype.next"))), 1, false)
+    let _ = install_function(iso, p, "return", Sys.entry(e, |i, a| js(i, try async_generator_enqueue(i, a, RESUME_RETURN, "[AsyncGenerator].prototype.return"))), 1, false)
+    let _ = install_function(iso, p, "throw", Sys.entry(e, |i, a| js(i, try async_generator_enqueue(i, a, RESUME_THROW, "[AsyncGenerator].prototype.throw"))), 1, false)
+}

@@ -1,0 +1,158 @@
+/// What the embedder can hook into the asynchronous parts of the runtime, and the isolate's state for them.
+/// Port of the promise hook, promise reject callback and message listener parts of V8 src/execution/isolate.cc and
+/// src/execution/isolate-data.h (promise_hook_flags_), NativeContext::RunPromiseHook of src/objects/contexts.cc,
+/// and RunContextPromiseHook* of src/builtins/promise-misc.tq
+///
+/// A hook is a runtime function entry: `Sys.runtime_entry(e, |i, move a| ..)`. It gets its arguments like %Name does.
+namespace v8
+
+// Slots of the isolate block. 752 to 1023 are free for stage 2; this track has 832 to 1023.
+/// RootList of what this part of the runtime holds: the values below, then one per ring buffer slot is a list of its own.
+pub const ISO_ASYNC_ROOTS: u64 = 832
+pub const ISO_CLOSURE_INFOS: u64 = 840
+pub const ISO_PROMISE_HOOK_FLAGS: u64 = 848
+pub const ISO_PROMISE_HOOK: u64 = 856
+pub const ISO_PROMISE_REJECT_CALLBACK: u64 = 864
+pub const ISO_MESSAGE_CALLBACK: u64 = 872
+/// Builtins::kResumeGeneratorTrampoline: the interpreter sets it. Arguments: the generator, the value sent.
+pub const ISO_RESUME_GENERATOR_HOOK: u64 = 880
+
+/// Indices into ISO_ASYNC_ROOTS
+pub const ASYNC_ROOT_EMBEDDER_DATA: u64 = 0
+pub const ASYNC_ROOT_COUNT: u64 = 1
+
+/// PromiseHookFields
+pub const HAS_CONTEXT_PROMISE_HOOK: u64 = 1
+pub const HAS_ISOLATE_PROMISE_HOOK: u64 = 2
+pub const HAS_ASYNC_EVENT_DELEGATE: u64 = 4
+pub const IS_DEBUG_ACTIVE: u64 = 8
+
+/// PromiseHookType
+pub const PROMISE_HOOK_INIT: i32 = 0
+pub const PROMISE_HOOK_RESOLVE: i32 = 1
+pub const PROMISE_HOOK_BEFORE: i32 = 2
+pub const PROMISE_HOOK_AFTER: i32 = 3
+
+/// v8::PromiseRejectEvent
+pub const PROMISE_REJECT_WITH_NO_HANDLER: i32 = 0
+pub const PROMISE_HANDLER_ADDED_AFTER_REJECT: i32 = 1
+
+pub fn init_embedder_hooks(iso: Iso) needs { Rt } {
+    let roots = RootList.new(iso)
+    for _ in 0..ASYNC_ROOT_COUNT { let _ = roots.push(iso.undefined()) }
+    iso.s(ISO_ASYNC_ROOTS, roots.address())
+    iso.s(ISO_CLOSURE_INFOS, RootList.new(iso).address())
+}
+pub fn async_root(iso: Iso, i: u64) -> Val needs { Rt } { root_list_at(iso.g(ISO_ASYNC_ROOTS)).get(i) }
+pub fn set_async_root(iso: Iso, i: u64, v: Val) needs { Rt } { root_list_at(iso.g(ISO_ASYNC_ROOTS)).set(i, v) }
+
+/// Calls a hook with its arguments on the register stack. A hook that throws makes this fail.
+pub fn call_hook(iso: Iso, entry: u64, args: [Val]) -> Val needs { Rt } fails { JsThrow } {
+    let n = args.len()
+    let top = iso.g(ISO_REGISTERS_TOP)
+    if iso.g(ISO_REGISTERS_LIMIT) + n * 8 > top { return stack_overflow_value(iso)? }
+    for i in 0..n { st(top - 8 - i * 8, args[i].bits) }
+    iso.s(ISO_REGISTERS_TOP, top - n * 8)
+    let r = Val { bits: Sys.call3(entry, iso.addr, top - 8, n) }
+    iso.s(ISO_REGISTERS_TOP, top)
+    if r == iso.root(R_EXCEPTION) { fail JsThrow {} }
+    r
+}
+
+/// Whether something threw: `if failed(try f()) { let e = take_exception(iso)? .. }`
+@inline(always)
+pub fn failed<T>(r: Result<T, JsThrow>) -> bool { r is .Err(_) }
+
+// ---- promise hooks
+
+pub fn promise_hook_flags(iso: Iso) -> u64 needs { std.Unsafe } { iso.g(ISO_PROMISE_HOOK_FLAGS) }
+/// NeedsAnyPromiseHooks
+pub fn needs_any_promise_hooks(iso: Iso) -> bool needs { std.Unsafe } { promise_hook_flags(iso) != 0 }
+/// IsIsolatePromiseHookEnabledOrDebugIsActiveOrHasAsyncEventDelegate
+pub fn has_promise_instrumentation(iso: Iso) -> bool needs { std.Unsafe } { promise_hook_flags(iso) & (HAS_ISOLATE_PROMISE_HOOK | HAS_ASYNC_EVENT_DELEGATE | IS_DEBUG_ACTIVE) != 0 }
+/// IsContextPromiseHookEnabled
+pub fn has_context_promise_hooks(iso: Iso) -> bool needs { std.Unsafe } { promise_hook_flags(iso) & HAS_CONTEXT_PROMISE_HOOK != 0 }
+
+/// Isolate::SetPromiseHook: 0 takes the hook away. It gets the type, the promise, and its parent or undefined.
+pub fn set_promise_hook(iso: Iso, entry: u64) needs { Rt } {
+    iso.s(ISO_PROMISE_HOOK, entry)
+    set_promise_hook_flag(iso, HAS_ISOLATE_PROMISE_HOOK, entry != 0)
+}
+/// Isolate::PromiseHookStateUpdated
+fn set_promise_hook_flag(iso: Iso, flag: u64, on: bool) needs { Rt } {
+    let f = promise_hook_flags(iso)
+    iso.s(ISO_PROMISE_HOOK_FLAGS, if on { f | flag } else { f & ~flag })
+    if promise_hook_flags(iso) != 0 { invalidate_protector(iso, R_PROMISE_HOOK_PROTECTOR) }
+}
+/// Context::SetPromiseHooks of the API: JavaScript functions or undefined.
+pub fn set_context_promise_hooks(iso: Iso, native: Val, init: Val, before: Val, after: Val, resolve: Val) needs { Rt } {
+    ctx_set(iso, native, NC_PROMISE_HOOK_INIT_FUNCTION, init)
+    ctx_set(iso, native, NC_PROMISE_HOOK_BEFORE_FUNCTION, before)
+    ctx_set(iso, native, NC_PROMISE_HOOK_AFTER_FUNCTION, after)
+    ctx_set(iso, native, NC_PROMISE_HOOK_RESOLVE_FUNCTION, resolve)
+    let u = iso.undefined()
+    // Isolate::SetHasContextPromiseHooks
+    set_promise_hook_flag(iso, HAS_CONTEXT_PROMISE_HOOK, init != u || before != u || after != u || resolve != u)
+}
+/// RunContextPromiseHook: `promise` is a JSPromise. What the hook throws is reported and forgotten.
+fn run_context_promise_hook(iso: Iso, slot: u64, promise: Val, parent: Val) needs { Rt } fails { JsThrow } {
+    let hook = nc(iso, slot)
+    if !is_callable(hook) { return }
+    let r = if slot == NC_PROMISE_HOOK_INIT_FUNCTION { try call(iso, hook, iso.undefined(), [promise, parent]) } else { try call(iso, hook, iso.undefined(), [promise]) }
+    if r is .Err(_) {
+        let e = take_exception(iso)?
+        report_message(iso, e)?
+    }
+}
+/// Isolate::RunPromiseHook
+fn run_isolate_promise_hook(iso: Iso, kind: i32, promise: Val, parent: Val) needs { Rt } fails { JsThrow } {
+    if iso.g(ISO_PROMISE_HOOK) != 0 { let _ = call_hook(iso, iso.g(ISO_PROMISE_HOOK), [smi(kind), promise, parent])? }
+}
+/// RunAnyPromiseHookInit: `parent` is a promise or undefined.
+pub fn run_promise_hook_init(iso: Iso, promise: Val, parent: Val) needs { Rt } fails { JsThrow } {
+    if promise_hook_flags(iso) == 0 { return }
+    if has_context_promise_hooks(iso) { run_context_promise_hook(iso, NC_PROMISE_HOOK_INIT_FUNCTION, promise, if has_type(parent, JS_PROMISE_TYPE) { parent } else { iso.undefined() })? }
+    run_isolate_promise_hook(iso, PROMISE_HOOK_INIT, promise, parent)?
+}
+/// RunContextPromiseHookResolve
+pub fn run_context_promise_hook_resolve(iso: Iso, promise: Val) needs { Rt } fails { JsThrow } {
+    if has_context_promise_hooks(iso) { run_context_promise_hook(iso, NC_PROMISE_HOOK_RESOLVE_FUNCTION, promise, iso.undefined())? }
+}
+/// Isolate::RunPromiseHook with kResolve
+pub fn run_isolate_promise_hook_resolve(iso: Iso, promise: Val) needs { Rt } fails { JsThrow } { run_isolate_promise_hook(iso, PROMISE_HOOK_RESOLVE, promise, iso.undefined())? }
+/// Isolate::RunAllPromiseHooks with kResolve
+pub fn run_promise_hook_resolve(iso: Iso, promise: Val) needs { Rt } fails { JsThrow } {
+    if promise_hook_flags(iso) == 0 { return }
+    run_context_promise_hook_resolve(iso, promise)?
+    run_isolate_promise_hook_resolve(iso, promise)?
+}
+/// MicrotaskQueueBuiltinsAssembler::RunAllPromiseHooks, for kBefore and kAfter around a microtask.
+pub fn run_microtask_promise_hooks(iso: Iso, kind: i32, promise_or_capability: Val) needs { Rt } fails { JsThrow } {
+    if promise_hook_flags(iso) == 0 { return }
+    let promise = if has_type(promise_or_capability, PROMISE_CAPABILITY_TYPE) { promise_or_capability.f(PROMISE_CAPABILITY_PROMISE) } else { promise_or_capability }
+    if !has_type(promise, JS_PROMISE_TYPE) { return }
+    if has_context_promise_hooks(iso) { run_context_promise_hook(iso, if kind == PROMISE_HOOK_BEFORE { NC_PROMISE_HOOK_BEFORE_FUNCTION } else { NC_PROMISE_HOOK_AFTER_FUNCTION }, promise, iso.undefined())? }
+    run_isolate_promise_hook(iso, kind, promise, iso.undefined())?
+}
+
+// ---- rejections and messages
+
+/// Isolate::SetPromiseRejectCallback. The callback gets the promise, the event and the value.
+pub fn set_promise_reject_callback(iso: Iso, entry: u64) needs { std.Unsafe } { iso.s(ISO_PROMISE_REJECT_CALLBACK, entry) }
+/// Isolate::ReportPromiseReject
+pub fn report_promise_reject(iso: Iso, promise: Val, value: Val, event: i32) needs { Rt } fails { JsThrow } {
+    if iso.g(ISO_PROMISE_REJECT_CALLBACK) != 0 { let _ = call_hook(iso, iso.g(ISO_PROMISE_REJECT_CALLBACK), [promise, smi(event), value])? }
+}
+/// v8::Isolate::AddMessageListener, for one listener. It gets the exception.
+pub fn set_message_callback(iso: Iso, entry: u64) needs { std.Unsafe } { iso.s(ISO_MESSAGE_CALLBACK, entry) }
+/// Runtime_ReportMessageFromMicrotask, MessageHandler::ReportMessage: an exception that nobody catches, while JavaScript goes on.
+pub fn report_message(iso: Iso, exception: Val) needs { Rt } fails { JsThrow } {
+    clear_exception(iso)
+    let callback = iso.g(ISO_MESSAGE_CALLBACK)
+    if callback == 0 {
+        // MessageHandler::DefaultMessageReport
+        let _ = Sys.write(1, std.bytes.of_str("Uncaught ${string_text(iso, no_side_effects_to_string(iso, exception))}\n"))
+        return
+    }
+    if failed(try call_hook(iso, callback, [exception])) { let _ = take_exception(iso)? }
+}
