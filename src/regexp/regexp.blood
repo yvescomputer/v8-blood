@@ -108,9 +108,9 @@ pub fn RegExp.compile(source: [u16], flags: Flags, config: Config, backtrack_lim
     re
 }
 
-/// `RegExpImpl::Compile` for bytecode: the pattern as code for one-byte or two-byte subjects, given a sample of the
-/// characters to expect.
-priv fn compile_bytecode(mut re: RegExp, one_byte: bool, sample: [u32]) -> Bytecode fails { Error } {
+/// The part of `RegExpImpl::Compile` that all backends share: compiles the pattern for one-byte or two-byte subjects
+/// into `m`, given a sample of the characters to expect. The backend then finishes its code (V8's `GetCode`).
+pub fn RegExp.assemble_into<M: Masm>(mut re: RegExp, one_byte: bool, sample: [u32], mut m: M) fails { Error } {
     let config = re.config
     let parsed = parse(re.source, re.flags, config)?
     let capture_count = parsed.capture_count
@@ -132,7 +132,6 @@ priv fn compile_bytecode(mut re: RegExp, one_byte: bool, sample: [u32]) -> Bytec
     if c.too_big { fail .TooLarge }
     c.analyze(start)?
 
-    let m = BytecodeGenerator.new(one_byte, config.unaligned_accesses)
     let base = m.base()
     // `SetBacktrackAndExperimentalFallback`
     if config.experimental_on_excessive_backtracks && re.is_linear_executable {
@@ -163,11 +162,17 @@ priv fn compile_bytecode(mut re: RegExp, one_byte: bool, sample: [u32]) -> Bytec
         .Ok(f) => f
         .Err(_) => fail .TooLarge
     }
-    m.finish()
     re.max_register_count = std.num.max(re.max_register_count, c.next_register)
     if one_byte { re.filters = filters }
+}
+
+/// `RegExpImpl::Compile` for bytecode.
+priv fn compile_bytecode(mut re: RegExp, one_byte: bool, sample: [u32]) -> Bytecode fails { Error } {
+    let m = BytecodeGenerator.new(one_byte, re.config.unaligned_accesses)
+    re.assemble_into(one_byte, sample, mut m)?
+    m.finish()
     let w = m.into_writer()
-    if config.peephole_optimization { w = optimize_bytecode(move w) }
+    if re.config.peephole_optimization { w = optimize_bytecode(move w) }
     Bytecode.from_writer(move w)
 }
 
@@ -178,15 +183,16 @@ priv fn sample_of<C: CodeUnit + Copy>(subject: [C]) -> Vec<u32> {
     [subject[i].unit() for i in start..std.num.min(start + size, subject.len())]
 }
 
-/// `RegExp::EnsureFullyCompiled`. Returns whether code was generated.
-priv fn ensure_compiled<C: CodeUnit + Copy>(mut re: RegExp, subject: [C], one_byte: bool) -> bool fails { ExecError } {
-    if one_byte && !re.latin1_code.is_empty() || !one_byte && !re.uc16_code.is_empty() { return false }
-    let code = match (try compile_bytecode(mut re, one_byte, sample_of(subject))) {
-        .Ok(b) => b
-        .Err(e) => fail .Compile { error: e }
-    }
+/// `RegExp::EnsureFullyCompiled`
+priv fn ensure_compiled<C: CodeUnit + Copy>(mut re: RegExp, subject: [C], one_byte: bool) fails { ExecError } {
+    if one_byte && !re.latin1_code.is_empty() || !one_byte && !re.uc16_code.is_empty() { return }
+    if (try re.compile_for(one_byte, sample_of(subject))) is .Err(e) { fail .Compile { error: e } }
+}
+
+/// Generates bytecode for one-byte or two-byte subjects now instead of at the first execution.
+pub fn RegExp.compile_for(mut re: RegExp, one_byte: bool, sample: [u32]) fails { Error } {
+    let code = compile_bytecode(mut re, one_byte, sample)?
     if one_byte { re.latin1_code = move code } else { re.uc16_code = move code }
-    true
 }
 
 /// `RegExpData::QuickCheckRejects`: no match can start at `index`. Only meaningful for patterns that match at exactly
@@ -223,7 +229,7 @@ priv fn exec<C: CodeUnit + Copy>(mut re: RegExp, subject: [C], one_byte: bool, i
         .Atom => atom_exec(re.atom, subject, index, re.flags.should_step_back_to_lead_surrogate(), mut output)
         .Experimental => nfa_exec(mut re, subject, index, mut output)?
         .Irregexp => {
-            let _ = ensure_compiled(mut re, subject, one_byte)?
+            ensure_compiled(mut re, subject, one_byte)?
             if one_byte && quick_check_rejects(re.filters, subject, index.to_u64()) { return 0 }
             irregexp_exec_raw(mut re, subject, one_byte, index, mut output)?
         }

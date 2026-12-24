@@ -1,0 +1,100 @@
+// Replaces the matcher behind RegExp.prototype.exec with the Blood port: `RegExpBuiltinExec` is redone here in
+// JavaScript, and the match itself is asked from `oracle serve` over two FIFOs. Installed by suite.mjs.
+'use strict';
+const fs = require('node:fs');
+const cp = require('node:child_process');
+const path = require('node:path');
+
+exports.install = function (oracle, dir, mode, dollar) {
+  const id = path.join(dir, `serve-${process.pid}`);
+  cp.execFileSync('mkfifo', [id + '.in', id + '.out']);
+  const child = cp.spawn('/bin/sh', ['-c', `exec "${oracle}" serve < "${id}.in" > "${id}.out"`], { stdio: ['ignore', 'ignore', 'inherit'] });
+  child.unref();
+  const to = fs.openSync(id + '.in', 'w'), from = fs.openSync(id + '.out', 'r');
+  fs.unlinkSync(id + '.in'); fs.unlinkSync(id + '.out');
+
+  const chunk = Buffer.alloc(1 << 16);
+  const HEX = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'));
+  const cc = String.prototype.charCodeAt, call = Function.prototype.call, apply = Reflect.apply;
+  const hex = s => { let o = ''; for (let i = 0; i < s.length; i++) { const c = apply(cc, s, [i]); o += HEX[c >> 8] + HEX[c & 255]; } return o; };
+  const count = { n: 0 };
+  function ask(line) {
+    count.n++;
+    const b = Buffer.from(line + '\n', 'latin1');
+    let at = 0;
+    while (at < b.length) at += fs.writeSync(to, b, at);
+    let s = '';
+    for (;;) {
+      const n = fs.readSync(from, chunk);
+      if (n === 0) throw new Error('BLOOD ORACLE DIED');
+      s += chunk.latin1Slice(0, n);
+      if (chunk[n - 1] === 10) return s.slice(0, -1);
+    }
+  }
+  const P = RegExp.prototype;
+  const real = P.exec;
+  const get = n => Object.getOwnPropertyDescriptor(P, n).get;
+  const source = get('source'), bits = [['d', get('hasIndices')], ['g', get('global')], ['i', get('ignoreCase')], ['m', get('multiline')], ['s', get('dotAll')], ['u', get('unicode')], ['v', get('unicodeSets')], ['y', get('sticky')]];
+  if (Object.getOwnPropertyDescriptor(P, 'linear')) bits.push(['l', get('linear')]);
+  const known = new Map();
+  const split = String.prototype.split, slice = String.prototype.slice, map = Array.prototype.map;
+  function names(src, flags, line) {
+    const k = flags + '/' + src;
+    let v = known.get(k);
+    if (v === undefined) {
+      const a = ask(`parse\t${line}\t`);
+      if (a[0] === 'E') throw new Error('BLOOD REJECTS ' + a);
+      v = a.split(' ').slice(2).map(x => { const [n, i] = x.split('='); return [String.fromCharCode(...n.split('.').slice(0, -1).map(Number)), +i]; });
+      known.set(k, v);
+    }
+    return v;
+  }
+  // The original engine still runs for RegExp.$1 and its relatives in files that read them.
+  const define = Object.defineProperty, create = Object.create, isRegExp = require('node:util/types').isRegExp;
+  const exec = {
+    exec(string) {
+      if (!isRegExp(this) || this === P) return apply(real, this, [string]);
+      const s = `${typeof string === 'symbol' ? apply(real, this, [string]) : string}`;
+      let last = +this.lastIndex;
+      last = last > 0 ? Math.min(Math.floor(last), Number.MAX_SAFE_INTEGER) : 0;
+      let flags = '';
+      for (const [c, g] of bits) if (apply(g, this, [])) flags += c;
+      const advance = flags.includes('g') || flags.includes('y');
+      if (!advance) last = 0;
+      const src = apply(source, this, []);
+      const pattern = src === '(?:)' ? '' : src;
+      let a = 'null';
+      if (last <= s.length) a = ask(`${mode}\t${flags || '-'}\t${last}\t${hex(pattern)}\t${hex(s)}`);
+      if (a === 'E stack') throw new RangeError('Maximum call stack size exceeded');
+      if (a[0] === 'E') throw new SyntaxError(`Invalid regular expression: /${src}/${flags}: ${a.slice(2)}`);
+      if (a === 'null') { if (advance) this.lastIndex = 0; return null; }
+      const o = a.split(' ').map(Number);
+      if (advance) this.lastIndex = o[1];
+      if (dollar && !advance) apply(real, this, [s]);
+      const result = [];
+      const n = o.length / 2;
+      for (let i = 0; i < n; i++) define(result, i, { value: o[2 * i] < 0 ? undefined : apply(slice, s, [o[2 * i], o[2 * i + 1]]), writable: true, enumerable: true, configurable: true });
+      const groupsOf = f => {
+        const list = names(src, flags, `${flags || '-'}\t0\t${hex(pattern)}`);
+        if (!list.length) return undefined;
+        const g = create(null);
+        for (const [name, i] of list) if (!(name in g) || o[2 * i] >= 0) g[name] = f(i);
+        return g;
+      };
+      const put = (t, k, value) => define(t, k, { value, writable: true, enumerable: true, configurable: true });
+      put(result, 'index', o[0]);
+      put(result, 'input', s);
+      put(result, 'groups', groupsOf(i => result[i]));
+      if (flags.includes('d')) {
+        const pair = i => o[2 * i] < 0 ? undefined : [o[2 * i], o[2 * i + 1]];
+        const ix = [];
+        for (let i = 0; i < n; i++) define(ix, i, { value: pair(i), writable: true, enumerable: true, configurable: true });
+        put(ix, 'groups', groupsOf(i => ix[i]));
+        put(result, 'indices', ix);
+      }
+      return result;
+    }
+  }.exec;
+  define(P, 'exec', { value: exec, writable: true, enumerable: false, configurable: true });
+  return count;
+};

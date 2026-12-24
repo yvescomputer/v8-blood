@@ -1,0 +1,354 @@
+/// Port of V8 src/regexp/regexp-macro-assembler-tracer.h, src/regexp/regexp-macro-assembler-tracer.cc
+///
+/// `TracerMasm` prints every call into a string and passes it on to another macro assembler (`--trace-regexp-assembler`).
+/// Labels are printed as their ids where V8 prints addresses.
+namespace v8.regexp
+
+pub struct TracerMasm<M: Masm> { inner: M, out: str = "" }
+
+/// `%0Nx`
+fn hex_padded(v: u32, width: u64) -> str {
+    let digits = hex_digits(v)
+    let out = ""
+    for _ in digits.len()..width { out.push("0") }
+    out.push(digits)
+    out
+}
+
+fn show_label(l: u32) -> str { "label[${hex_padded(l, 8)}]" }
+
+/// `0x%04x` and the character in parentheses if it is printable (`PrintablePrinter`, which looks at 16 bits only).
+fn show_char(c: u32) -> str {
+    let out = "0x${hex_padded(c, 4)}"
+    let low = c & 0xffff
+    if low >= 0x20 && low <= 0x7e {
+        out.push("(")
+        out.push_char(std.text.Char(low))
+        out.push(")")
+    }
+    out
+}
+
+fn show_mask(m: u32) -> str { "0x${hex_padded(m, 4)}" }
+
+/// Rows of 32 characters, `X` for a set entry.
+fn show_table(table: [u8], indent: str) -> str {
+    let out = ""
+    for i in 0..table.len() {
+        out.push(if table[i] != 0 { "X" } else { "." })
+        if i % 32 == 31 && i != K_TABLE_MASK.to_u64() {
+            out.push("\n")
+            out.push(indent)
+        }
+    }
+    out
+}
+
+/// `PrintTables`
+fn show_tables(table: [u8], nibble_table: [u8]) -> str {
+    let out = show_table(table, "  ")
+    if nibble_table.len() == 0 { return out }
+    out.push("\n  +----------------\n  |")
+    for j in 0..8u32 { out.push(" $j") }
+    out.push("\n--+----------------")
+    for i in 0..nibble_table.len() {
+        out.push("\n${hex_digits(i.to_u32())} |")
+        for j in 0..8u8 { out.push(if (nibble_table[i] >> j) & 1 == 0 { " ." } else { " X" }) }
+    }
+    out
+}
+
+fn show_ranges(ranges: [CharacterRange]) -> str {
+    let out = ""
+    for r in ranges { out.push("        [from=${show_char(r.from & 0xffff)}, to=${show_char(r.to & 0xffff)}],\n") }
+    out
+}
+
+impl<M: Masm> Masm for TracerMasm<M> {
+    fn base(m: TracerMasm<M>) -> MasmBase { m.inner.base() }
+    fn set_base(mut m: TracerMasm<M>, b: MasmBase) { m.inner.set_base(b) }
+    fn new_label(mut m: TracerMasm<M>) -> u32 { m.inner.new_label() }
+    fn is_bound(m: TracerMasm<M>, label: u32) -> bool { m.inner.is_bound(label) }
+    fn is_linked(m: TracerMasm<M>, label: u32) -> bool { m.inner.is_linked(label) }
+    fn skip_until_bit_in_table_use_simd(m: TracerMasm<M>, advance_by: i32) -> bool {
+        m.inner.skip_until_bit_in_table_use_simd(advance_by)
+    }
+    fn skip_until_char_and_use_simd(m: TracerMasm<M>, advance_by: i32) -> bool {
+        m.inner.skip_until_char_and_use_simd(advance_by)
+    }
+    fn skip_until_one_of_masked3_use_simd(m: TracerMasm<M>, args: SkipUntilOneOfMasked3Args) -> bool {
+        m.inner.skip_until_one_of_masked3_use_simd(args)
+    }
+    fn prologue_pushes_fail_label(m: TracerMasm<M>) -> bool { m.inner.prologue_pushes_fail_label() }
+    fn record_comment(mut m: TracerMasm<M>, comment: str) { m.inner.record_comment(comment) }
+    fn succeed(mut m: TracerMasm<M>) -> bool {
+        let restart = m.inner.succeed()
+        m.out.push(if restart { " Succeed(); [restart for global match]\n" } else { " Succeed();\n" })
+        restart
+    }
+    fn check_character_in_range_array(mut m: TracerMasm<M>, ranges: [CharacterRange], on_in_range: u32) -> bool {
+        m.out.push(" CheckCharacterInRangeArray(\n        ${show_label(on_in_range)});\n")
+        m.out.push(show_ranges(ranges))
+        m.inner.check_character_in_range_array(ranges, on_in_range)
+    }
+    fn check_character_not_in_range_array(
+        mut m: TracerMasm<M>, ranges: [CharacterRange], on_not_in_range: u32
+    ) -> bool {
+        let emitted = m.inner.check_character_not_in_range_array(ranges, on_not_in_range)
+        if emitted {
+            m.out.push(" CheckCharacterNotInRangeArray(\n        ${show_label(on_not_in_range)});\n")
+            m.out.push(show_ranges(ranges))
+        }
+        emitted
+    }
+    fn bind(mut m: TracerMasm<M>, label: u32) {
+        m.out.push("${show_label(label)}: (Bind)\n")
+        m.inner.bind(label)
+    }
+    fn bind_jump_target(mut m: TracerMasm<M>, label: u32) {
+        m.out.push("${show_label(label)}: (BindJumpTarget)\n")
+        m.inner.bind_jump_target(label)
+    }
+    fn advance_current_position(mut m: TracerMasm<M>, by: i32) {
+        m.out.push(" AdvanceCurrentPosition(by=$by);\n")
+        m.inner.advance_current_position(by)
+    }
+    fn check_fixed_length_loop(mut m: TracerMasm<M>, on_tos: u32) {
+        m.out.push(" CheckFixedLengthLoop(${show_label(on_tos)});\n\n")
+        m.inner.check_fixed_length_loop(on_tos)
+    }
+    fn pop_current_position(mut m: TracerMasm<M>) {
+        m.out.push(" PopCurrentPosition();\n")
+        m.inner.pop_current_position()
+    }
+    fn push_current_position(mut m: TracerMasm<M>) {
+        m.out.push(" PushCurrentPosition();\n")
+        m.inner.push_current_position()
+    }
+    fn backtrack(mut m: TracerMasm<M>) {
+        m.out.push(" Backtrack();\n")
+        m.inner.backtrack()
+    }
+    fn go_to(mut m: TracerMasm<M>, label: u32) {
+        m.out.push(" GoTo(${show_label(label)});\n\n")
+        m.inner.go_to(label)
+    }
+    fn push_backtrack(mut m: TracerMasm<M>, label: u32) {
+        m.out.push(" PushBacktrack(${show_label(label)});\n")
+        m.inner.push_backtrack(label)
+    }
+    fn fail_match(mut m: TracerMasm<M>) {
+        m.out.push(" Fail();")
+        m.inner.fail_match()
+    }
+    fn pop_register(mut m: TracerMasm<M>, reg: i32) {
+        m.out.push(" PopRegister(register=$reg);\n")
+        m.inner.pop_register(reg)
+    }
+    fn push_register(mut m: TracerMasm<M>, reg: i32, check_stack_limit: bool) {
+        m.out.push(" PushRegister(register=$reg, ${if check_stack_limit { "check stack limit" } else { "" }});\n")
+        m.inner.push_register(reg, check_stack_limit)
+    }
+    fn advance_register(mut m: TracerMasm<M>, reg: i32, by: i32) {
+        m.out.push(" AdvanceRegister(register=$reg, by=$by);\n")
+        m.inner.advance_register(reg, by)
+    }
+    fn set_current_position_from_end(mut m: TracerMasm<M>, by: i32) {
+        m.out.push(" SetCurrentPositionFromEnd(by=$by);\n")
+        m.inner.set_current_position_from_end(by)
+    }
+    fn set_register(mut m: TracerMasm<M>, reg: i32, to: i32) {
+        m.out.push(" SetRegister(register=$reg, to=$to);\n")
+        m.inner.set_register(reg, to)
+    }
+    fn write_current_position_to_register(mut m: TracerMasm<M>, reg: i32, cp_offset: i32) {
+        m.out.push(" WriteCurrentPositionToRegister(register=$reg,cp_offset=$cp_offset);\n")
+        m.inner.write_current_position_to_register(reg, cp_offset)
+    }
+    fn clear_registers(mut m: TracerMasm<M>, reg_from: i32, reg_to: i32) {
+        m.out.push(" ClearRegister(from=$reg_from, to=$reg_to);\n")
+        m.inner.clear_registers(reg_from, reg_to)
+    }
+    fn read_current_position_from_register(mut m: TracerMasm<M>, reg: i32) {
+        m.out.push(" ReadCurrentPositionFromRegister(register=$reg);\n")
+        m.inner.read_current_position_from_register(reg)
+    }
+    fn write_stack_pointer_to_register(mut m: TracerMasm<M>, reg: i32) {
+        m.out.push(" WriteStackPointerToRegister(register=$reg);\n")
+        m.inner.write_stack_pointer_to_register(reg)
+    }
+    fn read_stack_pointer_from_register(mut m: TracerMasm<M>, reg: i32) {
+        m.out.push(" ReadStackPointerFromRegister(register=$reg);\n")
+        m.inner.read_stack_pointer_from_register(reg)
+    }
+    fn load_current_character_impl(
+        mut m: TracerMasm<M>, cp_offset: i32, on_end_of_input: u32, check_bounds: bool, characters: i32
+        bounds_check_offset: i32
+    ) {
+        m.out.push(" LoadCurrentCharacter(cp_offset=$cp_offset, ${show_label(on_end_of_input)}${if check_bounds { "" } else { " (unchecked)" }} ")
+        m.out.push("($characters chars) (bounds check offset $bounds_check_offset));\n")
+        m.inner.load_current_character_impl(cp_offset, on_end_of_input, check_bounds, characters, bounds_check_offset)
+    }
+    fn check_character_lt(mut m: TracerMasm<M>, limit: u32, on_less: u32) {
+        m.out.push(" CheckCharacterLT(c=${show_char(limit)}, ${show_label(on_less)});\n")
+        m.inner.check_character_lt(limit, on_less)
+    }
+    fn check_character_gt(mut m: TracerMasm<M>, limit: u32, on_greater: u32) {
+        m.out.push(" CheckCharacterGT(c=${show_char(limit)}, ${show_label(on_greater)});\n")
+        m.inner.check_character_gt(limit, on_greater)
+    }
+    fn check_character(mut m: TracerMasm<M>, c: u32, on_equal: u32) {
+        m.out.push(" CheckCharacter(c=${show_char(c)}, ${show_label(on_equal)});\n")
+        m.inner.check_character(c, on_equal)
+    }
+    fn check_at_start(mut m: TracerMasm<M>, cp_offset: i32, on_at_start: u32) {
+        m.out.push(" CheckAtStart(cp_offset=$cp_offset, ${show_label(on_at_start)});\n")
+        m.inner.check_at_start(cp_offset, on_at_start)
+    }
+    fn check_not_at_start(mut m: TracerMasm<M>, cp_offset: i32, on_not_at_start: u32) {
+        m.out.push(" CheckNotAtStart(cp_offset=$cp_offset, ${show_label(on_not_at_start)});\n")
+        m.inner.check_not_at_start(cp_offset, on_not_at_start)
+    }
+    fn check_not_character(mut m: TracerMasm<M>, c: u32, on_not_equal: u32) {
+        m.out.push(" CheckNotCharacter(c=${show_char(c)}, ${show_label(on_not_equal)});\n")
+        m.inner.check_not_character(c, on_not_equal)
+    }
+    fn check_character_after_and(mut m: TracerMasm<M>, c: u32, mask: u32, on_equal: u32) {
+        m.out.push(" CheckCharacterAfterAnd(c=${show_char(c)}, mask=${show_mask(mask)}, ${show_label(on_equal)});\n")
+        m.inner.check_character_after_and(c, mask, on_equal)
+    }
+    fn check_not_character_after_and(mut m: TracerMasm<M>, c: u32, mask: u32, on_not_equal: u32) {
+        m.out.push(" CheckNotCharacterAfterAnd(c=${show_char(c)}, mask=${show_mask(mask)}, ${show_label(on_not_equal)});\n")
+        m.inner.check_not_character_after_and(c, mask, on_not_equal)
+    }
+    fn check_not_character_after_minus_and(mut m: TracerMasm<M>, c: u32, minus: u32, mask: u32, on_not_equal: u32) {
+        m.out.push(" CheckNotCharacterAfterMinusAnd(c=${show_mask(c)}, minus=${hex_padded(minus, 4)}, ")
+        m.out.push("mask=${show_mask(mask)}, ${show_label(on_not_equal)});\n")
+        m.inner.check_not_character_after_minus_and(c, minus, mask, on_not_equal)
+    }
+    fn check_character_in_range(mut m: TracerMasm<M>, from: u32, to: u32, on_in_range: u32) {
+        m.out.push(" CheckCharacterInRange(from=${show_char(from)}, to=${show_char(to)}, ${show_label(on_in_range)});\n")
+        m.inner.check_character_in_range(from, to, on_in_range)
+    }
+    fn check_character_not_in_range(mut m: TracerMasm<M>, from: u32, to: u32, on_not_in_range: u32) {
+        m.out.push(" CheckCharacterNotInRange(from=${show_char(from)}, to=${show_char(to)}, ${show_label(on_not_in_range)});\n")
+        m.inner.check_character_not_in_range(from, to, on_not_in_range)
+    }
+    fn check_bit_in_table(mut m: TracerMasm<M>, table: [u8], on_bit_set: u32) {
+        m.out.push(" CheckBitInTable(${show_label(on_bit_set)} ${show_table(table, "                                 ")});\n")
+        m.inner.check_bit_in_table(table, on_bit_set)
+    }
+    fn skip_until_bit_in_table(
+        mut m: TracerMasm<M>, cp_offset: i32, table: [u8], nibble_table: [u8], advance_by: i32
+        bounds_check_offset: i32, on_match: u32, on_no_match: u32
+    ) {
+        m.out.push("SkipUntilBitInTable(cp_offset=$cp_offset, advance_by=$advance_by, bounds_check_offset=$bounds_check_offset, ")
+        m.out.push("on_match=${show_label(on_match)}, on_no_match=${show_label(on_no_match)}\n ")
+        m.out.push(" ${show_tables(table, nibble_table)});\n")
+        m.inner.skip_until_bit_in_table(
+            cp_offset, table, nibble_table, advance_by, bounds_check_offset
+            on_match, on_no_match
+        )
+    }
+    fn skip_until_char_and(
+        mut m: TracerMasm<M>, cp_offset: i32, advance_by: i32, c: u32, mask: u32, bounds_check_offset: i32
+        on_match: u32, on_no_match: u32
+    ) {
+        m.out.push("SkipUntilCharAnd(cp_offset=$cp_offset, advance_by=$advance_by, character=${show_char(c)}, ")
+        m.out.push("mask=${show_mask(mask)}, bounds_check_offset=$bounds_check_offset, on_match=${show_label(on_match)}, ")
+        m.out.push("on_no_match=${show_label(on_no_match)}\n")
+        m.inner.skip_until_char_and(cp_offset, advance_by, c, mask, bounds_check_offset, on_match, on_no_match)
+    }
+    fn skip_until_char(
+        mut m: TracerMasm<M>, cp_offset: i32, advance_by: i32, c: u32, bounds_check_offset: i32, on_match: u32
+        on_no_match: u32
+    ) {
+        m.out.push("SkipUntilChar(cp_offset=$cp_offset, advance_by=$advance_by, character=${show_char(c)}, ")
+        m.out.push("bounds_check_offset=$bounds_check_offset, on_match=${show_label(on_match)}, ")
+        m.out.push("on_no_match=${show_label(on_no_match)}\n")
+        m.inner.skip_until_char(cp_offset, advance_by, c, bounds_check_offset, on_match, on_no_match)
+    }
+    fn skip_until_char_or_char(
+        mut m: TracerMasm<M>, cp_offset: i32, advance_by: i32, char1: u32, char2: u32, bounds_check_offset: i32
+        on_match: u32, on_no_match: u32
+    ) {
+        m.out.push("SkipUntilCharOrChar(cp_offset=$cp_offset, advance_by=$advance_by, char1=${show_char(char1)}, ")
+        m.out.push("char2=${show_char(char2)}, bounds_check_offset=$bounds_check_offset, on_match=${show_label(on_match)}, ")
+        m.out.push("on_no_match=${show_label(on_no_match)}\n")
+        m.inner.skip_until_char_or_char(
+            cp_offset, advance_by, char1, char2, bounds_check_offset, on_match
+            on_no_match
+        )
+    }
+    fn skip_until_gt_or_not_bit_in_table(
+        mut m: TracerMasm<M>, cp_offset: i32, advance_by: i32, c: u32, table: [u8], bounds_check_offset: i32
+        on_match: u32, on_no_match: u32
+    ) {
+        m.out.push("SkipUntilGtOrNotBitInTable(cp_offset=$cp_offset, advance_by=$advance_by, ")
+        m.out.push("character=${show_char(c)}, bounds_check_offset=$bounds_check_offset, on_match=${show_label(on_match)}, ")
+        m.out.push("on_no_match=${show_label(on_no_match)}\n  ${show_table(table, "  ")});\n")
+        m.inner.skip_until_gt_or_not_bit_in_table(
+            cp_offset, advance_by, c, table, bounds_check_offset
+            on_match, on_no_match
+        )
+    }
+    fn skip_until_one_of_masked(
+        mut m: TracerMasm<M>, cp_offset: i32, advance_by: i32, both_chars: u32, both_mask: u32, max_offset: i32
+        chars1: u32, mask1: u32, chars2: u32, mask2: u32, on_match1: u32, on_match2: u32, on_failure: u32
+    ) {
+        m.out.push("SkipUntilOneOfMasked(cp_offset=$cp_offset, advance_by=$advance_by, both_chars=${show_char(both_chars)}, ")
+        m.out.push("both_mask=${show_mask(both_mask)}, max_offset=$max_offset, chars1=${show_char(chars1)}, ")
+        m.out.push("mask1=${show_mask(mask1)}, chars2=${show_char(chars2)}, mask2=${show_mask(mask2)}, ")
+        m.out.push("on_match1=${show_label(on_match1)}, on_no_match2=${show_label(on_match2)}, ")
+        m.out.push("on_failure=${show_label(on_failure)}\n")
+        m.inner.skip_until_one_of_masked(
+            cp_offset, advance_by, both_chars, both_mask, max_offset, chars1
+            mask1, chars2, mask2, on_match1, on_match2, on_failure
+        )
+    }
+    fn skip_until_one_of_masked3(mut m: TracerMasm<M>, args: SkipUntilOneOfMasked3Args) {
+        m.out.push("SkipUntilOneOfMasked3(bc0_cp_offset=${args.bc0_cp_offset}, bc0_advance_by=${args.bc0_advance_by}, ")
+        m.out.push("bc1_bounds_check_offset=${args.bc1_bounds_check_offset}, bc1_on_failure=${show_label(args.bc1_on_failure)}, ")
+        m.out.push("bc1_cp_offset=${args.bc1_cp_offset}, bc2_characters=${show_char(args.bc2_characters)}, ")
+        m.out.push("bc2_mask=${show_mask(args.bc2_mask)}, bc3_by=${args.bc3_by}, bc4_bounds_check_offset=${args.bc4_bounds_check_offset}, ")
+        m.out.push("bc4_cp_offset=${args.bc4_cp_offset}, bc5_characters=${show_char(args.bc5_characters)}, ")
+        m.out.push("bc5_mask=${show_mask(args.bc5_mask)}, bc5_on_equal=${show_label(args.bc5_on_equal)}, ")
+        m.out.push("bc6_characters=${show_char(args.bc6_characters)}, bc6_mask=${show_mask(args.bc6_mask)}, ")
+        m.out.push("bc6_on_equal=${show_label(args.bc6_on_equal)}, bc7_characters=${show_char(args.bc7_characters)}, ")
+        m.out.push("bc7_mask=${show_mask(args.bc7_mask)}, fallthrough_jump_target=${show_label(args.fallthrough_jump_target)}\n ")
+        m.out.push(" ${show_tables(args.bc0_table, args.bc0_nibble_table)});\n")
+        m.inner.skip_until_one_of_masked3(args)
+    }
+    fn check_not_back_reference(mut m: TracerMasm<M>, start_reg: i32, read_backward: bool, on_no_match: u32) {
+        m.out.push(" CheckNotBackReference(register=$start_reg, ${if read_backward { "backward" } else { "forward" }}, ")
+        m.out.push("${show_label(on_no_match)});\n")
+        m.inner.check_not_back_reference(start_reg, read_backward, on_no_match)
+    }
+    fn check_not_back_reference_ignore_case(
+        mut m: TracerMasm<M>, start_reg: i32, read_backward: bool, unicode: bool, on_no_match: u32
+    ) {
+        m.out.push(" CheckNotBackReferenceIgnoreCase(register=$start_reg, ${if read_backward { "backward" } else { "forward" }} ")
+        m.out.push("${if unicode { "unicode" } else { "non-unicode" }}, ${show_label(on_no_match)});\n")
+        m.inner.check_not_back_reference_ignore_case(start_reg, read_backward, unicode, on_no_match)
+    }
+    fn check_position(mut m: TracerMasm<M>, cp_offset: i32, on_outside_input: u32) {
+        m.out.push(" CheckPosition(cp_offset=$cp_offset, ${show_label(on_outside_input)});\n")
+        m.inner.check_position(cp_offset, on_outside_input)
+    }
+    fn check_special_class_ranges(mut m: TracerMasm<M>, set: StandardCharacterSet, on_no_match: u32) {
+        m.out.push(" CheckSpecialClassRanges(type='${show_uc32(set.char().to_u32())}', ${show_label(on_no_match)})\n")
+        m.inner.check_special_class_ranges(set, on_no_match)
+    }
+    fn if_register_lt(mut m: TracerMasm<M>, reg: i32, comparand: i32, if_lt: u32) {
+        m.out.push(" IfRegisterLT(register=$reg, number=$comparand, ${show_label(if_lt)});\n")
+        m.inner.if_register_lt(reg, comparand, if_lt)
+    }
+    fn if_register_eq_pos(mut m: TracerMasm<M>, reg: i32, if_eq: u32) {
+        m.out.push(" IfRegisterEqPos(register=$reg, ${show_label(if_eq)});\n")
+        m.inner.if_register_eq_pos(reg, if_eq)
+    }
+    fn if_register_ge(mut m: TracerMasm<M>, reg: i32, comparand: i32, if_ge: u32) {
+        m.out.push(" IfRegisterGE(register=$reg, number=$comparand, ${show_label(if_ge)});\n")
+        m.inner.if_register_ge(reg, comparand, if_ge)
+    }
+}

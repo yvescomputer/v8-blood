@@ -1,0 +1,281 @@
+/// The peephole tests of V8's test/unittests/regexp/regexp-unittest.cc.
+namespace v8.regexp
+
+fn new_generator() -> BytecodeGenerator { BytecodeGenerator.new(true, true) }
+
+fn optimized(m: BytecodeGenerator) -> Vec<u8> {
+    let w = BytecodeWriter { code: m.w.code.clone(), jumps: m.w.jumps.clone() }
+    optimize_bytecode(move w).code
+}
+
+/// A label's position after `bind`.
+fn position(m: BytecodeGenerator, label: u32) -> u32 { (-m.labels[label.to_u64()] - 1).to_u32() }
+
+fn load(mut m: BytecodeGenerator, on_failure: u32) { load_char(mut m, 0, on_failure, true) }
+
+fn lengths(bytecodes: [u8]) -> u64 {
+    let n: u64 = 0
+    for b in bytecodes { n += bytecode_size(b).to_u64() }
+    n
+}
+
+/// The finished code has the bytecodes `before`, and `after` once optimized.
+fn check_optimizes(mut m: BytecodeGenerator, before: [u8], after: [u8]) -> bool {
+    m.finish()
+    let opt = optimized(m)
+    let got: Vec<u8> = [opt[pc.to_u64()] for pc in bytecode_offsets(opt)]
+    m.w.code.len() == lengths(before) && opt.len() == lengths(after) && got.view_of() == after
+}
+
+test "RegExpTest.PeepholeNoChange" {
+    let m = new_generator()
+    let fail_label = m.new_label()
+    let backtrack = m.new_label()
+    m.push_backtrack(fail_label)
+    m.check_not_at_start(0, NO_LABEL)
+    m.load_current_character(2, NO_LABEL, true, 1, K_DEFAULT_BOUNDS_CHECK_OFFSET)
+    m.check_not_character('o', NO_LABEL)
+    m.load_current_character(1, NO_LABEL, false, 1, K_DEFAULT_BOUNDS_CHECK_OFFSET)
+    m.check_not_character('o', NO_LABEL)
+    m.load_current_character(0, NO_LABEL, false, 1, K_DEFAULT_BOUNDS_CHECK_OFFSET)
+    m.check_not_character('f', NO_LABEL)
+    m.write_current_position_to_register(0, 0)
+    m.write_current_position_to_register(1, 3)
+    m.advance_current_position(3)
+    m.push_backtrack(backtrack)
+    let _ = m.succeed()
+    m.bind(backtrack)
+    m.backtrack()
+    m.bind(fail_label)
+    m.fail_match()
+    m.finish()
+    assert optimized(m) == m.w.code
+}
+
+test "RegExpTest.PeepholeSkipUntilBitInTable" {
+    let m = new_generator()
+    let table: Vec<u8> = Vec.filled(128, 0u8)
+    let start = m.new_label()
+    m.bind(start)
+    load(mut m, NO_LABEL)
+    m.check_bit_in_table(table, NO_LABEL)
+    m.advance_current_position(1)
+    m.go_to(start)
+    assert check_optimizes(
+        mut m, [BC_LOAD_CURRENT_CHARACTER, BC_CHECK_BIT_IN_TABLE, BC_ADVANCE_CP_AND_GOTO, BC_BACKTRACK]
+        [BC_SKIP_UNTIL_BIT_IN_TABLE, BC_BACKTRACK]
+    )
+}
+
+test "RegExpTest.PeepholeSkipUntilChar" {
+    let m = new_generator()
+    let start = m.new_label()
+    m.bind(start)
+    m.load_current_character(0, NO_LABEL, true, 1, 2)
+    m.check_character('x', NO_LABEL)
+    m.advance_current_position(1)
+    m.go_to(start)
+    assert check_optimizes(
+        mut m, [BC_LOAD_CURRENT_CHARACTER, BC_CHECK_CHARACTER, BC_ADVANCE_CP_AND_GOTO, BC_BACKTRACK]
+        [BC_SKIP_UNTIL_CHAR, BC_BACKTRACK]
+    )
+}
+
+test "RegExpTest.PeepholeSkipUntilCharAnd" {
+    let m = new_generator()
+    let start = m.new_label()
+    m.bind(start)
+    m.load_current_character(0, NO_LABEL, true, 1, 2)
+    m.check_character_after_and('x', 0xff, NO_LABEL)
+    m.advance_current_position(1)
+    m.go_to(start)
+    assert check_optimizes(
+        mut m, [BC_LOAD_CURRENT_CHARACTER, BC_CHECK_CHARACTER_AFTER_AND, BC_ADVANCE_CP_AND_GOTO, BC_BACKTRACK]
+        [BC_SKIP_UNTIL_CHAR_AND, BC_BACKTRACK]
+    )
+}
+
+test "RegExpTest.PeepholeSkipUntilCharOrChar" {
+    let m = new_generator()
+    let start = m.new_label()
+    m.bind(start)
+    load(mut m, NO_LABEL)
+    m.check_character('x', NO_LABEL)
+    m.check_character('y', NO_LABEL)
+    m.advance_current_position(1)
+    m.go_to(start)
+    assert check_optimizes(
+        mut m
+        [BC_LOAD_CURRENT_CHARACTER, BC_CHECK_CHARACTER, BC_CHECK_CHARACTER, BC_ADVANCE_CP_AND_GOTO, BC_BACKTRACK]
+        [BC_SKIP_UNTIL_CHAR_OR_CHAR, BC_BACKTRACK]
+    )
+}
+
+test "RegExpTest.PeepholeSkipUntilGtOrNotBitInTable" {
+    let m = new_generator()
+    let table: Vec<u8> = Vec.filled(128, 0u8)
+    let start = m.new_label()
+    let end = m.new_label()
+    let advance = m.new_label()
+    m.bind(start)
+    load(mut m, NO_LABEL)
+    m.check_character_gt('x', NO_LABEL)
+    m.check_bit_in_table(table, advance)
+    m.go_to(end)
+    m.bind(advance)
+    m.advance_current_position(1)
+    m.go_to(start)
+    m.bind(end)
+    assert check_optimizes(
+        mut m
+        [
+            BC_LOAD_CURRENT_CHARACTER, BC_CHECK_CHARACTER_GT, BC_CHECK_BIT_IN_TABLE, BC_GO_TO, BC_ADVANCE_CP_AND_GOTO
+            BC_BACKTRACK
+        ]
+        [BC_SKIP_UNTIL_GT_OR_NOT_BIT_IN_TABLE, BC_BACKTRACK]
+    )
+}
+
+/// Whether the jump operand of each label at the positions given is right after adding the fixups.
+fn check_fixups(m: BytecodeGenerator, labels: [u32], positions: [[u32; 3]], pos_fixups: [i32], targets: [i32]) -> bool {
+    let opt = optimized(m)
+    for l in 0..labels.len() {
+        for p in 0..pos_fixups.len() {
+            let before = std.bytes.load_u32_le(m.w.code, positions[l][p].to_u64())
+            if before != position(m, labels[l]) { return false }
+            let after = std.bytes.load_u32_le(opt, (positions[l][p].to_i32() + pos_fixups[p]).to_u64())
+            if after.to_i32() != before.to_i32() + targets[l] { return false }
+        }
+    }
+    true
+}
+
+test "RegExpTest.PeepholeLabelFixupsInside" {
+    let m = new_generator()
+    let before = m.new_label()
+    let after = m.new_label()
+    let inside = m.new_label()
+    let l = m.new_label()
+    m.bind(before)
+    load(mut m, before)
+    m.check_character('a', after)
+    m.check_character('b', inside)
+    m.bind(l)
+    load(mut m, NO_LABEL)
+    m.check_character('x', NO_LABEL)
+    m.bind(inside)
+    m.check_character('y', NO_LABEL)
+    m.advance_current_position(1)
+    m.go_to(l)
+    m.bind(after)
+    load(mut m, before)
+    m.check_character('a', after)
+    m.check_character('b', inside)
+    m.finish()
+    assert position(m, before) == 0
+    assert position(m, inside) == 0x30
+    assert position(m, after) == 0x40
+    assert check_fixups(
+        m, [before, after, inside], [[0x08u32, 0x48, 0], [0x10u32, 0x50, 0], [0x18u32, 0x58, 0]], [0i32, 4], [0i32, 4, 4]
+    )
+}
+
+test "RegExpTest.PeepholeLabelFixupsComplex" {
+    let m = new_generator()
+    let before = m.new_label()
+    let between = m.new_label()
+    let after = m.new_label()
+    let inside = m.new_label()
+    let loop1 = m.new_label()
+    let loop2 = m.new_label()
+    m.bind(before)
+    four_checks(mut m, before, between, after, inside)
+    m.bind(loop1)
+    load(mut m, NO_LABEL)
+    m.check_character('x', NO_LABEL)
+    m.check_character('y', NO_LABEL)
+    m.advance_current_position(1)
+    m.go_to(loop1)
+    m.bind(between)
+    four_checks(mut m, before, between, after, inside)
+    m.bind(loop2)
+    load(mut m, NO_LABEL)
+    m.check_character('x', NO_LABEL)
+    m.bind(inside)
+    m.check_character('y', NO_LABEL)
+    m.advance_current_position(1)
+    m.go_to(loop2)
+    m.bind(after)
+    four_checks(mut m, before, between, after, inside)
+    m.finish()
+    assert position(m, before) == 0
+    assert position(m, between) == 0x48
+    assert position(m, inside) == 0x80
+    assert position(m, after) == 0x90
+    assert check_fixups(
+        m, [before, between, after, inside]
+        [[0x08u32, 0x50, 0x98], [0x10u32, 0x58, 0xa0], [0x18u32, 0x60, 0xa8], [0x20u32, 0x68, 0xb0]], [0i32, -12, -8]
+        [0i32, -12, -8, -8]
+    )
+}
+
+fn four_checks(mut m: BytecodeGenerator, before: u32, between: u32, after: u32, inside: u32) {
+    load(mut m, before)
+    m.check_character('a', between)
+    m.check_character('b', after)
+    m.check_character('c', inside)
+}
+
+fn emit_masked3_precursor(mut m: BytecodeGenerator, table: [u8]) {
+    let start = m.new_label()
+    let after_loop = m.new_label()
+    let bc4 = m.new_label()
+    let bc5 = m.new_label()
+    m.bind(start)
+    load(mut m, after_loop)
+    m.check_bit_in_table(table, NO_LABEL)
+    m.advance_current_position(1)
+    m.go_to(start)
+    m.bind(after_loop)
+    m.load_current_character(0, NO_LABEL, true, 4, 4)
+    m.check_character_after_and(0x61626364, 0xffffffff, bc5)
+    m.bind(bc4)
+    m.advance_current_position(1)
+    m.go_to(start)
+    m.bind(bc5)
+    m.load_current_character(0, bc4, true, 4, K_DEFAULT_BOUNDS_CHECK_OFFSET)
+    m.check_character_after_and(0x65666768, 0xffffffff, NO_LABEL)
+    m.check_character_after_and(0x696a6b6c, 0xffffffff, NO_LABEL)
+    m.check_not_character_after_and(0x6d6e6f70, 0xffffffff, bc4)
+}
+
+/// crbug.com/511290389: the last operand of SkipUntilOneOfMasked has to follow the changes of later passes.
+test "RegExpTest.PeepholeOffsetAfterSequenceTrackedAcrossPasses" {
+    let m = new_generator()
+    let table: Vec<u8> = Vec.filled(128, 0u8)
+    emit_masked3_precursor(mut m, table)
+    emit_masked3_precursor(mut m, table)
+    let start = m.new_label()
+    let second = m.new_label()
+    let adv = m.new_label()
+    m.bind(start)
+    m.load_current_character(0, NO_LABEL, true, 4, 4)
+    m.check_character_after_and(0x61616161, 0xffffffff, second)
+    m.bind(adv)
+    m.advance_current_position(1)
+    m.go_to(start)
+    m.bind(second)
+    m.check_character_after_and(0x62626262, 0xffffffff, NO_LABEL)
+    m.check_not_character_after_and(0x63636363, 0xffffffff, adv)
+    m.finish()
+    let opt = optimized(m)
+    let offsets = bytecode_offsets(opt)
+    let found: u64 = 0
+    for pc in offsets {
+        if opt[pc.to_u64()] != BC_SKIP_UNTIL_ONE_OF_MASKED { continue }
+        found += 1
+        let target = std.bytes.load_u32_le(opt, (pc + operand_offset(BC_SKIP_UNTIL_ONE_OF_MASKED, 10)).to_u64())
+        assert offsets.contains(target)
+    }
+    assert found == 1
+}
