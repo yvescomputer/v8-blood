@@ -93,3 +93,11 @@ Object.create(new Proxy({}, { get: function(t, k, r) { return Object.keys(r) } }
 let l = []; let o = Object.create(new Proxy({}, { set: function(t, k, v, r) { l.push(k, v, r === o); return true } })); o.x = 1; [l, Object.keys(o)]
 Object.prototype.toString.call(new Proxy([], {})) + Object.prototype.toString.call(new Proxy(function() {}, {})) + Object.prototype.toString.call(new Proxy(new Map(), {}))
 Object.entries(new Proxy({ a: 1, b: 2 }, { getOwnPropertyDescriptor: function(t, k) { return { value: 5, enumerable: k == "a", configurable: true } } }))
+let p = new Proxy({}, { set: function(t, k, v, r) { return false } }); p.a = 1
+new Proxy({}, {})()
+new Proxy({}, { apply: function() {} })()
+new (new Proxy({}, {}))()
+class A { constructor(x) { this.x = x } }; let P = new Proxy(A, {}); class B extends P { }; let b = new B(5); [b.x, b instanceof A, b instanceof P]
+let { a, ...r } = new Proxy({ a: 1, b: 2, c: 3 }, { get: (t, k) => t[k] * 2 }); [a, r]
+let l = []; for (let k in new Proxy({ a: 1, b: 2 }, { ownKeys(t) { l.push("ownKeys"); return Reflect.ownKeys(t) }, getOwnPropertyDescriptor(t, k) { l.push(k); return Reflect.getOwnPropertyDescriptor(t, k) } })) l.push("for " + k); l
+[...new Proxy([1, 2, 3], {})]
