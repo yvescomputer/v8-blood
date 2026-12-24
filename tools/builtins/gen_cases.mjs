@@ -32,6 +32,7 @@ function show(v, depth = 0) {
   return array ? '[' + parts.join(', ') + ']' : '{' + parts.join(', ') + '}';
 }
 const quote = (s) => '"' + s.replace(/[\\"]/g, '\\$&').replace(/\$/g, '$$$$').replace(/\n/g, '\\n').replace(/\r/g, '\\r').replace(/\t/g, '\\t') + '"';
+const EAGER = new Set(['calls', 'properties', 'stack_traces']);
 const PER_TEST = 60;
 for (const area of process.argv.slice(2)) {
   const programs = readFileSync(join(root, 'tools/builtins/cases', area + '.js'), 'utf8').split('\n').filter((l) => l !== '' && !l.startsWith('//'));
@@ -55,8 +56,12 @@ for (const area of process.argv.slice(2)) {
     const part = i / PER_TEST + 1;
     const name = `${area}_cases_${part}`;
     out += `\nfn ${name}() -> Vec<(str, str)> {\n    [\n` + cases.slice(i, i + PER_TEST).map(([s, r]) => `        (${quote(s)}, ${quote(r)}),\n`).join('') + '    ]\n}\n';
-    for (const [label, stress] of [['', 0], [' under GC stress', 7]])
-      out += `test "${area} cases ${part}${label}" { provide { std.Unsafe } { provide { Sys } { assert with_realm(${stress}) { iso => assert count_failures(iso, ${name}()) == 0 } } } }\n`;
+    // What is about inline caches gets its feedback vectors with the first call. V8 waits for some calls or loops, and few cases are that long.
+    const variants = EAGER.has(area)
+      ? [['', 0, ''], [' with feedback', 0, 'eager_feedback(iso)\n    '], [' with feedback under GC stress', 7, 'eager_feedback(iso)\n    ']]
+      : [['', 0, ''], [' under GC stress', 7, '']];
+    for (const [label, stress, prepare] of variants)
+      out += `test "${area} cases ${part}${label}" { provide { std.Unsafe } { provide { Sys } { assert with_realm(${stress}) { iso => ${prepare}assert count_failures(iso, ${name}()) == 0 } } } }\n`;
   }
   writeFileSync(join(root, 'src/builtins', area + '_cases_tests.blood'), out);
   console.log(area, cases.length);
