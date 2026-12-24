@@ -1,0 +1,315 @@
+/// Calls from bytecode: finding out what is called, laying out its arguments and its frame on the register stack.
+/// Port of V8 Generate_InterpreterEntryTrampoline, Generate_InterpreterPushArgsThenCallImpl, .. ThenConstructImpl, Generate_Call,
+/// Generate_CallFunction, Generate_Construct and Generate_JSConstructStubGeneric in src/builtins/x64/builtins-x64.cc
+///
+/// A function with bytecode gets a frame and nothing else happens: the interpreter sees that ISO_FRAME has changed and goes on there.
+/// A builtin runs at once. FRAME_RETURN of an interpreted frame has the size of the call bytecode above its flags, so that the return can
+/// go on behind it.
+namespace v8
+
+/// Where the size of the calling bytecode, with its prefix, starts in FRAME_RETURN
+pub const FRAME_RETURN_SIZE_SHIFT: u64 = 8
+
+/// Whether `v` is a JSFunction that [[Call]] accepts.
+@inline(always)
+@overflow(wrap)
+fn is_callable_js_function(v: Val) -> bool needs { std.Unsafe } { v.is_heap() && instance_type(v) - FIRST_CALLABLE_JS_FUNCTION_TYPE <= LAST_CALLABLE_JS_FUNCTION_TYPE - FIRST_CALLABLE_JS_FUNCTION_TYPE }
+
+/// The rest of InterpreterEntryTrampoline: a frame under the arguments at `args`, where the interpreter then starts.
+@inline(always)
+@overflow(wrap)
+fn push_interpreted_frame(iso: Iso, args: u64, caller: u64, flags: u64, f: Val, bytecode: Val, argc: u64, new_target: Val) needs { Rt } {
+    let fp = args - FRAME_ARGUMENTS
+    let context = f.f(JS_FUNCTION_CONTEXT)
+    st(fp + FRAME_RETURN, flags << 32)
+    st(fp, caller)
+    st(fp - FRAME_CONTEXT, context.bits)
+    st(fp - FRAME_FUNCTION, f.bits)
+    st(fp - FRAME_ARGC, argc << 32)
+    st(fp - FRAME_BYTECODE_ARRAY, bytecode.bits)
+    st(fp - FRAME_BYTECODE_OFFSET, 0)
+    let undefined = iso.undefined().bits
+    let feedback = f.f(JS_FUNCTION_FEEDBACK_CELL).f(FEEDBACK_CELL_VALUE)
+    if feedback.map() == iso.root(R_FEEDBACK_VECTOR_MAP) {
+        st(fp - FRAME_FEEDBACK_VECTOR, feedback.bits)
+        feedback.set_u32(FEEDBACK_VECTOR_INVOCATION_COUNT, feedback.u32_at(FEEDBACK_VECTOR_INVOCATION_COUNT) + 1)
+    } else {
+        st(fp - FRAME_FEEDBACK_VECTOR, undefined)
+        if feedback.bits == undefined { first_call_of_closure(iso, f) }
+    }
+    let end = fp - FRAME_FEEDBACK_VECTOR - bytecode.u32_at(BYTECODE_ARRAY_FRAME_SIZE).to_u64()
+    let at = fp - FRAME_FEEDBACK_VECTOR
+    while at > end {
+        at -= 8
+        st(at, undefined)
+    }
+    let register = bytecode.u32_at(BYTECODE_ARRAY_INCOMING_NEW_TARGET_OR_GENERATOR_REGISTER)
+    if register != 0 { st(fp + register.to_i32().to_i64().to_u64() * 8, new_target.bits) }
+    iso.set_root(R_CURRENT_CONTEXT, context)
+    iso.s(ISO_REGISTERS_TOP, end)
+    iso.s(ISO_FRAME, fp)
+}
+/// A closure that was made after its function was compiled has no feedback cells yet.
+@cold
+fn first_call_of_closure(iso: Iso, f: Val) needs { Rt } { initialize_feedback_cell(iso, f) }
+
+/// JSFunction::InitializeFeedbackCell and SetInterruptBudget
+pub fn initialize_feedback_cell(iso: Iso, f: Val) needs { Rt } {
+    let v = function_feedback_cell(f).f(FEEDBACK_CELL_VALUE)
+    if has_type(v, FEEDBACK_VECTOR_TYPE) { return }
+    ensure_closure_cells(iso, f)
+    if !flag(iso, FLAG_LAZY_FEEDBACK_ALLOCATION) { let _ = ensure_feedback_vector(iso, f) }
+    set_interrupt_budget(iso, f)
+}
+/// JSFunction::SetInterruptBudget with TieringManager::InterruptBudgetFor: the first budget ends when it is time for a feedback vector.
+/// There are no tiers above the interpreter yet, so the second one never does.
+pub fn set_interrupt_budget(iso: Iso, f: Val) needs { Rt } {
+    let budget: u64 = 0x7fff_ffff
+    if !has_feedback_vector(f) { budget = std.num.min(budget, flag_int(iso, FLAG_INVOCATION_COUNT_FOR_FEEDBACK_ALLOCATION).to_u64() * bytecode_len(sfi_data(function_shared(f)))) }
+    function_feedback_cell(f).set_u32(FEEDBACK_CELL_INTERRUPT_BUDGET, budget.to_u32())
+}
+
+/// Finds the bytecode of `s`, compiling it if need be; NO_VAL for a builtin.
+@inline(always)
+fn function_bytecode(iso: Iso, f: Val, s: Val) -> Val needs { Rt } fails { JsThrow } {
+    let data = sfi_data(s)
+    if data.is_smi() { return NO_VAL }
+    if data.map() == iso.root(R_BYTECODE_ARRAY_MAP) { return data }
+    compile_lazy(iso, f)?
+}
+/// Builtin CompileLazy
+@cold
+fn compile_lazy(iso: Iso, f: Val) -> Val needs { Rt } fails { JsThrow } {
+    let _ = call_runtime(iso, RT_COMPILE_LAZY, [f])?
+    let data = sfi_data(function_shared(f))
+    if data.is_smi() { NO_VAL } else { data }
+}
+
+/// What is about to be entered: `args` is where the receiver goes, with the arguments above it; `shared` is NO_VAL if the callee is not
+/// a JSFunction, `bytecode` is NO_VAL for builtins.
+@derive(Copy)
+struct Callee { args: u64, shared: Val, bytecode: Val }
+
+/// Makes room for the receiver and `argc` arguments of a callee that is a JSFunction. Undefined is in the places of missing arguments.
+@inline(always)
+@overflow(wrap)
+fn function_callee(iso: Iso, f: Val, argc: u64) -> Callee needs { Rt } fails { JsThrow } {
+    let s = f.f(JS_FUNCTION_SHARED_FUNCTION_INFO)
+    let bytecode = function_bytecode(iso, f, s)?
+    let formal = s.u16_at(SHARED_FUNCTION_INFO_FORMAL_PARAMETER_COUNT).to_u64()
+    let slots = if argc + 1 >= formal || formal == DONT_ADAPT_ARGUMENTS.to_u64() { argc + 1 } else { formal }
+    let args = iso.g(ISO_REGISTERS_TOP) - slots * 8
+    let need = if bytecode == NO_VAL { BUILTIN_FRAME_BYTES } else { INTERPRETER_FRAME_BYTES + bytecode.u32_at(BYTECODE_ARRAY_FRAME_SIZE).to_u64() }
+    if args - need < iso.g(ISO_REGISTERS_LIMIT) { let _ = stack_overflow_value(iso)? }
+    let i = argc + 1
+    while i < slots {
+        st(args + i * 8, iso.undefined().bits)
+        i += 1
+    }
+    Callee { args: args, shared: s, bytecode: bytecode }
+}
+/// The same for anything else that is called.
+@cold
+@overflow(wrap)
+fn other_callee(iso: Iso, argc: u64) -> Callee needs { Rt } fails { JsThrow } {
+    let args = iso.g(ISO_REGISTERS_TOP) - (argc + 1) * 8
+    if args < iso.g(ISO_REGISTERS_LIMIT) { let _ = stack_overflow_value(iso)? }
+    Callee { args: args, shared: NO_VAL, bytecode: NO_VAL }
+}
+@inline(always)
+fn callee_for_call(iso: Iso, f: Val, argc: u64) -> Callee needs { Rt } fails { JsThrow } { if is_callable_js_function(f) { function_callee(iso, f, argc)? } else { other_callee(iso, argc)? } }
+
+/// Call_ReceiverIsAny and Call_ReceiverIsNullOrUndefined: the receiver and the arguments are in their places. `size` is that of the
+/// calling bytecode. The result of a builtin is the value; after a call of a function with bytecode ISO_FRAME is another.
+@inline(always)
+@overflow(wrap)
+fn enter_call(iso: Iso, fp: u64, f: Val, c: Callee, argc: u64, size: u64) -> Val needs { Rt } fails { JsThrow } {
+    if c.shared == NO_VAL { return call_other(iso, f, c.args, argc)? }
+    // Generate_CallFunction: sloppy functions get an object as their receiver.
+    if sfi_flags(c.shared) & (SFI_NATIVE | SFI_STRICT) == 0 {
+        let receiver = Val { bits: ld(c.args) }
+        if !is_js_receiver(receiver) { convert_receiver_in_place(iso, f, c.args)? }
+    }
+    if c.bytecode == NO_VAL { return run_builtin(iso, fp, c.args, f, c.shared, argc, iso.undefined(), FRAME_BUILTIN)? }
+    push_interpreted_frame(iso, c.args, fp, FRAME_FROM_JS.to_u64() | (size << FRAME_RETURN_SIZE_SHIFT), f, c.bytecode, argc, iso.undefined())
+    iso.undefined()
+}
+/// The receiver of a sloppy function, in the function's realm: its global proxy for undefined and null, a wrapper for other primitives.
+@inline(never)
+fn convert_receiver_in_place(iso: Iso, f: Val, args: u64) needs { Rt } fails { JsThrow } {
+    let receiver = Val { bits: ld(args) }
+    let native = function_native_context(f)
+    if is_null_or_undefined(iso, receiver) {
+        st(args, ctx_get(native, NC_GLOBAL_PROXY).bits)
+        return
+    }
+    let context = iso.root(R_CURRENT_CONTEXT)
+    let top = iso.g(ISO_REGISTERS_TOP)
+    iso.s(ISO_REGISTERS_TOP, args)
+    iso.set_root(R_CURRENT_CONTEXT, native)
+    let r = try convert_receiver(iso, receiver)
+    iso.set_root(R_CURRENT_CONTEXT, context)
+    iso.s(ISO_REGISTERS_TOP, top)
+    st(args, r?.bits)
+}
+/// Runs the builtin of `s` on arguments that are on the register stack already.
+@inline(always)
+fn run_builtin(iso: Iso, fp: u64, args: u64, f: Val, s: Val, argc: u64, new_target: Val, flags: u32) -> Val needs { Rt } fails { JsThrow } {
+    let entry = builtin_entry(iso, sfi_data(s).usmi())
+    if entry == 0 { return unimplemented<Val>("the builtin ${string_text(iso, sfi_name(iso, s))}") }
+    let context = iso.root(R_CURRENT_CONTEXT)
+    let top = iso.g(ISO_REGISTERS_TOP)
+    iso.set_root(R_CURRENT_CONTEXT, f.f(JS_FUNCTION_CONTEXT))
+    push_builtin_frame(iso, args, fp, flags, f, argc, new_target)
+    let r = Val { bits: Sys.call3(entry, iso.addr, args, argc) }
+    iso.s(ISO_FRAME, fp)
+    iso.s(ISO_REGISTERS_TOP, top)
+    iso.set_root(R_CURRENT_CONTEXT, context)
+    if r == iso.root(R_EXCEPTION) { fail JsThrow {} }
+    r
+}
+/// Proxies, bound functions, class constructors and what cannot be called.
+@inline(never)
+fn call_other(iso: Iso, f: Val, args: u64, argc: u64) -> Val needs { Rt } fails { JsThrow } {
+    if !is_callable(f) { return throw_called_non_callable<Val>(iso, f)? }
+    let top = iso.g(ISO_REGISTERS_TOP)
+    iso.s(ISO_REGISTERS_TOP, args)
+    let r = try call(iso, f, Val { bits: ld(args) }, values_at(args + 8, argc))
+    iso.s(ISO_REGISTERS_TOP, top)
+    r?
+}
+/// `n` values from the address `at` up, which something else keeps alive.
+pub fn values_at(at: u64, n: u64) -> Vec<Val> needs { std.Unsafe } {
+    let r: Vec<Val> = Vec.with_capacity(n)
+    for i in 0..n { r.push(Val { bits: ld(at + i * 8) }) }
+    r
+}
+/// The values of a register list, whose first register is at `at`: registers go down.
+pub fn register_values(at: u64, n: u64) -> Vec<Val> needs { std.Unsafe } {
+    let r: Vec<Val> = Vec.with_capacity(n)
+    for i in 0..n { r.push(Val { bits: ld(at - i * 8) }) }
+    r
+}
+
+/// Copies `n` registers from `first` down to the addresses from `to` up.
+@inline(always)
+@overflow(wrap)
+fn push_registers(to: u64, first: u64, n: u64) needs { std.Unsafe } {
+    let i: u64 = 0
+    while i < n {
+        st(to + i * 8, ld(first - i * 8))
+        i += 1
+    }
+}
+/// InterpreterPushArgsThenCall for a register list that starts with the receiver.
+@inline(never)
+@overflow(wrap)
+fn call_with_registers(iso: Iso, fp: u64, f: Val, first: u64, n: u64, size: u64) -> Val needs { Rt } fails { JsThrow } {
+    let c = callee_for_call(iso, f, n - 1)?
+    push_registers(c.args, first, n)
+    enter_call(iso, fp, f, c, n - 1, size)?
+}
+/// The same with an undefined receiver that is not in the list.
+@inline(never)
+@overflow(wrap)
+fn call_with_undefined_receiver(iso: Iso, fp: u64, f: Val, first: u64, n: u64, size: u64) -> Val needs { Rt } fails { JsThrow } {
+    let c = callee_for_call(iso, f, n)?
+    st(c.args, iso.undefined().bits)
+    push_registers(c.args + 8, first, n)
+    enter_call(iso, fp, f, c, n, size)?
+}
+/// Up to two arguments from registers of their own.
+@inline(never)
+@overflow(wrap)
+fn call_with_values(iso: Iso, fp: u64, f: Val, argc: u64, size: u64, receiver: Val, a: Val, b: Val) -> Val needs { Rt } fails { JsThrow } {
+    let c = callee_for_call(iso, f, argc)?
+    st(c.args, receiver.bits)
+    if argc > 0 { st(c.args + 8, a.bits) }
+    if argc > 1 { st(c.args + 16, b.bits) }
+    enter_call(iso, fp, f, c, argc, size)?
+}
+/// A call with the arguments in registers and then the elements of `more`: calls with a spread.
+@overflow(wrap)
+fn call_with_list(iso: Iso, fp: u64, f: Val, first: u64, n: u64, more: Val, more_len: u64, size: u64) -> Val needs { Rt } fails { JsThrow } {
+    let argc = n - 1 + more_len
+    let c = callee_for_call(iso, f, argc)?
+    push_registers(c.args, first, n)
+    for i in 0..more_len { st(c.args + (n + i) * 8, fa_get(more, i).bits) }
+    enter_call(iso, fp, f, c, argc, size)?
+}
+
+/// Construct, with the arguments in their places. What is not a JSFunction gets a call from native code.
+@inline(always)
+@overflow(wrap)
+fn callee_for_construct(iso: Iso, f: Val, argc: u64) -> Callee needs { Rt } fails { JsThrow } {
+    if !is_constructor(f) { let _ = throw_not_constructor<Val>(iso, f)? }
+    if is_js_function(f) { function_callee(iso, f, argc)? } else { other_callee(iso, argc)? }
+}
+@inline(always)
+@overflow(wrap)
+fn enter_construct(iso: Iso, fp: u64, f: Val, new_target: Val, c: Callee, argc: u64, size: u64) -> Val needs { Rt } fails { JsThrow } {
+    // JSConstructStubGeneric: base constructors get a new object, derived ones and builtins the hole.
+    st(c.args, iso.the_hole().bits)
+    if c.shared == NO_VAL { return construct_other(iso, f, new_target, c.args, argc)? }
+    if c.bytecode == NO_VAL { return run_builtin(iso, fp, c.args, f, c.shared, argc, new_target, FRAME_BUILTIN | FRAME_CONSTRUCT)? }
+    if !is_derived_constructor(sfi_kind(c.shared)) { construct_receiver(iso, f, new_target, c.args)? }
+    push_interpreted_frame(iso, c.args, fp, (FRAME_FROM_JS | FRAME_CONSTRUCT).to_u64() | (size << FRAME_RETURN_SIZE_SHIFT), f, c.bytecode, argc, new_target)
+    iso.undefined()
+}
+/// FastNewObject for the receiver. Finding the map can run scripts, which must not overwrite the arguments.
+@inline(always)
+fn construct_receiver(iso: Iso, f: Val, new_target: Val, args: u64) needs { Rt } fails { JsThrow } {
+    let top = iso.g(ISO_REGISTERS_TOP)
+    iso.s(ISO_REGISTERS_TOP, args)
+    let m = try construct_map(iso, f, new_target)
+    if m is .Ok(map) { st(args, new_js_object_from_map(iso, map).bits) }
+    iso.s(ISO_REGISTERS_TOP, top)
+    let _ = m?
+}
+@inline(never)
+fn construct_other(iso: Iso, f: Val, new_target: Val, args: u64, argc: u64) -> Val needs { Rt } fails { JsThrow } {
+    let top = iso.g(ISO_REGISTERS_TOP)
+    iso.s(ISO_REGISTERS_TOP, args)
+    let r = try construct(iso, f, values_at(args + 8, argc), new_target)
+    iso.s(ISO_REGISTERS_TOP, top)
+    r?
+}
+/// The map of FastNewObject
+@inline(always)
+fn construct_map(iso: Iso, f: Val, new_target: Val) -> Val needs { Rt } fails { JsThrow } {
+    if f == new_target && has_prototype_slot(f) {
+        let m = f.f(JS_FUNCTION_WITH_PROTOTYPE_PROTOTYPE_OR_INITIAL_MAP)
+        if has_type(m, MAP_TYPE) { return m }
+    }
+    derived_map(iso, f, new_target)?
+}
+@inline(never)
+fn construct_with_registers(iso: Iso, fp: u64, f: Val, new_target: Val, first: u64, n: u64, size: u64) -> Val needs { Rt } fails { JsThrow } {
+    let c = callee_for_construct(iso, f, n)?
+    push_registers(c.args + 8, first, n)
+    enter_construct(iso, fp, f, new_target, c, n, size)?
+}
+/// InterpreterForwardAllArgsThenConstruct: with the arguments of the frame itself.
+@inline(never)
+@overflow(wrap)
+fn construct_forward_all(iso: Iso, fp: u64, f: Val, new_target: Val, size: u64) -> Val needs { Rt } fails { JsThrow } {
+    let n = Val { bits: ld(fp - FRAME_ARGC) }.usmi()
+    let c = callee_for_construct(iso, f, n)?
+    for i in 0..n { st(c.args + 8 + i * 8, ld(fp + FRAME_ARGUMENTS + 8 + i * 8)) }
+    enter_construct(iso, fp, f, new_target, c, n, size)?
+}
+@overflow(wrap)
+fn construct_with_list(iso: Iso, fp: u64, f: Val, new_target: Val, first: u64, n: u64, more: Val, more_len: u64, size: u64) -> Val needs { Rt } fails { JsThrow } {
+    let c = callee_for_construct(iso, f, n + more_len)?
+    push_registers(c.args + 8, first, n)
+    for i in 0..more_len { st(c.args + 8 + (n + i) * 8, fa_get(more, i).bits) }
+    enter_construct(iso, fp, f, new_target, c, n + more_len, size)?
+}
+/// What `new` gives when the constructor returned `result`: JSConstructStubGeneric after the call. The frame at `fp` is still there.
+@inline(never)
+fn constructed_value(iso: Iso, fp: u64, result: Val) -> Val needs { Rt } fails { JsThrow } {
+    if is_js_receiver(result) { return result }
+    let receiver = Val { bits: ld(fp + FRAME_ARGUMENTS) }
+    if receiver == iso.the_hole() { return type_error<Val>(iso, .DerivedConstructorReturnedNonObject, [])? }
+    receiver
+}

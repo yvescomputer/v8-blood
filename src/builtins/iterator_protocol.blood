@@ -1,0 +1,138 @@
+/// The iteration protocol for builtins: getting an iterator, stepping it, closing it, and the lists that builtins collect.
+/// Port of V8 src/builtins/builtins-iterator-gen.cc, IteratorClose and IteratorStepValue of src/builtins/iterator.tq,
+/// src/builtins/growable-fixed-array.tq, and ErrorUtils::NewIteratorError of src/execution/messages.cc as builtins see it
+namespace v8
+
+/// IteratorRecord: keep it in a local, where the collector sees both values.
+@derive(Copy)
+pub struct IteratorRecord { pub object: Val, pub next: Val }
+
+/// ErrorUtils::ThrowIteratorError
+pub fn throw_iterator_error<T>(iso: Iso, v: Val) -> T needs { Rt } fails { JsThrow } {
+    throw(iso, new_iterator_error(iso, v))?
+    fail JsThrow {}
+}
+/// IteratorBuiltinsAssembler::GetIteratorMethod
+pub fn get_iterator_method(iso: Iso, o: Val) -> Val needs { Rt } fails { JsThrow } { get_named(iso, o, iso.root(R_ITERATOR_SYMBOL))? }
+/// GetIterator(object)
+pub fn get_iterator(iso: Iso, o: Val) -> IteratorRecord needs { Rt } fails { JsThrow } {
+    if is_null_or_undefined(iso, o) { return throw_iterator_error<IteratorRecord>(iso, o)? }
+    let method = get_iterator_method(iso, o)?
+    get_iterator_with(iso, o, method)?
+}
+/// GetIterator(object, method)
+pub fn get_iterator_with(iso: Iso, o: Val, method: Val) -> IteratorRecord needs { Rt } fails { JsThrow } {
+    if !is_callable(method) { return throw_iterator_error<IteratorRecord>(iso, o)? }
+    let it = call(iso, method, o, [])?
+    if !is_js_receiver(it) { return type_error<IteratorRecord>(iso, .SymbolIteratorInvalid, [])? }
+    let next = get_named(iso, it, iso.root(R_NEXT_STRING))?
+    IteratorRecord { object: it, next: next }
+}
+/// IteratorStep: the result object, or NO_VAL if the iterator is done.
+pub fn iterator_step(iso: Iso, it: IteratorRecord) -> Val needs { Rt } fails { JsThrow } {
+    let r = call(iso, it.next, it.object, [])?
+    if !is_js_receiver(r) { return type_error<Val>(iso, .IteratorResultNotAnObject, [r])? }
+    if iterator_complete(iso, r)? { NO_VAL } else { r }
+}
+/// IteratorComplete: whether the result object says that the iterator is done.
+pub fn iterator_complete(iso: Iso, r: Val) -> bool needs { Rt } fails { JsThrow } {
+    if r.map() == nc(iso, NC_ITERATOR_RESULT_MAP) { return boolean_value(iso, r.f(JS_OBJECT_SIZE + 8)) }
+    boolean_value(iso, get_named(iso, r, iso.root(R_DONE_STRING))?)
+}
+/// IteratorValue
+pub fn iterator_value(iso: Iso, r: Val) -> Val needs { Rt } fails { JsThrow } {
+    if r.map() == nc(iso, NC_ITERATOR_RESULT_MAP) { return r.f(JS_OBJECT_SIZE) }
+    get_named(iso, r, iso.root(R_VALUE_STRING))?
+}
+/// IteratorStepValue: the next value, or NO_VAL if the iterator is done.
+pub fn iterator_step_value(iso: Iso, it: IteratorRecord) -> Val needs { Rt } fails { JsThrow } {
+    let r = iterator_step(iso, it)?
+    if r == NO_VAL { return NO_VAL }
+    iterator_value(iso, r)?
+}
+/// IteratorClose without an exception
+pub fn iterator_close(iso: Iso, iterator: Val) needs { Rt } fails { JsThrow } {
+    let method = get_named(iso, iterator, iso.root(R_RETURN_STRING))?
+    if is_null_or_undefined(iso, method) { return }
+    let r = call(iso, method, iterator, [])?
+    if !is_js_receiver(r) { type_error<()>(iso, .CalledOnNonObject, [intern(iso, "return")])? }
+}
+/// IteratorCloseOnException and ReThrowWithMessage: closes the iterator because of the pending exception, then throws that again.
+/// Whatever closing throws is dropped, except termination.
+pub fn iterator_close_on_exception<T>(iso: Iso, iterator: Val) -> T needs { Rt } fails { JsThrow } {
+    let (e, message) = take_exception_with_message(iso)?
+    let closed = try close_silently(iso, iterator)
+    if closed is .Err(_) { let _ = take_exception(iso)? }
+    rethrow<T>(iso, e, message)?
+}
+fn close_silently(iso: Iso, iterator: Val) needs { Rt } fails { JsThrow } {
+    let method = get_named(iso, iterator, iso.root(R_RETURN_STRING))?
+    if !is_null_or_undefined(iso, method) { let _ = call(iso, method, iterator, [])? }
+}
+/// A Torque `catch (e, message)`: the pending exception and its message object. Termination is thrown on.
+pub fn take_exception_with_message(iso: Iso) -> (Val, Val) needs { Rt } fails { JsThrow } {
+    let message = iso.root(R_PENDING_MESSAGE)
+    let e = take_exception(iso)?
+    (e, message)
+}
+/// ReThrowWithMessage
+pub fn rethrow<T>(iso: Iso, e: Val, message: Val) -> T needs { Rt } fails { JsThrow } {
+    iso.set_root(R_PENDING_EXCEPTION, e)
+    iso.set_root(R_PENDING_MESSAGE, message)
+    fail JsThrow {}
+}
+
+/// GrowableFixedArray: a list of values that the collector sees as long as the struct is a local.
+@derive(Copy)
+pub struct ValueList { pub array: Val, pub len: u64 }
+pub fn new_value_list(iso: Iso) -> ValueList needs { std.Unsafe } { ValueList { array: iso.empty_fixed_array(), len: 0 } }
+/// GrowableFixedArray::Push
+pub fn ValueList.add(mut l: ValueList, iso: Iso, v: Val) needs { Rt } {
+    let n = l.len
+    let a = l.array
+    if n == fa_len(a) {
+        // GrowableFixedArray::NewCapacity
+        a = copy_fixed_array_and_grow(iso, a, n + (n >> 1) + 16 - n)
+        l.array = a
+    }
+    fa_set(iso, a, n, v)
+    l.len = n + 1
+}
+/// The list as an array with exactly its elements. The list is not used afterwards.
+pub fn ValueList.to_fixed_array(l: ValueList, iso: Iso) -> Val needs { Rt } { if l.len == 0 { iso.empty_fixed_array() } else { fixed_array_up_to(iso, l.array, l.len) } }
+/// The list as a JSArray with packed elements
+pub fn ValueList.to_js_array(l: ValueList, iso: Iso) -> Val needs { Rt } { new_js_array_with_elements(iso, l.to_fixed_array(iso), PACKED_ELEMENTS, l.len) }
+
+/// IterableToList: the values of an iterable, by the iterator that `method` makes.
+pub fn iterable_to_list(iso: Iso, iterable: Val, method: Val) -> ValueList needs { Rt } fails { JsThrow } {
+    let it = get_iterator_with(iso, iterable, method)?
+    let l = new_value_list(iso)
+    while true {
+        let v = iterator_step_value(iso, it)?
+        if v == NO_VAL { break }
+        l.add(iso, v)
+    }
+    l
+}
+/// IterableToListWithSymbolLookup: with a fast path for arrays that iterate in the ordinary way. Holes become undefined.
+pub fn iterable_to_list_with_symbol_lookup(iso: Iso, iterable: Val) -> ValueList needs { Rt } fails { JsThrow } {
+    if is_fast_array_without_custom_iteration(iso, iterable) { return fast_array_to_list(iso, iterable) }
+    if is_null_or_undefined(iso, iterable) { return throw_iterator_error<ValueList>(iso, iterable)? }
+    let method = get_iterator_method(iso, iterable)?
+    iterable_to_list(iso, iterable, method)?
+}
+/// IsFastJSArrayForReadWithNoCustomIteration
+pub fn is_fast_array_without_custom_iteration(iso: Iso, v: Val) -> bool needs { std.Unsafe } { is_fast_array(iso, v) && is_protector_intact(iso, R_ARRAY_ITERATOR_PROTECTOR) }
+/// CloneFastJSArrayFillingHoles, as a list
+fn fast_array_to_list(iso: Iso, a: Val) -> ValueList needs { Rt } {
+    let n = js_array_len(a)
+    if n == 0 { return new_value_list(iso) }
+    let r = new_fixed_array(iso, n)
+    for i in 0..n {
+        let e = element_entry(iso, a, i)
+        if e != NOT_FOUND { fa_set(iso, r, i, element_get(iso, a, e)) }
+    }
+    ValueList { array: r, len: n }
+}
+/// The values as they are, for a call. They must reach it without an allocation in between.
+pub fn ValueList.values(l: ValueList) -> Vec<Val> needs { std.Unsafe } { [fa_get(l.array, i) for i in 0..l.len] }

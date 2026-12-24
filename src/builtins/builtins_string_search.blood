@@ -1,0 +1,252 @@
+/// The methods of String.prototype that search, and that hand over to regular expressions.
+/// Port of V8 src/builtins/string-includes.tq, string-indexof.tq, string-startswith.tq, string-endswith.tq, string-match-search.tq,
+/// string-replaceall.tq, StringPrototypeReplace, StringPrototypeSplit and StringPrototypeMatchAll of builtins-string-gen.cc,
+/// StringPrototypeLastIndexOf of builtins-string.cc, and Runtime_StringSplit
+namespace v8
+
+/// The search string of startsWith, endsWith and includes, which must not be a regular expression.
+fn search_text(iso: Iso, v: Val, method: str) -> Val needs { Rt } fails { JsThrow } {
+    if is_regexp(iso, v)? { throw_type_error(iso, .FirstArgumentNotRegExp, [intern(iso, method)])? }
+    to_string(iso, v)?
+}
+fn string_starts_with(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let s = to_this_string(iso, a.receiver(), "String.prototype.startsWith")?
+    let search = search_text(iso, a.arg(iso, 0), "String.prototype.startsWith")?
+    let n = str_len(s)
+    let start = if a.arg(iso, 1) != iso.undefined() { clamp_to_index_range(iso, a.arg(iso, 1), n)? } else { 0 }
+    iso.boolean(str_len(search) <= n - start && is_substring_at(iso, s, search, start))
+}
+fn string_ends_with(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let s = to_this_string(iso, a.receiver(), "String.prototype.endsWith")?
+    let search = search_text(iso, a.arg(iso, 0), "String.prototype.endsWith")?
+    let n = str_len(s)
+    let end = if a.arg(iso, 1) != iso.undefined() { clamp_to_index_range(iso, a.arg(iso, 1), n)? } else { n }
+    iso.boolean(str_len(search) <= end && is_substring_at(iso, s, search, end - str_len(search)))
+}
+/// IsSubstringAt, for a search string that fits.
+fn is_substring_at(iso: Iso, s: Val, search: Val, start: u64) -> bool needs { Rt } {
+    let f = flatten(iso, s)
+    let g = flatten(iso, search)
+    let r = chars_equal(flat_chars(f).sub(start, str_len(search)), flat_chars(g))
+    keep_alive(f)
+    keep_alive(g)
+    r
+}
+fn string_includes(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let s = to_this_string(iso, a.receiver(), "String.prototype.includes")?
+    let search = search_text(iso, a.arg(iso, 0), "String.prototype.includes")?
+    let start = if a.arg(iso, 1) != iso.undefined() { clamp_to_index_range(iso, a.arg(iso, 1), str_len(s))? } else { 0 }
+    iso.boolean(string_index_of(iso, s, search, start) >= 0)
+}
+fn string_index_of_builtin(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let s = to_this_string(iso, a.receiver(), "String.prototype.indexOf")?
+    let search = to_string(iso, a.arg(iso, 0))?
+    let start = clamp_to_index_range(iso, a.arg(iso, 1), str_len(s))?
+    smi(string_index_of(iso, s, search, start).to_i32())
+}
+/// String::LastIndexOf
+fn string_last_index_of_builtin(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let s = to_this_string(iso, a.receiver(), "String.prototype.lastIndexOf")?
+    let search = to_string(iso, a.arg(iso, 0))?
+    let position = to_number_f64(iso, a.arg(iso, 1))?
+    let n = str_len(s)
+    let start = if position.is_nan() || position >= n.to_f64() { n } else if position <= 0.0 { 0 } else { position.to_u64() }
+    smi(string_last_index_of(iso, s, search, start).to_i32())
+}
+
+/// RegExpUtils::IsRegExp
+pub fn is_regexp(iso: Iso, v: Val) -> bool needs { Rt } fails { JsThrow } {
+    if !is_js_receiver(v) { return false }
+    let match_property = get_named(iso, v, iso.root(R_MATCH_SYMBOL))?
+    if match_property != iso.undefined() { boolean_value(iso, match_property) } else { has_type(v, JS_REG_EXP_TYPE) }
+}
+/// The method `symbol` of `object`, if it is an object that has one (MaybeCallFunctionAtSymbol without its fast path, which the callers
+/// take themselves). What isn't callable fails when it is called.
+fn method_at_symbol(iso: Iso, object: Val, symbol: Val) -> Option<Val> needs { Rt } fails { JsThrow } {
+    if !is_js_receiver(object) { return .None }
+    let f = get_named(iso, object, symbol)?
+    if is_null_or_undefined(iso, f) { .None } else { .Some(f) }
+}
+
+/// StringPrototypeReplace
+fn string_replace(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let receiver = a.receiver()
+    let search = a.arg(iso, 0)
+    let replace = a.arg(iso, 1)
+    require_object_coercible(iso, receiver, "String.prototype.replace")?
+    if is_string(receiver) && is_fast_regexp(iso, search, NC_REGEXP_REPLACE_FUNCTION) { return regexp_replace_fast(iso, search, receiver, replace)? }
+    match method_at_symbol(iso, search, iso.root(R_REPLACE_SYMBOL))? {
+        .Some(f) => { return call(iso, f, search, [receiver, replace])? }
+        .None => {}
+    }
+    let subject = to_string(iso, receiver)?
+    let text = to_string(iso, search)?
+    let start = string_index_of(iso, subject, text, 0)
+    if start < 0 {
+        // Converted for the side effects.
+        if !is_callable(replace) { let _ = to_string(iso, replace)? }
+        return subject
+    }
+    replace_at(iso, subject, text, start.to_u64(), replace)?
+}
+/// The end of StringPrototypeReplace: puts the replacement in place of `text` at `start`.
+fn replace_at(iso: Iso, subject: Val, text: Val, start: u64, replace: Val) -> Val needs { Rt } fails { JsThrow } {
+    let replacement = replacement_for(iso, subject, text, start, replace)?
+    let end = start + str_len(text)
+    let head = string_concat(iso, substring(iso, subject, 0, start), replacement)?
+    string_concat(iso, head, substring(iso, subject, end, str_len(subject)))?
+}
+fn replacement_for(iso: Iso, subject: Val, text: Val, start: u64, replace: Val) -> Val needs { Rt } fails { JsThrow } {
+    if is_callable(replace) { return to_string(iso, call(iso, replace, iso.undefined(), [text, smi_u(start), subject])?)? }
+    simple_substitution(iso, subject, text, start, to_string(iso, replace)?)?
+}
+/// StringBuiltinsAssembler::GetSubstitution: a match without groups.
+fn simple_substitution(iso: Iso, subject: Val, text: Val, start: u64, template: Val) -> Val needs { Rt } fails { JsThrow } {
+    let dollar = string_index_of(iso, template, single_character_string(iso, 0x24), 0)
+    if dollar < 0 { return template }
+    let captures = new_fixed_array(iso, 1)
+    fa_set(iso, captures, 0, text)
+    get_substitution(iso, Match { subject: subject, matched: text, position: start, captures: captures, groups: iso.undefined() }, template, dollar.to_u64())?
+}
+
+/// StringPrototypeReplaceAll
+fn string_replace_all(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let receiver = a.receiver()
+    let search = a.arg(iso, 0)
+    let replace = a.arg(iso, 1)
+    require_object_coercible(iso, receiver, "String.prototype.replaceAll")?
+    if is_js_receiver(search) {
+        if is_regexp(iso, search)? { throw_if_not_global(iso, search)? }
+        let f = get_method(iso, search, iso.root(R_REPLACE_SYMBOL))?
+        if f != iso.undefined() { return call(iso, f, search, [receiver, replace])? }
+    }
+    let subject = to_string(iso, receiver)?
+    let text = to_string(iso, search)?
+    let is_function = is_callable(replace)
+    if !is_function { replace = to_string(iso, replace)? }
+    let n = str_len(text)
+    let position = string_index_of(iso, subject, text, 0)
+    if position < 0 { return subject }
+    let end: u64 = 0
+    let b = StringBuilder.new()
+    let flat = flatten(iso, subject)
+    while position >= 0 {
+        let at = position.to_u64()
+        let replacement = replacement_for(iso, subject, text, at, replace)?
+        b.push_part(iso, flat, end, at)?
+        b.push_string(iso, replacement)?
+        end = at + n
+        let next = at + std.num.max(n, 1)
+        position = if next > str_len(subject) { -1 } else { string_index_of(iso, subject, text, next) }
+    }
+    b.push_part(iso, flat, end, str_len(subject))?
+    b.finish(iso)
+}
+/// ThrowIfNotGlobal
+fn throw_if_not_global(iso: Iso, search: Val) needs { Rt } fails { JsThrow } {
+    let flags = get_named(iso, search, iso.root(R_FLAGS_STRING))?
+    require_object_coercible(iso, flags, "String.prototype.replaceAll")?
+    let text = to_string(iso, flags)?
+    if string_index_of(iso, text, single_character_string(iso, 0x67), 0) < 0 { throw_type_error(iso, .RegExpGlobalInvokedOnNonGlobal, [intern(iso, "String.prototype.replaceAll")])? }
+}
+
+/// StringPrototypeMatch and StringPrototypeSearch
+fn string_match(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    if is_string(a.receiver()) && is_fast_regexp(iso, a.arg(iso, 0), NC_REGEXP_MATCH_FUNCTION) { return regexp_match_fast(iso, a.arg(iso, 0), a.receiver())? }
+    match_or_search(iso, a, R_MATCH_SYMBOL, "String.prototype.match")?
+}
+fn string_search_builtin(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    if is_string(a.receiver()) && is_fast_regexp(iso, a.arg(iso, 0), NC_REGEXP_SEARCH_FUNCTION) { return regexp_search_fast(iso, a.arg(iso, 0), a.receiver())? }
+    match_or_search(iso, a, R_SEARCH_SYMBOL, "String.prototype.search")?
+}
+fn match_or_search(iso: Iso, a: Args, symbol: u64, method: str) -> Val needs { Rt } fails { JsThrow } {
+    let receiver = a.receiver()
+    let regexp = a.arg(iso, 0)
+    require_object_coercible(iso, receiver, method)?
+    if is_js_receiver(regexp) {
+        let f = get_method(iso, regexp, iso.root(symbol))?
+        if f != iso.undefined() { return call(iso, f, regexp, [receiver])? }
+    }
+    let s = to_string(iso, receiver)?
+    let rx = regexp_create(iso, regexp, iso.root(R_EMPTY_STRING))?
+    call(iso, get_named(iso, rx, iso.root(symbol))?, rx, [s])?
+}
+/// StringPrototypeMatchAll
+fn string_match_all(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let receiver = a.receiver()
+    let regexp = a.arg(iso, 0)
+    require_object_coercible(iso, receiver, "String.prototype.matchAll")?
+    if is_js_receiver(regexp) {
+        if is_regexp(iso, regexp)? {
+            let flags = get_named(iso, regexp, iso.root(R_FLAGS_STRING))?
+            if is_null_or_undefined(iso, flags) { throw_type_error(iso, .StringMatchAllNullOrUndefinedFlags, [])? }
+            let text = to_string(iso, flags)?
+            if string_index_of(iso, text, single_character_string(iso, 0x67), 0) < 0 { throw_type_error(iso, .RegExpGlobalInvokedOnNonGlobal, [intern(iso, "String.prototype.matchAll")])? }
+        }
+        match method_at_symbol(iso, regexp, iso.root(R_MATCH_ALL_SYMBOL))? {
+            .Some(f) => { return call(iso, f, regexp, [receiver])? }
+            .None => {}
+        }
+    }
+    let s = to_string(iso, receiver)?
+    let rx = regexp_create(iso, regexp, single_character_string(iso, 0x67))?
+    call(iso, get_named(iso, rx, iso.root(R_MATCH_ALL_SYMBOL))?, rx, [s])?
+}
+
+/// StringPrototypeSplit
+fn string_split(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let receiver = a.receiver()
+    let separator = a.arg(iso, 0)
+    let limit = a.arg(iso, 1)
+    if !is_string(receiver) || !is_string(separator) {
+        require_object_coercible(iso, receiver, "String.prototype.split")?
+        if is_string(receiver) && is_fast_regexp(iso, separator, NC_REGEXP_SPLIT_FUNCTION) { return regexp_split_fast(iso, separator, receiver, limit)? }
+        match method_at_symbol(iso, separator, iso.root(R_SPLIT_SYMBOL))? {
+            .Some(f) => { return call(iso, f, separator, [receiver, limit])? }
+            .None => {}
+        }
+    }
+    let subject = to_string(iso, receiver)?
+    let most: u32 = if limit == iso.undefined() { 0xffff_ffff } else { to_uint32(iso, limit)? }
+    let text = to_string(iso, separator)?
+    if most == 0 { return js_array_from(iso, []) }
+    if separator == iso.undefined() { return js_array_from(iso, [subject]) }
+    if str_len(text) == 0 { return if str_len(subject) == 0 { js_array_from(iso, []) } else { string_to_array(iso, subject, most) } }
+    let first = string_index_of(iso, subject, text, 0)
+    if first < 0 { return js_array_from(iso, [subject]) }
+    split_string(iso, subject, text, most, first.to_u64())
+}
+/// Runtime_StringToArray: the first `limit` code units.
+pub fn string_to_array(iso: Iso, s0: Val, limit: u32) -> Val needs { Rt } {
+    let s = flatten(iso, s0)
+    let n = std.num.min(str_len(s), limit.to_u64())
+    let elements = new_fixed_array(iso, n)
+    for i in 0..n { fa_set(iso, elements, i, single_character_string(iso, char_at(s, i))) }
+    new_js_array_with_elements(iso, elements, PACKED_ELEMENTS, n)
+}
+/// Runtime_StringSplit: `first` is where the first separator is.
+pub fn split_string(iso: Iso, subject0: Val, text0: Val, limit: u32, first: u64) -> Val needs { Rt } {
+    if limit == 0xffff_ffff {
+        let cached = results_cache_lookup(iso, R_STRING_SPLIT_CACHE, subject0, text0)
+        if cached.0 != SMI_ZERO { return new_js_array_with_elements(iso, cached.0, PACKED_ELEMENTS, fa_len(cached.0)) }
+    }
+    let subject = flatten(iso, subject0)
+    let text = flatten(iso, text0)
+    let n = str_len(text)
+    // The ends of the parts.
+    let ends: Vec<u64> = []
+    let at = first.to_i64()
+    while at >= 0 && ends.len() < limit.to_u64() {
+        ends.push(at.to_u64())
+        at = string_index_of(iso, subject, text, at.to_u64() + n)
+    }
+    if ends.len() < limit.to_u64() { ends.push(str_len(subject)) }
+    let elements = new_fixed_array(iso, ends.len())
+    let start: u64 = 0
+    for i in 0..ends.len() {
+        fa_set(iso, elements, i, substring(iso, subject, start, ends[i]))
+        start = ends[i] + n
+    }
+    if limit == 0xffff_ffff { results_cache_enter(iso, R_STRING_SPLIT_CACHE, subject, text, elements, iso.root(R_EMPTY_FIXED_ARRAY)) }
+    new_js_array_with_elements(iso, elements, PACKED_ELEMENTS, ends.len())
+}

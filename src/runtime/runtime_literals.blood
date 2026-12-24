@@ -1,4 +1,317 @@
-/// The runtime functions of V8 src/runtime/runtime-literals.cc. Nothing of them is ported yet.
+/// Literals: objects, arrays, regular expressions and template objects are copies of boilerplates.
+/// Port of V8 src/runtime/runtime-literals.cc, src/objects/template-objects.cc, the literals of
+/// src/builtins/builtins-constructor-gen.cc, and CloneObjectIC of src/ic/accessor-assembler.cc and src/ic/ic.cc
+///
+/// Left out: allocation mementos (they only serve optimizing compilers and the elements kinds of boilerplates), and the map of the result
+/// of a clone in the side step transitions: a source whose map cannot be the map of its clone is copied property by property.
 namespace v8
 
-pub fn install_literals_runtime(iso: Iso) needs { Rt } {}
+// AggregateLiteral::Flags and ObjectLiteral::Flags
+const LITERAL_FLAG_NEEDS_INITIAL_SITE: u64 = 4
+const LITERAL_FLAG_FAST_ELEMENTS: u64 = 8
+const LITERAL_FLAG_NULL_PROTOTYPE: u64 = 16
+
+/// The value of a description, with its own descriptions made into objects.
+fn materialize(iso: Iso, v: Val) -> Val needs { Rt } {
+    if has_type(v, ARRAY_BOILERPLATE_DESCRIPTION_TYPE) { return array_from_description(iso, v) }
+    if has_type(v, OBJECT_BOILERPLATE_DESCRIPTION_TYPE) { return object_from_description(iso, v, obd_flags(v)) }
+    v
+}
+/// CreateObjectLiteral and CreateObjectLiteralWithNullProto
+fn object_from_description(iso: Iso, d: Val, flags: u64) -> Val needs { Rt } {
+    let native = native_context(iso)
+    let n = obd_backing_store_size(d)
+    let null_prototype = flags & LITERAL_FLAG_NULL_PROTOTYPE != 0
+    let m = if null_prototype { ctx_get(native, NC_SLOW_OBJECT_WITH_NULL_PROTOTYPE_MAP) } else { object_literal_map(iso, native, n) }
+    let o = if map_is_dictionary(m) { new_slow_js_object_from_map(iso, m, n) } else { new_js_object_from_map(iso, m) }
+    // Normalize the elements of the boilerplate to save space if needed.
+    if flags & LITERAL_FLAG_FAST_ELEMENTS == 0 { normalize_elements(iso, o) }
+    for i in 0..obd_len(d) {
+        let v = materialize(iso, obd_value(d, i))
+        let set = try set_own_property(iso, o, key_of_value(iso, obd_name(d, i)), v, NONE)
+        check(set is .Ok(_), "a boilerplate property")
+    }
+    o
+}
+/// CreateArrayLiteral
+fn array_from_description(iso: Iso, d: Val) -> Val needs { Rt } {
+    let kind = array_boilerplate_kind(d)
+    let e = array_boilerplate_elements(d)
+    let n = fa_len(e)
+    if !is_double_kind(kind) && !is_cow_array(iso, e) {
+        e = copy_fixed_array(iso, e)
+        for i in 0..n { fa_set(iso, e, i, materialize(iso, fa_get(e, i))) }
+    } else if is_double_kind(kind) && n > 0 { e = copy_elements_store(iso, e) }
+    new_js_array_with_elements(iso, e, kind, n)
+}
+/// JSObjectWalkVisitor with an AllocationSiteUsageContext: copies a boilerplate and the objects in it.
+fn deep_copy(iso: Iso, o: Val) -> Val needs { Rt } fails { JsThrow } {
+    stack_check(iso)?
+    if map_is_deprecated(o.map()) { migrate_instance(iso, o) }
+    let c = copy_js_object(iso, o)
+    if !is_js_array(c) {
+        let m = c.map()
+        if !map_is_dictionary(m) {
+            let d = map_descriptors(m)
+            for i in 0..map_own_descriptors(m) {
+                let x = da_details(d, i)
+                let v = raw_field(iso, c, x)
+                if is_js_object(v) { set_raw_field(iso, c, x, deep_copy(iso, v)?) }
+            }
+        } else {
+            let d = c.f(JS_RECEIVER_PROPERTIES_OR_HASH)
+            for i in 0..hash_table_capacity(d) {
+                let v = nd_value(d, i)
+                if is_js_object(v) { nd_set_value(iso, d, i, deep_copy(iso, v)?) }
+            }
+        }
+    }
+    let kind = js_elements_kind(c)
+    let e = js_elements(c)
+    if fa_len(e) == 0 || is_double_kind(kind) || is_smi_kind(kind) { return c }
+    if kind == DICTIONARY_ELEMENTS {
+        for i in 0..hash_table_capacity(e) {
+            let v = num_value(e, i)
+            if is_js_object(v) { num_set_value(iso, e, i, deep_copy(iso, v)?) }
+        }
+    } else if !is_cow_array(iso, e) {
+        for i in 0..fa_len(e) {
+            let v = fa_get(e, i)
+            if is_js_object(v) { fa_set(iso, e, i, deep_copy(iso, v)?) }
+        }
+    }
+    c
+}
+/// Factory::NewAllocationSite, with a boilerplate
+fn new_literal_site(iso: Iso, boilerplate: Val) -> Val needs { Rt } {
+    let s = new_struct(iso, R_ALLOCATION_SITE_MAP, ALLOCATION_SITE_SIZE)
+    store_init(s, ALLOCATION_SITE_TRANSITION_INFO_OR_BOILERPLATE, boilerplate)
+    store_init(s, ALLOCATION_SITE_NESTED_SITE, SMI_ZERO)
+    store_init(s, ALLOCATION_SITE_DEPENDENT_CODE, iso.root(R_EMPTY_WEAK_ARRAY_LIST))
+    s.set_u64(ALLOCATION_SITE_PRETENURE_DATA, 0)
+    s
+}
+/// The boilerplate in a literal slot, or NO_VAL.
+@inline(always)
+fn slot_boilerplate(v: Val, slot: u64) -> Val needs { std.Unsafe } {
+    let site = feedback_get(v, slot)
+    if site.is_smi() { NO_VAL } else { site.val().f(ALLOCATION_SITE_TRANSITION_INFO_OR_BOILERPLATE) }
+}
+/// CreateLiteral
+fn create_literal(iso: Iso, v: Val, slot: u64, d: Val, flags: u64) -> Val needs { Rt } fails { JsThrow } {
+    let object = has_type(d, OBJECT_BOILERPLATE_DESCRIPTION_TYPE)
+    if v == iso.undefined() { return if object { object_from_description(iso, d, flags) } else { array_from_description(iso, d) } }
+    let site = feedback_get(v, slot)
+    if site.is_smi() {
+        if flags & LITERAL_FLAG_NEEDS_INITIAL_SITE == 0 && site.bits == 0 {
+            // PreInitializeLiteralSite: the first time there is no boilerplate, because the literal may never run again.
+            feedback_set(iso, v, slot, smi(1).strong())
+            return if object { object_from_description(iso, d, flags) } else { array_from_description(iso, d) }
+        }
+        let b = if object { object_from_description(iso, d, flags) } else { array_from_description(iso, d) }
+        feedback_set(iso, v, slot, new_literal_site(iso, b).strong())
+    }
+    deep_copy(iso, slot_boilerplate(v, slot))?
+}
+/// CreateObjectLiteral bytecode, with CreateShallowObjectLiteral as its fast path: copies of small objects without elements.
+pub fn create_object_literal(iso: Iso, v: Val, slot: u64, d: Val, flags: u8) -> Val needs { Rt } fails { JsThrow } {
+    if v != iso.undefined() && flags & LITERAL_FAST_CLONE_SUPPORTED != 0 {
+        let b = slot_boilerplate(v, slot)
+        if b != NO_VAL {
+            let m = b.map()
+            if !map_is_dictionary(m) && !map_is_deprecated(m) && js_elements(b) == iso.empty_fixed_array() && b.f(JS_RECEIVER_PROPERTIES_OR_HASH) == iso.empty_fixed_array() && map_construction_counter(m) == NO_SLACK_TRACKING {
+                let size = map_instance_size(m)
+                let r = allocate_raw(iso, size)
+                copy_words(r.addr(), b.addr(), size / 8)
+                // Heap number fields are mutable boxes, so every object needs its own.
+                let words = size / 8
+                for i in JS_OBJECT_SIZE / 8..words {
+                    let x = r.f(i * 8)
+                    if x.is_heap() && x.map() == iso.root(R_HEAP_NUMBER_MAP) { store_field(iso, r, i * 8, new_heap_number(iso, x.f64_at(HEAP_NUMBER_VALUE))) }
+                }
+                return r
+            }
+        }
+    }
+    create_literal(iso, v, slot, d, literal_runtime_flags(flags).to_u64())?
+}
+/// CreateArrayLiteral bytecode, with CreateShallowArrayLiteral as its fast path
+pub fn create_array_literal(iso: Iso, v: Val, slot: u64, d: Val, flags: u8) -> Val needs { Rt } fails { JsThrow } {
+    if v != iso.undefined() && flags & LITERAL_FAST_CLONE_SUPPORTED != 0 {
+        let b = slot_boilerplate(v, slot)
+        if b != NO_VAL && is_js_array(b) && has_fast_properties(b) && is_fast_kind(js_elements_kind(b)) {
+            // CloneFastJSArray
+            let e = js_elements(b)
+            if fa_len(e) > 0 && !is_cow_array(iso, e) { e = copy_elements_store(iso, e) }
+            return new_js_array_with_elements(iso, e, js_elements_kind(b), js_array_len(b))
+        }
+    }
+    create_literal(iso, v, slot, d, literal_runtime_flags(flags).to_u64())?
+}
+/// CreateEmptyArrayLiteral. V8 keeps an allocation site for the elements kind the arrays get; without mementos it would stay the first.
+pub fn create_empty_array_literal(iso: Iso, v: Val, slot: u64) -> Val needs { Rt } { new_js_array(iso, PACKED_SMI_ELEMENTS, 0, 0) }
+
+/// CreateRegExpLiteral and Runtime_CreateRegExpLiteral
+pub fn create_regexp_literal(iso: Iso, v: Val, slot: u64, pattern: Val, flags: u32) -> Val needs { Rt } fails { JsThrow } {
+    if v == iso.undefined() { return new_js_regexp(iso, pattern, flags)? }
+    let site = feedback_get(v, slot)
+    if !site.is_smi() {
+        let b = site.val()
+        let r = new_js_object_from_map(iso, function_initial_map(nc(iso, NC_REGEXP_FUNCTION)))
+        store_init(r, JS_REG_EXP_DATA, b.f(REG_EXP_BOILERPLATE_DESCRIPTION_DATA))
+        store_init(r, JS_REG_EXP_FLAGS, b.f(REG_EXP_BOILERPLATE_DESCRIPTION_FLAGS))
+        store_init(r, JS_REG_EXP_SIZE, SMI_ZERO)
+        return r
+    }
+    let r = new_js_regexp(iso, pattern, flags)?
+    if site.bits == 0 {
+        feedback_set(iso, v, slot, smi(1).strong())
+        return r
+    }
+    let b = new_struct(iso, R_REG_EXP_BOILERPLATE_DESCRIPTION_MAP, REG_EXP_BOILERPLATE_DESCRIPTION_SIZE)
+    store_init(b, REG_EXP_BOILERPLATE_DESCRIPTION_DATA, r.f(JS_REG_EXP_DATA))
+    store_init(b, REG_EXP_BOILERPLATE_DESCRIPTION_SOURCE, pattern)
+    store_init(b, REG_EXP_BOILERPLATE_DESCRIPTION_FLAGS, r.f(JS_REG_EXP_FLAGS))
+    feedback_set(iso, v, slot, b.strong())
+    r
+}
+
+// ---- { ...source }
+
+/// GetCloneModeForMap: whether a clone can have the map of the source.
+fn clone_has_identical_map(iso: Iso, m: Val) -> bool needs { Rt } {
+    if map_type(m) != JS_OBJECT_TYPE || map_is_dictionary(m) || map_is_prototype(m) || map_is_deprecated(m) { return false }
+    if !is_smi_or_object_kind(map_elements_kind(m)) || !only_simple_properties(m) || map_construction_counter(m) != NO_SLACK_TRACKING { return false }
+    if map_constructor(m) != nc(iso, NC_OBJECT_FUNCTION) || map_prototype(m) != nc(iso, NC_OBJECT_FUNCTION_PROTOTYPE) { return false }
+    let d = map_descriptors(m)
+    for i in 0..map_own_descriptors(m) {
+        let x = da_details(d, i)
+        if x.kind() != KIND_DATA || x.attributes() != NONE || is_any_private_name(da_key(d, i)) { return false }
+    }
+    true
+}
+/// CloneObjectIC. The slot has the map of the source, and as handler the map of the clone, which is the same here.
+pub fn clone_object_ic(iso: Iso, v: Val, slot: u64, source: Val, flags: u8) -> Val needs { Rt } fails { JsThrow } {
+    let null_prototype = flags.to_u64() & LITERAL_FLAG_NULL_PROTOTYPE != 0
+    if source.is_heap() && !null_prototype {
+        let m = source.map()
+        let known = v != iso.undefined() && feedback_get(v, slot).bits == m.bits | 2
+        if known || clone_has_identical_map(iso, m) {
+            if !known && v != iso.undefined() {
+                // FeedbackNexus::ConfigureCloneObject, without the polymorphic state
+                if feedback_get(v, slot) == iso.root(R_UNINITIALIZED_SYMBOL).strong() || feedback_get(v, slot).is_cleared() {
+                    feedback_set(iso, v, slot, m.weak())
+                    feedback_set(iso, v, slot + 1, m.weak())
+                } else {
+                    feedback_set(iso, v, slot, iso.root(R_MEGAMORPHIC_SYMBOL).strong())
+                    feedback_set(iso, v, slot + 1, iso.root(R_MEGAMORPHIC_SYMBOL).strong())
+                }
+            }
+            if !map_is_deprecated(m) {
+                let c = copy_js_object(iso, source)
+                return c
+            }
+        }
+    }
+    clone_object_slow(iso, source, null_prototype)?
+}
+/// CloneObjectSlowPath
+fn clone_object_slow(iso: Iso, source: Val, null_prototype: bool) -> Val needs { Rt } fails { JsThrow } {
+    let o = if null_prototype { object_create(iso, iso.null()) } else if is_js_object(source) && only_simple_properties(source.map()) {
+        let m = source.map()
+        let map = object_literal_map(iso, native_context(iso), map_inobject_properties(m) - map_unused_inobject_properties(m))
+        if map_is_dictionary(map) { new_slow_js_object_from_map(iso, map, 8) } else { new_js_object_from_map(iso, map) }
+    } else { new_js_object(iso, nc(iso, NC_OBJECT_FUNCTION)) }
+    if is_null_or_undefined(iso, source) { return o }
+    copy_data_properties(iso, o, source, [], false)?
+    o
+}
+
+// ---- Prototype assignments in a row: f.prototype.a = ..; f.prototype.b = ..
+
+/// Runtime_SetPrototypeProperties, by its slow path: SetPrototypePropertiesSlow. The lazy closures of V8 are behind a flag that is off.
+fn runtime_set_prototype_properties(iso: Iso, a: RuntimeArgs) -> Val needs { Rt } fails { JsThrow } {
+    let context = iso.root(R_CURRENT_CONTEXT)
+    let o = a.arg(0)
+    let d = a.arg(1)
+    let slot = a.arg(3).usmi()
+    let r = iso.undefined()
+    for i in 0..obd_len(d) {
+        let p = get_property(iso, o, key_of_name(iso, iso.root(R_PROTOTYPE_STRING)))?
+        let v = obd_value(d, i)
+        if has_type(v, SHARED_FUNCTION_INFO_TYPE) {
+            v = new_closure(iso, v, context, fa_get(a.arg(2), slot))
+            slot += 1
+        }
+        let _ = set_object_property(iso, p, obd_name(d, i), v, .ByLanguageMode)?
+        r = v
+    }
+    r
+}
+
+// ---- Template objects
+
+/// The map of template objects: a frozen array with the fields raw, function literal id and slot id.
+fn template_map(iso: Iso, native: Val) -> Val needs { Rt } fails { JsThrow } {
+    let known = ctx_get(native, NC_JS_ARRAY_TEMPLATE_LITERAL_OBJECT_MAP)
+    if is_map(known) { return known }
+    let m = map_copy_as_elements_kind(iso, function_initial_map(ctx_get(native, NC_ARRAY_FUNCTION)), PACKED_ELEMENTS, false)
+    map_set_instance_size(m, TEMPLATE_LITERAL_OBJECT_SIZE)
+    map_set_inobject_unused(m, 3)
+    let o = new_js_object_from_map(iso, m)
+    store_init(o, JS_ARRAY_LENGTH, SMI_ZERO)
+    let fixed = DONT_ENUM | DONT_DELETE | READ_ONLY
+    let _ = define_own_property(iso, o, key_of_name(iso, iso.root(R_RAW_STRING)), PropertyDescriptor.of_data(o, fixed), .Throw)?
+    let _ = define_own_property(iso, o, key_of_name(iso, iso.root(R_TEMPLATE_LITERAL_FUNCTION_LITERAL_ID_SYMBOL)), PropertyDescriptor.of_data(SMI_ZERO, fixed), .Throw)?
+    let _ = define_own_property(iso, o, key_of_name(iso, iso.root(R_TEMPLATE_LITERAL_SLOT_ID_SYMBOL)), PropertyDescriptor.of_data(SMI_ZERO, fixed), .Throw)?
+    let _ = set_integrity_level(iso, o, FROZEN, .Throw)?
+    ctx_set(iso, native, NC_JS_ARRAY_TEMPLATE_LITERAL_OBJECT_MAP, o.map())
+    o.map()
+}
+/// TemplateObjectDescription::GetTemplateObject and Factory::NewJSArrayForTemplateLiteralArray
+fn runtime_get_template_object(iso: Iso, a: RuntimeArgs) -> Val needs { Rt } fails { JsThrow } {
+    let d = a.arg(0)
+    let shared = a.arg(1)
+    let slot = a.arg(2)
+    let native = native_context(iso)
+    let id = smi_u(shared.u32_at(SHARED_FUNCTION_INFO_FUNCTION_LITERAL_ID).to_u64())
+    let script = shared.f(SHARED_FUNCTION_INFO_SCRIPT)
+    let weak_map = ctx_get(native, NC_TEMPLATE_WEAKMAP)
+    let list = if weak_map == iso.undefined() { iso.the_hole() } else { object_table_lookup(iso, weak_map, script) }
+    if list != iso.the_hole() {
+        for i in 0..al_len(list) {
+            let t = al_get(list, i)
+            if t.f(TEMPLATE_LITERAL_OBJECT_FUNCTION_LITERAL_ID) == id && t.f(TEMPLATE_LITERAL_OBJECT_SLOT_ID) == slot { return t }
+        }
+    }
+    let map = template_map(iso, native)?
+    let raw_strings = d.f(TEMPLATE_OBJECT_DESCRIPTION_RAW_STRINGS)
+    let raw = new_js_array_with_elements(iso, raw_strings, PACKED_ELEMENTS, fa_len(raw_strings))
+    let _ = set_integrity_level(iso, raw, FROZEN, .Throw)?
+    let cooked = d.f(TEMPLATE_OBJECT_DESCRIPTION_COOKED_STRINGS)
+    let t = new_js_object_from_map(iso, map)
+    store_field(iso, t, JS_OBJECT_ELEMENTS, cooked)
+    store_init(t, JS_ARRAY_LENGTH, smi_u(fa_len(cooked)))
+    store_field(iso, t, TEMPLATE_LITERAL_OBJECT_RAW, raw)
+    store_init(t, TEMPLATE_LITERAL_OBJECT_FUNCTION_LITERAL_ID, id)
+    store_init(t, TEMPLATE_LITERAL_OBJECT_SLOT_ID, slot)
+    // Insert the template object into the cached template array list.
+    let more = array_list_add(iso, if list == iso.the_hole() { new_array_list(iso, 1) } else { list }, t)
+    if more != list {
+        let table = if weak_map == iso.undefined() { new_ephemeron_table(iso, 1) } else { weak_map }
+        ctx_set(iso, native, NC_TEMPLATE_WEAKMAP, object_table_put(iso, table, script, more))
+    }
+    t
+}
+
+fn runtime_create_object_literal(iso: Iso, a: RuntimeArgs) -> Val needs { Rt } fails { JsThrow } { create_literal(iso, a.arg(0), a.arg(1).usmi(), a.arg(2), a.arg(3).usmi())? }
+fn runtime_create_regexp_literal(iso: Iso, a: RuntimeArgs) -> Val needs { Rt } fails { JsThrow } { create_regexp_literal(iso, a.arg(0), a.arg(1).usmi(), a.arg(2), a.arg(3).usmi().to_u32())? }
+
+pub fn install_literals_runtime(iso: Iso) needs { Rt } {
+    let e = entry_id()
+    set_runtime_function(iso, RT_CREATE_OBJECT_LITERAL, Sys.runtime_entry(e, |i, move a| js(i, try runtime_create_object_literal(i, a))))
+    set_runtime_function(iso, RT_CREATE_ARRAY_LITERAL, Sys.runtime_entry(e, |i, move a| js(i, try runtime_create_object_literal(i, a))))
+    set_runtime_function(iso, RT_CREATE_REG_EXP_LITERAL, Sys.runtime_entry(e, |i, move a| js(i, try runtime_create_regexp_literal(i, a))))
+    set_runtime_function(iso, RT_SET_PROTOTYPE_PROPERTIES, Sys.runtime_entry(e, |i, move a| js(i, try runtime_set_prototype_properties(i, a))))
+    set_runtime_function(iso, RT_GET_TEMPLATE_OBJECT, Sys.runtime_entry(e, |i, move a| js(i, try runtime_get_template_object(i, a))))
+}

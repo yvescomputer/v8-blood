@@ -1,4 +1,185 @@
-/// The builtins of Function.prototype and the function constructors. Nothing of them is ported yet; V8 has them in builtins-function.cc, function.tq of src/builtins.
+/// The builtins of Function and Function.prototype, and the constructors of generator and async functions.
+/// Port of V8 src/builtins/builtins-function.cc, src/builtins/function.tq, Generate_FunctionPrototypeApply and
+/// Generate_FunctionPrototypeCall of src/builtins/x64/builtins-x64.cc, and CallOrConstructWithArrayLike of src/builtins/builtins-call-gen.cc
 namespace v8
 
-pub fn install_function_builtins(iso: Iso, native: Val, global: Val) needs { Rt } {}
+pub fn install_function_builtins(iso: Iso, native: Val, global: Val) needs { Rt } {
+    let e = entry_id()
+    set_builtin_code(iso, ctx_get(native, NC_FUNCTION_FUNCTION), Sys.entry(e, |i, a| js(i, try create_dynamic_function(i, a, "function"))))
+    set_builtin_code(iso, ctx_get(native, NC_GENERATOR_FUNCTION_FUNCTION), Sys.entry(e, |i, a| js(i, try create_dynamic_function(i, a, "function*"))))
+    set_builtin_code(iso, ctx_get(native, NC_ASYNC_FUNCTION_FUNCTION), Sys.entry(e, |i, a| js(i, try create_dynamic_function(i, a, "async function"))))
+    set_builtin_code(iso, ctx_get(native, NC_ASYNC_GENERATOR_FUNCTION_FUNCTION), Sys.entry(e, |i, a| js(i, try create_dynamic_function(i, a, "async function*"))))
+    let prototype = ctx_get(native, NC_FUNCTION_PROTOTYPE)
+    // %Function.prototype% itself returns undefined: Builtin::kEmptyFunction
+    set_builtin_code(iso, prototype, Sys.entry(e, |i, a| i.undefined()))
+    ctx_set(iso, native, NC_FUNCTION_PROTOTYPE_APPLY, install_function(iso, prototype, "apply", Sys.entry(e, |i, a| js(i, try function_apply(i, a))), 2, false))
+    let _ = install_function(iso, prototype, "bind", Sys.entry(e, |i, a| js(i, try function_bind(i, a))), 1, false)
+    let _ = install_function(iso, prototype, "call", Sys.entry(e, |i, a| js(i, try function_call(i, a))), 1, false)
+    ctx_set(iso, native, NC_FUNCTION_TO_STRING, install_function(iso, prototype, "toString", Sys.entry(e, |i, a| js(i, try function_to_string_builtin(i, a.receiver()))), 0, false))
+    ctx_set(iso, native, NC_FUNCTION_HAS_INSTANCE, install_function_as(iso, prototype, iso.root(R_HAS_INSTANCE_SYMBOL), "[Symbol.hasInstance]", Sys.entry(e, |i, a| js(i, try function_has_instance(i, a))), 1, true, DONT_ENUM | DONT_DELETE | READ_ONLY))
+    install_accessor(iso, prototype, iso.root(R_ARGUMENTS_STRING), "arguments", Sys.entry(e, |i, a| js(i, try legacy_arguments(i, a.receiver()))), Sys.entry(e, |i, a| js(i, try legacy_setter(i, a.receiver()))))
+    install_accessor(iso, prototype, iso.root(R_CALLER_STRING), "caller", Sys.entry(e, |i, a| js(i, try legacy_caller(i, a.receiver()))), Sys.entry(e, |i, a| js(i, try legacy_setter(i, a.receiver()))))
+    // GetThrowTypeErrorIntrinsic: Builtin::kStrictPoisonPillThrower
+    let pill = accessor_pair_of_strict_callee(native).f(ACCESSOR_PAIR_GETTER)
+    set_builtin_code(iso, pill, Sys.entry(e, |i, a| js(i, try type_error<Val>(i, .StrictPoisonPill, []))))
+}
+fn accessor_pair_of_strict_callee(native: Val) -> Val needs { std.Unsafe } { da_value(map_descriptors(ctx_get(native, NC_STRICT_ARGUMENTS_MAP)), 1).val() }
+
+// ---- calls with a list of arguments
+
+/// The elements of a FixedArray as arguments. The caller keeps the array alive until the call is over.
+pub fn fixed_array_values(list: Val, n: u64) -> Vec<Val> needs { std.Unsafe } {
+    let r: Vec<Val> = Vec.with_capacity<Val>(n)
+    for i in 0..n { r.push(fa_get(list, i)) }
+    r
+}
+/// CallWithArrayLike: Reflect.apply and Function.prototype.apply
+pub fn call_with_array_like(iso: Iso, f: Val, this: Val, arguments: Val) -> Val needs { Rt } fails { JsThrow } {
+    if !is_callable(f) { return throw_target_non_function(iso, f, "Function.prototype.apply")? }
+    let list = create_list_from_array_like(iso, arguments, false)?
+    let r = call(iso, f, this, fixed_array_values(list, fa_len(list)))?
+    keep_alive(list)
+    r
+}
+/// ConstructWithArrayLike: Reflect.construct
+pub fn construct_with_array_like(iso: Iso, f: Val, arguments: Val, new_target: Val) -> Val needs { Rt } fails { JsThrow } {
+    if !is_constructor(f) { return type_error<Val>(iso, .NotConstructor, [f])? }
+    if !is_constructor(new_target) { return type_error<Val>(iso, .NotConstructor, [new_target])? }
+    let list = create_list_from_array_like(iso, arguments, false)?
+    let r = construct(iso, f, fixed_array_values(list, fa_len(list)), new_target)?
+    keep_alive(list)
+    r
+}
+/// Runtime_ThrowTargetNonFunction
+pub fn throw_target_non_function(iso: Iso, v: Val, name: str) -> Val needs { Rt } fails { JsThrow } {
+    let t = type_of(iso, v)
+    let what = if v == iso.null() { "null" } else if v == iso.undefined() { "undefined" } else if string_is(t, "object") { "an object" } else { "a ${string_text(iso, t)}" }
+    type_error<Val>(iso, .TargetNonFunction, [intern(iso, name), no_side_effects_to_string(iso, v), new_string(iso, what)])?
+}
+fn function_apply(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let arguments = a.arg(iso, 1)
+    if is_null_or_undefined(iso, arguments) {
+        if !is_callable(a.receiver()) { return throw_called_non_callable<Val>(iso, a.receiver())? }
+        return call(iso, a.receiver(), a.arg(iso, 0), [])?
+    }
+    call_with_array_like(iso, a.receiver(), a.arg(iso, 0), arguments)?
+}
+fn function_call(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    if !is_callable(a.receiver()) { return throw_called_non_callable<Val>(iso, a.receiver())? }
+    call(iso, a.receiver(), a.arg(iso, 0), a.rest(1))?
+}
+
+// ---- bind, toString, hasInstance
+
+fn function_bind(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let target = a.receiver()
+    if !is_callable(target) { return type_error<Val>(iso, .FunctionBind, [])? }
+    let args = a.rest(1)
+    let prototype = get_prototype(iso, target)?
+    let f = new_bound_function(iso, target, a.arg(iso, 0), args, prototype)?
+    copy_name_and_length(iso, f, target, iso.root(R_BOUND__STRING), args.len())?
+    f
+}
+fn function_to_string_builtin(iso: Iso, f: Val) -> Val needs { Rt } fails { JsThrow } {
+    if !is_callable(f) { return type_error<Val>(iso, .NotGeneric, [new_string(iso, "Function.prototype.toString"), iso.root(R_CAP_FUNCTION_STRING)])? }
+    function_to_string(iso, f)
+}
+fn function_has_instance(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } { iso.boolean(ordinary_has_instance(iso, a.receiver(), a.arg(iso, 0))?) }
+
+// ---- the arguments and caller properties of sloppy functions: src/builtins/accessors.cc
+
+/// SharedFunctionInfo::IsSloppyNormalJSFunction
+fn is_sloppy_normal_function(f: Val) -> bool needs { std.Unsafe } { is_js_function(f) && sfi_kind(function_shared(f)) == FK_NORMAL && !sfi_is_strict(function_shared(f)) }
+/// AllowAccessToFunction
+fn allow_access_to_function(iso: Iso, f: Val) -> bool needs { std.Unsafe } { ctx_get(native_context(iso), NC_SECURITY_TOKEN) == ctx_get(function_native_context(f), NC_SECURITY_TOKEN) }
+fn legacy_setter(iso: Iso, f: Val) -> Val needs { Rt } fails { JsThrow } { if is_sloppy_normal_function(f) { iso.undefined() } else { type_error<Val>(iso, .StrictPoisonPill, [])? } }
+/// Accessors::GetLegacyFunctionArguments: a new arguments object for the innermost call of the function that still runs, or null.
+@overflow(wrap)
+fn legacy_arguments(iso: Iso, f: Val) -> Val needs { Rt } fails { JsThrow } {
+    if !is_sloppy_normal_function(f) { return type_error<Val>(iso, .StrictPoisonPill, [])? }
+    if !allow_access_to_function(iso, f) || sfi_is_native(function_shared(f)) { return iso.null() }
+    let fp = iso.g(ISO_FRAME)
+    while fp != 0 {
+        let g = Val { bits: ld(fp - FRAME_FUNCTION) }
+        if !allow_access_to_function(iso, g) { return iso.null() }
+        if g == f {
+            // GetFrameArguments
+            let n = Val { bits: ld(fp - FRAME_ARGC) }.usmi()
+            let o = new_js_object_from_map(iso, nc(iso, NC_SLOPPY_ARGUMENTS_MAP))
+            store_init(o, JS_ARGUMENTS_LENGTH, smi_u(n))
+            store_field(iso, o, JS_ARGUMENTS_CALLEE, f)
+            let values = new_fixed_array(iso, n)
+            for i in 0..n {
+                let v = Val { bits: ld(fp + FRAME_ARGUMENTS + 8 + i * 8) }
+                // SanitizeArgument
+                fa_set(iso, values, i, if v == iso.the_hole() { iso.undefined() } else { v })
+            }
+            store_field(iso, o, JS_OBJECT_ELEMENTS, values)
+            return o
+        }
+        fp = ld(fp)
+    }
+    iso.null()
+}
+/// Accessors::GetLegacyFunctionCaller, FindCaller
+@overflow(wrap)
+fn legacy_caller(iso: Iso, f: Val) -> Val needs { Rt } fails { JsThrow } {
+    if !is_sloppy_normal_function(f) { return type_error<Val>(iso, .StrictPoisonPill, [])? }
+    if sfi_is_native(function_shared(f)) { return iso.null() }
+    let fp = iso.g(ISO_FRAME)
+    let found = false
+    while fp != 0 {
+        let g = Val { bits: ld(fp - FRAME_FUNCTION) }
+        if !allow_access_to_function(iso, g) { return iso.null() }
+        let s = function_shared(g)
+        // FindNextNonTopLevelNativeOrUserJavaScript
+        if found && sfi_flags(s) & SFI_TOP_LEVEL == 0 && (sfi_is_native(s) || sfi_is_user_javascript(iso, s)) { return if sfi_is_strict(s) { iso.null() } else { g } }
+        if g == f { found = true }
+        fp = ld(fp)
+    }
+    iso.null()
+}
+
+// ---- functions made from strings
+
+/// CreateDynamicFunction: https://tc39.es/ecma262/#sec-createdynamicfunction. `token` is how such a function starts.
+fn create_dynamic_function(iso: Iso, a: Args, token: str) -> Val needs { Rt } fails { JsThrow } {
+    let n = a.count()
+    let target = a.target()
+    let native = function_native_context(target)
+    // Builtins::AllowDynamicFunction asks the embedder's access checks, which do not exist here.
+    let source = new_string(iso, "($token anonymous(")
+    let body = iso.root(R_EMPTY_STRING)
+    for i in 0..n {
+        let s = to_string(iso, a.arg(iso, i))?
+        if i + 1 == n {
+            body = s
+            break
+        }
+        if i > 0 { source = string_concat(iso, source, new_string(iso, ","))? }
+        source = string_concat(iso, source, s)?
+    }
+    source = string_concat(iso, source, new_string(iso, "\n"))?
+    let parameters_end = str_len(source)
+    source = string_concat(iso, source, new_string(iso, ") {\n"))?
+    source = string_concat(iso, source, body)?
+    source = string_concat(iso, source, new_string(iso, "\n})"))?
+    if ctx_get(native, NC_ALLOW_CODE_GEN_FROM_STRINGS) == iso.boolean(false) { return throw_code_generation_refused(iso, native)? }
+    let outer = compile_validated_string(iso, native, source, true, parameters_end.to_i64())?
+    let f = call(iso, outer, ctx_get(native, NC_GLOBAL_PROXY), [])?
+    sfi_set_flags(function_shared(f), SFI_NAME_AS_ANONYMOUS, SFI_NAME_AS_ANONYMOUS)
+    let new_target = a.new_target()
+    if new_target == iso.undefined() || new_target == target { return f }
+    // A subclass of Function: the function needs another map.
+    let m = derived_map(iso, target, new_target)?
+    new_js_function_with_map(iso, function_shared(f), function_context(f), m, NO_VAL)
+}
+/// NativeContext::ErrorMessageForCodeGenerationFromStrings
+pub fn throw_code_generation_refused(iso: Iso, native: Val) -> Val needs { Rt } fails { JsThrow } {
+    let message = ctx_get(native, NC_ERROR_MESSAGE_FOR_CODE_GEN_FROM_STRINGS)
+    if message == iso.undefined() { message = new_string(iso, "Code generation from strings disallowed for this context") }
+    throw(iso, new_error(iso, NC_EVAL_ERROR_FUNCTION, .CodeGenFromStrings, [message]))?
+    message
+}
+/// Compiler::GetFunctionFromValidatedString
+fn compile_validated_string(iso: Iso, native: Val, source: Val, single_function: bool, parameters_end: i64) -> Val needs { Rt } fails { JsThrow } { unimplemented<Val>("Compiler::GetFunctionFromValidatedString") }
