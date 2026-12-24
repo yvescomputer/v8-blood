@@ -26,6 +26,10 @@ if (mode !== 'none') count = require('./shim.cjs').install(oracle, tmp, mode, /R
 let ok = true, text = '';
 try {
   vm.runInThisContext((/flags:\s*\[[^\]]*onlyStrict/.test(src) ? '"use strict";\n' : '') + src, { filename: file });
-} catch (e) { ok = false; text = [String(e?.message ?? e).replace(/\n/g, ' '), ...String(e?.stack).split('\n').filter(l => /^ +at .*/.test(l) && l.includes(path.basename(file)))].slice(0, 3).join(' | '); }
+} catch (e) {
+  ok = false;
+  // A test that removed builtins can break the search for its stack frames.
+  try { text = [String(e?.message ?? e).replace(/\n/g, ' '), ...String(e?.stack).split('\n').filter(l => /^ +at .*/.test(l) && l.includes(path.basename(file)))].slice(0, 3).join(' | '); } catch { text = e?.message; }
+}
 fs.writeSync(1, `${ok ? 'PASS' : 'FAIL'} ${count.n} ${text}\n`);
 process.exit(ok ? 0 : 1);
