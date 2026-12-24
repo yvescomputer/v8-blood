@@ -21,6 +21,12 @@ SKIPPED_FOLDERS = {'wasm/': 'WebAssembly', 'wasm-': 'WebAssembly', 'asm/': 'WebA
                    'sandbox/': 'the V8 sandbox', 'tools/': "tests of V8's tools", 'fuzzing/': 'the fuzzing build'}
 
 
+# Tests of the optimizing compilers run like all others, with natives such as %OptimizeFunctionOnNextCall that do nothing. Some also ask
+# which tier a function or a regular expression has reached; if such a test fails, it is counted apart, as `tiers`.
+ASKS_FOR_TIER = re.compile(r'\b(isOptimized|isUnoptimized|isMaglevved|isTurboFanned|isBaseline|isInterpreted|topFrameIs\w+|assertOptimized)\b'
+                           r'|%(GetOptimizationStatus|ActiveTierIs\w+|CurrentFrameIsTurbofan|IsTurboFanFunction|Regexp\w+|RegExp\w+Code)\b')
+
+
 class Variables(dict):
     """The build's variables in conditions of the status file; those that are not here are false."""
     def __missing__(self, key):
@@ -104,16 +110,14 @@ def main():
     p.add_argument('-v', action='store_true')
     p.add_argument('--shell', default='out/d8')
     p.add_argument('--flags', default='')
-    p.add_argument('--tiers', action='store_true', help='also run the tests of the optimizing tiers, for which natives like %%OptimizeFunctionOnNextCall do nothing')
     p.add_argument('--results')
     args = p.parse_args()
     args.shell = os.path.abspath(args.shell)
-    full = dict(has_webassembly=True, i18n=True, has_maglev=True, lower_limits_mode=True)
+    full = dict(has_webassembly=True, i18n=True, has_maglev=True, lower_limits_mode=True, js_shared_memory=True, pointer_compression=True)
     without = lambda key: rules(**{**full, key: False})
     kinds = [('V8 skips it in every build', rules(**full)), ('WebAssembly', without('has_webassembly')), ('Intl', without('i18n')),
-             ('V8 builds with lower limits', without('lower_limits_mode'))]
-    if not args.tiers:
-        kinds += [('optimizing tiers', without('has_maglev')), ('optimizing tiers', rules(lite_mode=True, **full))]
+             ('V8 builds with lower limits', without('lower_limits_mode')), ('heaps that isolates share', without('js_shared_memory')),
+             ('V8 builds with pointer compression', without('pointer_compression'))]
     exact, prefix = rules()
     todo, skipped = [], collections.Counter()
     for d, dirs, files in os.walk(ROOT):
@@ -138,13 +142,16 @@ def main():
     results = {}
     with concurrent.futures.ThreadPoolExecutor(args.j) as ex:
         may_fail = {n: f for n, _, f in todo}
+        path_of = {n: p for n, p, _ in todo}
         for name, status, out, cmd in ex.map(lambda t: run(t[0], t[1], args), todo):
             if status != 'pass' and may_fail[name]:
                 status = 'expected'
+            if status not in ('pass', 'expected') and ASKS_FOR_TIER.search(open(path_of[name], encoding='utf-8', errors='replace').read()):
+                status = 'tiers'
             count[status] += 1
             results[name] = status
             if status not in ('pass', 'expected'):
-                groups['timeout' if status == 'timeout' else reason(out)].append(name)
+                groups['timeout' if status == 'timeout' else 'asks for a tier: ' * (status == 'tiers') + reason(out)].append(name)
                 if args.v:
                     print('----', name, status, ' '.join(cmd), sep='\n')
                     print(out[-3000:])
