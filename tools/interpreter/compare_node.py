@@ -9,7 +9,7 @@ the instruction that they go to. Prints how many functions are the same, and wit
 """
 import argparse, collections, concurrent.futures, os, re, subprocess, sys, tempfile
 
-JS = "const {Script} = require('vm'); const s = require('fs').readFileSync(process.argv[1], 'utf8'); try { new Script('(', {filename: 'x'}) } catch (e) { `${e}` } console.log(['===', 'start'].join(' ')); try { new Script(s, {filename: 'x'}) } catch (e) { console.log(['===', 'threw', e].join(' ')) }"
+JS = "const {Script} = require('vm'); const s = require('fs').readFileSync(process.argv[1], 'utf8'); try { new Script('(', {filename: 'x'}) } catch (e) { `${e}` } console.log(['===', 'start'].join(' ')); try { new Script(s, {filename: 'x'}) } catch (e) { console.log(['===', 'threw', e].join(' ')) } console.log(['===', 'end'].join(' '))"
 FLAGS = ['--no-lazy', '--print-bytecode', '--allow-natives-syntax', '--no-flush-bytecode', '--no-enable-lazy-source-positions', '--stack-size=900']
 LINE = re.compile(r'^(.{9})0x[0-9a-f]+ @ +(\d+) : (?:[0-9a-f]{2} )+ *(.*)$')
 
@@ -61,35 +61,52 @@ def constant(t):
 EMBEDDED = re.compile(r'^((?:Add|Sub|Mul|Div|Mod|Exp|Bitwise(?:Or|Xor|And|Not)|Shift(?:Left|Right|RightLogical)|Inc|Dec|Negate|ToNumber|ToNumeric)(?:Smi)?(?:\.\w+)?(?: .*?)?),? ?(?:FBV|EmbeddedFeedback)\[(\w*)\]$')
 
 
+# Bytecodes::IsWithoutExternalSideEffects
+QUIET = re.compile(r'Ldar|LdaZero|LdaSmi|LdaUndefined|LdaNull|Lda(The|Tdz)?Hole|LdaTrue|LdaFalse|LdaConstant|Lda(Immutable)?(Current)?ContextSlot|Star|Mov|PushContext|PopContext|'
+                   r'TestReferenceEqual|TestUndetectable|TestNull|TestUndefined|TestTypeOf|Jump(?!Loop)|SwitchOn|Return')
+
+
 def normal(f):
     name, lines, rest = f
     lines = [(at, position, EMBEDDED.sub(r'\1', text)) for at, position, text in lines]
-    slots = sorted({int(n) for _, _, text in lines for n in re.findall(r'FBV\[(\d+)\]', text)})
-    lines = [(at, position, re.sub(r'FBV\[(\d+)\]', lambda m: 'FBV#%d' % slots.index(int(m[1])), text)) for at, position, text in lines]
+    slots = sorted({int(n) for _, _, text in lines if not text.startswith('CreateClosure') for n in re.findall(r'FBV\[(\d+)\]', text)})
+    # Closures have a numbering of their own.
+    lines = [(at, position, text if text.startswith('CreateClosure') else re.sub(r'FBV\[(\d+)\]', lambda m: 'FBV#%d' % slots.index(int(m[1])), text)) for at, position, text in lines]
     # Variables that are initialized before a closure is made need no check in it any more. So checks are left out, and then the numbers of
     # constants are different.
     kept = []
     moved = {}
     pending = ''
     skip = -1
+    fewer = False
     for i, (at, position, text) in enumerate(lines):
         if re.match(r'Throw\w+(Tdz)?Hole', text):
             moved[at] = None
             pending = position if position.strip() else pending
-            # An assignment saves the value, loads the variable for the check and loads the value again.
-            if len(kept) > 1 and kept[-2][2].startswith('Star') and lines[i + 1][2] == 'Ldar ' + kept[-2][2][4:].strip(): 
-                for x in kept[-2:]:
+            # An assignment loads the variable for the check, and then the value again, which it may have saved for that.
+            if kept and i + 1 < len(lines) and lines[i + 1][2].startswith('Ldar '):
+                saved = len(kept) > 1 and kept[-2][2] in ('Star' + lines[i + 1][2][6:], 'Star ' + lines[i + 1][2][5:])
+                n = 2 if saved else 1
+                for x in kept[-n:]:
                     moved[x[0]] = None
                     pending = x[1] if x[1].strip() else pending
-                del kept[-2:]
-                skip = i + 1
+                del kept[-n:]
+                if saved:
+                    skip = i + 1
+                    fewer = True
             continue
         if i == skip:
             moved[at] = None
             continue
-        if pending and not position.strip():
+        # Tests of values that may be anything have a position only now, and so do the returns after a finally block.
+        if text.startswith('JumpIfToBoolean') and 'E>' in position or text == 'Return' and any('->' in r for r in rest):
+            position = ''
+        # A position waits for a bytecode that can throw.
+        if position.strip():
+            pending = ''
+        elif pending and ('S>' in pending or not QUIET.match(text)):
             position = pending
-        pending = ''
+            pending = ''
         for k in moved:
             moved[k] = at if moved[k] is None else moved[k]
         kept.append((at, position, re.sub(r'\[\d+:', '[', text)))
@@ -98,7 +115,12 @@ def normal(f):
 
     def place(at):
         return '@%d' % index[at] if at in index else '@end'
-    index.update({k: index[v] for k, v in moved.items() if v is not None})
+    for k in moved:
+        v = moved[k]
+        while v in moved:
+            v = moved[v]
+        if v is not None:
+            index[k] = index[v]
     out = list(r for r in rest if r.startswith(('Parameter', 'Register')))
     for at, position, text in lines:
         text = re.sub(r'EmbeddedFeedback\[[^\]]*\]', 'EmbeddedFeedback', text)
@@ -111,12 +133,16 @@ def normal(f):
         m = re.match(r'^ *\( *(\d+), *(\d+)\)  ->  *(\d+) \((.*)\)$', r)
         if m:
             out.append('handler ' + ' '.join(place(int(m[i])) for i in (1, 2, 3)) + ' ' + m[4])
-    return out
+    return out, fewer
 
 
 # What V8 has changed since the one in Node, by what the listings then have: how generators resume and yield, the initializers of class
 # members, and the super constructor, which is looked up on its own now.
-NEWER = re.compile(r'SuspendGenerator|SwitchOnGeneratorState|class_fields_symbol|FindNonDefaultConstructorOrConstruct')
+NEWER = re.compile(r'SuspendGenerator|SwitchOnGeneratorState|class_fields_symbol|GetSuperConstructor|_initializer>|FindNonDefaultConstructorOrConstruct')
+
+
+# Which variables count as never assigned, or as assigned only once: defaults in patterns and variables with one assignment are new.
+SLOTS = re.compile(r'Immutable|NoCell')
 
 
 def run(command):
@@ -132,7 +158,7 @@ def run(command):
 
 def compare(o, path):
     theirs, _ = run([o.node] + FLAGS + ['-e', JS, path])
-    theirs = theirs.partition('=== start')[2]
+    theirs = theirs.partition('=== start')[2].rpartition('=== end')[0]
     ours, error = run([o.shell] + FLAGS + ['--compile-only', path])
     a, b = [(n, older(l), r) for n, l, r in functions(theirs)], [(n, older(l), r) for n, l, r in functions(ours)]
     if '=== threw' in theirs:
@@ -142,20 +168,22 @@ def compare(o, path):
     same = newer = 0
     different = []
     for i in range(max(len(a), len(b))):
-        x = normal(a[i]) if i < len(a) else ['no function']
-        y = normal(b[i]) if i < len(b) else ['no function']
+        name = (a[i] if i < len(a) else b[i])[0]
+        x, fewer = normal(a[i]) if i < len(a) else (['no function'], False)
+        y, _ = normal(b[i]) if i < len(b) else (['no function'], False)
+        # The value that a check saved took a register.
+        if fewer and len(x) > 1 and len(y) > 1 and x[1].startswith('Register') and y[1].startswith('Register'):
+            x[1] = y[1]
         # The initializers of class members have names of their own now.
         if x == y and (a[i][0] == b[i][0] or b[i][0].endswith('_initializer>')):
             same += 1
             continue
-        name = (a[i] if i < len(a) else b[i])[0]
-        at = next((k for k in range(min(len(x), len(y))) if x[k] != y[k]), min(len(x), len(y)))
-        if x == y:
-            x, y, at = [a[i][0]], [b[i][0]], 0
-        if any(NEWER.search(l) for l in x + y):
+        if any(NEWER.search(l) for l in x + y) or [SLOTS.sub('', l) for l in x] == [SLOTS.sub('', l) for l in y] and x != y:
             newer += 1
-            if len(x) and len(y):
-                continue
+            continue
+        if x == y:
+            x, y = [name], [b[i][0]]
+        at = next((k for k in range(min(len(x), len(y))) if x[k] != y[k]), min(len(x), len(y)))
         different.append((name, at, x[at] if at < len(x) else '', y[at] if at < len(y) else ''))
     return path, same, newer, different, ''
 
