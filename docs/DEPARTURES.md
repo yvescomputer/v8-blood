@@ -20,6 +20,8 @@
 - Elements: no left-trimming, no allocation sites (so no feedback about elements kinds), and typed array elements are
   converted through f64. All typed array constructors have one instance type. The memory of resizable buffers is allocated
   at its maximum size at once instead of being reserved and committed.
+- Elements of a sealed object stay non-configurable when they become a dictionary. V8 (Node 26 too) makes them configurable
+  again after `Object.defineProperty(sealed, 0, {writable: false})`, which the specification forbids.
 - Strings: search is a plain scan, a young string is internalized in place, `hash_combine` and the map cache's hash are
   other functions than V8's, external strings have no finalizer, the table of the first 100 number strings is not made in
   advance, and the double string cache stores the halves of a double as Smis.
