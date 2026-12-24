@@ -1,0 +1,510 @@
+/// Tests of what the interpreter and the compilers build on: contexts and looking names up in them, feedback vectors, bytecode and
+/// handler tables, array buffers and typed arrays, string wrappers, copies of objects, the global object of another realm.
+/// Cases from V8 test/unittests/objects/{feedback-vector,object}-unittest.cc, test/unittests/api/global-object-unittest.cc (without the API),
+/// test/unittests/heap/heap-unittest.cc and test/mjsunit/{regress,es6,harmony}/typedarray*.js, with*.js.
+namespace v8
+
+// ---- contexts
+
+/// A scope info with these variables in the context, in this order.
+fn scope_of(iso: Iso, flags: u32, names: [(str, u32)]) -> Val needs { Rt } {
+    let s = new_scope_info(iso, flags, names.len(), 0)
+    for i in 0..names.len() {
+        let lexical = names[i].1 == MODE_LET || names[i].1 == MODE_CONST
+        si_set_local(iso, s, i, str(iso, names[i].0), VariableInfo.new(names[i].1, !lexical, false, false, i.to_u32(), false))
+    }
+    s
+}
+fn find_name(iso: Iso, c: Val, name: str) -> ContextVariable needs { Rt } { no_throw(iso, try context_lookup(iso, c, str(iso, name), true, true)) }
+
+test "context lookup: the chain, with, script contexts and the global object" { provide { std.Unsafe } { provide { Sys } {
+    with_realm(0) { iso =>
+        let native = native_context(iso)
+        // let s; const k; at the top, function f(a) { { let b; with (o) { try {} catch (e) { HERE } } } }
+        let script = new_script_context(iso, native, scope_of(iso, SCOPE_SCRIPT, [("s", MODE_LET), ("k", MODE_CONST)]))
+        ctx_set(iso, native, NC_SCRIPT_CONTEXT_TABLE, script_context_table_add(iso, ctx_get(native, NC_SCRIPT_CONTEXT_TABLE), script, false))
+        let f_info = scope_of(iso, SCOPE_FUNCTION | si_function_variable_bits(VAR_CONTEXT), [("a", MODE_VAR)])
+        si_set_function_name(iso, f_info, str(iso, "f"))
+        si_set_function_name_slot(f_info, MIN_CONTEXT_SLOTS + 1)
+        let f = new_function_context(iso, script, f_info)
+        let block = new_block_context(iso, f, scope_of(iso, SCOPE_BLOCK, [("b", MODE_LET)]))
+        initialize_context(iso, block)
+        assert ctx_get(block, MIN_CONTEXT_SLOTS) == iso.root(R_TDZ_HOLE_VALUE)
+        let o = new_object(iso)
+        put(iso, o, "w", smi(1))
+        put(iso, o, "hidden", smi(2))
+        put(iso, o, "b", smi(3))
+        let unscopables = new_object(iso)
+        put(iso, unscopables, "hidden", iso.boolean(true))
+        put(iso, unscopables, "w", iso.boolean(false))
+        assert no_throw(iso, try set_property(iso, o, key_of_name(iso, iso.root(R_UNSCOPABLES_SYMBOL)), unscopables, .Throw))
+        let with = new_with_context(iso, block, new_with_scope_info(iso, ctx_scope_info(block)), o)
+        let catch_ = new_catch_context(iso, with, scope_of(iso, SCOPE_CATCH, [("e", MODE_VAR)]), smi(5))
+        define(iso, ctx_get(native, EXTENSION_INDEX), "g", smi(6), NONE)
+
+        let e = find_name(iso, catch_, "e")
+        assert e.holder == catch_ && e.index == THROWN_OBJECT_INDEX && ctx_get(catch_, e.index) == smi(5)
+        // The object of `with` wins over the block, but not for what it calls unscopable.
+        assert find_name(iso, catch_, "w").holder == o && find_name(iso, catch_, "b").holder == o
+        assert find_name(iso, catch_, "hidden").holder == NO_VAL
+        let b = find_name(iso, block, "b")
+        assert b.holder == block && b.index == MIN_CONTEXT_SLOTS && b.mode == MODE_LET && b.needs_initialization && b.attributes == NONE
+        let a = find_name(iso, catch_, "a")
+        assert a.holder == f && a.index == MIN_CONTEXT_SLOTS && a.mode == MODE_VAR && !a.needs_initialization
+        let name = find_name(iso, catch_, "f")
+        assert name.holder == f && name.index == MIN_CONTEXT_SLOTS + 1 && name.attributes == READ_ONLY && name.is_sloppy_function_name
+        let k = find_name(iso, catch_, "k")
+        assert k.holder == script && k.index == MIN_CONTEXT_SLOTS + 1 && k.attributes == READ_ONLY && k.mode == MODE_CONST
+        // From the native context, the script context table knows.
+        assert find_name(iso, native, "s").holder == script && find_name(iso, native, "k").attributes == READ_ONLY
+        assert find_name(iso, catch_, "g").holder == ctx_get(native, EXTENSION_INDEX) && find_name(iso, catch_, "g").index == NOT_FOUND
+        assert find_name(iso, catch_, "Object").holder == ctx_get(native, EXTENSION_INDEX)
+        assert find_name(iso, catch_, "nope").holder == NO_VAL
+        // Without the chain, only the context itself is searched.
+        assert no_throw(iso, try context_lookup(iso, catch_, str(iso, "a"), false, true)).holder == NO_VAL
+        assert closure_context(catch_) == f && declaration_context(catch_) == f && enclosing_context(catch_, SCRIPT_CONTEXT_TYPE) == script
+    }
+} } }
+
+test "context lookup: eval extensions" { provide { std.Unsafe } { provide { Sys } {
+    with_realm(0) { iso =>
+        // A sloppy eval declares variables in the extension object of the function's context.
+        let info = scope_of(iso, SCOPE_FUNCTION | SI_HAS_CONTEXT_EXTENSION_SLOT | SI_SLOPPY_EVAL_CAN_EXTEND_VARS, [("a", MODE_VAR)])
+        let f = new_function_context(iso, native_context(iso), info)
+        assert ctx_get(f, EXTENSION_INDEX) == iso.undefined()
+        assert find_name(iso, f, "a").index == MIN_CONTEXT_EXTENDED_SLOTS
+        let extension = new_js_object(iso, nc(iso, NC_CONTEXT_EXTENSION_FUNCTION))
+        ctx_set(iso, f, EXTENSION_INDEX, extension)
+        put(iso, extension, "x", smi(1))
+        assert find_name(iso, f, "x").holder == extension
+        // It behaves as if it had no prototype.
+        assert find_name(iso, f, "toString").holder == ctx_get(native_context(iso), EXTENSION_INDEX)
+        assert find_name(iso, f, "a").holder == f
+    }
+} } }
+
+// ---- feedback vectors
+
+fn vector_of(iso: Iso, s: FeedbackSpec) -> Val needs { Rt } {
+    let f = test_function(iso, "f", 0)
+    sfi_set_feedback_metadata(iso, function_shared(f), new_feedback_metadata(iso, s))
+    ensure_feedback_vector(iso, f)
+}
+
+test "feedback: FeedbackVectorTest.VectorStructure" { provide { std.Unsafe } { provide { Sys } {
+    with_realm(0) { iso =>
+        let one = new_feedback_spec()
+        assert one.add(SLOT_FOR_IN) == 0
+        assert feedback_vector_len(vector_of(iso, one)) == 1
+        let call = new_feedback_spec()
+        assert call.add(SLOT_CALL) == 0
+        assert feedback_vector_len(vector_of(iso, call)) == 2
+
+        let s = new_feedback_spec()
+        for i in 0..3u64 { assert s.add(SLOT_FOR_IN) == i }
+        for i in 0..5u64 { assert s.add(SLOT_CALL) == 3 + i * 2 }
+        let v = vector_of(iso, s)
+        assert feedback_vector_len(v) == 3 + 5 * feedback_slot_size(SLOT_CALL)
+        for i in 0..3u64 { assert feedback_kind(iso, v, i) == SLOT_FOR_IN }
+        for i in 0..5u64 { assert feedback_kind(iso, v, 3 + i * 2) == SLOT_CALL && feedback_kind(iso, v, 4 + i * 2) == SLOT_INVALID }
+
+        let c = new_feedback_spec()
+        let _ = c.add(SLOT_FOR_IN)
+        assert c.add_closure(0) == 0 && c.add_closure(7) == 1
+        let _ = c.add(SLOT_FOR_IN)
+        let f = test_function(iso, "f", 0)
+        let m = new_feedback_metadata(iso, c)
+        assert feedback_metadata_closures(m) == 2 && feedback_metadata_closure_parameters(m, 1) == 7
+        sfi_set_feedback_metadata(iso, function_shared(f), m)
+        let w = ensure_feedback_vector(iso, f)
+        assert function_feedback_vector(f) == w && has_feedback_vector(f)
+        assert fa_get(function_closure_cells(f), 0).f(FEEDBACK_CELL_VALUE) == iso.undefined()
+        // Slots hold weak references, and clearing gives them their first value again.
+        feedback_set(iso, w, 0, native_context(iso).weak())
+        assert feedback_get(w, 0).is_weak()
+        assert feedback_vector_clear(iso, w)
+        assert !feedback_get(w, 0).is_weak() && !feedback_vector_clear(iso, w)
+    }
+} } }
+
+// ---- bytecode
+
+test "bytecode: arrays and handler tables" { provide { std.Unsafe } { provide { Sys } {
+    with_realm(0) { iso =>
+        let handlers = new_handler_table(iso, [
+            HandlerRange { start: 2, end: 20, offset: 30, prediction: 0, data: 1 },
+            HandlerRange { start: 5, end: 10, offset: 12, prediction: 1, data: 2 },
+            HandlerRange { start: 22, end: 24, offset: 40, prediction: 4, data: -3 },
+        ])
+        // The innermost range wins. The end is not in it.
+        for (pc, want) in [(0u32, 0u32), (2, 30), (4, 30), (5, 12), (9, 12), (10, 30), (19, 30), (20, 0), (22, 40), (23, 40), (24, 0)] {
+            let r = find_handler(handlers, pc)
+            assert if r is .Some(h) { h.offset == want } else { want == 0 }
+        }
+        if find_handler(handlers, 22) is .Some(h) { assert h.data == -3 && h.prediction == 4 }
+        let code = new_bytecode_array(iso, [1, 2, 3, 4, 5, 6, 7, 8, 9], 4, 2, 3, 0, fixed_array_of(iso, [smi(7), str(iso, "c")]), handlers)
+        collect_garbage(iso, GC_FULL)
+        verify_heap(iso, false)
+        assert bytecode_len(code) == 9 && bytecode_at(code, 0) == 1 && bytecode_at(code, 8) == 9
+        assert bytecode_registers(code) == 4 && bytecode_parameters(code) == 2
+        assert fa_get(bytecode_constants(code), 0) == smi(7) && bytecode_handlers(code) == handlers
+        bytecode_set(code, 3, 200)
+        assert bytecode_at(code, 2) == 3 && bytecode_at(code, 3) == 200 && bytecode_at(code, 4) == 5
+    }
+} } }
+
+// ---- array buffers and typed arrays
+
+fn new_buffer(iso: Iso, n: u64) -> Val needs { Rt } { new_array_buffer(iso, n, false) ?? fatal<Val>("no memory for a test") }
+fn new_typed(iso: Iso, kind: u8, n: u64) -> Val needs { Rt } { new_typed_array_of_length(iso, kind, n) ?? fatal<Val>("no memory for a test") }
+fn typed_text(iso: Iso, a: Val) -> str needs { Rt } {
+    let out = ""
+    for i in 0..typed_length(a) {
+        let t = text_of(iso, typed_get(iso, a, i))
+        out = if i == 0 { t } else { "$out,$t" }
+    }
+    out
+}
+const TYPED_KINDS: [u8; 12] = [UINT8_ELEMENTS, INT8_ELEMENTS, UINT16_ELEMENTS, INT16_ELEMENTS, UINT32_ELEMENTS, INT32_ELEMENTS, BIGUINT64_ELEMENTS, BIGINT64_ELEMENTS, UINT8_CLAMPED_ELEMENTS, FLOAT32_ELEMENTS, FLOAT64_ELEMENTS, FLOAT16_ELEMENTS]
+
+test "typed arrays: conversions of every kind" { provide { std.Unsafe } { provide { Sys } {
+    with_realm(0) { iso =>
+        let numbers: [f64] = [0.0, 1.5, 2.5, -1.0, 255.0, 256.0, 65537.0, 2147483648.0, -2147483649.0, 0.0 / 0.0, 1.0 / 0.0, 1e300]
+        for (kind, want) in [
+            (UINT8_ELEMENTS, "0,1,2,255,255,0,1,0,255,0,0,0"),
+            (INT8_ELEMENTS, "0,1,2,-1,-1,0,1,0,-1,0,0,0"),
+            (UINT16_ELEMENTS, "0,1,2,65535,255,256,1,0,65535,0,0,0"),
+            (INT16_ELEMENTS, "0,1,2,-1,255,256,1,0,-1,0,0,0"),
+            (UINT32_ELEMENTS, "0,1,2,4294967295,255,256,65537,2147483648,2147483647,0,0,0"),
+            (INT32_ELEMENTS, "0,1,2,-1,255,256,65537,-2147483648,2147483647,0,0,0"),
+            (UINT8_CLAMPED_ELEMENTS, "0,2,2,0,255,255,255,255,0,0,255,255"),
+            (FLOAT32_ELEMENTS, "0,1.5,2.5,-1,255,256,65537,2147483648,-2147483648,NaN,Infinity,Infinity"),
+            (FLOAT64_ELEMENTS, "0,1.5,2.5,-1,255,256,65537,2147483648,-2147483649,NaN,Infinity,1e+300"),
+            (FLOAT16_ELEMENTS, "0,1.5,2.5,-1,255,256,Infinity,Infinity,-Infinity,NaN,Infinity,Infinity"),
+        ] {
+            let a = new_typed(iso, kind, 12)
+            for i in 0..12u64 { assert no_throw(iso, try set_property(iso, a, key_of_index(i), new_number(iso, numbers[i]), .Throw)) }
+            assert typed_text(iso, a) == want
+            // The constructor's name is its prototype's.
+            assert text_of(iso, look(iso, look(iso, a, "constructor"), "BYTES_PER_ELEMENT")) == text_of(iso, smi_u(1 << elements_kind_shift(kind)))
+        }
+        let big = new_typed(iso, BIGINT64_ELEMENTS, 2)
+        let unsigned = new_typed(iso, BIGUINT64_ELEMENTS, 2)
+        let minus = new_bigint(iso, [1], true)
+        for a in [big, unsigned] { assert no_throw(iso, try set_property(iso, a, key_of_index(1), minus, .Throw)) }
+        assert typed_text(iso, big) == "0,-1" && typed_text(iso, unsigned) == "0,18446744073709551615"
+        assert thrown(iso, try set_property(iso, big, key_of_index(0), smi(1), .Throw)) == "TypeError: Cannot convert 1 to a BigInt"
+        assert thrown(iso, try set_property(iso, new_typed(iso, UINT8_ELEMENTS, 1), key_of_index(0), minus, .Throw)) == "TypeError: Cannot convert a BigInt value to a number"
+    }
+} } }
+
+test "typed arrays: integer indexed exotic objects" { provide { std.Unsafe } { provide { Sys } {
+    with_realm(0) { iso =>
+        let a = new_typed(iso, INT32_ELEMENTS, 3)
+        for i in 0..3u64 { typed_set(a, i, smi_u(i + 10)) }
+        // Stores out of bounds do nothing, and neither do the numeric strings that are not indices.
+        for name in ["3", "-0", "1.5", "-1", "Infinity", "NaN"] {
+            assert no_throw(iso, try set_property(iso, a, key(iso, name), smi(1), .Throw))
+            assert look(iso, a, name) == iso.undefined() && attributes_of(iso, a, name) == ABSENT
+            assert erase(iso, a, name)
+        }
+        // Not canonical: ordinary properties.
+        put(iso, a, "01", smi(1))
+        put(iso, a, "1e3", smi(2))
+        assert look(iso, a, "01") == smi(1) && joined(iso, no_throw(iso, try own_property_keys(iso, a))) == "0,1,2,01,1e3"
+        assert attributes_of(iso, a, "1") == NONE && !erase(iso, a, "1")
+        let value = PropertyDescriptor.of_value(smi(77))
+        assert no_throw(iso, try define_own_property(iso, a, key(iso, "1"), value, .Throw))
+        assert typed_text(iso, a) == "10,77,12"
+        assert thrown(iso, try define_own_property(iso, a, key(iso, "3"), value, .Throw)) == "TypeError: Invalid typed array index"
+        assert thrown(iso, try define_own_property(iso, a, key(iso, "-0"), value, .Throw)) == "TypeError: Invalid typed array index"
+        let hidden = PropertyDescriptor.of_value(smi(77))
+        hidden.set_enumerable(false)
+        assert thrown(iso, try define_own_property(iso, a, key(iso, "0"), hidden, .Throw)) == "TypeError: Cannot redefine property: 0"
+        assert thrown(iso, try set_integrity_level(iso, a, FROZEN, .Throw)) == "TypeError: Cannot freeze array buffer views with elements"
+        // Searching, filling, reversing, copying between kinds over the same memory.
+        assert typed_includes(iso, a, smi(77), 0, 3) && !typed_includes(iso, a, str(iso, "77"), 0, 3)
+        assert typed_index_of(a, smi(12), 0, 3) == 2 && typed_last_index_of(a, smi(10), 2) == 0 && typed_index_of(a, smi(10), 1, 3) == NOT_FOUND
+        typed_reverse(a)
+        assert typed_text(iso, a) == "12,77,10"
+        typed_fill(a, smi(-1), 1, 3)
+        assert typed_text(iso, a) == "12,-1,-1"
+        let b = new_buffer(iso, 16)
+        let bytes = new_typed_array(iso, UINT8_ELEMENTS, b, 0, .Some(16))
+        for i in 0..4u64 { typed_set(bytes, i, smi_u(i + 1)) }
+        let words = new_typed_array(iso, UINT16_ELEMENTS, b, 0, .Some(8))
+        typed_copy(bytes, 0, words, 0, 4)
+        assert typed_text(iso, words) == "1,2,3,4,0,0,0,0"
+    }
+} } }
+
+test "array buffers: memory, detaching, views" { provide { std.Unsafe } { provide { Sys } {
+    with_realm(0) { iso =>
+        let roots = RootList.new(iso)
+        let start = iso.g(ISO_EXTERNAL_BYTES)
+        let b = roots.push(new_buffer(iso, 1000))
+        let v = roots.push(new_typed_array(iso, UINT8_ELEMENTS, roots.get(b), 8, .Some(100)))
+        for _ in 0..10 { let _ = new_buffer(iso, 5000) }
+        assert iso.g(ISO_EXTERNAL_BYTES) == start + 51000
+        typed_set(roots.get(v), 0, smi(9))
+        collect_unseen(iso, GC_FULL)
+        // The memory of dead buffers is gone, and the live one kept its contents.
+        assert iso.g(ISO_EXTERNAL_BYTES) == start + 1000 && typed_get(iso, roots.get(v), 0) == smi(9)
+        // Detaching a buffer with one view marks the view, and leaves the protector alone.
+        assert is_protector_intact(iso, R_ARRAY_BUFFER_DETACHING_PROTECTOR)
+        no_throw(iso, try array_buffer_detach(iso, roots.get(b), .None))
+        assert iso.g(ISO_EXTERNAL_BYTES) == start && is_protector_intact(iso, R_ARRAY_BUFFER_DETACHING_PROTECTOR)
+        assert has_type(roots.get(v), JS_DETACHED_TYPED_ARRAY_TYPE) && typed_length(roots.get(v)) == 0
+        assert look(iso, roots.get(v), "0") == iso.undefined()
+        no_throw(iso, try array_buffer_detach(iso, roots.get(b), .None))
+        // With two views, the protector tells optimized code.
+        let c = new_buffer(iso, 64)
+        let one = new_typed_array(iso, FLOAT64_ELEMENTS, c, 0, .Some(8))
+        let two = new_data_view(iso, c, 8, .Some(16))
+        no_throw(iso, try array_buffer_detach(iso, c, .None))
+        assert !is_protector_intact(iso, R_ARRAY_BUFFER_DETACHING_PROTECTOR) && typed_length(one) == 0 && buffer_flag(view_buffer(two), BUFFER_WAS_DETACHED)
+        // Detach keys
+        let d = new_buffer(iso, 8)
+        array_buffer_set_detach_key(iso, d, str(iso, "key"))
+        assert thrown(iso, try array_buffer_detach(iso, d, .None)) == "TypeError: Provided key doesn't match [[ArrayBufferDetachKey]]"
+        assert thrown(iso, try array_buffer_detach(iso, d, .Some(str(iso, "other")))) == "TypeError: Provided key doesn't match [[ArrayBufferDetachKey]]"
+        no_throw(iso, try array_buffer_detach(iso, d, .Some(str(iso, "key"))))
+        assert buffer_flag(d, BUFFER_WAS_DETACHED)
+        assert new_array_buffer(iso, MAX_ARRAY_BUFFER_LENGTH + 1, false) is .None
+        // Shared buffers are not detached.
+        let shared = new_array_buffer(iso, 8, true) ?? iso.undefined()
+        no_throw(iso, try array_buffer_detach(iso, shared, .None))
+        assert buffer_byte_length(shared) == 8
+        roots.release(iso)
+    }
+} } }
+
+test "array buffers: elements move off the heap when the buffer is asked for" { provide { std.Unsafe } { provide { Sys } {
+    with_realm(0) { iso =>
+        for kind in TYPED_KINDS {
+            let a = new_typed(iso, kind, 3)
+            assert typed_array_is_on_heap(a)
+            for i in 0..3u64 { typed_set(a, i, if is_bigint_typed_kind(kind) { new_bigint(iso, [i + 5], false) } else { smi_u(i + 5) }) }
+            collect_garbage(iso, GC_FULL)
+            assert typed_text(iso, a) == "5,6,7"
+            let b = typed_array_get_buffer(iso, a)
+            assert !typed_array_is_on_heap(a) && typed_text(iso, a) == "5,6,7"
+            assert buffer_byte_length(b) == 3 << elements_kind_shift(kind) && typed_array_get_buffer(iso, a) == b
+            verify_heap(iso, false)
+        }
+        let large = new_typed(iso, FLOAT64_ELEMENTS, 9)
+        assert !typed_array_is_on_heap(large) && typed_length(large) == 9
+        assert typed_length(new_typed(iso, INT8_ELEMENTS, 0)) == 0
+    }
+} } }
+
+test "array buffers: resizable and growable" { provide { std.Unsafe } { provide { Sys } {
+    with_realm(0) { iso =>
+        let b = new_resizable_array_buffer(iso, 16, 40, false) ?? iso.undefined()
+        let fixed = new_typed_array(iso, INT32_ELEMENTS, b, 4, .Some(3))
+        let tracking = new_typed_array(iso, INT32_ELEMENTS, b, 8, .None)
+        assert is_rab_gsab_kind(js_elements_kind(fixed)) && typed_length(fixed) == 3 && typed_length(tracking) == 2
+        typed_set(fixed, 2, smi(42))
+        assert array_buffer_resize(iso, b, 27) && typed_length(tracking) == 4 && typed_length(fixed) == 3
+        assert typed_text(iso, tracking) == "0,42,0,0"
+        // Smaller: the fixed one is out of bounds, and comes back with zeros.
+        assert array_buffer_resize(iso, b, 12) && typed_length_or_out_of_bounds(fixed) == OUT_OF_BOUNDS && typed_length(fixed) == 0
+        assert typed_length(tracking) == 1 && look(iso, fixed, "0") == iso.undefined()
+        assert array_buffer_resize(iso, b, 4) && typed_length_or_out_of_bounds(tracking) == OUT_OF_BOUNDS
+        assert array_buffer_resize(iso, b, 40) && typed_length(tracking) == 8 && typed_text(iso, fixed) == "0,0,0"
+        assert !array_buffer_resize(iso, b, 41) && buffer_byte_length(b) == 40
+        let g = new_resizable_array_buffer(iso, 8, 32, true) ?? iso.undefined()
+        let view = new_typed_array(iso, UINT8_ELEMENTS, g, 0, .None)
+        assert typed_length(view) == 8 && array_buffer_resize(iso, g, 32) && typed_length(view) == 32
+        assert !array_buffer_resize(iso, g, 31) && buffer_byte_length(g) == 32
+        no_throw(iso, try array_buffer_detach(iso, b, .None))
+        assert typed_length(tracking) == 0
+    }
+} } }
+
+// ---- strings as objects, copies, other realms
+
+test "strings: ObjectTest.LookupIteratorWithStringLookupStartObject" { provide { std.Unsafe } { provide { Sys } {
+    with_realm(0) { iso =>
+        // As the library has it: without it, String objects print like others.
+        let _ = install_function(iso, function_prototype(nc(iso, NC_STRING_FUNCTION)), "toString", BUILTIN_ILLEGAL, 0, true)
+        let s = str(iso, "some boom")
+        for name in ["abc", "-10", "blah"] { assert no_throw(iso, try get_property(iso, s, key(iso, name))) == iso.undefined() }
+        assert look(iso, s, "length") == smi(9) && text_of(iso, look(iso, s, "0")) == "s" && look(iso, s, "9") == iso.undefined()
+        for name in ["length", "blah", "0"] {
+            assert !no_throw(iso, try set_property(iso, s, key(iso, name), str(iso, "15"), .ReturnFalse))
+            assert thrown(iso, try set_property(iso, s, key(iso, name), str(iso, "15"), .Throw)) != ""
+        }
+        assert thrown(iso, try set_property(iso, s, key(iso, "blah"), smi(1), .Throw)) == "TypeError: Cannot create property 'blah' on string 'some boom'"
+        assert thrown(iso, try set_property(iso, s, key(iso, "0"), smi(1), .Throw)) == "TypeError: Cannot assign to read only property '0' of string 'some boom'"
+        // A String object: characters are own, read-only and enumerable; others go to its elements.
+        let o = no_throw(iso, try to_object(iso, s, NO_VAL))
+        assert attributes_of(iso, o, "0") == READ_ONLY | DONT_DELETE && attributes_of(iso, o, "length") == READ_ONLY | DONT_DELETE | DONT_ENUM
+        put(iso, o, "12", smi(1))
+        put(iso, o, "x", smi(2))
+        assert joined(iso, no_throw(iso, try own_property_keys(iso, o))) == "0,1,2,3,4,5,6,7,8,12,length,x"
+        assert !erase(iso, o, "3") && erase(iso, o, "12") && look(iso, o, "12") == iso.undefined()
+        assert thrown(iso, try set_property(iso, o, key(iso, "3"), smi(1), .Throw)) == "TypeError: Cannot assign to read only property '3' of object '[object String]'"
+        define(iso, o, "20", smi(5), DONT_ENUM)
+        assert attributes_of(iso, o, "20") == DONT_ENUM && look(iso, o, "20") == smi(5) && text_of(iso, look(iso, o, "5")) == "b"
+    }
+} } }
+
+test "objects: HeapTest.JSObjectCopy" { provide { std.Unsafe } { provide { Sys } {
+    with_realm(0) { iso =>
+        let o = new_object(iso)
+        put(iso, o, "first", smi(1))
+        put(iso, o, "second", smi(2))
+        put(iso, o, "0", str(iso, "a"))
+        put(iso, o, "1", str(iso, "b"))
+        for i in 0..20u64 { put(iso, o, "p$i", new_heap_number(iso, 0.5)) }
+        let c = copy_js_object(iso, o)
+        assert c != o && c.map() == o.map()
+        for name in ["0", "1", "first", "second", "p19"] { assert strict_equals(look(iso, o, name), look(iso, c, name)) }
+        // Flip the values of the copy.
+        put(iso, c, "first", smi(2))
+        put(iso, c, "0", str(iso, "b"))
+        put(iso, c, "p19", new_heap_number(iso, 1.5))
+        assert look(iso, o, "first") == smi(1) && text_of(iso, look(iso, o, "0")) == "a" && text_of(iso, look(iso, o, "p19")) == "0.5"
+        assert look(iso, c, "first") == smi(2) && text_of(iso, look(iso, c, "0")) == "b" && text_of(iso, look(iso, c, "p19")) == "1.5"
+    }
+} } }
+
+test "global objects: GlobalObjectTest" { provide { std.Unsafe } { provide { Sys } {
+    with_realm(0) { iso =>
+        let one = native_context(iso)
+        let global1 = ctx_get(one, NC_GLOBAL_PROXY)
+        let two = create_environment(iso)
+        let global2 = ctx_get(two, NC_GLOBAL_PROXY)
+        assert one != two && global1 != global2 && ctx_get(two, NC_OBJECT_FUNCTION) != ctx_get(one, NC_OBJECT_FUNCTION)
+        // The realms trust each other.
+        ctx_set(iso, two, NC_SECURITY_TOKEN, ctx_get(one, NC_SECURITY_TOKEN))
+        // KeysGlobalObject_Regress2764: through the proxy of another realm.
+        put(iso, global2, "a", str(iso, "a"))
+        put(iso, global2, "42", str(iso, "42"))
+        iso.set_root(R_CURRENT_CONTEXT, one)
+        assert joined(iso, no_throw(iso, try own_keys(iso, global2, ENUMERABLE_STRINGS, true))) == "42,a"
+        let all = joined(iso, no_throw(iso, try own_property_keys(iso, global2)))
+        assert all.contains("42,") && all.contains(",a") && all.contains("Object,Function,Array")
+        // KeysGlobalObject_SetPrototype
+        assert no_throw(iso, try set_prototype(iso, global1, global2, true, .Throw))
+        assert no_throw(iso, try get_prototype(iso, global1)) == global2
+        assert text_of(iso, look(iso, global1, "a")) == "a" && attributes_of(iso, global1, "a") == ABSENT
+        // StrictUndeclaredGlobalVariable: what is on the prototype of the global object is not declared.
+        put(iso, global2, "x", smi(100))
+        let global = ctx_get(one, EXTENSION_INDEX)
+        assert no_throw(iso, try set_prototype(iso, global, global2, true, .Throw))
+        assert look(iso, global, "x") == smi(100)
+        assert thrown(iso, try set_property(iso, global, key(iso, "undeclared"), smi(42), .Throw)) == "ReferenceError: undeclared is not defined"
+        verify_heap(iso, false)
+    }
+} } }
+
+// ---- function kinds and arguments objects
+
+test "functions: every kind has the properties of its kind" { provide { std.Unsafe } { provide { Sys } {
+    with_realm(0) { iso =>
+        let tag = key_of_name(iso, iso.root(R_TO_STRING_TAG_SYMBOL))
+        // kind, constructor, has a prototype property, name of its constructor, tag
+        for (kind, constructs, has_prototype, constructor, name) in [
+            (FK_NORMAL, true, true, "Function", ""), (FK_ARROW, false, false, "Function", ""), (FK_CONCISE_METHOD, false, false, "Function", ""),
+            (FK_GETTER, false, false, "Function", ""), (FK_GENERATOR, false, true, "GeneratorFunction", "GeneratorFunction"),
+            (FK_ASYNC, false, false, "AsyncFunction", "AsyncFunction"), (FK_ASYNC_ARROW, false, false, "AsyncFunction", "AsyncFunction"),
+            (FK_ASYNC_GENERATOR, false, true, "AsyncGeneratorFunction", "AsyncGeneratorFunction"), (FK_BASE_CONSTRUCTOR, true, true, "Function", ""),
+        ] {
+            let s = new_shared_function_info(iso, str(iso, "f"), smi_u(TEST_NATIVE), 2, false, kind)
+            let f = new_js_function(iso, s, native_context(iso))
+            assert is_constructor(f) == constructs && is_callable(f)
+            assert (attributes_of(iso, f, "prototype") != ABSENT) == has_prototype
+            assert text_of(iso, look(iso, look(iso, f, "constructor"), "name")) == constructor
+            let t = no_throw(iso, try get_property(iso, f, tag))
+            assert if name == "" { t == iso.undefined() } else { text_of(iso, t) == name }
+            assert look(iso, f, "length") == smi(2)
+            // The name of a class is defined with its other static members.
+            assert text_of(iso, look(iso, f, "name")) == if kind == FK_BASE_CONSTRUCTOR { "" } else { "f" }
+            if kind == FK_GENERATOR || kind == FK_ASYNC_GENERATOR {
+                // Objects of the generator inherit from its prototype property, which has no constructor of its own.
+                let p = look(iso, f, "prototype")
+                assert attributes_of(iso, p, "constructor") == ABSENT
+                let g = new_js_object_from_map(iso, ensure_initial_map(iso, f))
+                assert no_throw(iso, try get_prototype(iso, g)) == p
+                assert has_type(g, if kind == FK_GENERATOR { JS_GENERATOR_OBJECT_TYPE } else { JS_ASYNC_GENERATOR_OBJECT_TYPE })
+                assert text_of(iso, no_throw(iso, try get_property(iso, g, tag))) == if kind == FK_GENERATOR { "Generator" } else { "AsyncGenerator" }
+            }
+            verify_heap(iso, false)
+        }
+    }
+} } }
+
+/// A sloppy function f(a, b, c) where a and c are in the context, and an object with the arguments of a call.
+fn sloppy_call(iso: Iso, values: [Val]) -> (Val, Val) needs { Rt } {
+    let info = new_scope_info(iso, SCOPE_FUNCTION | SI_HAS_SIMPLE_PARAMETERS, 2, 0)
+    si_set_local(iso, info, 0, str(iso, "a"), VariableInfo.new(MODE_VAR, true, true, true, 0, false))
+    si_set_local(iso, info, 1, str(iso, "c"), VariableInfo.new(MODE_VAR, true, true, true, 2, false))
+    let f = test_function(iso, "f", 0)
+    let s = function_shared(f)
+    s.set_u16(SHARED_FUNCTION_INFO_FORMAL_PARAMETER_COUNT, 4)
+    store_field(iso, s, SHARED_FUNCTION_INFO_NAME_OR_SCOPE_INFO, info)
+    let c = new_function_context(iso, native_context(iso), info)
+    for (slot, parameter) in [(MIN_CONTEXT_SLOTS, 0u64), (MIN_CONTEXT_SLOTS + 1, 2u64)] { if parameter < values.len() { ctx_set(iso, c, slot, values[parameter]) } }
+    (new_sloppy_arguments(iso, f, c, values), c)
+}
+
+test "arguments: sloppy ones are aliases of the parameters" { provide { std.Unsafe } { provide { Sys } {
+    with_realm(5) { iso =>
+        let (o, c) = sloppy_call(iso, [smi(10), smi(11), smi(12), smi(13)])
+        assert js_elements_kind(o) == FAST_SLOPPY_ARGUMENTS_ELEMENTS && look(iso, o, "length") == smi(4)
+        for i in 0..4u64 { assert no_throw(iso, try get_property(iso, o, key_of_index(i))) == smi_u(10 + i) }
+        // Both ways, for the parameters that are in the context.
+        put(iso, o, "0", smi(20))
+        ctx_set(iso, c, MIN_CONTEXT_SLOTS + 1, smi(22))
+        put(iso, o, "1", smi(21))
+        assert ctx_get(c, MIN_CONTEXT_SLOTS) == smi(20) && look(iso, o, "2") == smi(22) && look(iso, o, "1") == smi(21)
+        // Deleting ends it, also when the element comes back.
+        assert erase(iso, o, "0") && look(iso, o, "0") == iso.undefined()
+        put(iso, o, "0", smi(30))
+        assert look(iso, o, "0") == smi(30) && ctx_get(c, MIN_CONTEXT_SLOTS) == smi(20)
+        // Making an element read-only ends it with the value it had: test262 mapped/nonwritable-nonconfigurable-descriptors.
+        let d = PropertyDescriptor.new()
+        d.set_writable(false)
+        assert no_throw(iso, try define_own_property(iso, o, key(iso, "2"), d, .Throw))
+        ctx_set(iso, c, MIN_CONTEXT_SLOTS + 1, smi(99))
+        assert look(iso, o, "2") == smi(22) && attributes_of(iso, o, "2") == READ_ONLY
+        assert js_elements_kind(o) == SLOW_SLOPPY_ARGUMENTS_ELEMENTS
+        assert joined(iso, no_throw(iso, try own_property_keys(iso, o))) == "0,1,2,3,length,callee"
+        // Not writable but with a value: the parameter gets that value first.
+        let (p, e) = sloppy_call(iso, [smi(1), smi(2)])
+        let v = PropertyDescriptor.of_value(smi(5))
+        v.set_writable(false)
+        assert no_throw(iso, try define_own_property(iso, p, key(iso, "0"), v, .Throw)) && ctx_get(e, MIN_CONTEXT_SLOTS) == smi(5)
+        ctx_set(iso, e, MIN_CONTEXT_SLOTS, smi(6))
+        assert look(iso, p, "0") == smi(5) && look(iso, p, "2") == iso.undefined() && look(iso, p, "length") == smi(2)
+        // Many elements, and holes far away.
+        put(iso, p, "5000", smi(7))
+        assert look(iso, p, "5000") == smi(7) && look(iso, p, "1") == smi(2)
+        // No arguments: ordinary elements.
+        let (empty, _) = sloppy_call(iso, [])
+        assert look(iso, empty, "length") == smi(0) && js_elements_kind(empty) == PACKED_ELEMENTS
+        assert no_throw(iso, try set_integrity_level(iso, sloppy_call(iso, [smi(1)]).0, FROZEN, .Throw))
+    }
+} } }
+
+test "arguments: strict ones and rest parameters" { provide { std.Unsafe } { provide { Sys } {
+    with_realm(3) { iso =>
+        let o = new_strict_arguments(iso, [smi(1), str(iso, "b")])
+        assert look(iso, o, "length") == smi(2) && look(iso, o, "0") == smi(1) && text_of(iso, look(iso, o, "1")) == "b"
+        assert attributes_of(iso, o, "length") == DONT_ENUM && attributes_of(iso, o, "callee") == DONT_ENUM | DONT_DELETE | READ_ONLY
+        put(iso, o, "length", smi(9))
+        assert look(iso, o, "length") == smi(9) && text_of(iso, o) == "#<Object>"
+        // %ThrowTypeError%
+        let d = no_throw(iso, try own_property_descriptor(iso, o, key(iso, "callee"))) ?? PropertyDescriptor.new()
+        assert d.getter == d.setter && is_callable(d.getter)
+        assert no_throw(iso, try test_integrity_level(iso, d.getter, FROZEN))
+        assert attributes_of(iso, d.getter, "length") == DONT_ENUM | DONT_DELETE | READ_ONLY && attributes_of(iso, d.getter, "name") == DONT_ENUM | DONT_DELETE | READ_ONLY
+
+        let f = test_function(iso, "f", 0)
+        function_shared(f).set_u16(SHARED_FUNCTION_INFO_FORMAL_PARAMETER_COUNT, 3)
+        assert elements_text(iso, new_rest_parameter(iso, f, [smi(1), smi(2), smi(3), smi(4)])) == "3,4"
+        assert elements_text(iso, new_rest_parameter(iso, f, [smi(1)])) == ""
+    }
+} } }

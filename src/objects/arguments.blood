@@ -1,0 +1,61 @@
+/// Arguments objects and rest parameters.
+/// Port of V8 src/runtime/runtime-scopes.cc (NewSloppyArguments, Runtime_NewStrictArguments, Runtime_NewRestParameter) and
+/// Factory::NewArgumentsObject. The arguments are given as a list; the generic code of the runtime has them in registers.
+namespace v8
+
+fn fixed_array_of_values(iso: Iso, values: [Val]) -> Val needs { Rt } {
+    // Restores the top of the register stack afterwards.
+    let kept = hold_arguments(iso, values)
+    let a = new_fixed_array(iso, values.len())
+    for i in 0..values.len() { fa_init(a, i, values[i]) }
+    iso.s(ISO_REGISTERS_TOP, kept)
+    a
+}
+/// The arguments object of a sloppy function with simple parameters, called in `context`, the context the function made for this call.
+/// Elements are aliases of the parameters that are in the context.
+pub fn new_sloppy_arguments(iso: Iso, callee: Val, context: Val, arguments: [Val]) -> Val needs { Rt } {
+    let shared = function_shared(callee)
+    check(!is_derived_constructor(sfi_kind(shared)), "derived constructors are strict")
+    let values = fixed_array_of_values(iso, arguments)
+    let o = new_js_object_from_map(iso, ctx_get(native_context(iso), NC_SLOPPY_ARGUMENTS_MAP))
+    store_init(o, JS_ARGUMENTS_LENGTH, smi_u(arguments.len()))
+    store_field(iso, o, JS_ARGUMENTS_CALLEE, callee)
+    if arguments.len() == 0 { return o }
+    let mapped = std.num.min(arguments.len(), sfi_parameters(shared))
+    if mapped == 0 {
+        store_field(iso, o, JS_OBJECT_ELEMENTS, values)
+        return o
+    }
+    let map = new_sloppy_arguments_elements(iso, mapped, context, values)
+    // Walk all context slots to find context allocated parameters. Mark each found parameter as mapped.
+    let s = sfi_scope_info(iso, shared)
+    for i in 0..si_context_local_count(s) {
+        let info = si_local_info(s, i)
+        if !info.is_parameter() { continue }
+        let parameter = info.position().to_u64()
+        if parameter >= mapped { continue }
+        fa_init(values, parameter, iso.the_hole())
+        sloppy_set_mapped(iso, map, parameter, smi_u(si_context_header_length(s) + i))
+    }
+    set_map(iso, o, ctx_get(native_context(iso), NC_FAST_ALIASED_ARGUMENTS_MAP))
+    store_field(iso, o, JS_OBJECT_ELEMENTS, map)
+    o
+}
+/// The arguments object of a strict function, or one whose parameters are not simple.
+pub fn new_strict_arguments(iso: Iso, arguments: [Val]) -> Val needs { Rt } {
+    let values = fixed_array_of_values(iso, arguments)
+    let o = new_js_object_from_map(iso, ctx_get(native_context(iso), NC_STRICT_ARGUMENTS_MAP))
+    store_init(o, JS_ARGUMENTS_LENGTH, smi_u(arguments.len()))
+    if arguments.len() != 0 { store_field(iso, o, JS_OBJECT_ELEMENTS, values) }
+    o
+}
+/// The array of a rest parameter: the arguments from the function's parameter count on.
+pub fn new_rest_parameter(iso: Iso, callee: Val, arguments: [Val]) -> Val needs { Rt } {
+    let start = std.num.min(sfi_parameters(function_shared(callee)), arguments.len())
+    new_js_array_with_elements(iso, fixed_array_of_values(iso, arguments[start..]), PACKED_ELEMENTS, arguments.len() - start)
+}
+/// SharedFunctionInfo::internal_formal_parameter_count_without_receiver
+fn sfi_parameters(s: Val) -> u64 needs { std.Unsafe } {
+    let n = sfi_formal_parameter_count(s).to_u64()
+    if n == 0 { 0 } else { n - 1 }
+}
