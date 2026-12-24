@@ -113,7 +113,7 @@ for (const mode of modes.split(',')) {
     show.push({ n: c.pattern.length + c.subject.length, t: `/${c.pattern}/${c.flags} lastIndex=${c.lastIndex} on ${JSON.stringify(c.subject)}\n   node:  ${want[i]}\n   blood: ${got[i]}` });
   });
   show.sort((a, b) => a.n - b.n);
-  console.log(show.slice(0, 25).map(x => x.t).join('\n'));
+  console.log(show.slice(0, +(process.env.SHOW ?? 25)).map(x => x.t).join('\n'));
   console.log(`${mode}: corpus patterns ${corpus.length} (${nCorpus} cases, ${badCorpus} mismatches), random patterns ${count} (${cases.length - nCorpus} cases, ${bad - badCorpus} mismatches)`);
   if (bad) failed = true;
 }
