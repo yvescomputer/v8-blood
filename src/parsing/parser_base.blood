@@ -21,8 +21,9 @@ pub const kIsAsync: u32 = 2
 /// `Code::kMaxArguments`.
 pub const kMaxArguments: i32 = 65526
 
-/// How deep the recursive descent may go. V8 looks at the machine stack instead.
-const kMaxDepth: i32 = 1200
+/// How deep the recursive descent may go. V8 looks at the machine stack instead. A level takes up to 1.1 KB of it in a
+/// release build. Whoever has less left sets `max_depth`.
+const kMaxDepth: i32 = 2400
 
 @derive(Copy) pub struct Parameter {
     pub pattern: v8.ast.NodeId
@@ -58,12 +59,19 @@ fn FormalParameters.update_arity_and_function_length(mut f: FormalParameters, is
 /// Something that `break` or `continue` can lead to.
 @derive(Copy) struct Target {
     statement: v8.ast.NodeId
-    labels: v8.ast.NodeList
+    labels: LabelSet
     /// The labels right before a loop, for `continue`.
-    own_labels: v8.ast.NodeList
+    own_labels: LabelSet
     is_iteration: bool
     is_target_for_anonymous: bool
 }
+
+/// The labels of a statement: 0, or the number of a cell in `p.label_cells`, which knows the one before it. Statements
+/// in it can add labels of their own without a change to the set.
+@derive(Copy) struct LabelSet { last: u32 }
+fn LabelSet.is_none(l: LabelSet) -> bool { l.last == 0 }
+const kNoLabels: LabelSet = LabelSet { last: 0 }
+@derive(Copy) struct LabelCell { name: v8.ast.StringId, previous: u32 }
 
 /// `ParserBase::FunctionState`.
 @derive(Copy) pub struct FunctionState {
@@ -133,6 +141,7 @@ pub struct Parser {
     /// The last one is the current one.
     function_states: Vec<FunctionState> = []
     targets: Vec<Target> = []
+    label_cells: Vec<LabelCell> = []
     expression_scope: i32 = -1
     expression_scopes: Vec<ExpressionScope> = []
     accumulation_scopes: Vec<AccumulationScope> = []
@@ -263,8 +272,12 @@ fn Parser.pop_pointers(mut p: Parser, start: u64) -> () { p.pointer_buffer.trunc
 /// Makes a list of the pointers since `start`.
 fn Parser.make_list(mut p: Parser, start: u64) -> v8.ast.NodeList { p.ast.add_list(p.pointer_buffer.view_of()[start..p.pointer_buffer.len()]) }
 
-fn Parser.contains_label(p: Parser, labels: v8.ast.NodeList, label: v8.ast.StringId) -> bool {
-    for x in p.ast.list(labels) { if x == label.raw { return true } }
+fn Parser.contains_label(p: Parser, labels: LabelSet, label: v8.ast.StringId) -> bool {
+    let cell = labels.last
+    while cell != 0 {
+        if p.label_cells[cell.to_u64() - 1].name == label { return true }
+        cell = p.label_cells[cell.to_u64() - 1].previous
+    }
     false
 }
 
@@ -295,13 +308,15 @@ fn Parser.lookup_continue_target(p: Parser, label: v8.ast.StringId) -> v8.ast.No
     v8.ast.kNoNode
 }
 
-fn Parser.declare_label(mut p: Parser, mut labels: v8.ast.NodeList, mut own_labels: v8.ast.NodeList, label: v8.ast.StringId) -> () {
+fn Parser.declare_label(mut p: Parser, mut labels: LabelSet, mut own_labels: LabelSet, label: v8.ast.StringId) -> () {
     if p.contains_label(labels, label) || p.target_stack_contains_label(label) {
         p.report_message_with(.LabelRedeclaration, label)
         return
     }
-    labels = p.ast.list_push(labels, label.raw)
-    own_labels = p.ast.list_push(own_labels, label.raw)
+    p.label_cells.push(LabelCell { name: label, previous: labels.last })
+    labels = LabelSet { last: p.label_cells.len().to_u32() }
+    p.label_cells.push(LabelCell { name: label, previous: own_labels.last })
+    own_labels = LabelSet { last: p.label_cells.len().to_u32() }
 }
 
 // ---------------------------------------------------------------------------
