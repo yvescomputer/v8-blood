@@ -1,0 +1,121 @@
+/// SourceTextModuleInfo, SourceTextModuleInfoEntry and ModuleRequest: the imports and exports of a module as its ScopeInfo keeps them.
+/// Port of V8 src/objects/source-text-module.h, src/objects/scope-info.cc (SourceTextModuleInfo::New) and src/ast/modules.cc (Serialize)
+namespace v8
+
+const MODULE_INFO_REQUESTS: u64 = 0
+const MODULE_INFO_SPECIAL_EXPORTS: u64 = 1
+const MODULE_INFO_REGULAR_EXPORTS: u64 = 2
+const MODULE_INFO_NAMESPACE_IMPORTS: u64 = 3
+const MODULE_INFO_REGULAR_IMPORTS: u64 = 4
+const MODULE_INFO_LENGTH: u64 = 5
+/// Each regular export is a local name, the index of its cell, and an array of the names it is exported under.
+pub const REGULAR_EXPORT_LENGTH: u64 = 3
+/// ModuleRequest::kAttributeEntrySize: a key, its value and the position in the source.
+pub const MODULE_REQUEST_ATTRIBUTE_SIZE: u64 = 3
+
+// ModuleImportPhase
+pub const IMPORT_PHASE_SOURCE: u64 = 0
+pub const IMPORT_PHASE_DEFER: u64 = 1
+pub const IMPORT_PHASE_EVALUATION: u64 = 2
+pub fn import_phase_number(p: v8.common.ModuleImportPhase) -> u64 { match p { .Source => IMPORT_PHASE_SOURCE, .Defer => IMPORT_PHASE_DEFER, .Evaluation => IMPORT_PHASE_EVALUATION } }
+
+pub fn module_info_requests(m: Val) -> Val needs { std.Unsafe } { fa_get(m, MODULE_INFO_REQUESTS) }
+pub fn module_info_special_exports(m: Val) -> Val needs { std.Unsafe } { fa_get(m, MODULE_INFO_SPECIAL_EXPORTS) }
+pub fn module_info_regular_exports(m: Val) -> Val needs { std.Unsafe } { fa_get(m, MODULE_INFO_REGULAR_EXPORTS) }
+pub fn module_info_namespace_imports(m: Val) -> Val needs { std.Unsafe } { fa_get(m, MODULE_INFO_NAMESPACE_IMPORTS) }
+pub fn module_info_regular_imports(m: Val) -> Val needs { std.Unsafe } { fa_get(m, MODULE_INFO_REGULAR_IMPORTS) }
+/// SourceTextModuleInfo::RegularExportCount and the parts of the `i`th.
+pub fn module_info_regular_export_count(m: Val) -> u64 needs { std.Unsafe } { fa_len(module_info_regular_exports(m)) / REGULAR_EXPORT_LENGTH }
+pub fn module_info_export_local_name(m: Val, i: u64) -> Val needs { std.Unsafe } { fa_get(module_info_regular_exports(m), i * REGULAR_EXPORT_LENGTH) }
+pub fn module_info_export_cell_index(m: Val, i: u64) -> i32 needs { std.Unsafe } { fa_get(module_info_regular_exports(m), i * REGULAR_EXPORT_LENGTH + 1).smi() }
+pub fn module_info_export_names(m: Val, i: u64) -> Val needs { std.Unsafe } { fa_get(module_info_regular_exports(m), i * REGULAR_EXPORT_LENGTH + 2) }
+
+/// ModuleRequest::New
+pub fn new_module_request(iso: Iso, specifier: Val, phase: u64, attributes: Val, position: i32) -> Val needs { Rt } {
+    let r = new_struct(iso, R_MODULE_REQUEST_MAP, MODULE_REQUEST_SIZE)
+    store_init(r, MODULE_REQUEST_SPECIFIER, specifier)
+    store_init(r, MODULE_REQUEST_IMPORT_ATTRIBUTES, attributes)
+    store_init(r, MODULE_REQUEST_FLAGS, smi_u(phase | (std.num.max(position, 0).to_u64() << 2)))
+    r
+}
+pub fn module_request_phase(r: Val) -> u64 needs { std.Unsafe } { r.f(MODULE_REQUEST_FLAGS).usmi() & 3 }
+pub fn module_request_position(r: Val) -> i32 needs { std.Unsafe } { (r.f(MODULE_REQUEST_FLAGS).usmi() >> 2).to_i32() }
+
+fn ast_string_or_undefined(iso: Iso, a: v8.ast.Ast, names: Val, s: v8.ast.StringId) -> Val needs { Rt } {
+    if s.is_none() { iso.undefined() } else { ast_string(iso, names, a.strings, s) }
+}
+/// SourceTextModuleDescriptor::Entry::Serialize
+fn new_module_info_entry(iso: Iso, a: v8.ast.Ast, names: Val, e: v8.ast.ModuleEntry) -> Val needs { Rt } {
+    let export_name = ast_string_or_undefined(iso, a, names, e.export_name)
+    let local_name = ast_string_or_undefined(iso, a, names, e.local_name)
+    let import_name = ast_string_or_undefined(iso, a, names, e.import_name)
+    let r = new_struct(iso, R_SOURCE_TEXT_MODULE_INFO_ENTRY_MAP, SOURCE_TEXT_MODULE_INFO_ENTRY_SIZE)
+    store_init(r, SOURCE_TEXT_MODULE_INFO_ENTRY_EXPORT_NAME, export_name)
+    store_init(r, SOURCE_TEXT_MODULE_INFO_ENTRY_LOCAL_NAME, local_name)
+    store_init(r, SOURCE_TEXT_MODULE_INFO_ENTRY_IMPORT_NAME, import_name)
+    store_init(r, SOURCE_TEXT_MODULE_INFO_ENTRY_MODULE_REQUEST, smi(e.module_request))
+    store_init(r, SOURCE_TEXT_MODULE_INFO_ENTRY_CELL_INDEX, smi(e.cell_index))
+    store_init(r, SOURCE_TEXT_MODULE_INFO_ENTRY_BEG_POS, smi(e.location.beg_pos))
+    store_init(r, SOURCE_TEXT_MODULE_INFO_ENTRY_END_POS, smi(e.location.end_pos))
+    r
+}
+fn new_module_info_entries(iso: Iso, a: v8.ast.Ast, names: Val, m: u64, list: [u32]) -> Val needs { Rt } {
+    let r = new_fixed_array(iso, list.len())
+    for i in 0..list.len() { fa_set(iso, r, i, new_module_info_entry(iso, a, names, a.modules[m].entries[list[i].to_u64()])) }
+    r
+}
+/// SourceTextModuleDescriptor::SerializeRegularExports: one entry for each local name, with all names it is exported under.
+fn new_regular_exports(iso: Iso, a: v8.ast.Ast, names: Val, m: u64) -> Val needs { Rt } {
+    let n = a.modules[m].regular_exports.len()
+    let r = new_fixed_array(iso, n * REGULAR_EXPORT_LENGTH)
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let e = a.modules[m].entries[a.modules[m].regular_exports[i].to_u64()]
+        let next = i
+        while next < n && a.modules[m].entries[a.modules[m].regular_exports[next].to_u64()].local_name == e.local_name { next += 1 }
+        let export_names = new_fixed_array(iso, next - i)
+        for k in i..next {
+            let x = a.modules[m].entries[a.modules[m].regular_exports[k].to_u64()]
+            fa_set(iso, export_names, k - i, ast_string(iso, names, a.strings, x.export_name))
+        }
+        fa_set(iso, r, count * REGULAR_EXPORT_LENGTH, ast_string(iso, names, a.strings, e.local_name))
+        fa_set(iso, r, count * REGULAR_EXPORT_LENGTH + 1, smi(e.cell_index))
+        fa_set(iso, r, count * REGULAR_EXPORT_LENGTH + 2, export_names)
+        count += 1
+        i = next
+    }
+    if count == n { return r }
+    let short = new_fixed_array(iso, count * REGULAR_EXPORT_LENGTH)
+    fa_copy(iso, short, 0, r, 0, count * REGULAR_EXPORT_LENGTH)
+    short
+}
+
+/// SourceTextModuleInfo::New from module descriptor `m` of the parse.
+pub fn new_source_text_module_info(iso: Iso, a: v8.ast.Ast, names: Val, m: u64) -> Val needs { Rt } {
+    let n = a.modules[m].requests.len()
+    let requests = new_fixed_array(iso, n)
+    for i in 0..n {
+        let attributes = new_fixed_array(iso, a.modules[m].requests[i].attributes.len() * MODULE_REQUEST_ATTRIBUTE_SIZE)
+        for k in 0..a.modules[m].requests[i].attributes.len() {
+            let x = a.modules[m].requests[i].attributes[k]
+            fa_set(iso, attributes, k * MODULE_REQUEST_ATTRIBUTE_SIZE, ast_string(iso, names, a.strings, x.key))
+            fa_set(iso, attributes, k * MODULE_REQUEST_ATTRIBUTE_SIZE + 1, ast_string(iso, names, a.strings, x.value))
+            fa_set(iso, attributes, k * MODULE_REQUEST_ATTRIBUTE_SIZE + 2, smi(x.location.beg_pos))
+        }
+        let specifier = ast_string(iso, names, a.strings, a.modules[m].requests[i].specifier)
+        fa_set(iso, requests, i, new_module_request(iso, specifier, import_phase_number(a.modules[m].requests[i].phase), attributes, a.modules[m].requests[i].position))
+    }
+    let special_exports = new_module_info_entries(iso, a, names, m, a.modules[m].special_exports.view_of())
+    let namespace_imports = new_module_info_entries(iso, a, names, m, a.modules[m].namespace_imports.view_of())
+    let regular_exports = new_regular_exports(iso, a, names, m)
+    let regular_imports = new_module_info_entries(iso, a, names, m, a.modules[m].regular_imports.view_of())
+    let r = new_fixed_array(iso, MODULE_INFO_LENGTH)
+    store_init(r, 0, iso.root(R_MODULE_INFO_MAP))
+    fa_set(iso, r, MODULE_INFO_REQUESTS, requests)
+    fa_set(iso, r, MODULE_INFO_SPECIAL_EXPORTS, special_exports)
+    fa_set(iso, r, MODULE_INFO_REGULAR_EXPORTS, regular_exports)
+    fa_set(iso, r, MODULE_INFO_NAMESPACE_IMPORTS, namespace_imports)
+    fa_set(iso, r, MODULE_INFO_REGULAR_IMPORTS, regular_imports)
+    r
+}
