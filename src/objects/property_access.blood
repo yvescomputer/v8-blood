@@ -1,0 +1,334 @@
+/// Reading, writing and adding properties: [[Get]] and [[Set]].
+/// Port of the property part of V8 src/objects/objects.cc.
+namespace v8
+
+/// Maybe<ShouldThrow>: what happens when a property can't be changed.
+@derive(Copy, Eq)
+pub enum OnFailure {
+    /// The operation returns false.
+    ReturnFalse
+    Throw
+    /// Throws in strict mode code.
+    ByLanguageMode
+}
+/// GetShouldThrow. Without interpreter frames only the current context's scope tells the language mode.
+fn should_throw(iso: Iso, f: OnFailure) -> bool needs { std.Unsafe } {
+    match f {
+        .ReturnFalse => false,
+        .Throw => true,
+        .ByLanguageMode => si_is_strict(ctx_scope_info(iso.root(R_CURRENT_CONTEXT))),
+    }
+}
+/// RETURN_FAILURE with a TypeError
+pub fn failure(iso: Iso, f: OnFailure, template: v8.common.MessageTemplate, args: [Val]) -> bool needs { Rt } fails { JsThrow } {
+    if should_throw(iso, f) { throw_type_error(iso, template, args)? }
+    false
+}
+/// Object::WriteToReadOnlyProperty
+fn write_to_read_only(iso: Iso, receiver: Val, name: Val, f: OnFailure) -> bool needs { Rt } fails { JsThrow } { failure(iso, f, .StrictReadOnlyProperty, [name, type_of(iso, receiver), receiver])? }
+fn Lookup.read_only_failure(mut l: Lookup, f: OnFailure) -> bool needs { Rt } fails { JsThrow } { write_to_read_only(l.iso, l.receiver, l.get_name(), f)? }
+/// Object::CannotCreateProperty
+fn cannot_create_property(iso: Iso, receiver: Val, name: Val, f: OnFailure) -> bool needs { Rt } fails { JsThrow } { failure(iso, f, .StrictCannotCreateProperty, [name, type_of(iso, receiver), receiver])? }
+/// Object::RedefineIncompatibleProperty
+fn redefine_incompatible(iso: Iso, name: Val, f: OnFailure) -> bool needs { Rt } fails { JsThrow } { failure(iso, f, .RedefineDisallowed, [name])? }
+/// The receiver as scripts see it: the proxy of a global object.
+fn Lookup.script_receiver(l: Lookup) -> Val needs { std.Unsafe } { if is_js_global_object(l.receiver) { l.receiver.f(JS_GLOBAL_OBJECT_GLOBAL_PROXY) } else { l.receiver } }
+/// LookupIterator::UpdateProtector
+fn Lookup.update_protector(l: Lookup) needs { Rt } { if l.index == NO_INDEX && !l.receiver.is_smi() { update_protector(l.iso, l.receiver, l.name, false) } }
+
+// ---- reading
+
+/// Object::GetProperty(it). `global_reference`: a variable of the global object is read, so proxies are asked whether they have it.
+pub fn Lookup.get(mut l: Lookup, global_reference: bool) -> Val needs { Rt } fails { JsThrow } {
+    let iso = l.iso
+    while true {
+        match l.state {
+            .JsProxy => {
+                let receiver = l.script_receiver()
+                if global_reference && !proxy_has(iso, l.holder, l.get_name())? {
+                    l.state = .NotFound
+                    return iso.undefined()
+                }
+                let found = true
+                let v = proxy_get(iso, l.holder, l.get_name(), receiver, mut found)?
+                if !found && !global_reference { l.state = .NotFound }
+                return v
+            }
+            .ModuleNamespace => trigger_deferred_evaluation(l),
+            .Accessor => return l.get_with_accessor()?,
+            .TypedArrayIndexNotFound => return iso.undefined(),
+            .Data | .StringStart => return l.value(),
+            .NotFound => return l.absent_value()?,
+            .Transition => return fatal<Val>("reading a property that is being added"),
+        }
+        l.next()
+    }
+    iso.undefined()
+}
+/// The end of Object::GetProperty: `undefined`, or an error for a private name.
+fn Lookup.absent_value(l: Lookup) -> Val needs { Rt } fails { JsThrow } {
+    let iso = l.iso
+    if l.index == NO_INDEX && is_any_private_name(l.name) {
+        let text = l.name.f(SYMBOL_DESCRIPTION)
+        if is_private_brand(l.name) { return type_error<Val>(iso, .InvalidPrivateBrandInstance, [if str_len(text) == 0 { iso.root(R_ANONYMOUS_STRING) } else { text }])? }
+        return type_error<Val>(iso, .InvalidPrivateMemberRead, [text])?
+    }
+    iso.undefined()
+}
+/// JSDeferredModuleNamespace::TriggersEvaluation and EvaluateModuleSync belong to the module stage.
+fn trigger_deferred_evaluation(l: Lookup) needs { Rt } { if has_type(l.holder, JS_DEFERRED_MODULE_NAMESPACE_TYPE) { unimplemented<()>("deferred module evaluation") } }
+/// Object::GetPropertyWithAccessor
+fn Lookup.get_with_accessor(mut l: Lookup) -> Val needs { Rt } fails { JsThrow } {
+    let iso = l.iso
+    let a = l.value()
+    if has_type(a, ACCESSOR_INFO_TYPE) { return l.get_with_accessor_info(a)? }
+    let getter = a.f(ACCESSOR_PAIR_GETTER)
+    if has_type(getter, FUNCTION_TEMPLATE_INFO_TYPE) { return unimplemented<Val>("getters made from function templates") }
+    if !is_callable(getter) { return iso.undefined() }
+    stack_check(iso)?
+    call(iso, getter, l.script_receiver(), [])?
+}
+fn Lookup.get_with_accessor_info(mut l: Lookup, info: Val) -> Val needs { Rt } fails { JsThrow } {
+    let iso = l.iso
+    let name = l.get_name()
+    let v = native_getter(iso, info.f(ACCESSOR_INFO_GETTER).usmi(), l.holder, name)?
+    if info.f(ACCESSOR_INFO_FLAGS).usmi() & ACCESSOR_REPLACE_ON_ACCESS.to_u64() != 0 { replace_accessor_with_data(iso, l.holder, name, v) }
+    v
+}
+/// Accessors::ReplaceAccessorWithDataProperty
+fn replace_accessor_with_data(iso: Iso, o: Val, name: Val, v: Val) needs { Rt } {
+    let l = lookup_own(iso, o, key_of_name(iso, name))
+    check(l.state == .Accessor, "the accessor to replace is gone")
+    l.reconfigure_data(v, l.details.attributes())
+}
+/// Object::GetPropertyOrElement
+pub fn get_property(iso: Iso, o: Val, k: Key) -> Val needs { Rt } fails { JsThrow } {
+    if is_null_or_undefined(iso, o) { return type_error<Val>(iso, .NonObjectPropertyLoadWithProperty, [o, k.get_name(iso)])? }
+    let l = lookup(iso, o, k)
+    l.get(false)?
+}
+pub fn get_named(iso: Iso, o: Val, name: Val) -> Val needs { Rt } fails { JsThrow } { get_property(iso, o, Key { name: name, index: NO_INDEX })? }
+/// Runtime::GetObjectProperty: `o[key]` for any two values.
+pub fn get_object_property(iso: Iso, o: Val, key: Val) -> Val needs { Rt } fails { JsThrow } {
+    if is_null_or_undefined(iso, o) { return type_error<Val>(iso, .NonObjectPropertyLoadWithProperty, [o, key])? }
+    get_property(iso, o, key_from(iso, key)?)?
+}
+
+/// JSReceiver::GetDataProperty: a property without running user code; `undefined` where that isn't possible.
+pub fn Lookup.get_data(mut l: Lookup) -> Val needs { Rt } {
+    let iso = l.iso
+    while true {
+        match l.state {
+            .Data => return l.value(),
+            .Accessor => {
+                let a = l.value()
+                if has_type(a, ACCESSOR_INFO_TYPE) {
+                    match try l.get_with_accessor_info(a) {
+                        .Ok(v) => return v,
+                        .Err(_) => clear_exception(iso),
+                    }
+                }
+                l.state = .NotFound
+                return iso.undefined()
+            }
+            .JsProxy => {
+                l.state = .NotFound
+                return iso.undefined()
+            }
+            .ModuleNamespace => {
+                if has_type(l.holder, JS_DEFERRED_MODULE_NAMESPACE_TYPE) { return iso.undefined() }
+            }
+            _ => return iso.undefined(),
+        }
+        l.next()
+    }
+    iso.undefined()
+}
+pub fn get_data_property(iso: Iso, o: Val, name: Val) -> Val needs { Rt } {
+    let l = lookup(iso, o, key_of_name(iso, name))
+    l.get_data()
+}
+
+// ---- writing
+
+/// What SetPropertyInternal did.
+@derive(Copy, Eq)
+enum SetOutcome {
+    Done
+    Refused
+    /// The caller has to add the property.
+    NotThere
+}
+fn outcome(done: bool) -> SetOutcome { if done { .Done } else { .Refused } }
+/// Object::SetPropertyInternal
+fn Lookup.set_found(mut l: Lookup, v0: Val, f: OnFailure) -> SetOutcome needs { Rt } fails { JsThrow } {
+    let iso = l.iso
+    let v = v0
+    l.update_protector()
+    while true {
+        match l.state {
+            .JsProxy => return outcome(proxy_set(iso, l.holder, l.get_name(), v, l.script_receiver(), f)?),
+            .ModuleNamespace => return outcome(failure(iso, f, .StrictCannotSetProperty, [l.get_name(), l.receiver])?),
+            .Accessor => {
+                if l.details.is_read_only() { return outcome(l.read_only_failure(f)?) }
+                let a = l.value()
+                if has_type(a, ACCESSOR_INFO_TYPE) && !l.holder_is_receiver_or_hidden() { return .NotThere }
+                return outcome(l.set_with_accessor(a, v, f)?)
+            }
+            .TypedArrayIndexNotFound => {
+                if l.holder_is_receiver() {
+                    v = if is_bigint_typed_kind(js_elements_kind(l.holder)) { to_bigint(iso, v)? } else { to_number(iso, v)? }
+                    l.recheck_typed_array_bounds()
+                }
+                if l.state != .Data { return .Done }
+                return l.set_found_data(v, f)?
+            }
+            .Data => return l.set_found_data(v, f)?,
+            .NotFound | .Transition => return .NotThere,
+            .StringStart => return outcome(l.read_only_failure(f)?),
+        }
+    }
+    .NotThere
+}
+fn Lookup.set_found_data(mut l: Lookup, v: Val, f: OnFailure) -> SetOutcome needs { Rt } fails { JsThrow } {
+    if l.details.is_read_only() { return outcome(l.read_only_failure(f)?) }
+    if !l.holder_is_receiver_or_hidden() { return .NotThere }
+    l.set_data(v)?
+    .Done
+}
+/// Object::SetPropertyWithAccessor
+fn Lookup.set_with_accessor(mut l: Lookup, a: Val, v: Val, f: OnFailure) -> bool needs { Rt } fails { JsThrow } {
+    let iso = l.iso
+    if has_type(a, ACCESSOR_INFO_TYPE) { return native_setter(iso, a.f(ACCESSOR_INFO_SETTER).usmi(), l.holder, l.get_name(), v, f)? }
+    let setter = a.f(ACCESSOR_PAIR_SETTER)
+    if has_type(setter, FUNCTION_TEMPLATE_INFO_TYPE) { return unimplemented<bool>("setters made from function templates") }
+    if !is_callable(setter) { return failure(iso, f, .NoSetterInCallback, [l.get_name(), l.holder])? }
+    stack_check(iso)?
+    let _ = call(iso, setter, l.script_receiver(), [v])?
+    true
+}
+/// Object::SetDataProperty: writes the data property the lookup stands on.
+fn Lookup.set_data(mut l: Lookup, v0: Val) needs { Rt } fails { JsThrow } {
+    let iso = l.iso
+    let v = v0
+    let o = l.receiver
+    if l.is_element() && is_js_typed_array(o) {
+        let is_big = is_bigint_typed_kind(js_elements_kind(o))
+        if is_big || !(is_number(v) || v == iso.undefined()) {
+            v = if is_big { to_bigint(iso, v)? } else { to_number(iso, v)? }
+            // We have to recheck the length: user code may have changed the buffer.
+            let n = typed_length_or_out_of_bounds(o)
+            if n == NOT_FOUND || l.index >= n { return }
+        }
+    }
+    l.prepare_for_value(v)
+    l.write_value(v)
+}
+/// Object::CheckContextualStoreToJSGlobalObject
+fn Lookup.check_contextual_store(mut l: Lookup, f: OnFailure) needs { Rt } fails { JsThrow } {
+    if is_js_global_object(l.receiver) && should_throw(l.iso, f) {
+        if l.state == .Transition { cell_clear_and_invalidate(l.iso, l.transition) }
+        // The property cell that we have to mutate is about to go away while we Throw: it can't be reused.
+        throw_reference_error(l.iso, .NotDefined, [l.get_name()])?
+    }
+}
+/// Object::SetProperty(it)
+pub fn Lookup.set(mut l: Lookup, v: Val, f: OnFailure) -> bool needs { Rt } fails { JsThrow } {
+    if l.is_found() {
+        let r = l.set_found(v, f)?
+        if r != .NotThere { return r == .Done }
+    }
+    // If the receiver is a JSGlobalObject, the store was contextual. In case the property did not exist yet on the global object
+    // itself, we have to throw a reference error in strict mode.
+    l.check_contextual_store(f)?
+    l.add_data(v, NONE, f, false)?
+}
+/// Object::SetSuperProperty: like SetProperty, but the lookup did not start at the receiver.
+pub fn Lookup.set_super(mut l: Lookup, v: Val, f: OnFailure) -> bool needs { Rt } fails { JsThrow } {
+    let iso = l.iso
+    if l.is_found() {
+        let r = l.set_found(v, f)?
+        if r != .NotThere { return r == .Done }
+    }
+    l.update_protector()
+    let receiver = l.receiver
+    // The property either doesn't exist on the holder or exists there as a data property.
+    if !is_js_receiver(receiver) { return l.read_only_failure(f)? }
+    let own = lookup_own(iso, receiver, l.key())
+    while true {
+        match own.state {
+            .Accessor => {
+                let a = own.value()
+                if has_type(a, ACCESSOR_INFO_TYPE) {
+                    if own.details.is_read_only() { return own.read_only_failure(f)? }
+                    return own.set_with_accessor(a, v, f)?
+                }
+                return redefine_incompatible(iso, l.get_name(), f)?
+            }
+            .TypedArrayIndexNotFound => return redefine_incompatible(iso, l.get_name(), f)?,
+            .Data => {
+                if own.details.is_read_only() { return own.read_only_failure(f)? }
+                own.set_data(v)?
+                return true
+            }
+            .JsProxy | .ModuleNamespace => {
+                let is_proxy = own.state == .JsProxy
+                let current = own_descriptor_at(mut own)?
+                if current is .Some(d) {
+                    if d.is_accessor() || !d.writable() { return redefine_incompatible(iso, l.get_name(), f)? }
+                    return define_own_property(iso, receiver, l.key(), PropertyDescriptor.of_value(v), f)?
+                }
+                if !is_proxy { return redefine_incompatible(iso, l.get_name(), f)? }
+                own.restart()
+                own.check_contextual_store(f)?
+                return create_data_property(iso, receiver, l.key(), v, f)?
+            }
+            .NotFound => {
+                own.check_contextual_store(f)?
+                return own.add_data(v, NONE, f, false)?
+            }
+            _ => return fatal<bool>("SetSuperProperty"),
+        }
+    }
+    false
+}
+/// JSArray::WouldChangeReadOnlyLength
+fn would_change_read_only_length(iso: Iso, a: Val, index: u64) -> bool needs { Rt } { js_array_len(a) <= index && has_read_only_length(iso, a) }
+/// Object::AddDataProperty. `define`: the error messages are those of a definition.
+pub fn Lookup.add_data(mut l: Lookup, v: Val, attributes: u32, f: OnFailure, define: bool) -> bool needs { Rt } fails { JsThrow } {
+    let iso = l.iso
+    if !is_js_receiver(l.receiver) { return cannot_create_property(iso, l.receiver, l.get_name(), f)? }
+    // Private symbols should be installed on JSProxy using JSProxy::SetPrivateSymbol.
+    if is_js_proxy(l.receiver) && is_private_internal(l.get_name()) { return failure(iso, f, .ProxyPrivate, [])? }
+    let o = l.store_target()
+    // If the receiver is a JSGlobalProxy, store on the prototype. If the proxy is detached, ignore the assignment.
+    if is_js_global_proxy(o) { return true }
+    if l.extending_non_extensible(o) { return failure(iso, f, if define { .DefineDisallowed } else { .ObjectNotExtensible }, [l.get_name()])? }
+    if l.is_element_of(o) {
+        if is_js_array(o) && would_change_read_only_length(iso, o, l.index) { return write_to_read_only(iso, o, iso.root(R_LENGTH_STRING), f)? }
+        add_data_element(iso, o, l.index, v, attributes)?
+        return true
+    }
+    l.transition_and_write(v, attributes)
+    true
+}
+/// Object::TransitionAndWriteDataProperty
+fn Lookup.transition_and_write(mut l: Lookup, v: Val, attributes: u32) needs { Rt } {
+    let o = l.store_target()
+    l.update_protector()
+    // Migrate to the most up-to-date map that will be able to store the value under the name with the attributes.
+    l.prepare_transition(o, v, attributes, false)
+    l.apply_transition(o)
+    l.write_value(v)
+}
+/// Object::SetPropertyOrElement
+pub fn set_property(iso: Iso, o: Val, k: Key, v: Val, f: OnFailure) -> bool needs { Rt } fails { JsThrow } {
+    if is_null_or_undefined(iso, o) { return type_error<bool>(iso, .NonObjectPropertyStoreWithProperty, [o, k.get_name(iso)])? }
+    let l = lookup(iso, o, k)
+    l.set(v, f)?
+}
+/// Runtime::SetObjectProperty: `o[key] = v` for any values.
+pub fn set_object_property(iso: Iso, o: Val, key: Val, v: Val, f: OnFailure) -> bool needs { Rt } fails { JsThrow } {
+    if is_null_or_undefined(iso, o) { return type_error<bool>(iso, .NonObjectPropertyStoreWithProperty, [o, key])? }
+    set_property(iso, o, key_from(iso, key)?, v, f)?
+}

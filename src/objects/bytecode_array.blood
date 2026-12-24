@@ -1,0 +1,73 @@
+/// Bytecode arrays: a function's bytecodes with their constants, handler table and source positions.
+/// Port of V8 src/objects/bytecode-array.h, src/objects/bytecode-array.cc (accessors), FactoryBase::NewBytecodeArray,
+/// and src/codegen/handler-table.h (the range-based table)
+namespace v8
+
+/// interpreter::Register::invalid_value
+pub const NO_REGISTER: i32 = 0x7fff_ffff
+/// FactoryBase::NewBytecodeArray. Register counts are in registers; `parameter_count` includes the receiver.
+/// `new_target_register`: the register that gets new.target or the generator, or NO_REGISTER.
+pub fn new_bytecode_array(iso: Iso, bytes: [u8], registers: u64, parameter_count: u16, max_arguments: u16, new_target_register: i32, constants: Val, handlers: Val) -> Val needs { Rt } {
+    let size = align8(BYTECODE_ARRAY_SIZE + bytes.len())
+    let a = allocate_raw(iso, size)
+    store_init(a, 0, iso.root(R_BYTECODE_ARRAY_MAP))
+    fill_words(a.addr() + 8, 0, size / 8 - 1)
+    store_init(a, BYTECODE_ARRAY_LENGTH, smi_u(bytes.len()))
+    store_init(a, BYTECODE_ARRAY_WRAPPER, SMI_ZERO)
+    // No source positions yet: undefined, as V8's kUninitialized.
+    store_init(a, BYTECODE_ARRAY_SOURCE_POSITION_TABLE, iso.undefined())
+    store_init(a, BYTECODE_ARRAY_HANDLER_TABLE, handlers)
+    store_init(a, BYTECODE_ARRAY_CONSTANT_POOL, constants)
+    a.set_u32(BYTECODE_ARRAY_FRAME_SIZE, (registers * 8).to_u32())
+    a.set_u16(BYTECODE_ARRAY_PARAMETER_SIZE, parameter_count)
+    a.set_u16(BYTECODE_ARRAY_MAX_ARGUMENTS, max_arguments)
+    a.set_u32(BYTECODE_ARRAY_INCOMING_NEW_TARGET_OR_GENERATOR_REGISTER, new_target_register.to_u32())
+    let to = a.addr() + BYTECODE_ARRAY_SIZE
+    for i in 0..bytes.len() { st8(to + i, bytes[i]) }
+    a
+}
+pub fn bytecode_len(a: Val) -> u64 needs { std.Unsafe } { a.f(BYTECODE_ARRAY_LENGTH).usmi() }
+@inline(always)
+pub fn bytecode_at(a: Val, i: u64) -> u8 needs { std.Unsafe } { a.u8_at(BYTECODE_ARRAY_SIZE + i) }
+pub fn bytecode_set(a: Val, i: u64, b: u8) needs { std.Unsafe } { a.set_u8(BYTECODE_ARRAY_SIZE + i, b) }
+pub fn bytecode_registers(a: Val) -> u64 needs { std.Unsafe } { a.u32_at(BYTECODE_ARRAY_FRAME_SIZE).to_u64() / 8 }
+pub fn bytecode_parameters(a: Val) -> u16 needs { std.Unsafe } { a.u16_at(BYTECODE_ARRAY_PARAMETER_SIZE) }
+pub fn bytecode_constants(a: Val) -> Val needs { std.Unsafe } { a.f(BYTECODE_ARRAY_CONSTANT_POOL) }
+pub fn bytecode_handlers(a: Val) -> Val needs { std.Unsafe } { a.f(BYTECODE_ARRAY_HANDLER_TABLE) }
+pub fn bytecode_set_source_positions(iso: Iso, a: Val, t: Val) needs { Rt } { store_field(iso, a, BYTECODE_ARRAY_SOURCE_POSITION_TABLE, t) }
+
+// ---- handler tables: a ByteArray of (start, end, handler with prediction, data) for every try
+
+// HandlerTable::CatchPrediction
+pub const HANDLER_UNCAUGHT: u32 = 0
+pub const HANDLER_CAUGHT: u32 = 1
+pub const HANDLER_PROMISE: u32 = 2
+pub const HANDLER_ASYNC_AWAIT: u32 = 3
+pub const HANDLER_UNCAUGHT_ASYNC_AWAIT: u32 = 4
+/// An entry of a range-based handler table. `data` is the register that holds the context.
+pub struct HandlerRange { pub start: u32, pub end: u32, pub offset: u32, pub prediction: u32, pub data: i32 }
+/// HandlerTableBuilder::ToHandlerTable
+pub fn new_handler_table(iso: Iso, ranges: [HandlerRange]) -> Val needs { Rt } {
+    if ranges.len() == 0 { return iso.root(R_EMPTY_BYTE_ARRAY) }
+    let t = new_byte_array(iso, ranges.len() * 16)
+    for i in 0..ranges.len() {
+        let r = ranges[i]
+        let at = FIXED_ARRAY_BASE_SIZE + i * 16
+        t.set_u32(at, r.start)
+        t.set_u32(at + 4, r.end)
+        t.set_u32(at + 8, (r.offset << 4) | r.prediction)
+        t.set_u32(at + 12, r.data.to_u32())
+    }
+    t
+}
+/// HandlerTable::LookupHandlerIndexForRange: the innermost range that has the bytecode offset. Ranges nest, inner ones come later.
+pub fn find_handler(t: Val, pc: u32) -> Option<HandlerRange> needs { std.Unsafe } {
+    let r = Option<HandlerRange>.None
+    for i in 0..byte_array_len(t) / 16 {
+        let at = FIXED_ARRAY_BASE_SIZE + i * 16
+        if pc < t.u32_at(at) || pc >= t.u32_at(at + 4) { continue }
+        let handler = t.u32_at(at + 8)
+        r = .Some(HandlerRange { start: t.u32_at(at), end: t.u32_at(at + 4), offset: handler >> 4, prediction: handler & 15, data: t.u32_at(at + 12).to_i32() })
+    }
+    r
+}
