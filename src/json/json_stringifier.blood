@@ -1,0 +1,482 @@
+/// JSON.stringify
+/// Port of V8 src/json/json-stringifier.cc, src/json/json-stringifier.h
+///
+/// Without a replacer and an indentation `FastJsonStringifier` writes plain objects and arrays in a loop, without running JavaScript. If it
+/// meets anything else (toJSON, accessors, proxies, wrappers, cycles), it gives up and `JsonStringifier` starts from the beginning.
+/// V8 first runs that without a stack of holders and starts again when it needs one, which nobody can tell; here there always is one.
+namespace v8
+
+/// The text so far, in one-byte characters until there is one that doesn't fit.
+struct JsonOutput { one: Vec<u8>, two: Vec<u16>, wide: bool }
+
+fn JsonOutput.new() -> JsonOutput { JsonOutput { one: [], two: [], wide: false } }
+fn JsonOutput.len(o: JsonOutput) -> u64 { if o.wide { o.two.len() } else { o.one.len() } }
+@inline
+fn JsonOutput.byte(mut o: JsonOutput, c: u8) { if o.wide { o.two.push(c.to_u16()) } else { o.one.push(c) } }
+fn JsonOutput.text(mut o: JsonOutput, s: [u8]) { if o.wide { for i in 0..s.len() { o.two.push(s[i].to_u16()) } } else { for i in 0..s.len() { o.one.push(s[i]) } } }
+/// ChangeEncoding
+fn JsonOutput.widen(mut o: JsonOutput) {
+    if o.wide { return }
+    for i in 0..o.one.len() { o.two.push(o.one[i].to_u16()) }
+    o.one = []
+    o.wide = true
+}
+fn JsonOutput.number(mut o: JsonOutput, x: f64) {
+    let b = std.bytes.Bytes.new()
+    v8.json.serialize_double(x, mut b)
+    o.text(b)
+}
+/// SerializeString of a flat string
+fn JsonOutput.string(mut o: JsonOutput, s: Val) needs { Rt } {
+    let c = flat_chars(s)
+    if !c.one_byte && !o.wide && !c.only_8_bit() { o.widen() }
+    if c.one_byte {
+        with_bytes(c.addr, c.len, |b| o.quoted(b))
+    } else {
+        with_units(c.addr, c.len, |u| o.quoted(u))
+    }
+    keep_alive(s)
+}
+fn JsonOutput.quoted<C: v8.strings.Unit + v8.json.JsonUnit + Copy>(mut o: JsonOutput, s: [C]) {
+    let _ = if o.wide { v8.json.serialize_string(s, mut o.two) } else { v8.json.serialize_string(s, mut o.one) }
+}
+/// Characters as they are
+fn JsonOutput.raw(mut o: JsonOutput, s: Val) needs { Rt } {
+    let c = flat_chars(s)
+    if !c.one_byte && !c.only_8_bit() { o.widen() }
+    for i in 0..c.len { if o.wide { o.two.push(c.at(i)) } else { o.one.push(c.at(i).to_u8()) } }
+    keep_alive(s)
+}
+fn JsonOutput.finish(o: JsonOutput, iso: Iso) -> Val needs { Rt } fails { JsThrow } {
+    if o.len() > STRING_MAX_LENGTH { return throw_string_too_long(iso)? }
+    if o.wide { new_string_utf16(iso, o.two) } else { new_string_latin1(iso, o.one) }
+}
+
+/// JsonStringify
+pub fn json_stringify(iso: Iso, v: Val, replacer: Val, gap: Val) -> Val needs { Rt } fails { JsThrow } {
+    if replacer == iso.undefined() && gap == iso.undefined() && flag(iso, FLAG_JSON_STRINGIFY_FAST_PATH) {
+        let f = FastJsonStringifier { iso: iso, out: JsonOutput.new(), stack: [] }
+        match f.run(v) {
+            FAST_JSON_SUCCESS => return f.out.finish(iso)?,
+            FAST_JSON_UNDEFINED => return iso.undefined(),
+            _ => {}
+        }
+    }
+    let w = JsonStringifier { iso: iso, out: JsonOutput.new(), replacer: NO_VAL, properties: NO_VAL, has_gap: false, gap: [], indent: 0, stack: new_value_list(iso) }
+    w.initialize_replacer(replacer)?
+    w.initialize_gap(gap)?
+    if !w.serialize(v, iso.root(R_EMPTY_STRING), false, false)? { return iso.undefined() }
+    w.out.finish(iso)?
+}
+
+// ---- FastJsonStringifier
+
+const FAST_JSON_SUCCESS: u64 = 0
+const FAST_JSON_UNDEFINED: u64 = 1
+const FAST_JSON_SLOW: u64 = 2
+/// An object or an array was begun.
+const FAST_JSON_CONTINUE: u64 = 3
+
+/// An object whose next descriptor, or an array whose next element, is `at`. Nothing changes objects while this runs, so that all of them
+/// stay reachable from the first one, and the stack may be outside of the heap.
+@derive(Copy)
+priv struct FastJsonFrame { object: Val, map: Val, at: u64, end: u64, kind: u8, comma: bool }
+
+const FAST_JSON_OBJECT: u8 = 0xff
+
+struct FastJsonStringifier { iso: Iso, out: JsonOutput, stack: Vec<FastJsonFrame> }
+
+/// The property names that make JSON.stringify do more than copy values (toJSON among them) are marked in the maps. A proxy may have any.
+fn may_have_interesting_properties(iso: Iso, o: Val) -> bool needs { std.Unsafe } {
+    let h = o
+    while h != iso.null() {
+        if is_js_proxy(h) || map_bits3(h.map(), MAP3_MAY_HAVE_INTERESTING_PROPERTIES) { return true }
+        h = map_prototype(h.map())
+    }
+    false
+}
+priv fn FastJsonStringifier.run(mut f: FastJsonStringifier, v: Val) -> u64 needs { Rt } {
+    let iso = f.iso
+    let r = f.begin(v)
+    if r != FAST_JSON_CONTINUE { return r }
+    while true {
+        let top = f.stack.len() - 1
+        let x = f.stack[top]
+        if x.at == x.end {
+            f.out.byte(if x.kind == FAST_JSON_OBJECT { '}' } else { ']' })
+            if top == 0 { return FAST_JSON_SUCCESS }
+            f.stack.truncate(top)
+            continue
+        }
+        f.stack[top].at = x.at + 1
+        if x.kind != FAST_JSON_OBJECT {
+            if x.at != 0 { f.out.byte(',') }
+            if is_double_kind(x.kind) {
+                let e = js_elements(x.object)
+                if fda_is_hole(e, x.at) { f.out.text(b"null") } else { f.out.number(fda_get(e, x.at)) }
+                continue
+            }
+            let r = f.begin(fa_get(js_elements(x.object), x.at))
+            if r == FAST_JSON_SLOW { return r }
+            if r == FAST_JSON_UNDEFINED { f.out.text(b"null") }
+            continue
+        }
+        let descriptors = map_descriptors(x.map)
+        let name = da_key(descriptors, x.at)
+        if !is_string(name) { continue }
+        let details = da_details(descriptors, x.at)
+        if details.attributes() & DONT_ENUM != 0 { continue }
+        if details.location() != LOCATION_FIELD || details.kind() != KIND_DATA { return FAST_JSON_SLOW }
+        let v = raw_field(iso, x.object, details)
+        if is_undefined_in_json(iso, v) { continue }
+        if x.comma { f.out.byte(',') }
+        f.stack[top].comma = true
+        f.out.string(name)
+        f.out.byte(':')
+        if f.begin(v) == FAST_JSON_SLOW { return FAST_JSON_SLOW }
+    }
+    FAST_JSON_SUCCESS
+}
+/// Values that a property is left out for
+fn is_undefined_in_json(iso: Iso, v: Val) -> bool needs { std.Unsafe } { v == iso.undefined() || is_symbol(v) || (is_js_receiver(v) && is_callable(v) && !may_have_interesting_properties(iso, v)) }
+
+/// Writes a value, or the start of an object.
+priv fn FastJsonStringifier.begin(mut f: FastJsonStringifier, v: Val) -> u64 needs { Rt } {
+    let iso = f.iso
+    if v.is_smi() {
+        f.out.number(v.smi().to_f64())
+        return FAST_JSON_SUCCESS
+    }
+    if is_string(v) {
+        f.out.string(flatten(iso, v))
+        return FAST_JSON_SUCCESS
+    }
+    if is_number(v) {
+        f.out.number(number_value(v))
+        return FAST_JSON_SUCCESS
+    }
+    if v == iso.boolean(true) { f.out.text(b"true") } else if v == iso.boolean(false) { f.out.text(b"false") } else if v == iso.null() || v == iso.the_hole() { f.out.text(b"null") } else {
+        if is_symbol(v) || v == iso.undefined() { return FAST_JSON_UNDEFINED }
+        if !is_js_receiver(v) || may_have_interesting_properties(iso, v) { return FAST_JSON_SLOW }
+        if is_callable(v) { return FAST_JSON_UNDEFINED }
+        let m = v.map()
+        if is_js_array(v) {
+            let kind = map_elements_kind(m)
+            if !is_fast_kind(kind) || (is_holey_kind(kind) && !(is_protector_intact(iso, R_NO_ELEMENTS_PROTECTOR) && has_array_prototype(iso, v))) { return FAST_JSON_SLOW }
+            f.out.byte('[')
+            f.stack.push(FastJsonFrame { object: v, map: m, at: 0, end: js_array_len(v), kind: kind, comma: false })
+        } else {
+            if map_type(m) != JS_OBJECT_TYPE || !can_fast_serialize_js_object(iso, v) { return FAST_JSON_SLOW }
+            f.out.byte('{')
+            f.stack.push(FastJsonFrame { object: v, map: m, at: 0, end: map_own_descriptors(m), kind: FAST_JSON_OBJECT, comma: false })
+        }
+        return if f.stack.len() >= 64 && (f.stack.len() & (f.stack.len() - 1)) == 0 && f.has_cycle() { FAST_JSON_SLOW } else { FAST_JSON_CONTINUE }
+    }
+    FAST_JSON_SUCCESS
+}
+/// CheckCycle. The stack is looked at when it has doubled.
+priv fn FastJsonStringifier.has_cycle(f: FastJsonStringifier) -> bool {
+    let seen: std.Set<u64> = std.Set.new()
+    for x in f.stack { if !seen.insert(x.object.bits) { return true } }
+    false
+}
+/// CanFastSerializeJSObject
+fn can_fast_serialize_js_object(iso: Iso, o: Val) -> bool needs { std.Unsafe } {
+    let e = js_elements(o)
+    !is_custom_elements_receiver_type(instance_type(o)) && has_fast_properties(o) && (e == iso.empty_fixed_array() || e == iso.root(R_EMPTY_SLOW_ELEMENT_DICTIONARY))
+}
+
+// ---- JsonStringifier
+
+/// `replacer` is a function and `properties` the array of names from a replacer that is an array; NO_VAL if there is none. The stack has the
+/// key and the value of every object that is being written.
+struct JsonStringifier { iso: Iso, out: JsonOutput, replacer: Val, properties: Val, has_gap: bool, gap: Vec<u16>, indent: u64, stack: ValueList }
+
+priv fn JsonStringifier.initialize_replacer(mut w: JsonStringifier, replacer: Val) needs { Rt } fails { JsThrow } {
+    let iso = w.iso
+    if is_js_receiver(replacer) && is_array(iso, replacer)? {
+        let n = std.num.min(length_of_array_like(iso, replacer)?, 0xffff_ffff)
+        let names = new_value_list(iso)
+        let seen = new_name_dictionary(iso, 8)
+        for i in 0..n {
+            let e = get_property(iso, replacer, key_of_index(i))?
+            let inner = if has_type(e, JS_PRIMITIVE_WRAPPER_TYPE) { e.f(JS_PRIMITIVE_WRAPPER_VALUE) } else { e }
+            if !is_number(inner) && !is_string(inner) { continue }
+            let name = unique_name(iso, to_string(iso, e)?)
+            if nd_find(iso, seen, name) != NOT_FOUND { continue }
+            seen = nd_add(iso, seen, name, iso.undefined(), dictionary_details(KIND_DATA, NONE, MUTABLE))
+            names.add(iso, name)
+        }
+        w.properties = names.to_fixed_array(iso)
+    } else if is_js_receiver(replacer) && is_callable(replacer) {
+        w.replacer = replacer
+    }
+}
+priv fn JsonStringifier.initialize_gap(mut w: JsonStringifier, gap0: Val) needs { Rt } fails { JsThrow } {
+    let iso = w.iso
+    let gap = gap0
+    if has_type(gap, JS_PRIMITIVE_WRAPPER_TYPE) {
+        let inner = gap.f(JS_PRIMITIVE_WRAPPER_VALUE)
+        if is_string(inner) { gap = to_string(iso, gap)? } else if is_number(inner) { gap = to_number(iso, gap)? }
+    }
+    if is_string(gap) {
+        let s = flatten(iso, gap)
+        for i in 0..std.num.min(str_len(s), 10) { w.gap.push(char_at(s, i)) }
+        w.has_gap = str_len(s) > 0
+    } else if is_number(gap) {
+        // Between 0 and 1 there are line breaks without an indentation.
+        for _ in 0..v8.json.gap_length(number_value(gap)) { w.gap.push(' ') }
+        w.has_gap = number_value(gap) > 0.0
+    }
+}
+priv fn JsonStringifier.new_line(mut w: JsonStringifier) {
+    if !w.has_gap { return }
+    w.out.byte('\n')
+    for _ in 0..w.indent {
+        for i in 0..w.gap.len() {
+            let c = w.gap[i]
+            if c > 0xff { w.out.widen() }
+            if w.out.wide { w.out.two.push(c) } else { w.out.one.push(c.to_u8()) }
+        }
+    }
+}
+priv fn JsonStringifier.separator(mut w: JsonStringifier, first: bool) {
+    if !first { w.out.byte(',') }
+    w.new_line()
+}
+/// The end of an object or array that had something in it, or nothing.
+priv fn JsonStringifier.close(mut w: JsonStringifier, bracket: u8, any: bool) {
+    w.indent -= 1
+    if any { w.new_line() }
+    w.out.byte(bracket)
+}
+/// SerializeDeferredKey
+priv fn JsonStringifier.key(mut w: JsonStringifier, key: Val, deferred: bool, comma: bool) needs { Rt } {
+    if !deferred { return }
+    w.separator(!comma)
+    w.out.string(flatten(w.iso, key))
+    w.out.byte(':')
+    if w.has_gap { w.out.byte(' ') }
+}
+/// CurrentHolder
+priv fn JsonStringifier.holder(w: JsonStringifier, value: Val) -> Val needs { Rt } {
+    if w.stack.len > 0 { return fa_get(w.stack.array, w.stack.len - 1) }
+    let o = new_js_object(w.iso, nc(w.iso, NC_OBJECT_FUNCTION))
+    add_property(w.iso, o, w.iso.root(R_EMPTY_STRING), value, NONE)
+    o
+}
+fn json_key_text(iso: Iso, key: Val) -> Val needs { Rt } { if is_string(key) { key } else { number_to_string(iso, key) } }
+
+/// Serialize_: writes a value, and before it the key if it is `deferred`. False if there is nothing to write for the value.
+priv fn JsonStringifier.serialize(mut w: JsonStringifier, v0: Val, key: Val, deferred: bool, comma: bool) -> bool needs { Rt } fails { JsThrow } {
+    let iso = w.iso
+    let v = v0
+    if is_bigint(v) || (is_js_receiver(v) && may_have_interesting_properties(iso, v)) {
+        // ApplyToJsonFunction
+        let f = get_named(iso, v, intern(iso, "toJSON"))?
+        if is_callable(f) { v = call(iso, f, v, [json_key_text(iso, key)])? }
+    }
+    if w.replacer != NO_VAL {
+        // ApplyReplacerFunction
+        let holder = w.holder(v0)
+        v = call(iso, w.replacer, holder, [json_key_text(iso, key), v])?
+    }
+    if is_number(v) {
+        w.key(key, deferred, comma)
+        w.out.number(number_value(v))
+        return true
+    }
+    if is_string(v) {
+        w.key(key, deferred, comma)
+        w.out.string(flatten(iso, v))
+        return true
+    }
+    if is_bigint(v) { throw_type_error(iso, .BigIntSerializeJSON, [])? }
+    if v == iso.boolean(true) || v == iso.boolean(false) || v == iso.null() {
+        w.key(key, deferred, comma)
+        w.out.text(if v == iso.null() { b"null"[0..4] } else if v == iso.boolean(true) { b"true"[0..4] } else { b"false"[0..5] })
+        return true
+    }
+    if !is_js_receiver(v) || is_callable(v) { return false }
+    w.key(key, deferred, comma)
+    if is_js_array(v) {
+        w.array(v, key)?
+        return true
+    }
+    if has_type(v, JS_PRIMITIVE_WRAPPER_TYPE) {
+        let raw = v.f(JS_PRIMITIVE_WRAPPER_VALUE)
+        if is_string(raw) {
+            w.out.string(flatten(iso, to_string(iso, v)?))
+            return true
+        }
+        if is_number(raw) {
+            w.out.number(to_number_f64(iso, v)?)
+            return true
+        }
+        if is_bigint(raw) { throw_type_error(iso, .BigIntSerializeJSON, [])? }
+        if raw == iso.boolean(true) || raw == iso.boolean(false) {
+            w.out.text(if raw == iso.boolean(true) { b"true"[0..4] } else { b"false"[0..5] })
+            return true
+        }
+    }
+    if has_type(v, JS_RAW_JSON_TYPE) {
+        w.out.raw(flatten(iso, get_named(iso, v, iso.root(R_RAW_JSON_STRING))?))
+        return true
+    }
+    w.push(v, key)?
+    if is_js_proxy(v) && is_array(iso, v)? {
+        let n = length_of_array_like(iso, v)?
+        if n > 0xffff_ffff { let _ = throw_string_too_long(iso)? }
+        w.out.byte('[')
+        w.indent += 1
+        w.elements_slow(v, 0, n)?
+        w.close(']', n > 0)
+    } else if !is_js_proxy(v) && w.properties == NO_VAL && can_fast_serialize_js_object(iso, v) {
+        w.fast_properties(v)?
+    } else {
+        w.properties_slow(v)?
+    }
+    w.stack.len -= 2
+    true
+}
+/// SerializeJSArray
+priv fn JsonStringifier.array(mut w: JsonStringifier, a: Val, key: Val) needs { Rt } fails { JsThrow } {
+    let iso = w.iso
+    let length = js_array_len(a)
+    if length == 0 {
+        w.out.text(b"[]")
+        return
+    }
+    w.push(a, key)?
+    w.out.byte('[')
+    w.indent += 1
+    let i: u64 = 0
+    // SerializeFixedArrayWithInterruptCheck and SerializeFixedArrayWithPossibleTransitions: as long as JavaScript doesn't change the array
+    let kind = js_elements_kind(a)
+    if w.replacer == NO_VAL && is_fast_kind(kind) {
+        while i < length && js_array_len(a) == length && js_elements_kind(a) == kind {
+            let e = js_elements(a)
+            let hole = if is_double_kind(kind) { fda_is_hole(e, i) } else { fa_get(e, i) == iso.the_hole() }
+            if hole && !(is_protector_intact(iso, R_NO_ELEMENTS_PROTECTOR) && has_array_prototype(iso, a)) { break }
+            w.separator(i == 0)
+            if hole { w.out.text(b"null") } else if is_double_kind(kind) { w.out.number(fda_get(e, i)) } else if !w.serialize(fa_get(e, i), smi_u(i), false, false)? { w.out.text(b"null") }
+            i += 1
+        }
+    }
+    w.elements_slow(a, i, length)?
+    w.close(']', true)
+    w.stack.len -= 2
+}
+/// SerializeArrayLikeSlow
+priv fn JsonStringifier.elements_slow(mut w: JsonStringifier, o: Val, start: u64, length: u64) needs { Rt } fails { JsThrow } {
+    let iso = w.iso
+    // An array longer than this never fits into a string: every element has a character and a comma.
+    if start < length && length > STRING_MAX_LENGTH / 2 { let _ = throw_string_too_long(iso)? }
+    for i in start..length {
+        w.separator(i == 0)
+        let e = get_property(iso, o, key_of_index(i))?
+        if !w.serialize(e, smi_u(i), false, false)? {
+            if w.out.len() > STRING_MAX_LENGTH { let _ = throw_string_too_long(iso)? }
+            w.out.text(b"null")
+        }
+    }
+}
+/// SerializeJSObject, for objects without elements that have a descriptor for every property
+priv fn JsonStringifier.fast_properties(mut w: JsonStringifier, o: Val) needs { Rt } fails { JsThrow } {
+    let iso = w.iso
+    let m = o.map()
+    let n = map_own_descriptors(m)
+    if n == 0 {
+        w.out.text(b"{}")
+        return
+    }
+    w.out.byte('{')
+    w.indent += 1
+    let comma = false
+    for i in 0..n {
+        let name = da_key(map_descriptors(m), i)
+        if !is_string(name) { continue }
+        let details = da_details(map_descriptors(m), i)
+        if details.attributes() & DONT_ENUM != 0 { continue }
+        let v = if details.location() == LOCATION_FIELD && o.map() == m { field_value(iso, o, details) } else { get_named(iso, o, name)? }
+        if w.serialize(v, name, true, comma)? { comma = true }
+    }
+    w.close('}', comma)
+}
+/// SerializeJSReceiverSlow
+priv fn JsonStringifier.properties_slow(mut w: JsonStringifier, o: Val) needs { Rt } fails { JsThrow } {
+    let iso = w.iso
+    let names = if w.properties != NO_VAL { w.properties } else { own_keys(iso, o, ENUMERABLE_STRINGS, true)? }
+    w.out.byte('{')
+    w.indent += 1
+    let comma = false
+    for i in 0..fa_len(names) {
+        let name = fa_get(names, i)
+        let v = get_object_property(iso, o, name)?
+        if w.serialize(v, name, true, comma)? { comma = true }
+    }
+    w.close('}', comma)
+}
+
+/// StackPush
+priv fn JsonStringifier.push(mut w: JsonStringifier, o: Val, key: Val) needs { Rt } fails { JsThrow } {
+    stack_check(w.iso)?
+    let i: u64 = 1
+    while i < w.stack.len {
+        if fa_get(w.stack.array, i) == o { w.throw_circular(key, i - 1)? }
+        i += 2
+    }
+    w.stack.add(w.iso, key)
+    w.stack.add(w.iso, o)
+}
+/// ConstructCircularStructureErrorMessage, with the objects from the stack index `start` on
+@cold
+priv fn JsonStringifier.throw_circular(w: JsonStringifier, last_key: Val, start: u64) needs { Rt } fails { JsThrow } {
+    let iso = w.iso
+    let b = StringBuilder.new()
+    let list = w.stack.array
+    let end = w.stack.len
+    b.push_text(iso, "\n    --> starting at object with constructor ")?
+    push_constructor_name(mut b, iso, fa_get(list, start + 1))?
+    // The first two lines and the last one of what is between, and "..." for the others
+    let i = start + 2
+    while i < end && i <= start + 4 {
+        w.push_circular_line(mut b, i)?
+        i += 2
+    }
+    if end > i + 2 { b.push_text(iso, "\n    |     ...")? }
+    if i < end { w.push_circular_line(mut b, end - 2)? }
+    b.push_text(iso, "\n    --- ")?
+    push_json_key(mut b, iso, last_key)?
+    b.push_text(iso, " closes the circle")?
+    let message = b.finish(iso)
+    throw_type_error(iso, .CircularStructure, [message])?
+}
+priv fn JsonStringifier.push_circular_line(w: JsonStringifier, mut b: StringBuilder, i: u64) needs { Rt } fails { JsThrow } {
+    b.push_text(w.iso, "\n    |     ")?
+    push_json_key(mut b, w.iso, fa_get(w.stack.array, i))?
+    b.push_text(w.iso, " -> object with constructor ")?
+    push_constructor_name(mut b, w.iso, fa_get(w.stack.array, i + 1))?
+}
+/// AppendStringCapped: at most 1000 characters
+fn push_capped(mut b: StringBuilder, iso: Iso, s: Val) needs { Rt } fails { JsThrow } {
+    if str_len(s) <= 1000 { return b.push_string(iso, s)? }
+    b.push_string(iso, substring(iso, s, 0, 1000))?
+    b.push_text(iso, "<...>")?
+}
+fn push_constructor_name(mut b: StringBuilder, iso: Iso, o: Val) needs { Rt } fails { JsThrow } {
+    b.push_text(iso, "'")?
+    push_capped(mut b, iso, constructor_name(iso, o))?
+    b.push_text(iso, "'")?
+}
+fn push_json_key(mut b: StringBuilder, iso: Iso, key: Val) needs { Rt } fails { JsThrow } {
+    if key.is_smi() {
+        b.push_text(iso, "index ${key.smi()}")?
+    } else if str_len(key) == 0 {
+        b.push_text(iso, "<anonymous>")?
+    } else {
+        b.push_text(iso, "property '")?
+        push_capped(mut b, iso, key)?
+        b.push_text(iso, "'")?
+    }
+}

@@ -1,5 +1,6 @@
 // Writes src/builtins/<area>_cases_tests.blood from tools/builtins/cases/<area>.js: every line there is a program, and what the program
-// gives in this Node is the expected value. Run it with Node 26: node tools/builtins/gen_cases.mjs AREA...
+// gives in this Node is the expected value. A line that ends in `//= RESULT` says itself what is expected, for what the pinned V8 does otherwise
+// than the older V8 of Node. Run it with Node 26: node --js-sum-precise tools/builtins/gen_cases.mjs AREA...
 import { readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -32,6 +33,8 @@ const PER_TEST = 60;
 for (const area of process.argv.slice(2)) {
   const programs = readFileSync(join(root, 'tools/builtins/cases', area + '.js'), 'utf8').split('\n').filter((l) => l !== '' && !l.startsWith('//'));
   const cases = programs.map((source) => {
+    const own = source.indexOf(' //= ');
+    if (own >= 0) return [source.slice(0, own), source.slice(own + 5)];
     let result;
     try { result = show((0, eval)(source)); } catch (e) { result = 'throws ' + show(e); }
     return [source, result];
