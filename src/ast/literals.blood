@@ -1,0 +1,287 @@
+/// Port of V8 src/ast/ast.cc: literal boilerplates, comparisons with literals, kinds of calls and properties
+namespace v8.ast
+
+/// `Expression::IsCompileTimeValue`: a literal, or an object or array literal made of such values only.
+pub fn Ast.is_compile_time_value(a: Ast, n: NodeId) -> bool {
+    match a.nodes[n.ix()].kind {
+        .Literal { .. } => true
+        .ObjectLiteral { index } => a.object_literals[index.to_u64()].is_simple
+        .ArrayLiteral { index } => a.array_literals[index.to_u64()].is_simple
+        _ => false
+    }
+}
+
+pub fn Ast.object_property(a: Ast, l: ObjectLiteralData, i: u64) -> view ObjectProperty from { a } {
+    a.object_properties[a.list_at(l.properties, i).to_u64()]
+}
+
+pub fn Ast.is_null_prototype(a: Ast, p: ObjectProperty) -> bool { p.kind == .Prototype && a.is_null_literal(p.value) }
+
+/// What an object literal's keys are told apart by: array indices, other numbers, and strings.
+@derive(Copy, Eq, Hash) struct LiteralKey {
+    kind: u8
+    bits: u64
+}
+
+fn Ast.literal_key(a: Ast, key: NodeId) -> LiteralKey {
+    if a.as_array_index(key) is .Some(i) { return LiteralKey { kind: 0, bits: i.to_u64() } }
+    let s = a.string_literal(key)
+    if s.is_some() { return LiteralKey { kind: 1, bits: s.raw.to_u64() } }
+    if a.literal(key) is .Some(v) { return LiteralKey { kind: 2, bits: v.as_number().to_bits() } }
+    assert false
+    LiteralKey { kind: 3, bits: 0 }
+}
+
+/// Finds the properties that later ones of the same name replace.
+///
+/// The last one of a name is kept, and before it one accessor that complements it.
+pub fn Ast.calculate_emit_store(mut a: Ast, index: u32) -> () {
+    let l = a.object_literals[index.to_u64()]
+    let table: Map<LiteralKey, i32> = Map.new()
+    let n = l.properties.len.to_u64()
+    for back in 0..n {
+        let i = n - 1 - back
+        let p = a.list_at(l.properties, i).to_u64()
+        if a.object_properties[p].is_computed_name || a.object_properties[p].kind == .Prototype { continue }
+        let key = a.literal_key(a.object_properties[p].key)
+        if table.lookup(key) is .Some(previous_index) {
+            let q = a.list_at(l.properties, previous_index.to_u64()).to_u64()
+            let last_index = a.object_properties[q].last_instance_index
+            let previous_kind = a.object_properties[q].kind
+            let is_candidate = if last_index == previous_index { previous_kind == .Getter || previous_kind == .Setter } else { a.object_properties[q].is_complementary_accessor_candidate }
+            if is_candidate {
+                let last_kind = a.object_property(l, last_index.to_u64()).kind
+                let kind = a.object_properties[p].kind
+                if !((kind == .Getter && last_kind == .Setter) || (kind == .Setter && last_kind == .Getter)) {
+                    a.object_properties[p].emit_store = false
+                    // The same accessor as the last one does not shield what is before it.
+                    if kind == last_kind { a.object_properties[p].is_complementary_accessor_candidate = true }
+                }
+            } else {
+                a.object_properties[p].emit_store = false
+            }
+            a.object_properties[q].is_first_instance_of_key = false
+            a.object_properties[p].last_instance_index = last_index
+        } else {
+            a.object_properties[p].last_instance_index = i.to_i32()
+        }
+        table.insert(key, i.to_i32())
+    }
+}
+
+/// `LiteralBoilerplateBuilder::InitDepthAndFlags` of an object, array or regular expression literal.
+pub fn Ast.init_depth_and_flags(mut a: Ast, n: NodeId) -> () {
+    match a.nodes[n.ix()].kind {
+        .ObjectLiteral { index } => a.init_object_literal(index.to_u64())
+        .ArrayLiteral { index } => a.init_array_literal(index.to_u64())
+        _ => {}
+    }
+}
+
+fn Ast.needs_initial_allocation_site(a: Ast, n: NodeId) -> bool {
+    match a.nodes[n.ix()].kind {
+        .ObjectLiteral { index } => a.object_literals[index.to_u64()].needs_initial_allocation_site
+        .ArrayLiteral { index } => a.array_literals[index.to_u64()].needs_initial_allocation_site
+        _ => false
+    }
+}
+
+fn Ast.init_object_literal(mut a: Ast, index: u64) -> () {
+    let l = a.object_literals[index]
+    if l.depth != .Uninitialized { return }
+    let is_simple = true
+    let has_seen_prototype = false
+    let nof_properties: u32 = 0
+    let elements: u32 = 0
+    let max_element_index: u32 = 0
+    l.depth = .Shallow
+    let n = l.properties.len.to_u64()
+    for i in 0..n {
+        let p = a.object_property(l, i)
+        let key = p.key
+        let value = p.value
+        if p.kind == .Prototype {
+            has_seen_prototype = true
+            if a.is_null_literal(value) { l.has_null_prototype = true } else { is_simple = false }
+            continue
+        }
+        if nof_properties == l.boilerplate_properties {
+            is_simple = false
+            if !has_seen_prototype {
+                // `__proto__: null` counts after computed names too.
+                for k in i..n { if a.is_null_prototype(a.object_property(l, k)) { l.has_null_prototype = true } }
+            }
+            break
+        }
+        if a.is_materialized_literal(value) {
+            a.init_depth_and_flags(value)
+            l.depth = .NotShallow
+            if a.needs_initial_allocation_site(value) { l.needs_initial_allocation_site = true }
+        }
+        is_simple = is_simple && a.is_compile_time_value(value)
+        if a.as_array_index(key) is .Some(e) {
+            max_element_index = std.num.max(e, max_element_index)
+            elements += 1
+        }
+        nof_properties += 1
+    }
+    l.is_simple = is_simple
+    l.has_elements = elements > 0
+    l.fast_elements = max_element_index <= 32 || 2 * elements.to_u64() >= max_element_index.to_u64()
+    a.object_literals[index] = l
+}
+
+fn Ast.init_array_literal(mut a: Ast, index: u64) -> () {
+    let l = a.array_literals[index]
+    if l.depth != .Uninitialized { return }
+    let constants = if l.first_spread_index >= 0 { l.first_spread_index.to_u64() } else { l.values.len.to_u64() }
+    let is_simple = l.first_spread_index < 0
+    let is_holey = false
+    let kind: BoilerplateElementsKind = .PackedSmi
+    l.depth = .Shallow
+    for i in 0..constants {
+        let element = a.node_at(l.values, i)
+        if a.is_materialized_literal(element) {
+            a.init_depth_and_flags(element)
+            l.depth = .NotShallow
+        }
+        if !a.is_compile_time_value(element) {
+            is_simple = false
+            continue
+        }
+        match a.nodes[element.ix()].kind {
+            .Literal { value: .TheHole } => { is_holey = true }
+            .Literal { value: .HeapNumber { .. } } => { if kind == .PackedSmi { kind = .PackedDouble } }
+            .Literal { value: .Smi { .. } } => {}
+            _ => { kind = .Packed }
+        }
+    }
+    if is_holey {
+        kind = match kind {
+            .PackedSmi => .HoleySmi
+            .PackedDouble => .HoleyDouble
+            _ => .Holey
+        }
+    }
+    l.is_simple = is_simple
+    l.kind = kind
+    l.needs_initial_allocation_site = true
+    a.array_literals[index] = l
+}
+
+// ---------------------------------------------------------------------------
+// Operations with a literal on one side
+
+/// `BinaryOperation::IsSmiLiteralOperation`: the other operand and the Smi.
+pub fn Ast.smi_literal_operation(a: Ast, op: v8.parsing.Token, left: NodeId, right: NodeId) -> Option<(NodeId, i32)> {
+    if a.literal(right) is .Some(.Smi { value }) { return .Some((left, value)) }
+    // Addition is not commutative, because of strings.
+    if op == .Mul || op == .BitAnd || op == .BitOr || op == .BitXor {
+        if a.literal(left) is .Some(.Smi { value }) { return .Some((right, value)) }
+    }
+    .None
+}
+
+fn Ast.is_void_of_literal(a: Ast, n: NodeId) -> bool {
+    match a.nodes[n.ix()].kind {
+        .UnaryOperation { op, expression } => op == .Void && a.is_literal(expression)
+        _ => false
+    }
+}
+
+/// `x === true`: the other side and the boolean literal.
+pub fn Ast.literal_strict_compare_boolean(a: Ast, op: v8.parsing.Token, left: NodeId, right: NodeId) -> Option<(NodeId, NodeId)> {
+    if op != .EqStrict { return .None }
+    if a.is_boolean_literal(left) { return .Some((right, left)) }
+    if a.is_boolean_literal(right) { return .Some((left, right)) }
+    .None
+}
+
+/// `x == undefined` or `x == void 0`: the other side, or `kNoNode`.
+pub fn Ast.literal_compare_undefined(a: Ast, op: v8.parsing.Token, left: NodeId, right: NodeId) -> NodeId {
+    if !op.is_equality_op() { return kNoNode }
+    if a.is_void_of_literal(left) || a.is_undefined_literal(left) { return right }
+    if a.is_void_of_literal(right) || a.is_undefined_literal(right) { return left }
+    kNoNode
+}
+
+/// `x == null`: the other side, or `kNoNode`.
+pub fn Ast.literal_compare_null(a: Ast, op: v8.parsing.Token, left: NodeId, right: NodeId) -> NodeId {
+    if !op.is_equality_op() { return kNoNode }
+    if a.is_null_literal(left) { return right }
+    if a.is_null_literal(right) { return left }
+    kNoNode
+}
+
+/// `x == "string"` for a variable: its proxy and the literal.
+pub fn Ast.literal_compare_equal_variable(a: Ast, op: v8.parsing.Token, left: NodeId, right: NodeId) -> Option<(NodeId, NodeId)> {
+    if !op.is_equality_op() { return .None }
+    if a.is_variable_proxy(left) && a.is_string_literal(right) { return .Some((left, right)) }
+    if a.is_variable_proxy(right) && a.is_string_literal(left) { return .Some((right, left)) }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Properties and calls
+
+/// `Property::GetAssignType`.
+@derive(Copy, Eq) @repr(u8) pub enum AssignType {
+    NonProperty, NamedProperty, KeyedProperty, NamedSuperProperty, KeyedSuperProperty, PrivateMethod, PrivateGetterOnly, PrivateSetterOnly,
+    PrivateGetterAndSetter, PrivateDebugDynamic
+}
+
+fn Ast.is_super_property_reference(a: Ast, n: NodeId) -> bool { a.nodes[n.ix()].kind is .SuperPropertyReference { .. } }
+
+pub fn Ast.assign_type(a: Ast, n: NodeId) -> AssignType {
+    let .Property { obj, key } = a.nodes[n.ix()].kind else { return .NonProperty }
+    if a.is_private_name(key) {
+        let var = a.vars[a.proxy_var(key).ix()]
+        return match var.mode {
+            .PrivateMethod => .PrivateMethod
+            .Const => .KeyedProperty
+            .PrivateGetterOnly => .PrivateGetterOnly
+            .PrivateSetterOnly => .PrivateSetterOnly
+            .PrivateGetterAndSetter => .PrivateGetterAndSetter
+            // From debug-evaluate.
+            _ => .PrivateDebugDynamic
+        }
+    }
+    let is_super = a.is_super_property_reference(obj)
+    if a.is_property_name(key) { if is_super { .NamedSuperProperty } else { .NamedProperty } }
+    else if is_super { .KeyedSuperProperty } else { .KeyedProperty }
+}
+
+/// `Call::CallType`.
+@derive(Copy, Eq) @repr(u8) pub enum CallType {
+    GlobalCall, WithCall, NamedPropertyCall, KeyedPropertyCall, NamedOptionalChainPropertyCall, KeyedOptionalChainPropertyCall,
+    NamedSuperPropertyCall, KeyedSuperPropertyCall, PrivateCall, PrivateOptionalChainCall, SuperCall, OtherCall
+}
+
+pub fn Ast.call_type(a: Ast, call: NodeId) -> CallType {
+    let .Call { expression, .. } = a.nodes[call.ix()].kind else { return .OtherCall }
+    let property = expression
+    let is_optional_chain = false
+    match a.nodes[expression.ix()].kind {
+        .VariableProxy { var, .. } => {
+            let v = a.vars[var.ix()]
+            if v.is_unallocated() { return .GlobalCall }
+            // `with` always gives `Dynamic`.
+            if v.is_lookup_slot() && v.mode == .Dynamic { return .WithCall }
+            return .OtherCall
+        }
+        .SuperCallReference { .. } => { return .SuperCall }
+        .OptionalChain { expression: inner } => {
+            is_optional_chain = true
+            property = inner
+        }
+        _ => {}
+    }
+    let .Property { obj, key } = a.nodes[property.ix()].kind else { return .OtherCall }
+    if a.is_private_name(key) { return if is_optional_chain { .PrivateOptionalChainCall } else { .PrivateCall } }
+    let is_super = a.is_super_property_reference(obj)
+    if a.is_property_name(key) {
+        if is_super { .NamedSuperPropertyCall } else if is_optional_chain { .NamedOptionalChainPropertyCall } else { .NamedPropertyCall }
+    } else {
+        if is_super { .KeyedSuperPropertyCall } else if is_optional_chain { .KeyedOptionalChainPropertyCall } else { .KeyedPropertyCall }
+    }
+}
