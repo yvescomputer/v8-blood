@@ -1,0 +1,144 @@
+/// Atomics.wait, Atomics.waitAsync and Atomics.notify for one thread.
+/// Port of V8 src/execution/futex-emulation.cc
+///
+/// Nothing can wake a thread that waits here, so the synchronous wait only knows how to time out. A waiter holds its buffer, so an
+/// asynchronous wait on memory that nobody else can reach stays in the list; V8 drops it then.
+namespace v8
+
+// A waiter is a FixedArray.
+const WAITER_NEXT: u64 = 0
+const WAITER_ADDRESS: u64 = 1
+const WAITER_BUFFER: u64 = 2
+const WAITER_PROMISE: u64 = 3
+const WAITER_CONTEXT: u64 = 4
+/// The task of the timeout, or undefined
+const WAITER_TIMEOUT: u64 = 5
+const WAITER_LENGTH: u64 = 6
+
+/// FutexEmulation::Wait: the timeout in nanoseconds, .None for no timeout.
+fn wait_nanoseconds(timeout_ms: f64) -> Option<f64> {
+    if timeout_ms == std.f64.INFINITY { return .None }
+    let ns = timeout_ms * 1000.0 * 1000.0
+    if ns > 9223372036854775807.0 { .None } else { .Some(ns.trunc()) }
+}
+/// FutexEmulation::WaitSync: the string for JavaScript. `equal` is whether the memory has the expected value.
+pub fn futex_wait_sync(iso: Iso, equal: bool, timeout_ms: f64) -> Val needs { Rt } {
+    if !equal { return iso.root(R_NOT_EQUAL_STRING) }
+    let end = monotonic_nanoseconds(iso) + (wait_nanoseconds(timeout_ms) ?? std.f64.INFINITY)
+    loop {
+        let left = end - monotonic_nanoseconds(iso)
+        if left <= 0.0 { break }
+        sleep_nanoseconds(iso, left)
+    }
+    iso.root(R_TIMED_OUT_STRING)
+}
+/// FutexEmulation::WaitAsync: an object with `async` and `value`.
+pub fn futex_wait_async(iso: Iso, buffer: Val, address: u64, equal: bool, timeout_ms: f64) -> Val needs { Rt } fails { JsThrow } {
+    let result = new_js_object(iso, nc(iso, NC_OBJECT_FUNCTION))
+    let promise = new_promise(iso)?
+    let timeout = wait_nanoseconds(timeout_ms)
+    let (is_async, value) = if !equal { (false, iso.root(R_NOT_EQUAL_STRING)) } else if timeout is .Some(ns) && ns == 0.0 { (false, iso.root(R_TIMED_OUT_STRING)) } else { (true, promise) }
+    if is_async {
+        let w = new_fixed_array(iso, WAITER_LENGTH)
+        fa_set(iso, w, WAITER_ADDRESS, number_from_u64(iso, address))
+        fa_set(iso, w, WAITER_BUFFER, buffer)
+        fa_set(iso, w, WAITER_PROMISE, promise)
+        let native = native_context(iso)
+        fa_set(iso, w, WAITER_CONTEXT, native)
+        if timeout is .Some(ns) {
+            let task = post_delayed_task(iso, Sys.runtime_entry(entry_id(), |i, move a| js(i, try nothing(i, try handle_async_waiter_timeout(i, a.arg(0))))), w, ns)
+            fa_set(iso, w, WAITER_TIMEOUT, task)
+        }
+        append_waiter(iso, ASYNC_ROOT_WAITERS, w)
+        let promises = ctx_get(native, NC_ATOMICS_WAITASYNC_PROMISES)
+        if promises == iso.undefined() { promises = new_ordered_hash_set(iso) }
+        ctx_set(iso, native, NC_ATOMICS_WAITASYNC_PROMISES, ordered_set_add(iso, promises, promise)?)
+    }
+    let _ = create_data_property(iso, result, key_of_name(iso, iso.root(R_ASYNC_STRING)), iso.boolean(is_async), .ReturnFalse)?
+    let _ = create_data_property(iso, result, key_of_name(iso, iso.root(R_VALUE_STRING)), value, .ReturnFalse)?
+    result
+}
+fn append_waiter(iso: Iso, list: u64, w: Val) needs { Rt } {
+    fa_set(iso, w, WAITER_NEXT, iso.undefined())
+    let last = async_root(iso, list)
+    if last == iso.undefined() { return set_async_root(iso, list, w) }
+    loop {
+        let next = fa_get(last, WAITER_NEXT)
+        if next == iso.undefined() { break }
+        last = next
+    }
+    fa_set(iso, last, WAITER_NEXT, w)
+}
+/// FutexEmulation::Wake: how many waiters were woken.
+pub fn futex_wake(iso: Iso, address: u64, count: f64) -> u64 needs { Rt } {
+    let woken = 0u64
+    let before = iso.undefined()
+    let w = async_root(iso, ASYNC_ROOT_WAITERS)
+    while w != iso.undefined() && woken.to_f64() < count {
+        let next = fa_get(w, WAITER_NEXT)
+        if number_value(fa_get(w, WAITER_ADDRESS)) != address.to_f64() {
+            before = w
+        } else {
+            if before == iso.undefined() { set_async_root(iso, ASYNC_ROOT_WAITERS, next) } else { fa_set(iso, before, WAITER_NEXT, next) }
+            notify_async_waiter(iso, w)
+            woken = woken + 1
+        }
+        w = next
+    }
+    woken
+}
+/// FutexEmulation::NotifyAsyncWaiter: one task resolves the promises of all waiters that are notified until it runs.
+fn notify_async_waiter(iso: Iso, w: Val) needs { Rt } {
+    if async_root(iso, ASYNC_ROOT_WAITERS_TO_RESOLVE) == iso.undefined() {
+        post_task(iso, Sys.runtime_entry(entry_id(), |i, move a| js(i, try nothing(i, try resolve_async_waiter_promises(i)))), iso.undefined())
+    }
+    append_waiter(iso, ASYNC_ROOT_WAITERS_TO_RESOLVE, w)
+}
+/// FutexEmulation::ResolveAsyncWaiterPromises
+fn resolve_async_waiter_promises(iso: Iso) needs { Rt } fails { JsThrow } {
+    let w = async_root(iso, ASYNC_ROOT_WAITERS_TO_RESOLVE)
+    set_async_root(iso, ASYNC_ROOT_WAITERS_TO_RESOLVE, iso.undefined())
+    while w != iso.undefined() {
+        let timeout = fa_get(w, WAITER_TIMEOUT)
+        if timeout != iso.undefined() { let _ = cancel_task(iso, timeout) }
+        resolve_async_waiter_promise(iso, w, iso.root(R_OK_STRING))?
+        w = fa_get(w, WAITER_NEXT)
+    }
+}
+/// FutexEmulation::ResolveAsyncWaiterPromise and CleanupAsyncWaiterPromise
+fn resolve_async_waiter_promise(iso: Iso, w: Val, result: Val) needs { Rt } fails { JsThrow } {
+    let native = fa_get(w, WAITER_CONTEXT)
+    let promise = fa_get(w, WAITER_PROMISE)
+    let promises = ctx_get(native, NC_ATOMICS_WAITASYNC_PROMISES)
+    check(oht_delete(iso, promises, promise), "the promise of the waiter is there")
+    ctx_set(iso, native, NC_ATOMICS_WAITASYNC_PROMISES, oht_shrink(iso, promises))
+    let context = iso.root(R_CURRENT_CONTEXT)
+    iso.set_root(R_CURRENT_CONTEXT, native)
+    let r = try resolve_promise(iso, promise, result)
+    iso.set_root(R_CURRENT_CONTEXT, context)
+    r?
+}
+/// FutexEmulation::HandleAsyncWaiterTimeout. A waiter that was notified before the timeout does not listen to it.
+fn handle_async_waiter_timeout(iso: Iso, waiter: Val) needs { Rt } fails { JsThrow } {
+    let before = iso.undefined()
+    let w = async_root(iso, ASYNC_ROOT_WAITERS)
+    loop {
+        if w == iso.undefined() { return }
+        if w == waiter { break }
+        before = w
+        w = fa_get(w, WAITER_NEXT)
+    }
+    let next = fa_get(w, WAITER_NEXT)
+    if before == iso.undefined() { set_async_root(iso, ASYNC_ROOT_WAITERS, next) } else { fa_set(iso, before, WAITER_NEXT, next) }
+    resolve_async_waiter_promise(iso, w, iso.root(R_TIMED_OUT_STRING))?
+}
+/// FutexEmulation::NumWaitersForTesting and NumUnresolvedAsyncPromisesForTesting
+pub fn count_waiters(iso: Iso, list: u64, address: u64) -> u64 needs { Rt } {
+    let n = 0u64
+    let w = async_root(iso, list)
+    while w != iso.undefined() {
+        if number_value(fa_get(w, WAITER_ADDRESS)) == address.to_f64() { n = n + 1 }
+        w = fa_get(w, WAITER_NEXT)
+    }
+    n
+}
