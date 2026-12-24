@@ -1,0 +1,479 @@
+/// Port of V8 src/date/date.h, src/date/date.cc
+namespace v8.date
+
+pub const MS_PER_MIN: i64 = 60 * 1000
+pub const SEC_PER_DAY: i64 = 24 * 60 * 60
+pub const MS_PER_DAY: i64 = SEC_PER_DAY * 1000
+pub const MS_PER_MONTH: i64 = MS_PER_DAY * 30
+/// Times up to here have their real daylight saving time in [[DateCache.local_timezone]].
+pub const MAX_EPOCH_TIME_IN_MS: i64 = 0x7FFF_FFFF * 1000
+/// The largest time value of a Date.
+pub const MAX_TIME_IN_MS: i64 = 864000000 * 10000000
+/// An upper bound of the time of a Date before it is converted to UTC.
+pub const MAX_TIME_BEFORE_UTC_IN_MS: i64 = MAX_TIME_IN_MS + MS_PER_MONTH
+
+/// No time zone has more than one change of its offset in 19 days.
+priv const DEFAULT_TIME_ZONE_OFFSET_DELTA_IN_MS: i64 = 19 * MS_PER_DAY
+priv const CACHE_SIZE: u64 = 32
+
+/// A stretch of time with one offset. It is invalid if it ends before it starts.
+@derive(Copy)
+priv struct CacheItem { start_ms: i64, end_ms: i64, offset_ms: i32, last_used: i32 }
+
+priv const INVALID_ITEM: CacheItem = CacheItem { start_ms: 0, end_ms: -1, offset_ms: 0, last_used: 0 }
+
+priv fn CacheItem.is_invalid(c: CacheItem) -> bool { c.start_ms > c.end_ms }
+
+/// Converts between UTC and local time, with a cache of offsets, and between days and dates.
+pub struct DateCache {
+    priv time_zone: TimeZone
+    priv cache: [CacheItem; 32]
+    priv cache_usage_counter: i32
+    /// Indices of the segments that were used last, before and after the time of the last query.
+    priv before: u64
+    priv after: u64
+    priv ymd_valid: bool
+    priv ymd_days: i32
+    priv ymd: YearMonthDay
+}
+
+/// The month counts from 0.
+@derive(Copy, Eq)
+pub struct YearMonthDay { pub year: i32, pub month: i32, pub day: i32 }
+
+@derive(Copy, Eq)
+pub struct BrokenDownTime {
+    pub year: i32
+    pub month: i32
+    pub day: i32
+    pub weekday: i32
+    pub hour: i32
+    pub min: i32
+    pub sec: i32
+    pub ms: i32
+}
+
+/// floor(time_ms / MS_PER_DAY)
+pub fn days_from_time(time_ms: i64) -> i32 { ((if time_ms < 0 { time_ms - (MS_PER_DAY - 1) } else { time_ms }) / MS_PER_DAY).to_i32() }
+
+/// The time in the day `days`, which is [[days_from_time]]'s.
+pub fn time_in_day(time_ms: i64, days: i32) -> i32 { (time_ms - days.to_i64() * MS_PER_DAY).to_i32() }
+
+/// ECMAScript's TimeClip, if the result isn't NaN.
+pub fn try_time_clip(time: f64) -> Option<f64> {
+    let max = MAX_TIME_IN_MS.to_f64()
+    if -max <= time && time <= max { .Some(time.trunc() + 0.0) } else { .None }
+}
+
+/// From 0 for Sunday.
+pub fn weekday(days: i32) -> i32 {
+    let r = (days + 4) % 7
+    if r >= 0 { r } else { r + 7 }
+}
+
+pub fn is_leap(year: i32) -> bool { year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) }
+
+/// A year from 2008 to 2035 that is a leap year if `year` is, and that starts with the same weekday.
+pub fn equivalent_year(year: i32) -> i32 {
+    let week_day = weekday(days_from_year_month(year, 0))
+    let recent_year = (if is_leap(year) { 1956 } else { 1967 }) + (week_day * 12) % 28
+    2008 + (recent_year + 3 * 28 - 2008) % 28
+}
+
+priv const DAYS_IN_4_YEARS: i32 = 4 * 365 + 1
+priv const DAYS_IN_100_YEARS: i32 = 25 * DAYS_IN_4_YEARS - 1
+priv const DAYS_IN_400_YEARS: i32 = 4 * DAYS_IN_100_YEARS + 1
+priv const DAYS_1970_TO_2000: i32 = 30 * 365 + 7
+priv const DAYS_OFFSET: i32 = 1000 * DAYS_IN_400_YEARS + 5 * DAYS_IN_400_YEARS - DAYS_1970_TO_2000
+priv const YEARS_OFFSET: i32 = 400000
+priv const DAYS_IN_MONTHS: [i32; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+priv const DAY_FROM_MONTH: [i32; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334]
+priv const DAY_FROM_MONTH_LEAP: [i32; 12] = [0, 31, 60, 91, 121, 152, 182, 213, 244, 274, 305, 335]
+
+/// The date of a day since the epoch.
+pub fn year_month_day_from_days(days0: i32) -> YearMonthDay {
+    let days = days0 + DAYS_OFFSET
+    let year = 400 * (days / DAYS_IN_400_YEARS) - YEARS_OFFSET
+    days %= DAYS_IN_400_YEARS
+    days -= 1
+    let yd1 = days / DAYS_IN_100_YEARS
+    days %= DAYS_IN_100_YEARS
+    year += 100 * yd1
+    days += 1
+    let yd2 = days / DAYS_IN_4_YEARS
+    days %= DAYS_IN_4_YEARS
+    year += 4 * yd2
+    days -= 1
+    let yd3 = days / 365
+    days %= 365
+    year += yd3
+    let is_leap = (yd1 == 0 || yd2 != 0) && yd3 == 0
+    let february = if is_leap { 29 } else { 28 }
+    if is_leap { days += 1 }
+    if days < 31 { return YearMonthDay { year, month: 0, day: days + 1 } }
+    if days < 31 + february { return YearMonthDay { year, month: 1, day: days - 31 + 1 } }
+    days -= 31 + february
+    let month: u64 = 2
+    while days >= DAYS_IN_MONTHS[month] {
+        days -= DAYS_IN_MONTHS[month]
+        month += 1
+    }
+    YearMonthDay { year, month: month.to_i32(), day: days + 1 }
+}
+
+priv fn year_of_day(days: i32) -> i32 { year_month_day_from_days(days).year }
+
+/// An arbitrary number that is -1 modulo 400 and makes all years positive.
+priv const YEAR_DELTA: i32 = 399999
+priv const BASE_DAY: i32 = 365 * (1970 + YEAR_DELTA) + (1970 + YEAR_DELTA) / 4 - (1970 + YEAR_DELTA) / 100 + (1970 + YEAR_DELTA) / 400
+
+/// The day since the epoch on which a month starts. The month may be outside 0 to 11.
+pub fn days_from_year_month(year0: i32, month0: i32) -> i32 {
+    let year = year0 + month0 / 12
+    let month = month0 % 12
+    if month < 0 {
+        year -= 1
+        month += 12
+    }
+    let y = year + YEAR_DELTA
+    let day_from_year = 365 * y + y / 4 - y / 100 + y / 400 - BASE_DAY
+    day_from_year + (if is_leap(year) { DAY_FROM_MONTH_LEAP } else { DAY_FROM_MONTH })[month.to_u64()]
+}
+
+pub fn DateCache.new(move time_zone: TimeZone) -> DateCache {
+    DateCache {
+        time_zone,
+        cache: [INVALID_ITEM; 32],
+        cache_usage_counter: 0,
+        before: 0,
+        after: 1,
+        ymd_valid: false,
+        ymd_days: 0,
+        ymd: YearMonthDay { year: 0, month: 0, day: 0 },
+    }
+}
+
+/// Clears what is cached, because the time zone has changed.
+pub fn DateCache.reset(mut c: DateCache, move time_zone: TimeZone) { c = DateCache.new(time_zone) }
+
+pub fn DateCache.time_zone_name(c: DateCache) -> str { c.time_zone.name.clone() }
+
+/// [[year_month_day_from_days]], which is faster for days in the same month as the last one.
+pub fn DateCache.year_month_day(mut c: DateCache, days: i32) -> YearMonthDay {
+    if c.ymd_valid {
+        let new_day = c.ymd.day.to_i64() + (days.to_i64() - c.ymd_days.to_i64())
+        if new_day >= 1 && new_day <= 28 {
+            c.ymd.day = new_day.to_i32()
+            c.ymd_days = days
+            return c.ymd
+        }
+    }
+    c.ymd_valid = true
+    c.ymd_days = days
+    c.ymd = year_month_day_from_days(days)
+    c.ymd
+}
+
+pub fn DateCache.break_down_time(mut c: DateCache, time_ms: i64) -> BrokenDownTime {
+    let days = days_from_time(time_ms)
+    let t = time_in_day(time_ms, days)
+    let d = c.year_month_day(days)
+    BrokenDownTime {
+        year: d.year,
+        month: d.month,
+        day: d.day,
+        weekday: weekday(days),
+        hour: t / (60 * 60 * 1000),
+        min: (t / (60 * 1000)) % 60,
+        sec: (t / 1000) % 60,
+        ms: t % 1000,
+    }
+}
+
+/// The same time in a year from 2008 to 2035 that has the same calendar.
+pub fn DateCache.equivalent_time(mut c: DateCache, time_ms: i64) -> i64 {
+    let days = days_from_time(time_ms)
+    let d = c.year_month_day(days)
+    let new_days = days_from_year_month(equivalent_year(d.year), d.month) + d.day - 1
+    new_days.to_i64() * MS_PER_DAY + time_in_day(time_ms, days).to_i64()
+}
+
+/// The English name of the time zone, or of its daylight saving time.
+pub fn DateCache.local_timezone(mut c: DateCache, time_ms: i64) -> str {
+    let t = if time_ms < 0 || time_ms > MAX_EPOCH_TIME_IN_MS { c.equivalent_time(time_ms) } else { time_ms }
+    c.time_zone.display_name(c.time_zone.is_daylight_saving_time(t))
+}
+
+/// UTC minus the local time. The local mean time of the past has offsets with seconds.
+pub fn DateCache.timezone_offset_ms(mut c: DateCache, time_ms: i64) -> i32 { (time_ms - c.to_local(time_ms)).to_i32() }
+
+/// The same in minutes, as `getTimezoneOffset` gives it.
+pub fn DateCache.timezone_offset(mut c: DateCache, time_ms: i64) -> i32 { c.timezone_offset_ms(time_ms) / MS_PER_MIN.to_i32() }
+
+pub fn DateCache.to_local(mut c: DateCache, time_ms: i64) -> i64 { time_ms + c.local_offset_in_ms(time_ms, true).to_i64() }
+
+pub fn DateCache.to_utc(mut c: DateCache, time_ms: i64) -> i64 { time_ms - c.local_offset_in_ms(time_ms, false).to_i64() }
+
+priv fn DateCache.offset_from_os(c: DateCache, time_ms: i64, is_utc: bool) -> i32 { c.time_zone.local_time_offset(time_ms, is_utc).to_i32() }
+
+priv fn DateCache.count_use(mut c: DateCache) -> i32 {
+    c.cache_usage_counter += 1
+    c.cache_usage_counter
+}
+
+/// Moves the start of the `after` segment back to the given time, or starts a new segment.
+priv fn DateCache.extend_the_after_segment(mut c: DateCache, time_ms: i64, offset_ms: i32) {
+    let a = c.cache[c.after]
+    if !a.is_invalid() && a.offset_ms == offset_ms && a.start_ms - DEFAULT_TIME_ZONE_OFFSET_DELTA_IN_MS <= time_ms && time_ms <= a.end_ms {
+        c.cache[c.after].start_ms = time_ms
+        return
+    }
+    if !a.is_invalid() { c.after = c.least_recently_used(c.before) }
+    let last_used = c.count_use()
+    c.cache[c.after] = CacheItem { start_ms: time_ms, end_ms: time_ms, offset_ms, last_used }
+}
+
+priv fn DateCache.swap_segments(mut c: DateCache) {
+    let b = c.before
+    c.before = c.after
+    c.after = b
+}
+
+/// ECMAScript's LocalTZA: what to add to UTC to get the local time.
+pub fn DateCache.local_offset_in_ms(mut c: DateCache, time_ms: i64, is_utc: bool) -> i32 {
+    if !is_utc { return c.offset_from_os(time_ms, false) }
+    // Start again before the counter overflows.
+    if c.cache_usage_counter >= 0x7FFF_FFFF - 10 {
+        c.cache_usage_counter = 0
+        c.cache = [INVALID_ITEM; 32]
+    }
+    let b = c.cache[c.before]
+    if b.start_ms <= time_ms && time_ms <= b.end_ms {
+        c.cache[c.before].last_used = c.count_use()
+        return b.offset_ms
+    }
+    c.probe(time_ms)
+    b = c.cache[c.before]
+    if b.is_invalid() {
+        let offset_ms = c.offset_from_os(time_ms, true)
+        let last_used = c.count_use()
+        c.cache[c.before] = CacheItem { start_ms: time_ms, end_ms: time_ms, offset_ms, last_used }
+        return offset_ms
+    }
+    if time_ms <= b.end_ms {
+        c.cache[c.before].last_used = c.count_use()
+        return b.offset_ms
+    }
+    if time_ms - DEFAULT_TIME_ZONE_OFFSET_DELTA_IN_MS > b.end_ms {
+        // The segment ends too early to say anything about this time.
+        let offset_ms = c.offset_from_os(time_ms, true)
+        c.extend_the_after_segment(time_ms, offset_ms)
+        // The time is then found at once next time.
+        c.swap_segments()
+        return offset_ms
+    }
+    c.cache[c.before].last_used = c.count_use()
+    let new_after_start_ms = b.end_ms + DEFAULT_TIME_ZONE_OFFSET_DELTA_IN_MS
+    let a = c.cache[c.after]
+    if a.is_invalid() || new_after_start_ms <= a.start_ms {
+        let offset_ms = c.offset_from_os(new_after_start_ms, true)
+        c.extend_the_after_segment(new_after_start_ms, offset_ms)
+    } else {
+        c.cache[c.after].last_used = c.count_use()
+    }
+    // The time is between the two segments, and the offset changes once there at most.
+    if b.offset_ms == c.cache[c.after].offset_ms {
+        c.cache[c.before].end_ms = c.cache[c.after].end_ms
+        c.cache[c.after] = INVALID_ITEM
+        return b.offset_ms
+    }
+    // Look for the change, but only four times: the fifth time asks for the time itself.
+    let i: u64 = 0
+    loop {
+        let delta = c.cache[c.after].start_ms - c.cache[c.before].end_ms
+        let middle_ms = if i == 4 { time_ms } else { c.cache[c.before].end_ms + delta / 2 }
+        let offset_ms = c.offset_from_os(middle_ms, true)
+        if b.offset_ms == offset_ms {
+            c.cache[c.before].end_ms = middle_ms
+            if time_ms <= middle_ms { return offset_ms }
+        } else {
+            c.cache[c.after].start_ms = middle_ms
+            if time_ms >= middle_ms {
+                c.swap_segments()
+                return offset_ms
+            }
+        }
+        i += 1
+    }
+}
+
+/// Makes `before` the segment that starts last before the time, and `after` the one that ends first after
+/// it. Either is an invalid segment if there is none.
+priv fn DateCache.probe(mut c: DateCache, time_ms: i64) {
+    let before = CACHE_SIZE
+    let after = CACHE_SIZE
+    for i in 0..CACHE_SIZE {
+        let s = c.cache[i]
+        if s.is_invalid() { continue }
+        if s.start_ms <= time_ms {
+            if before == CACHE_SIZE || c.cache[before].start_ms < s.start_ms { before = i }
+        } else if time_ms < s.end_ms {
+            if after == CACHE_SIZE || c.cache[after].end_ms > s.end_ms { after = i }
+        }
+    }
+    if before == CACHE_SIZE { before = if c.cache[c.before].is_invalid() { c.before } else { c.least_recently_used(after) } }
+    if after == CACHE_SIZE {
+        after = if c.cache[c.after].is_invalid() && before != c.after { c.after } else { c.least_recently_used(before) }
+    }
+    c.before = before
+    c.after = after
+}
+
+/// Clears the segment that wasn't used for the longest time, other than `skip`, and gives its index.
+priv fn DateCache.least_recently_used(mut c: DateCache, skip: u64) -> u64 {
+    let r = CACHE_SIZE
+    for i in 0..CACHE_SIZE {
+        if i != skip && (r == CACHE_SIZE || c.cache[r].last_used > c.cache[i].last_used) { r = i }
+    }
+    c.cache[r] = INVALID_ITEM
+    r
+}
+
+/// ECMAScript's MakeDate.
+pub fn make_date(day: f64, time: f64) -> f64 { if day.is_finite() && time.is_finite() { time + day * 86400000.0 } else { std.f64.NAN } }
+
+/// ECMAScript's MakeDay.
+pub fn make_day(year: f64, month: f64, date: f64) -> f64 {
+    if !(year.abs() <= 1000000.0 && month.abs() <= 10000000.0 && date.is_finite()) { return std.f64.NAN }
+    (days_from_year_month(year.to_i32(), month.to_i32()) - 1).to_f64() + v8.numbers.double_to_integer(date)
+}
+
+/// ECMAScript's MakeTime.
+pub fn make_time(hour: f64, min: f64, sec: f64, ms: f64) -> f64 {
+    if !(hour.is_finite() && min.is_finite() && sec.is_finite() && ms.is_finite()) { return std.f64.NAN }
+    let h = v8.numbers.double_to_integer(hour)
+    let m = v8.numbers.double_to_integer(min)
+    let s = v8.numbers.double_to_integer(sec)
+    let milli = v8.numbers.double_to_integer(ms)
+    h * 3600000.0 + m * 60000.0 + s * 1000.0 + milli
+}
+
+priv const SHORT_WEEK_DAYS: [str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+priv const SHORT_MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+@derive(Copy, Eq)
+pub enum ToDateStringMode { LocalDate, LocalTime, LocalDateAndTime, UtcDateAndTime, IsoDateAndTime }
+
+/// C's `%0<width>d`, whose width includes a sign.
+priv fn push_padded(mut out: std.bytes.Bytes, n: i32, width: u64) {
+    let w = width
+    let m = n.to_i64()
+    if m < 0 {
+        out.push_byte('-')
+        m = -m
+        w -= 1
+    }
+    let limit: i64 = 10
+    let digits: u64 = 1
+    while m >= limit {
+        limit *= 10
+        digits += 1
+    }
+    while digits < w {
+        out.push_byte('0')
+        digits += 1
+    }
+    out.push_i64(m)
+}
+
+/// hh:mm:ss
+priv fn push_time(mut out: std.bytes.Bytes, t: BrokenDownTime) {
+    push_padded(mut out, t.hour, 2)
+    out.push_byte(':')
+    push_padded(mut out, t.min, 2)
+    out.push_byte(':')
+    push_padded(mut out, t.sec, 2)
+}
+
+priv fn push_year(mut out: std.bytes.Bytes, year: i32) { push_padded(mut out, year, if year < 0 { 5 } else { 4 }) }
+
+/// Appends the string that the methods of Date give for a time value, which is an integer or NaN.
+pub fn to_date_string(mut out: std.bytes.Bytes, time_val: f64, mut c: DateCache, mode: ToDateStringMode) {
+    if time_val.is_nan() {
+        out.push_str("Invalid Date")
+        return
+    }
+    let time_ms = time_val.to_i64()
+    let t = c.break_down_time(if mode == .UtcDateAndTime || mode == .IsoDateAndTime { time_ms } else { c.to_local(time_ms) })
+    match mode {
+        .UtcDateAndTime => {
+            out.push_str(SHORT_WEEK_DAYS[t.weekday.to_u64()])
+            out.push_str(", ")
+            push_padded(mut out, t.day, 2)
+            out.push_byte(' ')
+            out.push_str(SHORT_MONTHS[t.month.to_u64()])
+            out.push_byte(' ')
+            push_year(mut out, t.year)
+            out.push_byte(' ')
+            push_time(mut out, t)
+            out.push_str(" GMT")
+        }
+        .IsoDateAndTime => {
+            if t.year >= 0 && t.year <= 9999 {
+                push_padded(mut out, t.year, 4)
+            } else {
+                out.push_byte(if t.year < 0 { '-' } else { '+' })
+                push_padded(mut out, t.year.abs(), 6)
+            }
+            out.push_byte('-')
+            push_padded(mut out, t.month + 1, 2)
+            out.push_byte('-')
+            push_padded(mut out, t.day, 2)
+            out.push_byte('T')
+            push_time(mut out, t)
+            out.push_byte('.')
+            push_padded(mut out, t.ms, 3)
+            out.push_byte('Z')
+        }
+        _ => {
+            if mode != .LocalTime {
+                out.push_str(SHORT_WEEK_DAYS[t.weekday.to_u64()])
+                out.push_byte(' ')
+                out.push_str(SHORT_MONTHS[t.month.to_u64()])
+                out.push_byte(' ')
+                push_padded(mut out, t.day, 2)
+                out.push_byte(' ')
+                push_year(mut out, t.year)
+                if mode == .LocalDate { return }
+                out.push_byte(' ')
+            }
+            push_time(mut out, t)
+            let offset = -c.timezone_offset(time_ms)
+            out.push_str(if offset < 0 { " GMT-" } else { " GMT+" })
+            push_padded(mut out, offset.abs() / 60, 2)
+            push_padded(mut out, offset.abs() % 60, 2)
+            out.push_str(" (")
+            out.push_str(c.local_timezone(time_ms))
+            out.push_byte(')')
+        }
+    }
+}
+
+/// `Date.parse`. V8 counts strings of the legacy format: see [[parse_date]].
+pub fn parse_date_time_string<C: v8.strings.Unit + Copy>(s: [C], mut c: DateCache) -> f64 {
+    let p = match parse_date(s) {
+        .Some(p) => p,
+        .None => { return std.f64.NAN }
+    }
+    let day = make_day(p.year.to_f64(), p.month.to_f64(), p.day.to_f64())
+    let time = make_time(p.hour.to_f64(), p.minute.to_f64(), p.second.to_f64(), p.millisecond.to_f64())
+    let date = make_date(day, time)
+    match p.utc_offset {
+        .Some(offset) => { date -= offset.to_f64() * 1000.0 }
+        .None => {
+            if !(date.abs() <= MAX_TIME_BEFORE_UTC_IN_MS.to_f64()) { return std.f64.NAN }
+            date = c.to_utc(date.to_i64()).to_f64()
+        }
+    }
+    try_time_clip(date) ?? std.f64.NAN
+}

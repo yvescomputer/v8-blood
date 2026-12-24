@@ -63,18 +63,22 @@ export function check(name, source, make, cmp = (got, want) => got === want) {
   const t = Date.now();
   const n = make ? source : source.length;
   let bad = 0, crash = '';
+  const badZones = new Map(); // of dates
   for (let from = 0; from < n && !crash; from += 50000) {
     const cases = make ? Array.from({ length: Math.min(50000, n - from) }, make) : source.slice(from, from + 50000);
     const r = spawnSync(DRIVER, { input: cases.map((c) => c[0]).join('\n') + '\n', maxBuffer: 2 ** 31 });
     const got = r.stdout.toString('latin1').split('\n');
     for (let i = 0; i < cases.length; i++) {
       if (got[i] !== undefined && cmp(got[i], cases[i][1])) continue;
-      if (bad++ < 3) console.log(`  ${cases[i][0].slice(0, 200)}\n    got  ${String(got[i]).slice(0, 200)}\n    want ${cases[i][1].slice(0, 200)}`);
+      const zone = cases.slice(0, i).findLast((c) => c[0].startsWith('zone\t'));
+      if (zone) badZones.set(zone[0].slice(5), (badZones.get(zone[0].slice(5)) ?? 0) + 1);
+      if (bad++ < (process.env.SHOW ?? 3)) console.log(`${zone ? `  ${zone[0]}\n` : ''}  ${cases[i][0].slice(0, 200)}\n    got  ${String(got[i]).slice(0, 200)}\n    want ${cases[i][1].slice(0, 200)}`);
     }
     if (r.status !== 0) crash = `  driver exited with ${r.status ?? r.signal}: ${r.stderr.toString().slice(0, 500)}`;
   }
   if (crash) console.log(crash);
   if (bad || crash) failed = 1;
+  if (badZones.size) console.log(`  ${badZones.size} zones: ${[...badZones].map((z) => z.join(' ')).slice(0, 40).join(', ')}`);
   console.log(`${name}: ${n} cases, ${bad} mismatches (${Date.now() - t} ms)`);
 }
 process.on('exit', () => { process.exitCode ||= failed; });

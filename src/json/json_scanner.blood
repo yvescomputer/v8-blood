@@ -1,0 +1,581 @@
+/// Port of the scanner in V8 src/json/json-parser.h, src/json/json-parser.cc
+///
+/// The parts of `JsonParser` that don't touch the heap: tokens, numbers, strings, property keys and error
+/// messages. What builds objects from them belongs to the code that has a heap.
+namespace v8.json
+
+@derive(Copy, Eq)
+pub enum JsonToken {
+    Number
+    String
+    LeftBrace
+    RightBrace
+    LeftBracket
+    RightBracket
+    TrueLiteral
+    FalseLiteral
+    NullLiteral
+    WhiteSpace
+    Colon
+    Comma
+    Illegal
+    EndOfString
+}
+
+@inline
+pub fn token_for_character(c: u32) -> JsonToken {
+    match c {
+        '"' => .String,
+        '-' | '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9' => .Number,
+        '[' => .LeftBracket,
+        '{' => .LeftBrace,
+        ']' => .RightBracket,
+        '}' => .RightBrace,
+        't' => .TrueLiteral,
+        'f' => .FalseLiteral,
+        'n' => .NullLiteral,
+        ' ' | '\t' | '\r' | '\n' => .WhiteSpace,
+        ':' => .Colon,
+        ',' => .Comma,
+        _ => .Illegal,
+    }
+}
+
+/// The character that a token of one character is, or that a literal starts with.
+@inline
+priv fn JsonToken.character(t: JsonToken) -> u32 {
+    match t {
+        .String => '"',
+        .LeftBrace => '{',
+        .RightBrace => '}',
+        .LeftBracket => '[',
+        .RightBracket => ']',
+        .TrueLiteral => 't',
+        .FalseLiteral => 'f',
+        .NullLiteral => 'n',
+        .Colon => ':',
+        .Comma => ',',
+        // Never equal to a code unit.
+        .Number | .WhiteSpace | .Illegal | .EndOfString => END_OF_STRING,
+    }
+}
+
+/// The templates of `SyntaxError`s from JSON (`MessageTemplate::kJsonParse*`).
+@derive(Copy, Eq)
+pub enum JsonMessage {
+    UnexpectedEOS
+    UnexpectedTokenNumber
+    UnexpectedTokenString
+    UnterminatedString
+    ExpectedPropNameOrRBrace
+    ExpectedCommaOrRBrack
+    ExpectedCommaOrRBrace
+    ExpectedDoubleQuotedPropertyName
+    ExponentPartMissingNumber
+    ExpectedColonAfterPropertyName
+    UnterminatedFractionalNumber
+    UnexpectedNonWhiteSpaceCharacter
+    BadEscapedCharacter
+    BadControlCharacter
+    BadUnicodeEscape
+    NoNumberAfterMinusSign
+    ShortString
+    UnexpectedTokenShortString
+    UnexpectedTokenSurroundStringWithContext
+    UnexpectedTokenEndStringWithContext
+    UnexpectedTokenStartStringWithContext
+    InvalidRawJsonValue
+}
+
+@derive(Copy, Eq)
+pub struct JsonError {
+    pub message: JsonMessage
+    /// The index of the unexpected token, and its line and column, which count from 1.
+    pub pos: u64
+    pub line: u64
+    pub column: u64
+}
+
+/// The number of characters shown before and after the unexpected token.
+priv const MAX_CONTEXT_CHARACTERS: u64 = 10
+priv const MIN_ORIGINAL_SOURCE_LENGTH_FOR_CONTEXT: u64 = MAX_CONTEXT_CHARACTERS * 2 + 1
+
+pub const END_OF_STRING: u32 = 0xFFFF_FFFF
+
+/// A JSON string in the source, or a property key that is an array index.
+@derive(Copy, Eq)
+pub struct JsonString {
+    /// The first character after the quote.
+    pub start: u64
+    /// The number of code units that the string has without its escapes.
+    pub length: u64
+    pub has_escape: bool
+    /// Whether all characters are Latin-1.
+    pub is_one_byte: bool
+}
+
+@derive(Copy, Eq)
+pub enum JsonKey { Index(u32), Name(JsonString) }
+
+@derive(Copy)
+pub enum JsonNumber { Smi(i32), Double(f64) }
+
+/// The position in a JSON text. All methods take the text, which must always be the same slice.
+pub struct JsonScanner {
+    pub cursor: u64
+    /// The token that was scanned last.
+    pub next: JsonToken
+    /// The first error. The scanner is then at the end of the text.
+    pub error: Option<JsonError>
+}
+
+/// What scanning strings needs to know about code units.
+pub trait JsonUnit {
+    /// Skips blocks of characters at `from` that have no control character, quote or backslash.
+    fn skip_plain_blocks(s: [Self], from: u64) -> u64;
+}
+
+impl JsonUnit for u8 {
+    @inline
+    fn skip_plain_blocks(s: [Self], from: u64) -> u64 {
+        let i = from
+        while i + 8 <= s.len() && !needs_escape(std.bytes.load_u64_le(s, i)) { i += 8 }
+        i
+    }
+}
+
+impl JsonUnit for u16 {
+    @inline
+    fn skip_plain_blocks(s: [Self], from: u64) -> u64 { from }
+}
+
+@inline
+priv fn is_number_continuation(c: u32) -> bool { v8.strings.is_decimal_digit(c) || c == '.' || c == 'e' || c == 'E' }
+
+pub fn JsonScanner.new() -> JsonScanner { JsonScanner { cursor: 0, next: .Illegal, error: .None } }
+
+pub fn JsonScanner.has_error(p: JsonScanner) -> bool { p.error is .Some(_) }
+
+/// The character at the cursor, or [[END_OF_STRING]].
+@inline
+pub fn JsonScanner.current_character<C: v8.strings.Unit + Copy>(p: JsonScanner, s: [C]) -> u32 {
+    if p.cursor >= s.len() { END_OF_STRING } else { s[p.cursor].code() }
+}
+
+priv fn JsonScanner.next_character<C: v8.strings.Unit + Copy>(mut p: JsonScanner, s: [C]) -> u32 {
+    p.cursor += 1
+    p.current_character(s)
+}
+
+@inline
+priv fn JsonScanner.skip_whitespace<C: v8.strings.Unit + Copy>(mut p: JsonScanner, s: [C]) {
+    while p.cursor < s.len() && s[p.cursor].code() <= ' ' && token_for_character(s[p.cursor].code()) == .WhiteSpace { p.cursor += 1 }
+}
+
+/// Goes to the next token without consuming it.
+pub fn JsonScanner.get_next_non_whitespace_token<C: v8.strings.Unit + Copy>(mut p: JsonScanner, s: [C]) {
+    p.skip_whitespace(s)
+    p.next = if p.cursor < s.len() { token_for_character(s[p.cursor].code()) } else { .EndOfString }
+}
+
+/// Consumes the next token if it is `token`, which has to be one character or the end.
+@inline
+pub fn JsonScanner.check<C: v8.strings.Unit + Copy>(mut p: JsonScanner, s: [C], token: JsonToken) -> bool {
+    if p.current_character(s) != token.character() {
+        p.get_next_non_whitespace_token(s)
+        if p.next != token { return false }
+    }
+    if token != .EndOfString { p.cursor += 1 }
+    true
+}
+
+/// Consumes the token that was scanned last, which must be `token`.
+pub fn JsonScanner.expect<C: v8.strings.Unit + Copy>(mut p: JsonScanner, s: [C], token: JsonToken, message: Option<JsonMessage>) -> bool {
+    if p.next == token {
+        p.cursor += 1
+        return true
+    }
+    p.report_unexpected_token(s, p.next, message)
+    false
+}
+
+/// Consumes the next token, which must be `token`.
+@inline
+pub fn JsonScanner.expect_next<C: v8.strings.Unit + Copy>(mut p: JsonScanner, s: [C], token: JsonToken, message: Option<JsonMessage>) -> bool {
+    if p.check(s, token) { return true }
+    p.report_unexpected_token(s, p.next, message)
+    false
+}
+
+/// Consumes "true", "false" or "null", whose first character is known to be there.
+pub fn JsonScanner.scan_literal<C: v8.strings.Unit + Copy>(mut p: JsonScanner, s: [C], word: [u8]) -> bool {
+    p.cursor += 1
+    for i in 1..word.len() {
+        let c = p.current_character(s)
+        if c != word[i].to_u32() {
+            p.report_unexpected_character(s, c)
+            return false
+        }
+        p.cursor += 1
+    }
+    true
+}
+
+/// The number at the cursor. If it is malformed, the result is 0 and there is an error.
+pub fn JsonScanner.parse_number<C: v8.strings.Unit + Copy>(mut p: JsonScanner, s: [C]) -> JsonNumber {
+    let start = p.cursor
+    let i = start
+    let negative = s[i].code() == '-'
+    if negative { i += 1 }
+    if i < s.len() && v8.strings.is_decimal_digit(s[i].code()) {
+        let value = (s[i].code() - '0').to_i32()
+        i += 1
+        // Nine digits always fit. A zero must be the only digit before a point or an exponent.
+        let max = if value == 0 { i } else { std.num.min(s.len(), i + 8) }
+        while i < max && v8.strings.is_decimal_digit(s[i].code()) {
+            value = value * 10 + (s[i].code() - '0').to_i32()
+            i += 1
+        }
+        if i == s.len() || !is_number_continuation(s[i].code()) {
+            p.cursor = i
+            if !negative { return .Smi(value) }
+            return if value == 0 { .Double(-0.0) } else { .Smi(-value) }
+        }
+    }
+    p.parse_general_number(s, start)
+}
+
+priv const JSON_NUMBER: v8.third_party.fast_float.Options =
+    v8.third_party.fast_float.Options { decimal_point: '.', scientific: true, allow_leading_plus: false, json: true }
+
+priv fn JsonScanner.parse_general_number<C: v8.strings.Unit + Copy>(mut p: JsonScanner, s: [C], start: u64) -> JsonNumber {
+    match v8.third_party.fast_float.from_chars(s[start..s.len()], JSON_NUMBER) {
+        .Some(r) => {
+            let end = start + r.end
+            if end == s.len() || v8.strings.ascii_alpha_to_lower(s[end].code()) != 'e' || !p.reparse_number_for_error(s, start) {
+                p.cursor = end
+                return match v8.numbers.double_to_smi_integer(r.value) {
+                    .Some(smi) => .Smi(smi),
+                    .None => .Double(r.value),
+                }
+            }
+        }
+        .None => {
+            let found_error = p.reparse_number_for_error(s, start)
+            assert found_error
+        }
+    }
+    .Smi(0)
+}
+
+/// Finds out what is wrong with a number. A valid number that an "e" follows has no error here.
+priv fn JsonScanner.reparse_number_for_error<C: v8.strings.Unit + Copy>(mut p: JsonScanner, s: [C], start: u64) -> bool {
+    p.cursor = start
+    if p.current_character(s) == '-' && !v8.strings.is_decimal_digit(p.next_character(s)) {
+        p.report_unexpected_token(s, .Illegal, .Some(.NoNumberAfterMinusSign))
+        return true
+    }
+    if p.current_character(s) == '0' {
+        if v8.strings.is_decimal_digit(p.next_character(s)) {
+            p.report_unexpected_token(s, .Number, .None)
+            return true
+        }
+    } else {
+        p.skip_digits(s)
+    }
+    if p.current_character(s) == '.' {
+        p.cursor += 1
+        if !p.skip_digits(s) {
+            p.report_unexpected_token(s, .Illegal, .Some(.UnterminatedFractionalNumber))
+            return true
+        }
+    }
+    let e = p.current_character(s)
+    assert e == 'e' || e == 'E'
+    let sign = p.next_character(s)
+    if sign == '-' || sign == '+' { p.cursor += 1 }
+    if !p.skip_digits(s) {
+        p.report_unexpected_token(s, .Illegal, .Some(.ExponentPartMissingNumber))
+        return true
+    }
+    false
+}
+
+/// Whether there was a digit.
+priv fn JsonScanner.skip_digits<C: v8.strings.Unit + Copy>(mut p: JsonScanner, s: [C]) -> bool {
+    let start = p.cursor
+    while v8.strings.is_decimal_digit(p.current_character(s)) { p.cursor += 1 }
+    p.cursor > start
+}
+
+/// Four hex digits after the cursor, which stays at the last one.
+priv fn JsonScanner.scan_unicode_character<C: v8.strings.Unit + Copy>(mut p: JsonScanner, s: [C]) -> Option<u32> {
+    let value: u32 = 0
+    for _ in 0..4 {
+        let digit = v8.strings.hex_value(p.next_character(s))
+        if digit < 0 { return .None }
+        value = value * 16 + digit.to_u32()
+    }
+    .Some(value)
+}
+
+/// The string after a quote at the cursor. `.None` means that there is an error.
+pub fn JsonScanner.scan_string<C: v8.strings.Unit + JsonUnit + Copy>(mut p: JsonScanner, s: [C]) -> Option<JsonString> {
+    let start = p.cursor
+    // The number of characters that belong to escapes only.
+    let extra: u64 = 0
+    let has_escape = false
+    let bits: u32 = 0
+    loop {
+        let i = JsonUnit.skip_plain_blocks(s, p.cursor)
+        let c = END_OF_STRING
+        while i < s.len() {
+            c = s[i].code()
+            if c < 0x20 || c == '"' || c == '\\' { break }
+            bits |= c
+            i += 1
+        }
+        p.cursor = i
+        if i == s.len() {
+            p.report_unexpected_token(s, .Illegal, .Some(.UnterminatedString))
+            return .None
+        }
+        if c == '"' {
+            p.cursor += 1
+            return .Some(JsonString { start, length: i - start - extra, has_escape, is_one_byte: bits <= 0xFF })
+        }
+        if c != '\\' {
+            p.report_unexpected_token(s, .Illegal, .Some(.BadControlCharacter))
+            return .None
+        }
+        has_escape = true
+        match p.next_character(s) {
+            '"' | '\\' | '/' | 'b' | 't' | 'n' | 'f' | 'r' => { extra += 1 }
+            'u' => {
+                match p.scan_unicode_character(s) {
+                    .Some(value) => {
+                        bits |= value
+                        extra += 5
+                    }
+                    .None => {
+                        p.report_unexpected_token(s, .Illegal, .Some(.BadUnicodeEscape))
+                        return .None
+                    }
+                }
+            }
+            e => {
+                if e > 0xFF {
+                    p.report_unexpected_character(s, e)
+                } else {
+                    p.report_unexpected_token(s, .Illegal, .Some(.BadEscapedCharacter))
+                }
+                return .None
+            }
+        }
+        p.cursor += 1
+    }
+}
+
+/// The property key after a quote at the cursor.
+pub fn JsonScanner.scan_property_key<C: v8.strings.Unit + JsonUnit + Copy>(mut p: JsonScanner, s: [C]) -> Option<JsonKey> {
+    let start = p.cursor
+    if p.scan_index_key(s) is .Some(index) { return .Some(.Index(index)) }
+    p.cursor = start
+    match p.scan_string(s) {
+        .Some(name) => .Some(.Name(name)),
+        .None => .None,
+    }
+}
+
+/// A key's digit at the cursor, which may be escaped; the cursor is then at its last character.
+priv fn JsonScanner.scan_key_digit<C: v8.strings.Unit + Copy>(mut p: JsonScanner, s: [C]) -> Option<u32> {
+    let c = p.current_character(s)
+    if c == '\\' && p.next_character(s) == 'u' { c = p.scan_unicode_character(s) ?? END_OF_STRING }
+    if v8.strings.is_decimal_digit(c) { .Some(c - '0') } else { .None }
+}
+
+/// An array index with the quote after it. Otherwise the cursor is anywhere.
+priv fn JsonScanner.scan_index_key<C: v8.strings.Unit + Copy>(mut p: JsonScanner, s: [C]) -> Option<u32> {
+    let .Some(index) = p.scan_key_digit(s) else { return .None }
+    if index == 0 {
+        if p.next_character(s) != '"' { return .None }
+        p.cursor += 1
+        return .Some(0)
+    }
+    loop {
+        if p.next_character(s) == '"' {
+            p.cursor += 1
+            return .Some(index)
+        }
+        let .Some(d) = p.scan_key_digit(s) else { return .None }
+        // The largest index is 4294967294.
+        if index > 429496729 - ((d + 3) >> 3) { return .None }
+        index = index * 10 + d
+    }
+}
+
+/// Appends the string without its escapes. `D` can be `u8` if the string is one-byte.
+pub fn decode_string<C: v8.strings.Unit + Copy, D: v8.strings.Unit + Copy>(s: [C], string: JsonString, mut out: Vec<D>) {
+    let i = string.start
+    let end = out.len() + string.length
+    while out.len() < end {
+        let c = s[i].code()
+        if c == '\\' {
+            i += 1
+            c = s[i].code()
+            match c {
+                'b' => { c = 0x08 }
+                't' => { c = 0x09 }
+                'n' => { c = 0x0A }
+                'f' => { c = 0x0C }
+                'r' => { c = 0x0D }
+                'u' => {
+                    c = 0
+                    for k in 1..5u64 { c = c * 16 + v8.strings.hex_value(s[i + k].code()).to_u32() }
+                    i += 4
+                }
+                _ => {}
+            }
+        }
+        out.push(v8.strings.Unit.from_code<D>(c))
+        i += 1
+    }
+}
+
+/// Checks the text of `JSON.rawJSON`: one value that isn't an object or an array.
+pub fn check_raw_json<C: v8.strings.Unit + JsonUnit + Copy>(s: [C]) -> Option<JsonError> {
+    let p = JsonScanner.new()
+    let invalid = JsonError { message: .InvalidRawJsonValue, pos: 0, line: 1, column: 1 }
+    if s.len() == 0 { return .Some(invalid) }
+    p.next = token_for_character(s[0].code())
+    match p.next {
+        .String => {
+            p.cursor += 1
+            let _string = p.scan_string(s)
+        }
+        .Number => { let _number = p.parse_number(s) }
+        .TrueLiteral => { let _ok = p.scan_literal(s, b"true") }
+        .FalseLiteral => { let _ok = p.scan_literal(s, b"false") }
+        .NullLiteral => { let _ok = p.scan_literal(s, b"null") }
+        _ => p.report_unexpected_character(s, s[0].code()),
+    }
+    if p.has_error() { return p.error }
+    if p.cursor != s.len() { .Some(invalid) } else { .None }
+}
+
+/// Reports the character at the cursor, or [[END_OF_STRING]].
+@cold
+pub fn JsonScanner.report_unexpected_character<C: v8.strings.Unit + Copy>(mut p: JsonScanner, s: [C], c: u32) {
+    p.report_unexpected_token(s, if c == END_OF_STRING { .EndOfString } else { token_for_character(c) }, .None)
+}
+
+/// Keeps the error, unless there is one already, and moves to the end so that parsing can't go on.
+@cold
+pub fn JsonScanner.report_unexpected_token<C: v8.strings.Unit + Copy>(mut p: JsonScanner, s: [C], token: JsonToken, message: Option<JsonMessage>) {
+    if p.has_error() { return }
+    let pos = p.cursor
+    let (line, column) = file_location(s, pos)
+    p.error = .Some(JsonError { message: message ?? message_for_token(s, token, pos), pos, line, column })
+    p.cursor = s.len()
+}
+
+priv fn message_for_token<C: v8.strings.Unit + Copy>(s: [C], token: JsonToken, pos: u64) -> JsonMessage {
+    if token == .EndOfString { return .UnexpectedEOS }
+    if token == .Number { return .UnexpectedTokenNumber }
+    if token == .String { return .UnexpectedTokenString }
+    if is_special_string(s) { return .ShortString }
+    if s.len() < MIN_ORIGINAL_SOURCE_LENGTH_FOR_CONTEXT { return .UnexpectedTokenShortString }
+    if pos < MAX_CONTEXT_CHARACTERS { return .UnexpectedTokenStartStringWithContext }
+    if pos < s.len() - MAX_CONTEXT_CHARACTERS { return .UnexpectedTokenSurroundStringWithContext }
+    .UnexpectedTokenEndStringWithContext
+}
+
+/// What `JSON.parse` often gets by mistake: undefined, NaN, Infinity and {}.
+priv fn is_special_string<C: v8.strings.Unit + Copy>(s: [C]) -> bool {
+    equals_ascii(s, b"[object Object]") || equals_ascii(s, b"undefined") || equals_ascii(s, b"Infinity") || equals_ascii(s, b"NaN")
+}
+
+priv fn equals_ascii<C: v8.strings.Unit + Copy>(s: [C], word: [u8]) -> bool {
+    if s.len() != word.len() { return false }
+    for i in 0..s.len() {
+        if s[i].code() != word[i].to_u32() { return false }
+    }
+    true
+}
+
+/// The line and the column of a position, from 1. Lines end with \n, \r or \r\n.
+priv fn file_location<C: v8.strings.Unit + Copy>(s: [C], pos: u64) -> (u64, u64) {
+    let line: u64 = 1
+    let last_line_break: u64 = 0
+    let i: u64 = 0
+    while i < pos {
+        if s[i].code() == '\r' && i + 1 < pos && s[i + 1].code() == '\n' { i += 1 }
+        if s[i].code() == '\r' || s[i].code() == '\n' {
+            line += 1
+            last_line_break = i + 1
+        }
+        i += 1
+    }
+    (line, 1 + i - last_line_break)
+}
+
+/// The text of the `SyntaxError`, in UTF-16. `s` is the text with the error.
+pub fn JsonError.push_message<C: v8.strings.Unit + Copy>(e: JsonError, s: [C], mut out: Vec<u16>) {
+    let text = match e.message {
+        .UnexpectedEOS => {
+            push_ascii(mut out, "Unexpected end of JSON input")
+            return
+        }
+        .InvalidRawJsonValue => {
+            push_ascii(mut out, "Invalid value for JSON.rawJSON")
+            return
+        }
+        .ShortString => {
+            push_quoted(mut out, "\"", s, "\"")
+            push_ascii(mut out, " is not valid JSON")
+            return
+        }
+        .UnexpectedTokenShortString => { return e.push_unexpected_token(s, mut out, "\"", 0, s.len(), "\"") }
+        .UnexpectedTokenStartStringWithContext => { return e.push_unexpected_token(s, mut out, "\"", 0, e.pos + MAX_CONTEXT_CHARACTERS, "\"...") }
+        .UnexpectedTokenSurroundStringWithContext => {
+            return e.push_unexpected_token(s, mut out, "...\"", e.pos - MAX_CONTEXT_CHARACTERS, e.pos + MAX_CONTEXT_CHARACTERS, "\"...")
+        }
+        .UnexpectedTokenEndStringWithContext => { return e.push_unexpected_token(s, mut out, "...\"", e.pos - MAX_CONTEXT_CHARACTERS, s.len(), "\"") }
+        .UnexpectedTokenNumber => "Unexpected number in JSON",
+        .UnexpectedTokenString => "Unexpected string in JSON",
+        .UnterminatedString => "Unterminated string in JSON",
+        .ExpectedPropNameOrRBrace => "Expected property name or '}' in JSON",
+        .ExpectedCommaOrRBrack => "Expected ',' or ']' after array element in JSON",
+        .ExpectedCommaOrRBrace => "Expected ',' or '}' after property value in JSON",
+        .ExpectedDoubleQuotedPropertyName => "Expected double-quoted property name in JSON",
+        .ExponentPartMissingNumber => "Exponent part is missing a number in JSON",
+        .ExpectedColonAfterPropertyName => "Expected ':' after property name in JSON",
+        .UnterminatedFractionalNumber => "Unterminated fractional number in JSON",
+        .UnexpectedNonWhiteSpaceCharacter => "Unexpected non-whitespace character after JSON",
+        .BadEscapedCharacter => "Bad escaped character in JSON",
+        .BadControlCharacter => "Bad control character in string literal in JSON",
+        .BadUnicodeEscape => "Bad Unicode escape in JSON",
+        .NoNumberAfterMinusSign => "No number after minus sign in JSON",
+    }
+    push_ascii(mut out, text)
+    let numbers = " at position ${e.pos} (line ${e.line} column ${e.column})"
+    push_ascii(mut out, numbers)
+}
+
+priv fn push_ascii(mut out: Vec<u16>, text: str) {
+    let b = std.bytes.of_str(text)
+    for i in 0..b.len() { out.push(b[i].to_u16()) }
+}
+
+priv fn push_quoted<C: v8.strings.Unit + Copy>(mut out: Vec<u16>, before: str, s: [C], after: str) {
+    push_ascii(mut out, before)
+    for i in 0..s.len() { out.push(s[i].code().to_u16()) }
+    push_ascii(mut out, after)
+}
+
+/// Names the token, and shows the part of the text around it.
+priv fn JsonError.push_unexpected_token<C: v8.strings.Unit + Copy>(e: JsonError, s: [C], mut out: Vec<u16>, before: str, from: u64, to: u64, after: str) {
+    push_quoted(mut out, "Unexpected token '", s[e.pos..e.pos + 1], "', ")
+    push_quoted(mut out, before, s[from..to], after)
+    push_ascii(mut out, " is not valid JSON")
+}
