@@ -1,0 +1,543 @@
+/// Worker: an isolate on a thread of its own, which gets and sends messages.
+/// Port of the class Worker, the functions of its template, and PerIsolateData's part for workers of V8 src/d8/d8.cc
+///
+/// V8 frees a worker with its JavaScript object. Here the isolate that made it keeps it until it ends itself.
+namespace v8
+
+// What the shells of a process share, in PROCESS_EMBEDDER: workers_mutex_, allow_new_workers_, running_workers_, and the command line
+const SHELL_MUTEX: u64 = 0
+const SHELL_NO_NEW_WORKERS: u64 = MUTEX_SIZE
+const SHELL_WORKERS: u64 = MUTEX_SIZE + 8
+const SHELL_OPTIONS: u64 = MUTEX_SIZE + 16
+/// The flags for V8, and the arguments of scripts: `texts_block`
+const SHELL_FLAGS: u64 = MUTEX_SIZE + 24
+const SHELL_ARGUMENTS: u64 = MUTEX_SIZE + 32
+const SHELL_SIZE: u64 = MUTEX_SIZE + 40
+
+// A worker
+const WORKER_MUTEX: u64 = 0
+const WORKER_NEXT: u64 = 64
+/// The thread, the isolate that made it, and the list of the running ones
+const WORKER_REFS: u64 = 72
+const WORKER_STATE: u64 = 80
+const WORKER_JOINED: u64 = 88
+const WORKER_THREAD: u64 = 96
+const WORKER_SCRIPT: u64 = 104
+const WORKER_SCRIPT_SIZE: u64 = 112
+/// Its isolate and that one's task runner: only for the thread itself, or with the mutex while it runs
+const WORKER_ISOLATE: u64 = 120
+const WORKER_RUNNER: u64 = 128
+const WORKER_PROCESS: u64 = 136
+const WORKER_PARENT_RUNNER: u64 = 144
+/// SerializationDataQueue: the messages for the worker and those from it
+const WORKER_IN: u64 = 152
+const WORKER_IN_TAIL: u64 = 160
+const WORKER_OUT: u64 = 168
+const WORKER_OUT_TAIL: u64 = 176
+/// started_semaphore_ and out_semaphore_, with the mutex
+const WORKER_CHANGED: u64 = 192
+const WORKER_SIZE: u64 = 256
+
+const STATE_PREPARE_RUNNING: u64 = 0
+const STATE_RUNNING: u64 = 1
+const STATE_TERMINATING: u64 = 2
+const STATE_TERMINATED: u64 = 3
+
+// A message in a queue
+const MESSAGE_NEXT: u64 = 0
+/// SerializationData, or 0 for the end
+const MESSAGE_DATA: u64 = 8
+
+// What the isolate that made a worker knows of it: an entry of D8_WORKERS. The object has the index of the entry, plus one.
+const ENTRY_WORKER: u64 = 0
+/// registered_workers_
+const ENTRY_REGISTERED: u64 = 1
+/// worker_message_callbacks_: undefined without one
+const ENTRY_CONTEXT: u64 = 2
+const ENTRY_CALLBACK: u64 = 3
+/// Where a Worker has its internal field
+const WORKER_OBJECT_FIELD: u64 = 24
+pub const WORKER_OBJECT_SIZE: u64 = 32
+
+/// Like options.thread_stack_size, but for a stack as big as that of a main thread
+const WORKER_STACK: u64 = 8 << 20
+
+// ---- the process
+
+/// Keeps what a worker's isolate needs of the command line. For the first isolate of a process.
+fn init_shell_process(iso: Iso, options: u64, flags: [str], arguments: [str]) needs { Rt } {
+    let p = shared_block(SHELL_SIZE)
+    st(p + SHELL_OPTIONS, options)
+    st(p + SHELL_FLAGS, texts_block(flags))
+    st(p + SHELL_ARGUMENTS, texts_block(arguments))
+    st(iso.g(ISO_PROCESS) + PROCESS_EMBEDDER, p)
+}
+/// Texts for another thread: a length, and as many bytes, with a zero after each text
+fn texts_block(texts: [str]) -> u64 needs { Rt } {
+    let bytes: Vec<u8> = Vec.filled(8, 0u8)
+    for t in texts {
+        push_bytes(mut bytes, std.bytes.of_str(t))
+        bytes.push(0)
+    }
+    let p = block_of(bytes)
+    st(p, bytes.len() - 8)
+    p
+}
+fn texts_of(p: u64) -> Vec<str> needs { Rt } {
+    let texts: Vec<str> = []
+    let from = 0u64
+    let bytes = bytes_at(p + 8, ld(p))
+    for i in 0..bytes.len() {
+        if bytes[i] == 0 {
+            texts.push(std.text.from_utf8_lossy(bytes[from..i]))
+            from = i + 1
+        }
+    }
+    texts
+}
+fn block_of(bytes: [u8]) -> u64 needs { Rt } {
+    let p = shared_block(bytes.len() + 1)
+    let _ = Sys.install(p, bytes)
+    p
+}
+fn bytes_at(p: u64, n: u64) -> Vec<u8> needs { Rt } {
+    let v: Vec<u8> = Vec.with_capacity<u8>(n)
+    for i in 0..n { v.push(ld8(p + i)) }
+    v
+}
+fn shell_process(iso: Iso) -> u64 needs { std.Unsafe } { ld(iso.g(ISO_PROCESS) + PROCESS_EMBEDDER) }
+
+fn release_worker(iso: Iso, w: u64) needs { Rt } {
+    if atomic_count(iso, w + WORKER_REFS, -1) != 0 { return }
+    clear_messages(iso, w + WORKER_IN)
+    clear_messages(iso, w + WORKER_OUT)
+    release_task_runner(iso, ld(w + WORKER_PARENT_RUNNER))
+    Sys.free(ld(w + WORKER_SCRIPT))
+    Sys.free(w)
+}
+
+// ---- queues. The mutex of the worker is held.
+
+fn enqueue_message(queue: u64, data: u64) needs { Rt } {
+    let m = shared_block(16)
+    st(m + MESSAGE_DATA, data)
+    if ld(queue) == 0 { st(queue, m) } else { st(ld(queue + 8) + MESSAGE_NEXT, m) }
+    st(queue + 8, m)
+}
+/// None if there is no message
+fn dequeue_message(queue: u64) -> Option<u64> needs { Rt } {
+    let m = ld(queue)
+    if m == 0 { return .None }
+    let data = ld(m + MESSAGE_DATA)
+    st(queue, ld(m + MESSAGE_NEXT))
+    Sys.free(m)
+    .Some(data)
+}
+fn clear_messages(iso: Iso, queue: u64) needs { Rt } { while dequeue_message(queue) is .Some(data) { if data != 0 { free_serialization_data(iso, data) } } }
+
+// ---- a worker, seen from outside
+
+fn worker_is_running(w: u64) -> bool needs { std.Unsafe } { ld(w + WORKER_STATE) == STATE_RUNNING }
+/// Worker::PostMessage
+fn worker_post_message(iso: Iso, w: u64, data: u64) needs { Rt } {
+    lock_mutex(w + WORKER_MUTEX)
+    let running = worker_is_running(w)
+    if running {
+        enqueue_message(w + WORKER_IN, data)
+        let _ = post_task_to(ld(w + WORKER_RUNNER), Sys.runtime_entry(entry_id(), |i, move a| js(i, try nothing(i, try worker_process_message(i)))), 0)
+    }
+    unlock_mutex(w + WORKER_MUTEX)
+    if !running { free_serialization_data(iso, data) }
+}
+/// Worker::GetMessage: 0 if there will be none.
+fn worker_get_message(w: u64) -> u64 needs { Rt } {
+    lock_mutex(w + WORKER_MUTEX)
+    let r = dequeue_message(w + WORKER_OUT)
+    while r is .None && worker_is_running(w) {
+        wait_condition(w + WORKER_CHANGED, w + WORKER_MUTEX)
+        r = dequeue_message(w + WORKER_OUT)
+    }
+    unlock_mutex(w + WORKER_MUTEX)
+    r ?? 0
+}
+fn worker_try_get_message(w: u64) -> u64 needs { Rt } {
+    lock_mutex(w + WORKER_MUTEX)
+    let r = dequeue_message(w + WORKER_OUT)
+    unlock_mutex(w + WORKER_MUTEX)
+    r ?? 0
+}
+/// Worker::Terminate
+fn worker_terminate(w: u64) needs { Rt } {
+    lock_mutex(w + WORKER_MUTEX)
+    if worker_is_running(w) {
+        st(w + WORKER_STATE, STATE_TERMINATING)
+        // TerminateTask
+        let _ = post_task_to(ld(w + WORKER_RUNNER), Sys.runtime_entry(entry_id(), |i, move a| {
+            worker_enter_terminated(d8_get(i, D8_WORKER))
+            i.undefined()
+        }), 0)
+        // The worker can be running code that never goes back to the event queue.
+        request_interrupt(Iso { addr: ld(w + WORKER_ISOLATE) }, INTERRUPT_TERMINATE_EXECUTION)
+    }
+    unlock_mutex(w + WORKER_MUTEX)
+}
+fn worker_enter_terminated(address: Val) needs { Rt } {
+    let w = number_value(address).to_u64()
+    lock_mutex(w + WORKER_MUTEX)
+    st(w + WORKER_STATE, STATE_TERMINATED)
+    unlock_mutex(w + WORKER_MUTEX)
+}
+/// Worker::TerminateAndWaitForThread
+fn worker_terminate_and_wait(w: u64) needs { Rt } {
+    worker_terminate(w)
+    lock_mutex(w + WORKER_MUTEX)
+    let joined = ld(w + WORKER_JOINED) != 0
+    st(w + WORKER_JOINED, 1)
+    unlock_mutex(w + WORKER_MUTEX)
+    if !joined { join_thread(ld(w + WORKER_THREAD)) }
+}
+/// Shell::WaitForRunningWorkers
+fn wait_for_running_workers(iso: Iso) needs { Rt } {
+    let p = shell_process(iso)
+    lock_mutex(p + SHELL_MUTEX)
+    st(p + SHELL_NO_NEW_WORKERS, 1)
+    let w = ld(p + SHELL_WORKERS)
+    st(p + SHELL_WORKERS, 0)
+    // Workers take themselves out of the list, but those that are not in it any more are ours.
+    unlock_mutex(p + SHELL_MUTEX)
+    while w != 0 {
+        let next = ld(w + WORKER_NEXT)
+        worker_terminate_and_wait(w)
+        release_worker(iso, w)
+        w = next
+    }
+    lock_mutex(p + SHELL_MUTEX)
+    st(p + SHELL_NO_NEW_WORKERS, 0)
+    unlock_mutex(p + SHELL_MUTEX)
+}
+/// Shell::RemoveRunningWorker, with the reference of the list if it was there
+fn remove_running_worker(iso: Iso, p: u64, w: u64) needs { Rt } {
+    lock_mutex(p + SHELL_MUTEX)
+    let at = p + SHELL_WORKERS
+    while ld(at) != 0 && ld(at) != w { at = ld(at) + WORKER_NEXT }
+    if ld(at) == w {
+        st(at, ld(w + WORKER_NEXT))
+        release_worker(iso, w)
+    }
+    unlock_mutex(p + SHELL_MUTEX)
+}
+
+// ---- the thread
+
+/// Worker::WorkerThread::Run and Worker::ExecuteInThread
+@c_fn("v8b_worker_main")
+fn worker_main(w: u64) -> u64 {
+    provide { std.Unsafe } { provide { Sys } {
+        let process = ld(w + WORKER_PROCESS)
+        let shell = ld(process + PROCESS_EMBEDDER)
+        match new_isolate_with_flags(texts_of(ld(shell + SHELL_FLAGS))) {
+            .Ok((iso, _rest)) => worker_run(iso, w, process, ld(shell + SHELL_OPTIONS))
+            .Err(e) => fatal<()>("the flags of a worker: $e")
+        }
+    } }
+    0
+}
+fn worker_run(iso: Iso, w: u64, process: u64, options: u64) needs { Rt } {
+    join_process(iso, process)
+    install_shell(iso, options)
+    d8_set(iso, D8_WORKER, number_from_u64(iso, w))
+    // The worker is now ready to receive messages.
+    lock_mutex(w + WORKER_MUTEX)
+    st(w + WORKER_ISOLATE, iso.addr)
+    st(w + WORKER_RUNNER, iso.g(ISO_TASK_RUNNER))
+    st(w + WORKER_STATE, STATE_RUNNING)
+    notify_all(w + WORKER_CHANGED)
+    unlock_mutex(w + WORKER_MUTEX)
+    let script = bytes_at(ld(w + WORKER_SCRIPT), ld(w + WORKER_SCRIPT_SIZE))
+    worker_run_script(iso, script)
+
+    lock_mutex(w + WORKER_MUTEX)
+    st(w + WORKER_STATE, STATE_TERMINATED)
+    st(w + WORKER_ISOLATE, 0)
+    st(w + WORKER_RUNNER, 0)
+    unlock_mutex(w + WORKER_MUTEX)
+    forget_workers(iso)
+    let shell = ld(process + PROCESS_EMBEDDER)
+    // The reference of the thread keeps `w`, and that of the first isolate keeps `process`.
+    let parent = hold_task_runner(iso, ld(w + WORKER_PARENT_RUNNER))
+    lock_mutex(w + WORKER_MUTEX)
+    enqueue_message(w + WORKER_OUT, 0)
+    notify_all(w + WORKER_CHANGED)
+    unlock_mutex(w + WORKER_MUTEX)
+    // CleanUpWorkerTask
+    let _ = post_task_to(parent, Sys.runtime_entry(entry_id(), |i, move a| {
+        unregister_worker(i, a.arg(0))
+        i.undefined()
+    }), w)
+    release_task_runner(iso, parent)
+    remove_running_worker(iso, shell, w)
+    release_worker(iso, w)
+    iso.dispose()
+}
+fn worker_run_script(iso: Iso, script: [u8]) needs { Rt } {
+    let realm = d8_new_realm(iso)
+    iso.set_root(R_CURRENT_CONTEXT, realm)
+    let global = ctx_get(realm, NC_GLOBAL_PROXY)
+    let e = entry_id()
+    for (name, entry) in [
+        ("postMessage", Sys.entry(e, |i, a| js(i, try worker_post_message_out(i, a)))),
+        ("close", Sys.entry(e, |i, _a| {
+            worker_terminate(number_value(d8_get(i, D8_WORKER)).to_u64())
+            i.undefined()
+        })),
+        ("importScripts", Sys.entry(e, |i, a| js(i, try d8_load(i, a)))),
+    ] { check((try set_property(iso, global, key_of_name(iso, intern(iso, name)), d8_template_function(iso, iso.root(R_EMPTY_STRING), entry), .Throw)) is .Ok(_), "a new realm has room for the functions of a worker") }
+    let ok = d8_execute_reporting(iso, || try d8_execute(iso, string_from_utf8(iso, script), new_string(iso, "unnamed")))
+    if !d8_finish_executing(iso) || !ok || is_terminating(iso) || has_interrupt(iso, INTERRUPT_TERMINATE_EXECUTION) { return }
+    // Without a message handler the worker is done.
+    let handler = try get_named(iso, global, intern(iso, "onmessage"))
+    if handler is .Ok(f) && is_js_function(f) { worker_process_messages(iso) } else { clear_exception(iso) }
+}
+/// Worker::ProcessMessages
+fn worker_process_messages(iso: Iso) needs { Rt } {
+    let w = number_value(d8_get(iso, D8_WORKER)).to_u64()
+    while worker_is_running(w) {
+        if failed(try run_foreground_task(iso, .WaitForWork)) {
+            let _ = d8_report_pending(iso)
+            return
+        }
+        if is_terminating(iso) { return }
+    }
+}
+/// Worker::ProcessMessage, for the first message of the queue
+fn worker_process_message(iso: Iso) needs { Rt } fails { JsThrow } {
+    let w = number_value(d8_get(iso, D8_WORKER)).to_u64()
+    lock_mutex(w + WORKER_MUTEX)
+    let data = dequeue_message(w + WORKER_IN) ?? 0
+    let running = worker_is_running(w)
+    unlock_mutex(w + WORKER_MUTEX)
+    if data == 0 { return }
+    let context = d8_realm(iso, 0)
+    if !running { return free_serialization_data(iso, data) }
+    let saved = iso.root(R_CURRENT_CONTEXT)
+    iso.set_root(R_CURRENT_CONTEXT, context)
+    // Get reads the handler outside of the TryCatch.
+    let handler = try get_named(iso, ctx_get(context, NC_GLOBAL_PROXY), intern(iso, "onmessage"))
+    let r: Result<(), JsThrow> = match handler {
+        .Ok(f) => if is_js_function(f) { try deliver_message(iso, context, f, data) } else {
+            free_serialization_data(iso, data)
+            .Ok(())
+        }
+        .Err(e) => {
+            free_serialization_data(iso, data)
+            .Err(e)
+        }
+    }
+    iso.set_root(R_CURRENT_CONTEXT, saved)
+    r?
+}
+/// Calls a message handler with an event. What it throws is reported; it fails for termination.
+fn deliver_message(iso: Iso, context: Val, handler: Val, data: u64) needs { Rt } fails { JsThrow } {
+    if (try deliver_message_steps(iso, context, handler, data)) is .Err(e) && !d8_report_pending(iso) { fail e }
+}
+fn deliver_message_steps(iso: Iso, context: Val, handler: Val, data: u64) needs { Rt } fails { JsThrow } {
+    let v = deserialize_data(iso, data)?
+    let event = new_js_object(iso, nc(iso, NC_OBJECT_FUNCTION))
+    add_property(iso, event, intern(iso, "data"), v, NONE)
+    let _ = call(iso, handler, ctx_get(context, NC_GLOBAL_PROXY), [event])?
+}
+/// Worker::PostMessageOut
+fn worker_post_message_out(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    if a.count() < 1 { return d8_throw<Val>(iso, "Invalid argument")? }
+    let data = serialize_data(iso, a.arg(iso, 0), a.arg(iso, 1))?
+    let w = number_value(d8_get(iso, D8_WORKER)).to_u64()
+    lock_mutex(w + WORKER_MUTEX)
+    enqueue_message(w + WORKER_OUT, data)
+    notify_all(w + WORKER_CHANGED)
+    unlock_mutex(w + WORKER_MUTEX)
+    let _ = post_task_to(ld(w + WORKER_PARENT_RUNNER), Sys.runtime_entry(entry_id(), |i, move a| {
+        check_messages_of_worker(i, a.arg(0))
+        i.undefined()
+    }), w)
+    iso.undefined()
+}
+
+// ---- in the isolate that made the worker
+
+/// The entry of a worker by its address, which can be in no other isolate
+fn worker_entry(iso: Iso, address: Val) -> Val needs { Rt } {
+    let list = d8_get(iso, D8_WORKERS)
+    for i in 0..al_len(list) { if number_value(fa_get(al_get(list, i), ENTRY_WORKER)) == number_value(address) { return al_get(list, i) } }
+    fatal<Val>("a task for a worker of another isolate")
+}
+/// CheckMessageFromWorkerTask. Without a handler the messages stay, for `getMessage`.
+fn check_messages_of_worker(iso: Iso, address: Val) needs { Rt } {
+    let entry = worker_entry(iso, address)
+    if fa_get(entry, ENTRY_CALLBACK) == iso.undefined() { return }
+    loop {
+        let data = worker_try_get_message(number_value(address).to_u64())
+        if data == 0 { return }
+        // Each call of the handler is a task of its own.
+        post_task(iso, Sys.runtime_entry(entry_id(), |i, move a| js(i, try nothing(i, try message_from_worker_task(i, a.arg(0))))), fixed_array_of(iso, [number_from_u64(iso, data), fa_get(entry, ENTRY_CONTEXT), fa_get(entry, ENTRY_CALLBACK)]))
+    }
+}
+/// OnMessageFromWorkerTask
+fn message_from_worker_task(iso: Iso, t: Val) needs { Rt } fails { JsThrow } {
+    let context = fa_get(t, 1)
+    let saved = iso.root(R_CURRENT_CONTEXT)
+    iso.set_root(R_CURRENT_CONTEXT, context)
+    let r = try deliver_message(iso, context, fa_get(t, 2), number_value(fa_get(t, 0)).to_u64())
+    iso.set_root(R_CURRENT_CONTEXT, saved)
+    r?
+}
+/// PerIsolateData::UnregisterWorker
+fn unregister_worker(iso: Iso, address: Val) needs { Rt } {
+    let entry = worker_entry(iso, address)
+    for i in [ENTRY_REGISTERED, ENTRY_CONTEXT, ENTRY_CALLBACK] { fa_set(iso, entry, i, iso.undefined()) }
+}
+/// PerIsolateData::HasRunningSubscribedWorkers
+fn has_subscribed_workers(iso: Iso) -> bool needs { Rt } {
+    let list = d8_get(iso, D8_WORKERS)
+    for i in 0..al_len(list) { if fa_get(al_get(list, i), ENTRY_CALLBACK) != iso.undefined() { return true } }
+    false
+}
+/// The end of the isolate: gives its workers up.
+fn forget_workers(iso: Iso) needs { Rt } {
+    let list = d8_get(iso, D8_WORKERS)
+    for i in 0..al_len(list) { release_worker(iso, number_value(fa_get(al_get(list, i), ENTRY_WORKER)).to_u64()) }
+    d8_set(iso, D8_WORKERS, iso.empty_fixed_array())
+}
+
+/// Shell::WorkerNew
+fn worker_new(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let first = a.arg(iso, 0)
+    if !is_string(first) && !is_js_function(first) { return d8_throw<Val>(iso, "1st argument must be a string or a function")? }
+    let source = d8_source_argument(iso, a, 0, "classic")?
+    if !a.is_construct(iso) { return d8_throw<Val>(iso, "Worker must be constructed with new")? }
+    let o = new_js_object_from_any_map(iso, derived_map(iso, a.target(), a.new_target())?)
+    o.set_u64(WORKER_OBJECT_FIELD, SMI_ZERO.bits)
+    let p = shell_process(iso)
+    lock_mutex(p + SHELL_MUTEX)
+    let refused = ld(p + SHELL_NO_NEW_WORKERS) != 0
+    unlock_mutex(p + SHELL_MUTEX)
+    if refused { return o }
+    let w = shared_block(WORKER_SIZE)
+    let script = string_to_utf8(iso, source, true)
+    st(w + WORKER_SCRIPT, block_of(script))
+    st(w + WORKER_SCRIPT_SIZE, script.len())
+    st(w + WORKER_PROCESS, iso.g(ISO_PROCESS))
+    st(w + WORKER_PARENT_RUNNER, hold_task_runner(iso, iso.g(ISO_TASK_RUNNER)))
+    // The entry's and the thread's
+    st(w + WORKER_REFS, 2)
+    // Worker::StartWorkerThread
+    let .Some(thread) = start_thread(Sys.worker_main().raw(), w, WORKER_STACK) else {
+        st(w + WORKER_REFS, 1)
+        release_worker(iso, w)
+        return d8_throw<Val>(iso, "Can't start thread")?
+    }
+    lock_mutex(w + WORKER_MUTEX)
+    st(w + WORKER_THREAD, thread)
+    while ld(w + WORKER_STATE) == STATE_PREPARE_RUNNING { wait_condition(w + WORKER_CHANGED, w + WORKER_MUTEX) }
+    unlock_mutex(w + WORKER_MUTEX)
+    // AddRunningWorker. A worker that is done already stays in the list, which is fine: it is only joined then.
+    let _ = atomic_count(iso, w + WORKER_REFS, 1)
+    lock_mutex(p + SHELL_MUTEX)
+    st(w + WORKER_NEXT, ld(p + SHELL_WORKERS))
+    st(p + SHELL_WORKERS, w)
+    unlock_mutex(p + SHELL_MUTEX)
+    let list = array_list_add(iso, d8_get(iso, D8_WORKERS), fixed_array_of(iso, [number_from_u64(iso, w), iso.boolean(true), iso.undefined(), iso.undefined()]))
+    d8_set(iso, D8_WORKERS, list)
+    o.set_u64(WORKER_OBJECT_FIELD, smi_u(al_len(list)).bits)
+    o
+}
+/// GetWorkerFromInternalField, after the check of the signature: the entry of the receiver
+fn worker_receiver(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let o = a.receiver()
+    if !has_type(o, JS_API_OBJECT_TYPE) { return type_error<Val>(iso, .IllegalInvocation, [])? }
+    let i = o.f(WORKER_OBJECT_FIELD).usmi()
+    if i == 0 { return d8_throw<Val>(iso, "Worker is defunct because main thread is terminating")? }
+    al_get(d8_get(iso, D8_WORKERS), i - 1)
+}
+fn receiver_address(iso: Iso, a: Args) -> u64 needs { Rt } fails { JsThrow } { number_value(fa_get(worker_receiver(iso, a)?, ENTRY_WORKER)).to_u64() }
+fn worker_js_post_message(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let w = receiver_address(iso, a)?
+    if a.count() < 1 { return d8_throw<Val>(iso, "Invalid argument")? }
+    worker_post_message(iso, w, serialize_data(iso, a.arg(iso, 0), a.arg(iso, 1))?)
+    iso.undefined()
+}
+fn worker_js_get_message(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let data = worker_get_message(receiver_address(iso, a)?)
+    if data == 0 { iso.undefined() } else { deserialize_data(iso, data)? }
+}
+/// Shell::WorkerOnMessageSetter
+fn worker_js_set_onmessage(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let entry = worker_receiver(iso, a)?
+    let f = a.arg(iso, 0)
+    if !is_js_function(f) { return iso.undefined() }
+    if fa_get(entry, ENTRY_REGISTERED) != iso.boolean(true) {
+        write_text(2, "Trying to subscribe to message events from a terminated worker -- consider registering the event handler before the event loop runs.\n")
+    } else if fa_get(entry, ENTRY_CALLBACK) == iso.undefined() {
+        // The first handler stays.
+        fa_set(iso, entry, ENTRY_CONTEXT, native_context(iso))
+        fa_set(iso, entry, ENTRY_CALLBACK, f)
+    }
+    iso.undefined()
+}
+/// Shell::CreateWorkerTemplate
+fn install_worker(iso: Iso, g: Val) needs { Rt } {
+    let e = entry_id()
+    let f = install_constructor(iso, g, intern(iso, "Worker"), JS_API_OBJECT_TYPE, WORKER_OBJECT_SIZE, 0, iso.the_hole(), Sys.entry(e, |i, a| js(i, try worker_new(i, a))), 0)
+    let prototype = function_prototype(f)
+    for (name, entry) in [
+        ("terminate", Sys.entry(e, |i, a| js(i, try {
+            worker_terminate(receiver_address(i, a)?)
+            i.undefined()
+        }))),
+        ("terminateAndWait", Sys.entry(e, |i, a| js(i, try {
+            worker_terminate_and_wait(receiver_address(i, a)?)
+            i.undefined()
+        }))),
+        ("postMessage", Sys.entry(e, |i, a| js(i, try worker_js_post_message(i, a)))),
+        ("getMessage", Sys.entry(e, |i, a| js(i, try worker_js_get_message(i, a)))),
+    ] { add_property(iso, prototype, intern(iso, name), create_builtin_function(iso, intern(iso, name), entry, 0, false), NONE) }
+    let name = intern(iso, "onmessage")
+    let getter = create_builtin_function(iso, name, Sys.entry(e, |i, a| js(i, try { fa_get(worker_receiver(i, a)?, ENTRY_CALLBACK) })), 0, false)
+    let setter = create_builtin_function(iso, name, Sys.entry(e, |i, a| js(i, try worker_js_set_onmessage(i, a))), 0, false)
+    define_own_accessor(iso, prototype, key_of_name(iso, name), getter, setter, NONE)
+    make_prototypes_fast(iso, f, true)
+}
+
+// ---- d8.serializer
+
+/// Shell::SerializerSerialize
+fn d8_serialize(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let s = ValueSerializer.new(iso, false)
+    s.write_header()
+    let r: Result<(), JsThrow> = .Ok(())
+    for i in 0..a.count() {
+        r = try s.write(a.arg(iso, i))
+        if r is .Err(_) { break }
+    }
+    let (bytes, size) = s.release_buffer()
+    s.dispose()
+    let b: Option<Val> = if r is .Ok(_) { new_array_buffer(iso, size, false) } else { .None }
+    if b is .Some(buffer) { copy_bytes(buffer_store(buffer), bytes, size) }
+    Sys.free(bytes)
+    r?
+    match b {
+        .Some(buffer) => buffer
+        .None => range_error<Val>(iso, .ArrayBufferAllocationFailed, [])?
+    }
+}
+/// Shell::SerializerDeserialize
+fn d8_deserialize(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let b = a.arg(iso, 0)
+    if !has_type(b, JS_ARRAY_BUFFER_TYPE) || buffer_flag(b, BUFFER_IS_SHARED) { return d8_throw<Val>(iso, "Can only deserialize from an ArrayBuffer")? }
+    let n = buffer_byte_length(b)
+    if n > 1 << 30 { return d8_throw<Val>(iso, "Buffer is too large to deserialize")? }
+    let copy = shared_block(n + 1)
+    copy_bytes(copy, buffer_store(b), n)
+    let r = try deserialize_bytes(iso, copy, n)
+    Sys.free(copy)
+    r?
+}

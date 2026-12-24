@@ -1,0 +1,501 @@
+/// Reads what `ValueSerializer` writes, and the older versions of the format.
+/// Port of ValueDeserializer of V8 src/objects/value-serializer.cc and v8::ValueDeserializer of src/api/api.cc
+///
+/// Data that is not valid fails without a pending exception, and the outermost function throws then.
+namespace v8
+
+pub struct ValueDeserializer {
+    iso: Iso
+    /// The rest of the data, which is outside the heap
+    at: u64
+    end: u64
+    /// Whether there is a delegate, with the SerializationData `data`
+    delegate: bool
+    data: u64
+    version: u32
+    next_id: u32
+    /// version_13_broken_data_mode_
+    broken_views: bool
+    /// The objects by their id, or the hole; and the transferred buffers by theirs
+    objects: RootList
+    transferred: RootList
+}
+
+/// v8::ValueDeserializer for the `size` bytes at `bytes`, with ReadHeader and ReadValue
+pub fn deserialize_bytes(iso: Iso, bytes: u64, size: u64) -> Val needs { Rt } fails { JsThrow } {
+    let d = ValueDeserializer.new(iso, bytes, size, 0)
+    let r = try d.read_all()
+    d.dispose()
+    r?
+}
+/// Deserializer::ReadValue of d8. Frees the data.
+pub fn deserialize_data(iso: Iso, data: u64) -> Val needs { Rt } fails { JsThrow } {
+    let d = ValueDeserializer.new(iso, ld(data + DATA_BYTES), ld(data + DATA_SIZE), data)
+    let r = try d.read_all()
+    d.dispose()
+    free_serialization_data(iso, data)
+    r?
+}
+fn ValueDeserializer.new(iso: Iso, bytes: u64, size: u64, data: u64) -> ValueDeserializer needs { Rt } {
+    ValueDeserializer { iso: iso, at: bytes, end: bytes + size, delegate: data != 0, data: data, version: 0, next_id: 0, broken_views: false, objects: RootList.new(iso), transferred: RootList.new(iso) }
+}
+fn ValueDeserializer.dispose(d: ValueDeserializer) needs { Rt } {
+    d.objects.release(d.iso)
+    d.transferred.release(d.iso)
+}
+/// v8::ValueDeserializer::ReadHeader and ReadValue. Only the delegate's user supports the format of versions before 13.
+fn ValueDeserializer.read_all(mut d: ValueDeserializer) -> Val needs { Rt } fails { JsThrow } {
+    let iso = d.iso
+    if d.at < d.end && ld8(d.at) == TAG_VERSION {
+        d.at = d.at + 1
+        let version = try d.read_varint(32)
+        if version is .Err(_) || version is .Ok(v) && v > SERIALIZATION_VERSION.to_u64() { return d.refuse_version()? }
+        d.version = version?.to_u32()
+    }
+    if d.version < 13 && !d.delegate { return d.refuse_version()? }
+    if d.delegate { for i in 0..ld(d.data + DATA_TRANSFERRED) { let _ = d.transferred.push(new_buffer_on_store(iso, ld(d.data + DATA_STORES + i * 8), false)) } }
+    let start = d.at
+    let r = if d.version > 0 { try d.read() } else { try d.read_legacy() }
+    // A bug once made data of version 13 that is not valid.
+    if r is .Err(_) && d.version == 13 && !has_exception(iso) {
+        d.broken_views = true
+        d.at = start
+        r = try d.read()
+    }
+    if r is .Err(_) && !has_exception(iso) { throw(iso, new_error(iso, NC_ERROR_FUNCTION, .DataCloneDeserializationError, []))? }
+    r?
+}
+fn ValueDeserializer.refuse_version(d: ValueDeserializer) -> Val needs { Rt } fails { JsThrow } {
+    throw(d.iso, new_error(d.iso, NC_ERROR_FUNCTION, .DataCloneDeserializationVersionError, []))?
+    fail JsThrow {}
+}
+
+// ---- bytes
+
+/// PeekTag: the next tag that is not padding, if there is one
+fn ValueDeserializer.peek(d: ValueDeserializer) -> Option<u8> needs { Rt } {
+    let p = d.at
+    while p < d.end {
+        let t = ld8(p)
+        if t != TAG_PADDING { return .Some(t) }
+        p = p + 1
+    }
+    .None
+}
+fn ValueDeserializer.read_tag(mut d: ValueDeserializer) -> u8 needs { Rt } fails { JsThrow } {
+    while d.at < d.end {
+        let t = ld8(d.at)
+        d.at = d.at + 1
+        if t != TAG_PADDING { return t }
+    }
+    fail JsThrow {}
+}
+/// ReadVarint for a type of so many bits. Bits that don't fit are dropped.
+@overflow(wrap)
+fn ValueDeserializer.read_varint(mut d: ValueDeserializer, bits: u64) -> u64 needs { Rt } fails { JsThrow } {
+    let value = 0u64
+    let shift = 0u64
+    loop {
+        if d.at >= d.end { fail JsThrow {} }
+        let b = ld8(d.at)
+        if shift >= bits { break }
+        value = value | (b & 0x7f).to_u64() << shift
+        shift = shift + 7
+        d.at = d.at + 1
+        if b & 0x80 == 0 { break }
+    }
+    if bits == 64 { value } else { value & (1u64 << bits) - 1 }
+}
+fn ValueDeserializer.read_u32(mut d: ValueDeserializer) -> u64 needs { Rt } fails { JsThrow } { d.read_varint(32)? }
+fn ValueDeserializer.read_double(mut d: ValueDeserializer) -> f64 needs { Rt } fails { JsThrow } {
+    let p = d.read_raw(8)?
+    let bits = 0u64
+    for i in 0..8u64 { bits = bits | ld8(p + i).to_u64() << (i * 8) }
+    let x = std.f64.from_bits(bits)
+    if x != x { std.f64.NAN } else { x }
+}
+/// ReadRawBytes: where they are
+fn ValueDeserializer.read_raw(mut d: ValueDeserializer, size: u64) -> u64 needs { Rt } fails { JsThrow } {
+    if size > d.end - d.at { fail JsThrow {} }
+    let p = d.at
+    d.at = d.at + size
+    p
+}
+
+// ---- values
+
+/// AddObjectWithID
+fn ValueDeserializer.add(d: ValueDeserializer, id: u32, o: Val) needs { Rt } {
+    let i = id.to_u64()
+    while d.objects.len() <= i { let _ = d.objects.push(d.iso.the_hole()) }
+    d.objects.set(i, o)
+}
+/// The next id. Objects get theirs before what is in them, so that this can refer to them.
+fn ValueDeserializer.take_id(mut d: ValueDeserializer) -> u32 {
+    let id = d.next_id
+    d.next_id = id + 1
+    id
+}
+/// ReadObject
+fn ValueDeserializer.read(mut d: ValueDeserializer) -> Val needs { Rt } fails { JsThrow } { d.read_as(false)? }
+fn ValueDeserializer.read_as(mut d: ValueDeserializer, internalize: bool) -> Val needs { Rt } fails { JsThrow } {
+    stack_check(d.iso)?
+    let v = d.read_internal(internalize)?
+    // A view comes after its buffer.
+    if has_type(v, JS_ARRAY_BUFFER_TYPE) && d.peek() is .Some(t) && t == TAG_ARRAY_BUFFER_VIEW {
+        let _ = d.read_tag()?
+        return d.read_view(v)?
+    }
+    v
+}
+/// ReadObjectInternal
+fn ValueDeserializer.read_internal(mut d: ValueDeserializer, internalize: bool) -> Val needs { Rt } fails { JsThrow } {
+    let iso = d.iso
+    match d.read_tag()? {
+        TAG_VERIFY_OBJECT_COUNT => {
+            let _ = d.read_u32()?
+            d.read_as(internalize)?
+        }
+        TAG_UNDEFINED => iso.undefined()
+        TAG_NULL => iso.null()
+        TAG_TRUE => iso.boolean(true)
+        TAG_FALSE => iso.boolean(false)
+        TAG_INT32 => {
+            // ZigZag
+            let x = d.read_u32()?
+            smi((if x & 1 != 0 { -(x >> 1).to_i64() - 1 } else { (x >> 1).to_i64() }).to_i32())
+        }
+        TAG_UINT32 => number_from_u64(iso, d.read_u32()?)
+        TAG_DOUBLE => new_number(iso, d.read_double()?)
+        TAG_BIGINT => d.read_bigint()?
+        TAG_UTF8_STRING => d.read_utf8_string(internalize)?
+        TAG_ONE_BYTE_STRING => {
+            let n = d.read_u32()?
+            let p = d.read_raw(n)?
+            d.string_of(Chars { addr: p, len: n, one_byte: true }, internalize)?
+        }
+        TAG_TWO_BYTE_STRING => {
+            let n = d.read_u32()?
+            if n % 2 != 0 { fail JsThrow {} }
+            let p = d.read_raw(n)?
+            d.string_of(Chars { addr: p, len: n / 2, one_byte: false }, internalize)?
+        }
+        TAG_OBJECT_REFERENCE => {
+            let id = d.read_u32()?
+            if id >= d.objects.len() || d.objects.get(id) == iso.the_hole() { fail JsThrow {} }
+            d.objects.get(id)
+        }
+        TAG_BEGIN_OBJECT => d.read_object()?
+        TAG_BEGIN_SPARSE_ARRAY => d.read_sparse_array()?
+        TAG_BEGIN_DENSE_ARRAY => d.read_dense_array()?
+        TAG_DATE => {
+            let time = d.read_double()?
+            let id = d.take_id()
+            let f = nc(iso, NC_DATE_FUNCTION)
+            let o = new_js_date(iso, f, f, time)?
+            d.add(id, o)
+            o
+        }
+        TAG_TRUE_OBJECT => d.read_wrapper(TAG_TRUE_OBJECT)?
+        TAG_FALSE_OBJECT => d.read_wrapper(TAG_FALSE_OBJECT)?
+        TAG_NUMBER_OBJECT => d.read_wrapper(TAG_NUMBER_OBJECT)?
+        TAG_BIGINT_OBJECT => d.read_wrapper(TAG_BIGINT_OBJECT)?
+        TAG_STRING_OBJECT => d.read_wrapper(TAG_STRING_OBJECT)?
+        TAG_REGEXP => d.read_regexp()?
+        TAG_BEGIN_MAP => d.read_collection(true)?
+        TAG_BEGIN_SET => d.read_collection(false)?
+        TAG_ARRAY_BUFFER => d.read_array_buffer(false, false)?
+        TAG_RESIZABLE_ARRAY_BUFFER => d.read_array_buffer(true, false)?
+        TAG_IMMUTABLE_ARRAY_BUFFER => d.read_array_buffer(false, true)?
+        TAG_SHARED_IMMUTABLE_ARRAY_BUFFER => {
+            let id = d.take_id()
+            let store = d.read_store(DATA_IMMUTABLE)?
+            if store == 0 { fail JsThrow {} }
+            let b = new_buffer_on_store(iso, store, false)
+            array_buffer_make_immutable(iso, b)
+            d.add(id, b)
+            b
+        }
+        TAG_SHARED_ARRAY_BUFFER => {
+            let id = d.take_id()
+            let b = new_buffer_on_store(iso, d.read_store(DATA_SHARED)?, true)
+            d.add(id, b)
+            b
+        }
+        TAG_ARRAY_BUFFER_TRANSFER => {
+            let id = d.take_id()
+            let i = d.read_u32()?
+            if i >= d.transferred.len() { fail JsThrow {} }
+            d.add(id, d.transferred.get(i))
+            d.transferred.get(i)
+        }
+        TAG_ERROR => d.read_error()?
+        // The delegate reads no host objects. Before those had a tag, every unknown one was for it. Objects that isolates share
+        // don't exist here, nor does Wasm.
+        _ => fail JsThrow {}
+    }
+}
+/// A backing store that the delegate has for the id that comes next, in the list whose length is at `list`
+fn ValueDeserializer.read_store(mut d: ValueDeserializer, list: u64) -> u64 needs { Rt } fails { JsThrow } {
+    let i = d.read_u32()?
+    if !d.delegate || i >= ld(d.data + list) { fail JsThrow {} }
+    let before = ld(d.data + DATA_TRANSFERRED) + if list == DATA_IMMUTABLE { ld(d.data + DATA_SHARED) } else { 0 }
+    ld(d.data + DATA_STORES + (before + i) * 8)
+}
+fn ValueDeserializer.string_of(d: ValueDeserializer, c: Chars, internalize: bool) -> Val needs { Rt } fails { JsThrow } {
+    let iso = d.iso
+    if c.len == 0 { return iso.root(R_EMPTY_STRING) }
+    if c.len > STRING_MAX_LENGTH { return throw_string_too_long(iso)? }
+    if internalize && (c.one_byte || c.addr & 1 == 0) { return internalize_chars(iso, c) }
+    if c.one_byte && c.len == 1 { return single_character_string(iso, ld8(c.addr).to_u16()) }
+    let s = if c.one_byte { new_raw_one_byte_string(iso, c.len) } else { new_raw_two_byte_string(iso, c.len) }
+    copy_bytes(seq_string_data(s), c.addr, c.len * if c.one_byte { 1 } else { 2 })
+    if internalize { internalize_string(iso, s) } else { s }
+}
+fn ValueDeserializer.read_utf8_string(mut d: ValueDeserializer, internalize: bool) -> Val needs { Rt } fails { JsThrow } {
+    let n = d.read_u32()?
+    let p = d.read_raw(n)?
+    let units = with_bytes(p, n, |b| utf8_to_utf16(b))
+    if units.len() > STRING_MAX_LENGTH { return throw_string_too_long(d.iso)? }
+    // Characters that all fit in a byte make a one-byte string.
+    let narrow = for u in units { if u > 255 { break false } } else { true }
+    let s = if narrow {
+        let bytes: Vec<u8> = Vec.with_capacity<u8>(units.len())
+        for u in units { bytes.push(u.to_u8()) }
+        new_string_latin1(d.iso, bytes)
+    } else { new_string_utf16(d.iso, units) }
+    if internalize { internalize_string(d.iso, s) } else { s }
+}
+/// ReadString
+fn ValueDeserializer.read_string(mut d: ValueDeserializer) -> Val needs { Rt } fails { JsThrow } {
+    if d.version < 12 { return d.read_utf8_string(false)? }
+    let s = d.read()?
+    if !is_string(s) { fail JsThrow {} }
+    s
+}
+/// ReadBigInt and BigInt::FromSerializedDigits
+fn ValueDeserializer.read_bigint(mut d: ValueDeserializer) -> Val needs { Rt } fails { JsThrow } {
+    let bits = d.read_u32()?
+    // LengthBitsForSerialization has 30 bits.
+    let bytes = bits >> 1 & 0x3fff_ffff
+    let p = d.read_raw(bytes)?
+    if bytes == 0 && bits & 1 != 0 { fail JsThrow {} }
+    let words: Vec<u64> = Vec.filled((bytes + 7) / 8, 0u64)
+    for i in 0..bytes { words[i / 8] = words[i / 8] | ld8(p + i).to_u64() << (i % 8 * 8) }
+    bigint_from_words(d.iso, bits & 1 != 0, words)?
+}
+fn ValueDeserializer.read_object(mut d: ValueDeserializer) -> Val needs { Rt } fails { JsThrow } {
+    stack_check(d.iso)?
+    let id = d.take_id()
+    let o = new_js_object(d.iso, nc(d.iso, NC_OBJECT_FUNCTION))
+    d.add(id, o)
+    let n = d.read_properties(o, TAG_END_OBJECT)?
+    if d.read_u32()? != n { fail JsThrow {} }
+    o
+}
+/// ReadJSObjectProperties: how many. V8 follows the transitions of the map itself before it stores the fields; `define_data` follows them one
+/// by one, which gives the same maps.
+fn ValueDeserializer.read_properties(mut d: ValueDeserializer, o: Val, end: u8) -> u64 needs { Rt } fails { JsThrow } {
+    let n = 0u64
+    loop {
+        let .Some(t) = d.peek() else { fail JsThrow {} }
+        if t == end {
+            let _ = d.read_tag()?
+            return n
+        }
+        let k = d.read_as(true)?
+        let v = d.read()?
+        define_read_property(d.iso, o, k, v)?
+        n = n + 1
+    }
+}
+/// The end of the loop of ReadJSObjectProperties, and SetPropertiesFromKeyValuePairs
+fn define_read_property(iso: Iso, o: Val, k: Val, v: Val) needs { Rt } fails { JsThrow } {
+    if !is_name(k) && !is_number(k) { fail JsThrow {} }
+    let l = lookup_own(iso, o, key_of_value(iso, k))
+    if l.is_found() { fail JsThrow {} }
+    let _ = l.define_data(v, NONE, .Throw, false, false, false)?
+}
+fn ValueDeserializer.read_sparse_array(mut d: ValueDeserializer) -> Val needs { Rt } fails { JsThrow } {
+    stack_check(d.iso)?
+    let length = d.read_u32()?
+    let id = d.take_id()
+    let a = new_js_array(d.iso, HOLEY_ELEMENTS, 0, 0)
+    js_array_set_length(d.iso, a, length)?
+    d.add(id, a)
+    let n = d.read_properties(a, TAG_END_SPARSE_ARRAY)?
+    if d.read_u32()? != n || d.read_u32()? != length { fail JsThrow {} }
+    a
+}
+fn ValueDeserializer.read_dense_array(mut d: ValueDeserializer) -> Val needs { Rt } fails { JsThrow } {
+    let iso = d.iso
+    stack_check(iso)?
+    let length = d.read_u32()?
+    // Every element takes at least a byte.
+    if length > MAX_FIXED_ARRAY_CAPACITY || length > d.end - d.at { fail JsThrow {} }
+    let id = d.take_id()
+    let a = new_js_array(iso, HOLEY_ELEMENTS, length, length)
+    d.add(id, a)
+    let elements = js_elements(a)
+    for i in 0..length {
+        if d.peek() is .Some(t) && t == TAG_THE_HOLE {
+            let _ = d.read_tag()?
+            continue
+        }
+        let v = d.read()?
+        // Versions before 11 have the hole as undefined.
+        if d.version < 11 && v == iso.undefined() { continue }
+        fa_set(iso, elements, i, v)
+    }
+    let n = d.read_properties(a, TAG_END_DENSE_ARRAY)?
+    if d.read_u32()? != n || d.read_u32()? != length { fail JsThrow {} }
+    a
+}
+fn ValueDeserializer.read_wrapper(mut d: ValueDeserializer, tag: u8) -> Val needs { Rt } fails { JsThrow } {
+    let iso = d.iso
+    let id = d.take_id()
+    let (constructor, v) = match tag {
+        TAG_TRUE_OBJECT => (NC_BOOLEAN_FUNCTION, iso.boolean(true))
+        TAG_FALSE_OBJECT => (NC_BOOLEAN_FUNCTION, iso.boolean(false))
+        TAG_NUMBER_OBJECT => (NC_NUMBER_FUNCTION, new_number(iso, d.read_double()?))
+        TAG_BIGINT_OBJECT => (NC_BIGINT_FUNCTION, d.read_bigint()?)
+        _ => (NC_STRING_FUNCTION, d.read_string()?)
+    }
+    let o = new_js_object(iso, nc(iso, constructor))
+    store_field(iso, o, JS_PRIMITIVE_WRAPPER_VALUE, v)
+    d.add(id, o)
+    o
+}
+fn ValueDeserializer.read_regexp(mut d: ValueDeserializer) -> Val needs { Rt } fails { JsThrow } {
+    let id = d.take_id()
+    let pattern = d.read_string()?
+    let flags = d.read_u32()?.to_u32()
+    let good = v8.regexp.FLAG_UNICODE_SETS * 2 - 1
+    if !flag(d.iso, FLAG_ENABLE_EXPERIMENTAL_REGEXP_ENGINE) { good = good & ~v8.regexp.FLAG_LINEAR }
+    if flags & ~good != 0 || !v8.regexp.verify_flags(v8.regexp.Flags { bits: flags }) { fail JsThrow {} }
+    let rx = new_js_regexp(d.iso, pattern, flags)?
+    d.add(id, rx)
+    rx
+}
+/// ReadJSMap and ReadJSSet
+fn ValueDeserializer.read_collection(mut d: ValueDeserializer, is_map: bool) -> Val needs { Rt } fails { JsThrow } {
+    let iso = d.iso
+    stack_check(iso)?
+    let id = d.take_id()
+    let c = new_js_object(iso, nc(iso, if is_map { NC_JS_MAP_FUN } else { NC_JS_SET_FUN }))
+    init_collection(iso, c)
+    d.add(id, c)
+    let length = 0u64
+    loop {
+        let .Some(t) = d.peek() else { fail JsThrow {} }
+        if t == if is_map { TAG_END_MAP } else { TAG_END_SET } { break }
+        let k = d.read_as(true)?
+        // IsValidCollectionKey: tables have no -0.
+        if is_heap_number(k) && number_value(k) == 0.0 { fail JsThrow {} }
+        if is_map { js_map_set(iso, c, k, d.read()?)? } else { js_set_add(iso, c, k)? }
+        length = length + if is_map { 2 } else { 1 }
+    }
+    let _ = d.read_tag()?
+    if d.read_u32()? != length { fail JsThrow {} }
+    c
+}
+/// ReadJSArrayBuffer
+fn ValueDeserializer.read_array_buffer(mut d: ValueDeserializer, resizable: bool, immutable: bool) -> Val needs { Rt } fails { JsThrow } {
+    let iso = d.iso
+    let id = d.take_id()
+    let bytes = d.read_varint(64)?
+    let most = if resizable { d.read_varint(64)? } else { bytes }
+    if bytes > most || bytes > d.end - d.at { fail JsThrow {} }
+    let made = if resizable { new_resizable_array_buffer(iso, bytes, most, false) } else { new_array_buffer(iso, bytes, false) }
+    let .Some(b) = made else { fail JsThrow {} }
+    if immutable { array_buffer_make_immutable(iso, b) }
+    copy_bytes(b.u64_at(JS_ARRAY_BUFFER_BACKING_STORE), d.read_raw(bytes)?, bytes)
+    d.add(id, b)
+    b
+}
+/// ReadJSArrayBufferView and ValidateJSArrayBufferViewFlags
+fn ValueDeserializer.read_view(mut d: ValueDeserializer, b: Val) -> Val needs { Rt } fails { JsThrow } {
+    let whole = buffer_byte_length(b)
+    let tag = d.read_varint(8)?.to_u8()
+    let offset = d.read_varint(64)?
+    let bytes = d.read_varint(64)?
+    if offset > whole || bytes > whole - offset { fail JsThrow {} }
+    let flags = if d.version >= 14 || d.broken_views { d.read_u32()?.to_u32() } else { 0 }
+    let id = d.take_id()
+    let kind = for i in 0..VIEW_TAGS.len() { if VIEW_TAGS[i] == tag { break UINT8_ELEMENTS + i.to_u8() } } else { NO_ELEMENTS }
+    let shift = if kind == NO_ELEMENTS { 0 } else { elements_kind_shift(kind) }
+    if (kind == NO_ELEMENTS && tag != VIEW_TAG_DATA_VIEW) || (offset | bytes) & ((1u64 << shift) - 1) != 0 { fail JsThrow {} }
+    let tracking = flags & VIEW_FLAG_LENGTH_TRACKING != 0
+    let rab = flags & VIEW_FLAG_BACKED_BY_RAB != 0
+    let resizable = buffer_flag(b, BUFFER_IS_RESIZABLE)
+    let shared = buffer_flag(b, BUFFER_IS_SHARED)
+    if (rab || tracking) && (!resizable || (rab && shared)) { fail JsThrow {} }
+    if resizable && !shared && !rab { fail JsThrow {} }
+    let length: Option<u64> = if tracking { .None } else { .Some(bytes >> shift) }
+    let v = if kind == NO_ELEMENTS { new_data_view(d.iso, b, offset, length) } else { new_typed_array(d.iso, kind, b, offset, length) }
+    d.add(id, v)
+    v
+}
+/// ReadJSError
+fn ValueDeserializer.read_error(mut d: ValueDeserializer) -> Val needs { Rt } fails { JsThrow } {
+    let iso = d.iso
+    let id = d.take_id()
+    let tag = d.read_varint(8)?.to_u8()
+    let constructor = NC_ERROR_FUNCTION
+    for (t, _name, slot) in ERROR_PROTOTYPES {
+        if t == tag {
+            constructor = slot
+            tag = d.read_varint(8)?.to_u8()
+            break
+        }
+    }
+    let message = iso.undefined()
+    if tag == ERROR_TAG_MESSAGE {
+        message = d.read_string()?
+        tag = d.read_varint(8)?.to_u8()
+    }
+    let stack = iso.undefined()
+    if tag == ERROR_TAG_STACK {
+        stack = d.read_string()?
+        tag = d.read_varint(8)?.to_u8()
+    }
+    // The error has to be there before its cause.
+    let e = new_error_with_stack(iso, nc(iso, constructor), message, stack)?
+    d.add(id, e)
+    if tag == ERROR_TAG_CAUSE {
+        let cause = d.read()?
+        let _ = set_own_property(iso, e, key_of_name(iso, iso.root(R_CAUSE_STRING)), cause, DONT_ENUM)?
+        tag = d.read_varint(8)?.to_u8()
+    }
+    if tag != ERROR_TAG_END { fail JsThrow {} }
+    e
+}
+
+/// ReadObjectUsingEntireBufferForLegacyFormat: version 0 has the parts of an object before it.
+fn ValueDeserializer.read_legacy(mut d: ValueDeserializer) -> Val needs { Rt } fails { JsThrow } {
+    let stack = RootList.new(d.iso)
+    let r = try d.read_legacy_steps(stack)
+    stack.release(d.iso)
+    r?
+}
+fn ValueDeserializer.read_legacy_steps(mut d: ValueDeserializer, stack: RootList) -> Val needs { Rt } fails { JsThrow } {
+    let iso = d.iso
+    while d.at < d.end {
+        let .Some(t) = d.peek() else { break }
+        if t == TAG_END_OBJECT || t == TAG_END_SPARSE_ARRAY {
+            let _ = d.read_tag()?
+            let n = d.read_u32()?
+            let length = if t == TAG_END_OBJECT { 0 } else { d.read_u32()? }
+            if stack.len() / 2 < n { fail JsThrow {} }
+            let o = if t == TAG_END_OBJECT { new_js_object(iso, nc(iso, NC_OBJECT_FUNCTION)) } else { new_js_array(iso, HOLEY_ELEMENTS, 0, 0) }
+            if t == TAG_END_SPARSE_ARRAY { js_array_set_length(iso, o, length)? }
+            let start = stack.len() - 2 * n
+            for i in 0..n { define_read_property(iso, o, stack.get(start + 2 * i), stack.get(start + 2 * i + 1))? }
+            stack.truncate(start)
+            let _ = stack.push(o)
+        } else if t == TAG_END_DENSE_ARRAY { fail JsThrow {} } else { let _ = stack.push(d.read()?) }
+    }
+    d.at = d.end
+    if stack.len() != 1 { fail JsThrow {} }
+    stack.get(0)
+}

@@ -1,5 +1,5 @@
 /// The d8 shell: its options, running files, the task queue, and what it prints about exceptions.
-/// Port of V8 src/d8/d8.cc. Workers, bundles, the interactive shell, code caches, the profiler and tracing are left out.
+/// Port of V8 src/d8/d8.cc. Workers are in worker.blood. Bundles, the interactive shell, code caches, the profiler and tracing are left out.
 namespace v8
 
 // What the shell keeps: slots of its RootList, whose address is in ISO_EMBEDDER
@@ -30,7 +30,11 @@ const D8_REPORTED: u64 = 15
 const D8_SCRIPT_ARGUMENTS: u64 = 16
 /// AsyncHooks, with --expose-async-hooks
 const D8_ASYNC_HOOKS: u64 = 17
-const D8_SLOTS: u64 = 18
+/// In a worker its address
+const D8_WORKER: u64 = 18
+/// ArrayList of the workers that this isolate made
+const D8_WORKERS: u64 = 19
+const D8_SLOTS: u64 = 20
 
 // The data of the shell's tasks is a FixedArray.
 const D8_TASK_KIND: u64 = 0
@@ -277,12 +281,12 @@ fn d8_termination_exception(iso: Iso) needs { Rt } {
 /// MicrotasksScope::PerformCheckpoint. False if it was terminated, which stays pending.
 fn d8_checkpoint(iso: Iso) -> bool needs { Rt } { !failed(try perform_microtask_checkpoint(iso)) || d8_report_pending(iso) }
 /// ProcessMessages: runs the tasks in the order in which they were posted. d8 ignores the delays of timers. False if one threw.
-/// Termination stays pending.
-fn d8_run_tasks(iso: Iso) -> bool needs { Rt } {
+/// Termination stays pending. With `complete` it is CompleteMessageLoop, which waits for workers whose messages have a handler.
+fn d8_run_tasks(iso: Iso, complete: bool) -> bool needs { Rt } {
     let ok = true
     while !is_terminating(iso) {
         d8_set(iso, D8_REPORTED, SMI_ZERO)
-        match try run_foreground_task(iso, .Return) {
+        match try run_foreground_task(iso, if complete && has_subscribed_workers(iso) { .WaitForWork } else { .Return }) {
             .Ok(ran) => { if !ran { break } }
             .Err(_) => {
                 if !d8_report_pending(iso) || !d8_checkpoint(iso) { break }
@@ -372,10 +376,14 @@ fn install_shell(iso: Iso, options: u64) needs { Rt } {
     let roots = RootList.new(iso)
     iso.s(ISO_EMBEDDER, roots.address())
     for i in 0..D8_SLOTS { let _ = roots.push(SMI_ZERO) }
-    for slot in [D8_REALMS, D8_REALM_STACK, D8_UNHANDLED] { d8_set(iso, slot, iso.empty_fixed_array()) }
+    for slot in [D8_REALMS, D8_REALM_STACK, D8_UNHANDLED, D8_WORKERS] { d8_set(iso, slot, iso.empty_fixed_array()) }
     d8_set(iso, D8_REALM_SHARED, iso.undefined())
     d8_set(iso, D8_OPTIONS, smi_u(options))
     d8_set(iso, D8_START_TIME, new_heap_number(iso, monotonic_ms()))
+    let process = shell_process(iso)
+    let arguments = if process == 0 { [] } else { texts_of(ld(process + SHELL_ARGUMENTS)) }
+    d8_set(iso, D8_SCRIPT_ARGUMENTS, new_fixed_array(iso, arguments.len()))
+    for i in 0..arguments.len() { fa_set(iso, d8_get(iso, D8_SCRIPT_ARGUMENTS), i, string_from_utf8(iso, std.bytes.of_str(arguments[i]))) }
     let e = entry_id()
     d8_set(iso, D8_TASK_ENTRY, number_from_u64(iso, Sys.runtime_entry(e, |i, move a| js(i, try d8_task_hook(i, a)))))
     set_message_callback(iso, Sys.runtime_entry(e, |i, move a| d8_message_hook(i, a)))
@@ -459,7 +467,7 @@ fn d8_execute_module_steps(iso: Iso, file: str, realm: Val) -> bool needs { Rt }
         return true
     }
     let done = evaluated?
-    let _ = d8_run_tasks(iso)
+    let _ = d8_run_tasks(iso, false)
     // Shell::FinishExecuting must not waste time with the tasks and microtasks that are left.
     if is_terminating(iso) {
         d8_terminate_again(iso)
@@ -485,26 +493,26 @@ pub fn d8_main(args: [str]) -> u8 needs { Rt } {
             for f in files {
                 if f.starts_with("--") && f != "--module" && f != "--json" { write_text(2, "Warning: unknown flag $f.\nTry --help for options\n") }
             }
+            init_shell_process(iso, options, rest, script_arguments)
             install_shell(iso, options)
-                    let kept = new_fixed_array(iso, script_arguments.len())
-            for i in 0..script_arguments.len() { fa_set(iso, kept, i, string_from_utf8(iso, std.bytes.of_str(script_arguments[i]))) }
-            d8_set(iso, D8_SCRIPT_ARGUMENTS, kept)
             let realm = d8_new_realm(iso)
             iso.set_root(R_CURRENT_CONTEXT, realm)
-            d8_exit_code(iso, d8_run_files(iso, files))
+            let code = d8_exit_code(iso, d8_run_files(iso, files))
+            wait_for_running_workers(iso)
+            code
         }
     }
 }
+/// Shell::FinishExecuting. False if a task threw, or a promise was rejected and nobody handled it.
+fn d8_finish_executing(iso: Iso) -> bool needs { Rt } {
+    if !d8_run_tasks(iso, true) { return false }
+    let n = d8_report_unhandled(iso)
+    if n > 0 { d8_print("$n pending unhandled Promise rejection(s) detected.\n") }
+    n == 0
+}
 /// The end of RunMainIsolate and RunMain
 fn d8_exit_code(iso: Iso, ran: bool) -> u8 needs { Rt } {
-    let success = ran
-    if d8_run_tasks(iso) {
-        let n = d8_report_unhandled(iso)
-        if n > 0 {
-            success = false
-            d8_print("$n pending unhandled Promise rejection(s) detected.\n")
-        }
-    } else { success = false }
+    let success = d8_finish_executing(iso) && ran
     if d8_option(iso, OPTION_NO_FAIL) { return 0 }
     if success == d8_option(iso, OPTION_THROWS) { 1 } else { 0 }
 }

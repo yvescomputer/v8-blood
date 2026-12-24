@@ -1,0 +1,589 @@
+/// Writes JavaScript values in the format of the structured clone algorithm.
+/// Port of ValueSerializer of V8 src/objects/value-serializer.cc, and of its delegate and SerializationData in src/d8/d8.cc and src/d8/d8.h
+///
+/// A function that fails has thrown.
+namespace v8
+
+pub const SERIALIZATION_VERSION: u32 = 16
+
+// SerializationTag
+const TAG_VERSION: u8 = 0xff
+const TAG_PADDING: u8 = 0
+const TAG_VERIFY_OBJECT_COUNT: u8 = '?'
+const TAG_THE_HOLE: u8 = '-'
+const TAG_UNDEFINED: u8 = '_'
+const TAG_NULL: u8 = '0'
+const TAG_TRUE: u8 = 'T'
+const TAG_FALSE: u8 = 'F'
+const TAG_INT32: u8 = 'I'
+const TAG_UINT32: u8 = 'U'
+const TAG_DOUBLE: u8 = 'N'
+const TAG_BIGINT: u8 = 'Z'
+const TAG_UTF8_STRING: u8 = 'S'
+const TAG_ONE_BYTE_STRING: u8 = '"'
+const TAG_TWO_BYTE_STRING: u8 = 'c'
+const TAG_OBJECT_REFERENCE: u8 = '^'
+const TAG_BEGIN_OBJECT: u8 = 'o'
+const TAG_END_OBJECT: u8 = '{'
+const TAG_BEGIN_SPARSE_ARRAY: u8 = 'a'
+const TAG_END_SPARSE_ARRAY: u8 = '@'
+const TAG_BEGIN_DENSE_ARRAY: u8 = 'A'
+const TAG_END_DENSE_ARRAY: u8 = '$'
+const TAG_DATE: u8 = 'D'
+const TAG_TRUE_OBJECT: u8 = 'y'
+const TAG_FALSE_OBJECT: u8 = 'x'
+const TAG_NUMBER_OBJECT: u8 = 'n'
+const TAG_BIGINT_OBJECT: u8 = 'z'
+const TAG_STRING_OBJECT: u8 = 's'
+const TAG_REGEXP: u8 = 'R'
+const TAG_BEGIN_MAP: u8 = ';'
+const TAG_END_MAP: u8 = ':'
+const TAG_BEGIN_SET: u8 = 39
+const TAG_END_SET: u8 = ','
+const TAG_ARRAY_BUFFER: u8 = 'B'
+const TAG_IMMUTABLE_ARRAY_BUFFER: u8 = 'C'
+const TAG_SHARED_IMMUTABLE_ARRAY_BUFFER: u8 = 'E'
+const TAG_RESIZABLE_ARRAY_BUFFER: u8 = '~'
+const TAG_ARRAY_BUFFER_TRANSFER: u8 = 't'
+const TAG_ARRAY_BUFFER_VIEW: u8 = 'V'
+const TAG_SHARED_ARRAY_BUFFER: u8 = 'u'
+const TAG_HOST_OBJECT: u8 = 92
+const TAG_ERROR: u8 = 'r'
+
+/// ArrayBufferViewTag of the kinds of typed arrays, from UINT8_ELEMENTS on
+const VIEW_TAGS: [u8; 12] = ['B', 'b', 'W', 'w', 'D', 'd', 'Q', 'q', 'C', 'f', 'F', 'h']
+const VIEW_TAG_DATA_VIEW: u8 = '?'
+// JSArrayBufferViewIsLengthTracking and JSArrayBufferViewIsBackedByRab
+const VIEW_FLAG_LENGTH_TRACKING: u32 = 1
+const VIEW_FLAG_BACKED_BY_RAB: u32 = 2
+
+// ErrorTag
+const ERROR_TAG_MESSAGE: u8 = 'm'
+const ERROR_TAG_CAUSE: u8 = 'c'
+const ERROR_TAG_STACK: u8 = 's'
+const ERROR_TAG_END: u8 = '.'
+/// The other tags: the name of the error, and the constructor for it
+const ERROR_PROTOTYPES: [(u8, str, u64); 6] = [
+    ('E', "EvalError", NC_EVAL_ERROR_FUNCTION),
+    ('R', "RangeError", NC_RANGE_ERROR_FUNCTION),
+    ('F', "ReferenceError", NC_REFERENCE_ERROR_FUNCTION),
+    ('S', "SyntaxError", NC_SYNTAX_ERROR_FUNCTION),
+    ('T', "TypeError", NC_TYPE_ERROR_FUNCTION),
+    ('U', "URIError", NC_URI_ERROR_FUNCTION),
+]
+
+// SerializationData, a block outside the heap that any thread can take: it owns the bytes, and a reference to each of its backing stores,
+// which are in the block from DATA_STORES on: the transferred ones, then the shared ones, then the immutable ones.
+/// For a queue
+pub const DATA_NEXT: u64 = 0
+const DATA_BYTES: u64 = 8
+const DATA_SIZE: u64 = 16
+const DATA_TRANSFERRED: u64 = 24
+const DATA_SHARED: u64 = 32
+const DATA_IMMUTABLE: u64 = 40
+const DATA_STORES: u64 = 48
+
+/// ShellOptions::max_serializer_memory
+const MAX_SERIALIZER_MEMORY: u64 = 1 << 30
+
+pub struct ValueSerializer {
+    iso: Iso
+    /// The buffer, outside the heap
+    buffer: u64
+    size: u64
+    capacity: u64
+    out_of_memory: bool
+    /// current_memory_usage_ of the delegate: all the buffers so far
+    memory_used: u64
+    /// Whether there is a delegate, which can share and transfer buffers. It is d8's.
+    delegate: bool
+    /// Keeps what the maps have the addresses of
+    kept: RootList
+    ids: Map<u64, u32>
+    transfers: Map<u64, u32>
+    shared: Vec<u64>
+    immutable: Vec<u64>
+}
+
+pub fn ValueSerializer.new(iso: Iso, delegate: bool) -> ValueSerializer needs { Rt } {
+    ValueSerializer { iso: iso, buffer: 0, size: 0, capacity: 0, out_of_memory: false, memory_used: 0, delegate: delegate, kept: RootList.new(iso), ids: Map.new(), transfers: Map.new(), shared: [], immutable: [] }
+}
+/// Its end. `release_buffer` has been called if the buffer is to live on.
+pub fn ValueSerializer.dispose(mut s: ValueSerializer) needs { Rt } {
+    if s.buffer != 0 { Sys.free(s.buffer) }
+    s.buffer = 0
+    s.kept.release(s.iso)
+}
+/// ValueSerializer::Release: address and size of the bytes, which the caller frees.
+pub fn ValueSerializer.release_buffer(mut s: ValueSerializer) -> (u64, u64) {
+    let r = (s.buffer, s.size)
+    s.buffer = 0
+    s.size = 0
+    s.capacity = 0
+    r
+}
+
+// ---- bytes
+
+/// ReserveRawBytes: where they go, or 0 if there is no memory.
+fn ValueSerializer.reserve(mut s: ValueSerializer, bytes: u64) -> u64 needs { Rt } {
+    let new_size = s.size + bytes
+    if new_size > s.capacity {
+        // ExpandBuffer
+        let requested = std.num.max(new_size, s.capacity * 2) + 64
+        s.memory_used = s.memory_used + requested
+        let b = if s.delegate && s.memory_used > MAX_SERIALIZER_MEMORY { 0 } else { Sys.calloc(requested, 1) }
+        if b == 0 {
+            s.out_of_memory = true
+            return 0
+        }
+        if s.buffer != 0 {
+            copy_bytes(b, s.buffer, s.size)
+            Sys.free(s.buffer)
+        }
+        s.buffer = b
+        s.capacity = requested
+    }
+    let p = s.buffer + s.size
+    s.size = new_size
+    p
+}
+fn ValueSerializer.write_tag(mut s: ValueSerializer, tag: u8) needs { Rt } {
+    let p = s.reserve(1)
+    if p != 0 { st8(p, tag) }
+}
+fn ValueSerializer.write_varint(mut s: ValueSerializer, value: u64) needs { Rt } {
+    let x = value
+    while x >= 0x80 {
+        s.write_tag((x & 0x7f).to_u8() | 0x80)
+        x = x >> 7
+    }
+    s.write_tag(x.to_u8())
+}
+fn ValueSerializer.write_double(mut s: ValueSerializer, x: f64) needs { Rt } {
+    let p = s.reserve(8)
+    let bits = x.to_bits()
+    if p != 0 { for i in 0..8u64 { st8(p + i, (bits >> (i * 8) & 0xff).to_u8()) } }
+}
+fn ValueSerializer.write_raw(mut s: ValueSerializer, from: u64, bytes: u64) needs { Rt } {
+    let p = s.reserve(bytes)
+    if p != 0 { copy_bytes(p, from, bytes) }
+}
+pub fn ValueSerializer.write_header(mut s: ValueSerializer) needs { Rt } {
+    s.write_tag(TAG_VERSION)
+    s.write_varint(SERIALIZATION_VERSION.to_u64())
+}
+
+// ---- errors
+
+/// ThrowDataCloneError
+fn ValueSerializer.refuse(s: ValueSerializer, template: v8.common.MessageTemplate, args: [Val]) needs { Rt } fails { JsThrow } { throw(s.iso, new_error(s.iso, NC_ERROR_FUNCTION, template, args))? }
+fn ValueSerializer.refuse_object(s: ValueSerializer, o: Val) needs { Rt } fails { JsThrow } { s.refuse(.DataCloneError, [o])? }
+/// ThrowIfOutOfMemory
+fn ValueSerializer.check_memory(s: ValueSerializer) needs { Rt } fails { JsThrow } { if s.out_of_memory { s.refuse(.DataCloneErrorOutOfMemory, [])? } }
+
+// ---- values
+
+/// TransferArrayBuffer
+pub fn ValueSerializer.transfer_array_buffer(mut s: ValueSerializer, id: u32, buffer: Val) needs { Rt } {
+    let _ = s.kept.push(buffer)
+    s.transfers.insert(buffer.bits, id)
+}
+/// WriteObject
+pub fn ValueSerializer.write(mut s: ValueSerializer, v: Val) needs { Rt } fails { JsThrow } {
+    // There is no sense in going on without memory: the buffer is corrupt.
+    s.check_memory()?
+    let iso = s.iso
+    if v.is_smi() { s.write_smi(v) } else if is_string(v) { s.write_string(v) } else if v == iso.undefined() { s.write_tag(TAG_UNDEFINED) } else if v == iso.null() { s.write_tag(TAG_NULL) } else if v == iso.boolean(true) { s.write_tag(TAG_TRUE) } else if v == iso.boolean(false) { s.write_tag(TAG_FALSE) } else if is_heap_number(v) {
+        s.write_tag(TAG_DOUBLE)
+        s.write_double(number_value(v))
+    } else if is_bigint(v) {
+        s.write_tag(TAG_BIGINT)
+        s.write_bigint_contents(v)
+    } else if !is_js_receiver(v) {
+        s.refuse_object(v)?
+    } else {
+        // Views have their buffer written first, before they get an id of their own.
+        if (has_type(v, JS_TYPED_ARRAY_TYPE) || is_data_view(v)) && !s.ids.contains(v.bits) { s.write_receiver(if is_data_view(v) { view_buffer(v) } else { typed_array_get_buffer(iso, v) })? }
+        s.write_receiver(v)?
+    }
+    s.check_memory()?
+}
+fn ValueSerializer.write_smi(mut s: ValueSerializer, v: Val) needs { Rt } {
+    s.write_tag(TAG_INT32)
+    // ZigZag
+    let x = v.smi().to_i64()
+    s.write_varint(if x < 0 { (-x * 2 - 1).to_u64() } else { (x * 2).to_u64() })
+}
+fn ValueSerializer.write_bigint_contents(mut s: ValueSerializer, b: Val) needs { Rt } {
+    let bytes = bigint_len(b) * 8
+    s.write_varint(bytes << 1 | if bigint_sign(b) { 1 } else { 0 })
+    s.write_raw(b.addr() + BIG_INT_SIZE, bytes)
+}
+fn ValueSerializer.write_string(mut s: ValueSerializer, v: Val) needs { Rt } {
+    let f = flatten(s.iso, v)
+    let c = flat_chars(f)
+    if c.one_byte {
+        s.write_tag(TAG_ONE_BYTE_STRING)
+        s.write_varint(c.len)
+        s.write_raw(c.addr, c.len)
+    } else {
+        // Who reads the string expects its characters to be aligned.
+        let bytes = c.len * 2
+        let varint = 1u64
+        while bytes >> (varint * 7) != 0 { varint = varint + 1 }
+        if s.size + 1 + varint & 1 != 0 { s.write_tag(TAG_PADDING) }
+        s.write_tag(TAG_TWO_BYTE_STRING)
+        s.write_varint(bytes)
+        s.write_raw(c.addr, bytes)
+    }
+    keep_alive(f)
+}
+/// WriteJSReceiver
+fn ValueSerializer.write_receiver(mut s: ValueSerializer, o: Val) needs { Rt } fails { JsThrow } {
+    let iso = s.iso
+    if (try s.ids.get(o.bits)) is .Ok(id) {
+        s.write_tag(TAG_OBJECT_REFERENCE)
+        return s.write_varint(id.to_u64())
+    }
+    let _ = s.kept.push(o)
+    s.ids.insert(o.bits, s.ids.len().to_u32())
+    let t = instance_type(o)
+    // Callable and exotic objects are not for serializing.
+    if is_callable(o) || (is_special_receiver_type(t) && t != JS_SPECIAL_API_OBJECT_TYPE) { return s.refuse_object(o)? }
+    stack_check(iso)?
+    match t {
+        JS_ARRAY_TYPE => s.write_array(o)?
+        // WriteHostObject, whose delegate has none
+        JS_API_OBJECT_TYPE | JS_SPECIAL_API_OBJECT_TYPE => s.refuse_object(o)?
+        JS_ARRAY_ITERATOR_PROTOTYPE_TYPE | JS_ITERATOR_PROTOTYPE_TYPE | JS_MAP_ITERATOR_PROTOTYPE_TYPE | JS_OBJECT_PROTOTYPE_TYPE | JS_OBJECT_TYPE | JS_PROMISE_PROTOTYPE_TYPE | JS_REG_EXP_PROTOTYPE_TYPE
+            | JS_SET_ITERATOR_PROTOTYPE_TYPE | JS_SET_PROTOTYPE_TYPE | JS_STRING_ITERATOR_PROTOTYPE_TYPE | JS_TYPED_ARRAY_PROTOTYPE_TYPE => s.write_object(o)?
+        JS_DATE_TYPE => {
+            s.write_tag(TAG_DATE)
+            s.write_double(js_date_value(o))
+        }
+        JS_PRIMITIVE_WRAPPER_TYPE => s.write_wrapper(o)?
+        JS_REG_EXP_TYPE => {
+            s.write_tag(TAG_REGEXP)
+            s.write_string(o.f(JS_REG_EXP_SOURCE))
+            s.write_varint(regexp_flags(o).bits.to_u64())
+        }
+        JS_MAP_TYPE => s.write_collection(o, true)?
+        JS_SET_TYPE => s.write_collection(o, false)?
+        JS_ARRAY_BUFFER_TYPE => s.write_array_buffer(o)?
+        JS_DETACHED_TYPED_ARRAY_TYPE => s.refuse(.DataCloneErrorDetachedArrayBuffer, [])?
+        JS_TYPED_ARRAY_TYPE | JS_DATA_VIEW_TYPE | JS_RAB_GSAB_DATA_VIEW_TYPE => s.write_view(o)?
+        JS_ERROR_TYPE => s.write_error(o)?
+        _ => s.refuse_object(o)?
+    }
+}
+/// WriteJSObject and WriteJSObjectSlow
+fn ValueSerializer.write_object(mut s: ValueSerializer, o: Val) needs { Rt } fails { JsThrow } {
+    let iso = s.iso
+    let m = o.map()
+    s.write_tag(TAG_BEGIN_OBJECT)
+    let written = 0u64
+    if map_is_dictionary(m) || fa_len(js_elements(o)) != 0 { written = s.write_properties(o, collect_keys(iso, o, true, ENUMERABLE_STRINGS, true, false, false)?)? } else {
+        // Fast properties are read from their fields as long as the map stays.
+        for i in 0..map_own_descriptors(m) {
+            let d = map_descriptors(m)
+            let k = da_key(d, i)
+            let x = da_details(d, i)
+            if !is_string(k) || x.attributes() & DONT_ENUM != 0 { continue }
+            let v = NO_VAL
+            if o.map() == m && x.location() == LOCATION_FIELD { v = raw_field(iso, o, x) } else {
+                // A getter can have deleted the property.
+                let l = lookup_own(iso, o, key_of_name(iso, k))
+                if !l.is_found() { continue }
+                v = l.get(false)?
+            }
+            s.write(k)?
+            s.write(v)?
+            written = written + 1
+        }
+        keep_alive(m)
+    }
+    s.write_tag(TAG_END_OBJECT)
+    s.write_varint(written)
+}
+/// WriteJSObjectPropertiesSlow: how many there still were.
+fn ValueSerializer.write_properties(mut s: ValueSerializer, o: Val, keys: Val) -> u64 needs { Rt } fails { JsThrow } {
+    let written = 0u64
+    for i in 0..fa_len(keys) {
+        let k = fa_get(keys, i)
+        let l = lookup_own(s.iso, o, key_of_value(s.iso, k))
+        if !l.is_found() { continue }
+        let v = l.get(false)?
+        // A getter can have deleted the property itself.
+        if !l.is_found() { continue }
+        s.write(k)?
+        s.write(v)?
+        written = written + 1
+    }
+    keep_alive(keys)
+    written
+}
+/// Where the holes of HOLEY_ELEMENTS are that something between can fill, or None to write the array as a sparse one.
+fn dense_array_holes(iso: Iso, a: Val, length: u64) -> Option<Set<u64>> needs { Rt } {
+    let kind = js_elements_kind(a)
+    let original: Set<u64> = Set.new()
+    if !is_fast_kind(kind) && !is_any_nonextensible_kind(kind) { return .None }
+    if !is_holey_kind(kind) { return .Some(original) }
+    let e = js_elements(a)
+    let holes = 0u64
+    // Writing primitive values has no side effects.
+    let seen_object = false
+    for j in 0..length {
+        if is_double_kind(kind) {
+            if fda_is_hole(e, j) { holes = holes + 1 }
+            continue
+        }
+        let v = fa_get(e, j)
+        if v == iso.the_hole() {
+            holes = holes + 1
+            if holes > length / 2 { return .None }
+            if seen_object { let _ = original.insert(j) }
+        } else if kind == HOLEY_ELEMENTS && !is_primitive(v) { seen_object = true }
+    }
+    if holes > length / 2 { .None } else { .Some(original) }
+}
+/// WriteJSArray
+fn ValueSerializer.write_array(mut s: ValueSerializer, a: Val) needs { Rt } fails { JsThrow } {
+    let iso = s.iso
+    let length = js_array_len(a)
+    let .Some(holes) = dense_array_holes(iso, a, length) else {
+        s.write_tag(TAG_BEGIN_SPARSE_ARRAY)
+        s.write_varint(length)
+        let written = s.write_properties(a, collect_keys(iso, a, true, ENUMERABLE_STRINGS, true, false, false)?)?
+        s.write_tag(TAG_END_SPARSE_ARRAY)
+        s.write_varint(written)
+        return s.write_varint(length)
+    }
+    // The other properties that are there before getters run
+    let keys = collect_keys(iso, a, true, ENUMERABLE_STRINGS, false, false, true)?
+    s.write_tag(TAG_BEGIN_DENSE_ARRAY)
+    s.write_varint(length)
+    let kind = js_elements_kind(a)
+    for i in 0..length {
+        if holes.contains(i) {
+            s.write_tag(TAG_THE_HOLE)
+            continue
+        }
+        // Writing an element can have any side effect, so the array can be another one now.
+        if js_array_len(a) == length && js_elements_kind(a) == kind {
+            let e = js_elements(a)
+            if is_double_kind(kind) {
+                if fda_is_hole(e, i) { s.write_tag(TAG_THE_HOLE) } else {
+                    s.write_tag(TAG_DOUBLE)
+                    s.write_double(fda_get(e, i))
+                }
+            } else {
+                let v = fa_get(e, i)
+                if v == iso.the_hole() { s.write_tag(TAG_THE_HOLE) } else { s.write(v)? }
+            }
+            continue
+        }
+        let l = lookup_own(iso, a, key_of_index(i))
+        if !l.is_found() {
+            // It is too late for a sparse array.
+            s.write_tag(TAG_THE_HOLE)
+            continue
+        }
+        s.write(l.get(false)?)?
+    }
+    let written = s.write_properties(a, keys)?
+    s.write_tag(TAG_END_DENSE_ARRAY)
+    s.write_varint(written)
+    s.write_varint(length)
+}
+/// WriteJSPrimitiveWrapper
+fn ValueSerializer.write_wrapper(mut s: ValueSerializer, o: Val) needs { Rt } fails { JsThrow } {
+    let v = o.f(JS_PRIMITIVE_WRAPPER_VALUE)
+    if v == s.iso.boolean(true) { s.write_tag(TAG_TRUE_OBJECT) } else if v == s.iso.boolean(false) { s.write_tag(TAG_FALSE_OBJECT) } else if is_number(v) {
+        s.write_tag(TAG_NUMBER_OBJECT)
+        s.write_double(number_value(v))
+    } else if is_bigint(v) {
+        s.write_tag(TAG_BIGINT_OBJECT)
+        s.write_bigint_contents(v)
+    } else if is_string(v) {
+        s.write_tag(TAG_STRING_OBJECT)
+        s.write_string(v)
+    } else { s.refuse_object(o)? }
+}
+/// WriteJSMap and WriteJSSet
+fn ValueSerializer.write_collection(mut s: ValueSerializer, c: Val, is_map: bool) needs { Rt } fails { JsThrow } {
+    let iso = s.iso
+    let t = collection_table(c)
+    // Getters could change the table, so what is in it is copied first.
+    let length = oht_len(t) * if is_map { 2 } else { 1 }
+    let entries = new_fixed_array(iso, length)
+    let n = 0u64
+    for e in 0..oht_len(t) + oht_deleted(t) {
+        let k = if is_map { ordered_map_key(t, e) } else { ordered_set_key(t, e) }
+        if k == iso.root(R_HASH_TABLE_HOLE_VALUE) { continue }
+        fa_set(iso, entries, n, k)
+        n = n + 1
+        if is_map {
+            fa_set(iso, entries, n, ordered_map_value(t, e))
+            n = n + 1
+        }
+    }
+    check(n == length, "the elements of a collection")
+    s.write_tag(if is_map { TAG_BEGIN_MAP } else { TAG_BEGIN_SET })
+    for i in 0..length { s.write(fa_get(entries, i))? }
+    keep_alive(entries)
+    s.write_tag(if is_map { TAG_END_MAP } else { TAG_END_SET })
+    s.write_varint(length)
+}
+/// WriteJSArrayBuffer
+fn ValueSerializer.write_array_buffer(mut s: ValueSerializer, b: Val) needs { Rt } fails { JsThrow } {
+    let store = b.u64_at(JS_ARRAY_BUFFER_BACKING_STORE)
+    if buffer_flag(b, BUFFER_IS_SHARED) {
+        if !s.delegate { return s.refuse_object(b)? }
+        // GetSharedArrayBufferId: `write_receiver` comes here once for a buffer.
+        s.write_tag(TAG_SHARED_ARRAY_BUFFER)
+        s.write_varint(s.shared.len())
+        s.shared.push(store)
+        return
+    }
+    if (try s.transfers.get(b.bits)) is .Ok(id) {
+        s.write_tag(TAG_ARRAY_BUFFER_TRANSFER)
+        return s.write_varint(id.to_u64())
+    }
+    if buffer_flag(b, BUFFER_WAS_DETACHED) { return s.refuse(.DataCloneErrorDetachedArrayBuffer, [])? }
+    let bytes = buffer_byte_length(b)
+    if bytes > 0xffff_ffff { return s.refuse_object(b)? }
+    if buffer_flag(b, BUFFER_IS_RESIZABLE) {
+        s.write_tag(TAG_RESIZABLE_ARRAY_BUFFER)
+        s.write_varint(bytes)
+        s.write_varint(b.u64_at(JS_ARRAY_BUFFER_RAW_MAX_BYTE_LENGTH))
+        return s.write_raw(store, bytes)
+    }
+    if buffer_flag(b, BUFFER_IS_IMMUTABLE) {
+        if s.delegate && store != 0 && flag(s.iso, FLAG_JS_POSTMESSAGE_SHARE_IMMUTABLE_ARRAYBUFFER) {
+            let id = 0u64
+            while id < s.immutable.len() && s.immutable[id] != store { id = id + 1 }
+            if id == s.immutable.len() { s.immutable.push(store) }
+            s.write_tag(TAG_SHARED_IMMUTABLE_ARRAY_BUFFER)
+            return s.write_varint(id)
+        }
+        s.write_tag(TAG_IMMUTABLE_ARRAY_BUFFER)
+    } else { s.write_tag(TAG_ARRAY_BUFFER) }
+    s.write_varint(bytes)
+    s.write_raw(store, bytes)
+}
+/// WriteJSArrayBufferView
+fn ValueSerializer.write_view(mut s: ValueSerializer, v: Val) needs { Rt } fails { JsThrow } {
+    s.write_tag(TAG_ARRAY_BUFFER_VIEW)
+    let data_view = is_data_view(v)
+    if (if data_view { has_type(v, JS_RAB_GSAB_DATA_VIEW_TYPE) && data_view_length(v) == OUT_OF_BOUNDS } else { typed_length_or_out_of_bounds(v) == OUT_OF_BOUNDS }) { return s.refuse_object(v)? }
+    s.write_varint((if data_view { VIEW_TAG_DATA_VIEW } else { VIEW_TAGS[(non_rab_gsab_kind(js_elements_kind(v)) - UINT8_ELEMENTS).to_u64()] }).to_u64())
+    s.write_varint(v.u64_at(JS_ARRAY_BUFFER_VIEW_RAW_BYTE_OFFSET))
+    s.write_varint(v.u64_at(JS_ARRAY_BUFFER_VIEW_RAW_BYTE_LENGTH))
+    s.write_varint((if view_flag(v, VIEW_IS_LENGTH_TRACKING) { VIEW_FLAG_LENGTH_TRACKING } else { 0 } | if view_flag(v, VIEW_IS_BACKED_BY_RAB) { VIEW_FLAG_BACKED_BY_RAB } else { 0 }).to_u64())
+}
+/// WriteJSError
+fn ValueSerializer.write_error(mut s: ValueSerializer, e: Val) needs { Rt } fails { JsThrow } {
+    let iso = s.iso
+    let message = own_property_descriptor(iso, e, key_of_name(iso, iso.root(R_MESSAGE_STRING)))?
+    let cause = own_property_descriptor(iso, e, key_of_name(iso, iso.root(R_CAUSE_STRING)))?
+    s.write_tag(TAG_ERROR)
+    let name = to_string(iso, get_named(iso, e, iso.root(R_NAME_STRING))?)?
+    for (tag, text, _slot) in ERROR_PROTOTYPES { if string_is(name, text) { s.write_varint(tag.to_u64()) } }
+    if message is .Some(d) {
+        if d.is_data() {
+            let text = to_string(iso, d.value)?
+            s.write_varint(ERROR_TAG_MESSAGE.to_u64())
+            s.write_string(text)
+        }
+    }
+    let stack = get_named(iso, e, iso.root(R_STACK_STRING))?
+    if is_string(stack) {
+        s.write_varint(ERROR_TAG_STACK.to_u64())
+        s.write_string(stack)
+    }
+    // The cause can be the error itself, which has to be there first when this is read.
+    if cause is .Some(d) {
+        if d.is_data() {
+            s.write_varint(ERROR_TAG_CAUSE.to_u64())
+            s.write(d.value)?
+        }
+    }
+    s.write_varint(ERROR_TAG_END.to_u64())
+}
+
+// ---- for another thread
+
+/// Serializer::WriteValue: the SerializationData of `v`, for one `deserialize_data` or `free_serialization_data`.
+/// `transfer` is an array of the buffers to transfer, or undefined.
+pub fn serialize_data(iso: Iso, v: Val, transfer: Val) -> u64 needs { Rt } fails { JsThrow } {
+    let s = ValueSerializer.new(iso, true)
+    let buffers = RootList.new(iso)
+    let r = try serialize_data_steps(iso, mut s, buffers, v, transfer)
+    s.dispose()
+    buffers.release(iso)
+    r?
+}
+fn serialization_error<T>(iso: Iso, text: str) -> T needs { Rt } fails { JsThrow } {
+    throw(iso, new_error(iso, NC_ERROR_FUNCTION, .PlaceholderOnly, [new_string(iso, text)]))?
+    fail JsThrow {}
+}
+fn serialize_data_steps(iso: Iso, mut s: ValueSerializer, buffers: RootList, v: Val, transfer: Val) -> u64 needs { Rt } fails { JsThrow } {
+    // PrepareTransfer
+    if has_type(transfer, JS_ARRAY_TYPE) {
+        for i in 0..js_array_len(transfer) {
+            let b = get_property(iso, transfer, key_of_index(i))?
+            if !has_type(b, JS_ARRAY_BUFFER_TYPE) || buffer_flag(b, BUFFER_IS_SHARED) { return serialization_error<u64>(iso, "Transfer array elements must be an ArrayBuffer")? }
+            for j in 0..buffers.len() { if buffers.get(j) == b { return serialization_error<u64>(iso, "ArrayBuffer occurs in the transfer array more than once")? } }
+            s.transfer_array_buffer(buffers.len().to_u32(), b)
+            let _ = buffers.push(b)
+        }
+    } else if transfer != iso.undefined() { return serialization_error<u64>(iso, "Transfer list must be an Array or undefined")? }
+    s.write_header()
+    s.write(v)?
+    let stores: Vec<u64> = []
+    let r = try finalize_transfer(iso, buffers, mut stores)
+    if r is .Err(_) { for store in stores { if store != 0 { release_backing_store(iso, store) } } }
+    r?
+    let (bytes, size) = s.release_buffer()
+    let d = shared_block(DATA_STORES + (stores.len() + s.shared.len() + s.immutable.len()) * 8)
+    st(d + DATA_BYTES, bytes)
+    st(d + DATA_SIZE, size)
+    st(d + DATA_TRANSFERRED, stores.len())
+    st(d + DATA_SHARED, s.shared.len())
+    st(d + DATA_IMMUTABLE, s.immutable.len())
+    let at = d + DATA_STORES
+    for store in stores {
+        st(at, store)
+        at = at + 8
+    }
+    hold_stores_at(iso, at, s.shared)
+    hold_stores_at(iso, at + s.shared.len() * 8, s.immutable)
+    d
+}
+fn hold_stores_at(iso: Iso, at: u64, stores: [u64]) needs { Rt } {
+    for i in 0..stores.len() {
+        if stores[i] != 0 { hold_backing_store(iso, stores[i]) }
+        st(at + i * 8, stores[i])
+    }
+}
+/// FinalizeTransfer: detaches the buffers. `stores` gets their memory, and a reference to it.
+fn finalize_transfer(iso: Iso, buffers: RootList, mut stores: Vec<u64>) needs { Rt } fails { JsThrow } {
+    for i in 0..buffers.len() {
+        let b = buffers.get(i)
+        if !buffer_flag(b, BUFFER_IS_DETACHABLE) { return serialization_error<()>(iso, "ArrayBuffer is not detachable and could not be transferred")? }
+        let store = b.u64_at(JS_ARRAY_BUFFER_BACKING_STORE)
+        if store != 0 { hold_backing_store(iso, store) }
+        stores.push(store)
+        array_buffer_detach(iso, b, .None)?
+    }
+}
+fn data_store_count(d: u64) -> u64 needs { std.Unsafe } { ld(d + DATA_TRANSFERRED) + ld(d + DATA_SHARED) + ld(d + DATA_IMMUTABLE) }
+pub fn free_serialization_data(iso: Iso, d: u64) needs { Rt } {
+    for i in 0..data_store_count(d) {
+        let store = ld(d + DATA_STORES + i * 8)
+        if store != 0 { release_backing_store(iso, store) }
+    }
+    Sys.free(ld(d + DATA_BYTES))
+    Sys.free(d)
+}
