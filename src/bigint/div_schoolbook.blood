@@ -1,0 +1,121 @@
+/// Port of V8 src/bigint/div-schoolbook.cc
+namespace v8.bigint
+
+/// Whether `factor1 * factor2 > (high, low)`.
+@inline
+priv fn product_greater_than(factor1: u64, factor2: u64, high: u64, low: u64) -> bool {
+    let w = factor1.mul_wide(factor2)
+    w.hi > high || (w.hi == high && w.lo > low)
+}
+
+/// Repeated 2-by-1 digit divisions by the same divisor, with its top bit set, as multiplications
+/// by its inverse. Algorithm 4 of Moeller and Granlund, "Improved division by invariant integers".
+@derive(Copy)
+priv struct MultiplicativeDigitDiv { divisor: u64, inverse: u64 }
+
+priv fn MultiplicativeDigitDiv.new(divisor: u64) -> MultiplicativeDigitDiv {
+    let (inverse, _r) = digit_div(~divisor, ~0u64, divisor)
+    MultiplicativeDigitDiv { divisor, inverse }
+}
+
+/// (quotient, remainder) of `(high, low)`
+@inline
+@overflow(wrap)
+priv fn MultiplicativeDigitDiv.div(d: MultiplicativeDigitDiv, high: u64, low: u64) -> (u64, u64) {
+    let w = high.mul_wide(d.inverse)
+    let (q0, carry) = w.lo.carrying_add(low, false)
+    let q1 = w.hi + high + bit(carry) + 1
+    let r = low - q1 * d.divisor
+    if r > q0 {
+        q1 -= 1
+        r += d.divisor
+    }
+    if r >= d.divisor {
+        q1 += 1
+        r -= d.divisor
+    }
+    (q1, r)
+}
+
+/// `u[0..v.len()] -= v * q`; returns what is to be subtracted from the next digit.
+@inline
+priv fn submul(mut u: [u64], v: [u64], q: u64) -> u64 {
+    let n = v.len()
+    assert n <= u.len()
+    let carry: u64 = 0
+    for i in 0..n {
+        let w = v[i].mul_wide(q)
+        let (s, c1) = w.lo.carrying_add(carry, false)
+        let (d, c2) = u[i].borrowing_sub(s, false)
+        u[i] = d
+        carry = w.hi.wrapping_add(bit(c1)).wrapping_add(bit(c2))
+    }
+    carry
+}
+
+/// `q = a / b` and `r = a % b` for `b.len() >= 2` and `a.len() >= b.len()`; either output can be
+/// empty. Knuth, volume 2, section 4.3.1, algorithm D, with the book's variable names.
+priv fn divide_schoolbook(mut p: Processor, mut q: [u64], mut r: [u64], a: [u64], b: [u64]) {
+    let n = b.len()
+    assert n >= 2 && a.len() >= n
+    let m = a.len() - n
+    // D1. Shift so that the divisor's top bit is set. `u` holds what is left of the dividend.
+    let u = std.mem.take(mut p.scratch_u)
+    let v = std.mem.take(mut p.scratch_b)
+    resize(mut u, a.len() + 1)
+    resize(mut v, n)
+    let shift = msd(b).leading_zeros()
+    left_shift_small(mut v, b, shift)
+    left_shift_small(mut u, a, shift)
+    // D2. Iterate over the dividend's digits.
+    let vn1 = v[n - 1]
+    let vn2 = v[n - 2]
+    let vn1_divisor = MultiplicativeDigitDiv.new(vn1)
+    let j = m + 1
+    while j > 0 {
+        j -= 1
+        // D3. Estimate the quotient digit from the top digits: at worst a bit too large.
+        let qhat = ~0u64
+        let ujn = u[j + n]
+        if ujn != vn1 {
+            let (estimate, rhat) = vn1_divisor.div(ujn, u[j + n - 1])
+            qhat = estimate
+            let ujn2 = u[j + n - 2]
+            while product_greater_than(qhat, vn2, rhat, ujn2) {
+                qhat -= 1
+                let (next, overflow) = rhat.carrying_add(vn1, false)
+                rhat = next
+                if overflow { break }
+            }
+        }
+        // D4. Multiply and subtract; a borrow means the digit was one too high.
+        if qhat != 0 {
+            let c = submul(mut u[j..j + n], v, qhat)
+            let (top, borrow) = ujn.borrowing_sub(c, false)
+            u[j + n] = top
+            if borrow {
+                let carry = inplace_add_and_return_carry(mut u[j..j + n], v)
+                u[j + n] = top.wrapping_add(carry)
+                qhat -= 1
+            }
+        }
+        if q.len() != 0 {
+            if j >= q.len() {
+                assert qhat == 0
+            } else {
+                q[j] = qhat
+            }
+        }
+    }
+    add_work_estimate(mut p, n * (m + 1))
+    if r.len() != 0 { right_shift_small(mut r, u, shift) }
+    for i in m + 1..q.len() { q[i] = 0 }
+    p.scratch_u = move u
+    p.scratch_b = move v
+}
+
+priv fn resize(mut v: Vec<u64>, n: u64) {
+    if v.len() > n { return v.truncate(n) }
+    v.reserve(n - v.len())
+    while v.len() < n { v.push(0) }
+}

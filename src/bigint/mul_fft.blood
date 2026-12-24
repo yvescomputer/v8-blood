@@ -1,0 +1,603 @@
+/// Port of V8 src/bigint/mul-fft.cc
+///
+/// The Schoenhage-Strassen algorithm, after "A GMP-based implementation of Schoenhage-Strassen's
+/// large integer multiplication algorithm" (Gaudry, Kruppa, Zimmermann). Arithmetic is modulo
+/// F_n = 2^(64 * k) + 1, on parts of `k + 1` digits. A part is given by its offset in the
+/// container's storage, since operations read and write two at a time.
+namespace v8.bigint
+
+/// Subtracts the signed `high` from the number whose top digit it was.
+priv fn mod_fn_helper(mut x: [u64], high: i64) {
+    let n = x.len()
+    x[n - 1] = 0
+    if high > 0 {
+        let borrow = high.to_u64()
+        for i in 0..n {
+            let (s, c) = digit_sub(x[i], borrow)
+            x[i] = s
+            borrow = c
+            if borrow == 0 { break }
+        }
+    } else {
+        let carry = high.to_u64().wrapping_neg()
+        for i in 0..n {
+            let (s, c) = digit_add2(x[i], carry)
+            x[i] = s
+            carry = c
+            if carry == 0 { break }
+        }
+    }
+}
+
+/// Reduces an `x` slightly larger than F_n, such as the sum of two reduced numbers.
+@inline
+priv fn mod_fn(mut x: [u64]) {
+    let k = x.len() - 1
+    if x[k] == 0 { return }
+    mod_fn_slow(mut x)
+}
+
+priv fn mod_fn_slow(mut x: [u64]) {
+    let k = x.len() - 1
+    mod_fn_helper(mut x, x[k].to_i64())
+    let high = x[k].to_i64()
+    if high == 0 { return }
+    assert high == 1 || high == -1
+    mod_fn_helper(mut x, high)
+    high = x[k].to_i64()
+    if high == -1 { mod_fn_helper(mut x, high) }
+}
+
+/// Reduces a product, of twice `dest`'s length.
+priv fn mod_fn_double_width(mut dest: [u64], src: [u64]) {
+    let k = dest.len() - 1
+    assert src.len() >= 2 * k + 1
+    let low = src[0..k]
+    let high = src[k..2 * k]
+    let borrow = false
+    for i in 0..k {
+        let (s, c) = low[i].borrowing_sub(high[i], borrow)
+        dest[i] = s
+        borrow = c
+    }
+    let (s, _c) = 0u64.borrowing_sub(src[2 * k], borrow)
+    dest[k] = s
+    mod_fn(mut dest)
+}
+
+/// (a, b) = (a + b, a - b) for the parts of `len` digits at `a` and `b`.
+priv fn sum_diff(mut st: [u64], a: u64, b: u64, len: u64) {
+    assert a + len <= b && b + len <= st.len()
+    let carry = false
+    let borrow = false
+    for i in 0..len {
+        let ai = st[a + i]
+        let bi = st[b + i]
+        let (s, c) = ai.carrying_add(bi, carry)
+        carry = c
+        let (d, w) = ai.borrowing_sub(bi, borrow)
+        borrow = w
+        st[a + i] = s
+        st[b + i] = d
+    }
+    mod_fn(mut st[a..a + len])
+    mod_fn(mut st[b..b + len])
+}
+
+/// `a += b`, `diff = a - b`
+priv fn sum_diff_to(mut st: [u64], mut diff: [u64], a: u64, b: u64, len: u64) {
+    assert a + len <= st.len() && b + len <= st.len() && len <= diff.len()
+    let carry = false
+    let borrow = false
+    for i in 0..len {
+        let ai = st[a + i]
+        let bi = st[b + i]
+        let (s, c) = ai.carrying_add(bi, carry)
+        carry = c
+        let (d, w) = ai.borrowing_sub(bi, borrow)
+        borrow = w
+        st[a + i] = s
+        diff[i] = d
+    }
+    mod_fn(mut st[a..a + len])
+    mod_fn(mut diff[0..len])
+}
+
+/// The part at `a`, and `b`, become `a + t` and `a - t`.
+priv fn sum_diff_from(mut st: [u64], t: [u64], a: u64, b: u64, len: u64) {
+    assert a + len <= b && b + len <= st.len() && len <= t.len()
+    let carry = false
+    let borrow = false
+    for i in 0..len {
+        let ai = st[a + i]
+        let bi = t[i]
+        let (s, c) = ai.carrying_add(bi, carry)
+        carry = c
+        let (d, w) = ai.borrowing_sub(bi, borrow)
+        borrow = w
+        st[a + i] = s
+        st[b + i] = d
+    }
+    mod_fn(mut st[a..a + len])
+    mod_fn(mut st[b..b + len])
+}
+
+/// `result = (input << shift) mod F_n` where the shift is at least `k` digits. Uses that
+/// `x * 2^(K + m) == -x * 2^m (mod 2^K + 1)`, starting from a virtual 2^K + 1.
+priv fn shift_mod_fn_large(mut result: [u64], input: [u64], digit_shift0: u64, bits_shift: u64, k: u64) {
+    let digit_shift = digit_shift0 - k
+    let borrow: u64 = 0
+    if bits_shift == 0 {
+        let carry: u64 = 1
+        for i in 0..digit_shift {
+            let (s, c) = digit_add2(input[i + k - digit_shift], carry)
+            result[i] = s
+            carry = c
+        }
+        let (s, c) = digit_sub(input[k].wrapping_add(carry), input[0])
+        result[digit_shift] = s
+        borrow = c
+        for i in digit_shift + 1..k {
+            let (d, w) = digit_sub2(0, input[i - digit_shift], borrow)
+            result[i] = d
+            borrow = w
+        }
+    } else {
+        let back = 64 - bits_shift
+        let add_carry: u64 = 1
+        let input_carry = input[k - digit_shift - 1] >> back
+        for i in 0..digit_shift {
+            let d = input[i + k - digit_shift]
+            let (s, c) = digit_add2((d << bits_shift) | input_carry, add_carry)
+            result[i] = s
+            add_carry = c
+            input_carry = d >> back
+        }
+        // result[digit_shift] = (add_carry + ik_part) - i0_part
+        let d = input[k]
+        let ik_part = (d << bits_shift) | input_carry
+        let ik_carry = d >> back
+        let (sum, c) = digit_add2(add_carry, ik_part)
+        ik_carry += c
+        d = input[0]
+        let (s, w) = digit_sub(sum, d << bits_shift)
+        result[digit_shift] = s
+        borrow = w
+        input_carry = d >> back
+        if digit_shift + 1 < k {
+            d = input[1]
+            let (s1, w1) = digit_sub2(ik_carry, (d << bits_shift) | input_carry, borrow)
+            result[digit_shift + 1] = s1
+            borrow = w1
+            input_carry = d >> back
+        }
+        for i in digit_shift + 2..k {
+            let e = input[i - digit_shift]
+            let (s2, w2) = digit_sub2(0, (e << bits_shift) | input_carry, borrow)
+            result[i] = s2
+            borrow = w2
+            input_carry = e >> back
+        }
+    }
+    // The borrow eliminates the virtual top digit. Without one, subtract 2^K + 1 again.
+    result[k] = 0
+    if borrow != 1 {
+        borrow = 1
+        for i in 0..k {
+            let (s, c) = digit_sub(result[i], borrow)
+            result[i] = s
+            borrow = c
+            if borrow == 0 { break }
+        }
+        if borrow != 0 {
+            // The result must be 2^K.
+            for i in 0..k { result[i] = 0 }
+            result[k] = 1
+        }
+    }
+}
+
+/// `result = input * 2^power_of_two mod F_n`. Digits of `input` from `zero_above` up to `k` must be
+/// zero. The hot loop of the algorithm: the shift and the subtraction that reduces are one pass.
+priv fn shift_mod_fn(mut result: [u64], input: [u64], power_of_two: u64, k: u64, zero_above: u64) {
+    assert result.len() > k && input.len() > k
+    let digit_shift = power_of_two / DIGIT_BITS
+    let bits_shift = power_of_two % DIGIT_BITS
+    // x * 2^(2K + m) == x * 2^m (mod 2^K + 1)
+    while digit_shift >= 2 * k { digit_shift -= 2 * k }
+    if digit_shift >= k { return shift_mod_fn_large(mut result, input, digit_shift, bits_shift, k) }
+    let split = k - digit_shift
+    let borrow: u64 = 0
+    if bits_shift == 0 {
+        // Digits 1 to split - 1 move up, the rest is subtracted at the bottom.
+        let cap = std.num.min(split, zero_above)
+        for i in 1..cap { result[i + digit_shift] = input[i] }
+        for i in std.num.max(cap, 1)..split { result[i + digit_shift] = 0 }
+        let b = false
+        for i in split..k {
+            let d: u64 = if i < zero_above { input[i] } else { 0 }
+            let (s, c) = 0u64.borrowing_sub(d, b)
+            result[i - split] = s
+            b = c
+        }
+        let (s, c) = input[0].borrowing_sub(input[k], b)
+        result[digit_shift] = s
+        borrow = bit(c)
+    } else {
+        let back = 64 - bits_shift
+        let carry: u64 = 0
+        let cap = std.num.min(split, zero_above)
+        for i in 0..cap {
+            let d = input[i]
+            result[i + digit_shift] = (d << bits_shift) | carry
+            carry = d >> back
+        }
+        for i in cap..split {
+            result[i + digit_shift] = carry
+            carry = 0
+        }
+        let b = false
+        for i in split..k {
+            let d: u64 = if i < zero_above { input[i] } else { 0 }
+            let (s, c) = 0u64.borrowing_sub((d << bits_shift) | carry, b)
+            result[i - split] = s
+            b = c
+            carry = d >> back
+        }
+        let d = input[k]
+        let (s, c) = result[digit_shift].borrowing_sub((d << bits_shift) | carry, b)
+        result[digit_shift] = s
+        borrow = bit(c)
+        assert (d >> back) == 0
+    }
+    result[k] = 0
+    let i = digit_shift + 1
+    while i <= k && borrow > 0 {
+        let (s, c) = digit_sub(result[i], borrow)
+        result[i] = s
+        borrow = c
+        i += 1
+    }
+    if borrow > 0 {
+        // Subtracted too much. Add 2^K + 1.
+        let carry: u64 = 1
+        for j in 0..k + 1 {
+            let (s, c) = digit_add2(result[j], carry)
+            result[j] = s
+            carry = c
+            if carry == 0 { break }
+        }
+        result[k] = result[k].wrapping_add(1)
+    }
+}
+
+/// How to split a multiplication: `n = 2^m` parts of `s` digits, computing modulo
+/// `2^(64 * k) + 1`, where `2^r` generates the transform.
+@derive(Copy)
+priv struct Parameters { m: u64, k: u64, n: u64, s: u64, r: u64 }
+
+/// The parameters for a product of `len` digits and a given `m`.
+priv fn compute_parameters(len: u64, m: u64) -> Parameters {
+    let bits = len * DIGIT_BITS
+    let n = 1u64 << m
+    let s = round_up((bits + n - 1) >> m, DIGIT_BITS)
+    let k = round_up(m + 2 * s + 1, n >> 1)
+    // Recursive calls make progress only if k is a multiple of 8 digits above their threshold.
+    let threshold: u64 = if k + 1 >= FFT_INNER_THRESHOLD * DIGIT_BITS { 9 } else { 6 }
+    while k.trailing_zeros() < threshold { k += 1u64 << k.trailing_zeros() }
+    Parameters { m, k: k / DIGIT_BITS, n, s: s / DIGIT_BITS, r: k >> (m - 1) }
+}
+
+/// The parameters for recursive invocations, multiplying modulo `2^(64 * len) + 1`.
+priv fn compute_parameters_inner(len: u64) -> Parameters {
+    let bit_count = 64 - len.leading_zeros()
+    let m = std.num.min(len.trailing_zeros(), bit_count - 4)
+    let bits = len * DIGIT_BITS
+    let n = 1u64 << m
+    let s = bits >> m
+    let k = round_up(round_up(m + 2 * s + 1, n), DIGIT_BITS)
+    assert s % DIGIT_BITS == 0
+    Parameters { m, k: k / DIGIT_BITS, n, s: s / DIGIT_BITS, r: k >> m }
+}
+
+/// V8's benchmark-derived decision whether half as many parts would be faster.
+priv fn should_decrement_m(current: Parameters, next: Parameters, after_next: Parameters) -> bool {
+    if current.k == 64 && next.k >= 112 { return false }
+    if current.s < 6 { return true }
+    // Time is roughly k * n. Halving n grows k by up to 2x; look at the k after next.
+    let factor = after_next.k.to_f64() / current.k.to_f64()
+    if (current.s == 6 && factor < 3.85) || (current.s == 7 && factor < 3.73) || (current.s == 8 && factor < 3.55) || (current.s == 9 && factor < 3.50) || factor < 3.4 {
+        return true
+    }
+    // Just below the recursion threshold, make sure to recurse unless that is inefficient.
+    current.k >= 160 && current.k < 250 && compute_parameters_inner(next.k).k < 28
+}
+
+/// The parameters for a product of `len` digits.
+priv fn get_parameters(len: u64) -> Parameters {
+    let bit_count = 64 - len.leading_zeros()
+    let m = std.num.max(6u64, bit_count - 3)
+    let current = compute_parameters(len, m)
+    let next = compute_parameters(len, m - 1)
+    while m > 2 {
+        let after_next = compute_parameters(len, m - 2)
+        if !should_decrement_m(current, next, after_next) { break }
+        m -= 1
+        current = next
+        next = after_next
+    }
+    current
+}
+
+/// `n` parts of `k + 1` digits in one buffer, and a temporary of twice that.
+priv struct FftContainer { n: u64, k: u64, length: u64, st: Vec<u64>, temp: Vec<u64> }
+
+priv fn FftContainer.new(q: Parameters) -> FftContainer {
+    let length = q.k + 1
+    FftContainer { n: q.n, k: q.k, length, st: Vec.filled(length * q.n, 0), temp: Vec.filled(length * 2, 0) }
+}
+
+/// Splits `x` into chunks, weighting chunk `i` by `2^(theta * i)`, and transforms.
+priv fn FftContainer.start_default(mut a: FftContainer, x: [u64], chunk_size: u64, theta: u64, omega: u64) {
+    let len = a.length
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < a.n && from < x.len() {
+        let size = std.num.min(chunk_size, x.len() - from)
+        // In the inner layer x can have one more digit, holding a single bit, which belongs to
+        // the last chunk.
+        if i == a.n - 1 && x.len() - from == size + 1 {
+            assert x[x.len() - 1] <= 1 && len >= size + 1
+            size += 1
+        }
+        if i != 0 && theta != 0 {
+            copy(mut a.temp[0..len], x[from..from + size])
+            shift_mod_fn(mut a.st[i * len..(i + 1) * len], a.temp, theta * i, a.k, size)
+        } else {
+            copy(mut a.st[i * len..(i + 1) * len], x[from..from + size])
+        }
+        from += size
+        i += 1
+    }
+    assert from == x.len()
+    clear(mut a.st[i * len..])
+    a.fft_return_shuffled(0, a.n, omega)
+}
+
+/// `start_default` without weights, optimized for an `x` that fills at most half of the parts.
+priv fn FftContainer.start(mut a: FftContainer, x: [u64], chunk_size: u64, omega: u64) {
+    if x.len() > a.n * chunk_size / 2 { return a.start_default(x, chunk_size, 0, omega) }
+    let len = a.length
+    let half = a.n / 2
+    let from: u64 = 0
+    for i in 0..half {
+        let size = std.num.min(chunk_size, x.len() - from)
+        let at = i * len
+        let other = (i + half) * len
+        if size == 0 {
+            clear(mut a.st[at..at + len])
+            clear(mut a.st[other..other + len])
+            continue
+        }
+        copy(mut a.st[at..at + len], x[from..from + size])
+        if i == 0 {
+            copy(mut a.st[other..other + len], x[from..from + size])
+        } else {
+            copy(mut a.temp[0..len], x[from..from + size])
+            shift_mod_fn(mut a.st[other..other + len], a.temp, omega * i, a.k, size)
+        }
+        from += size
+    }
+    a.fft_recurse(0, half, omega)
+}
+
+/// Forward transform by decimation in frequency, which leaves the result in bit-reversed order.
+priv fn FftContainer.fft_return_shuffled(mut a: FftContainer, start: u64, count: u64, omega: u64) {
+    let half = count / 2
+    let len = a.length
+    sum_diff(mut a.st, start * len, (start + half) * len, len)
+    for k in 1..half {
+        let at = (start + k) * len
+        let other = (start + half + k) * len
+        sum_diff_to(mut a.st, mut a.temp, at, other, len)
+        shift_mod_fn(mut a.st[other..other + len], a.temp, omega * k, a.k, a.k)
+    }
+    a.fft_recurse(start, half, omega)
+}
+
+priv fn FftContainer.fft_recurse(mut a: FftContainer, start: u64, half: u64, omega: u64) {
+    if half > 1 {
+        a.fft_return_shuffled(start, half, 2 * omega)
+        a.fft_return_shuffled(start + half, half, 2 * omega)
+    }
+}
+
+/// Backward transform by decimation in time, from bit-reversed to natural order.
+priv fn FftContainer.backward_fft(mut a: FftContainer, start: u64, count: u64, omega: u64) {
+    let half = count / 2
+    let len = a.length
+    // Pointwise multiplication did the first level already.
+    if half > 2 {
+        a.backward_fft(start, half, 2 * omega)
+        a.backward_fft(start + half, half, 2 * omega)
+    }
+    sum_diff(mut a.st, start * len, (start + half) * len, len)
+    for k in 1..half {
+        let at = (start + k) * len
+        let other = (start + half + k) * len
+        shift_mod_fn(mut a.temp, a.st[other..other + len], omega * (count - k), a.k, a.k)
+        sum_diff_from(mut a.st, a.temp, at, other, len)
+    }
+}
+
+/// Sums the parts into `z` after the backward transform.
+priv fn FftContainer.normalize_and_recombine(mut a: FftContainer, omega: u64, m: u64, mut z: [u64], chunk_size: u64) {
+    clear(mut z)
+    let len = a.length
+    let shift = a.n * omega - m
+    for i in 0..a.n {
+        shift_mod_fn(mut a.temp, a.st[i * len..(i + 1) * len], shift, a.k, a.k)
+        let from = i * chunk_size
+        let count = if from < z.len() { std.num.min(len, z.len() - from) } else { 0 }
+        for j in count..len { assert a.temp[j] == 0 }
+        if count == 0 { continue }
+        let carry = inplace_add_and_return_carry(mut z[from..], a.temp[0..count])
+        if carry != 0 { z[from + count] = carry }
+    }
+}
+
+/// Whether a part of the inner layer's result stands for a negative number.
+priv fn should_be_negative(x: [u64], threshold: u64, s: u64) -> bool {
+    if x[2 * s] >= threshold { return true }
+    for i in 2 * s + 1..x.len() {
+        if x[i] > 0 { return true }
+    }
+    false
+}
+
+/// Like `normalize_and_recombine`, undoing the weights the inner layer started with.
+priv fn FftContainer.counter_weight_and_recombine(mut a: FftContainer, theta: u64, m: u64, mut z: [u64], s: u64) {
+    clear(mut z)
+    let len = a.length
+    let period = 2 * a.n * theta
+    for k in 0..a.n {
+        let back = theta * k + m
+        let shift = if back > 0 { period - back } else { 0 }
+        shift_mod_fn(mut a.temp, a.st[k * len..(k + 1) * len], shift, a.k, a.k)
+        let from = k * s
+        let remaining = z.len() - from
+        let count = std.num.min(len, remaining)
+        if should_be_negative(a.temp[0..len], k + 1, s) {
+            // z + (x - F_n) == z - (F_n - x)
+            let borrow_f = false
+            let borrow_z = false
+            for i in 0..count {
+                let fd: u64 = if i == 0 || i == a.k { 1 } else { 0 }
+                let (d, bf) = fd.borrowing_sub(a.temp[i], borrow_f)
+                borrow_f = bf
+                let (e, bz) = z[from + i].borrowing_sub(d, borrow_z)
+                z[from + i] = e
+                borrow_z = bz
+            }
+            let i = count
+            while borrow_z && i < remaining {
+                let (e, bz) = z[from + i].borrowing_sub(0, true)
+                z[from + i] = e
+                borrow_z = bz
+                i += 1
+            }
+        } else {
+            for j in count..len { assert a.temp[j] == 0 }
+            let carry = inplace_add_and_return_carry(mut z[from..], a.temp[0..count])
+            let i = count
+            // A carry out of z can be left over, if z was negative before.
+            while carry > 0 && i < remaining {
+                let (e, c) = digit_add2(z[from + i], carry)
+                z[from + i] = e
+                carry = c
+                i += 1
+            }
+        }
+    }
+}
+
+/// The recursive invocation ("inner layer"): `z = x * y mod 2^(64 * n) + 1` before reduction.
+priv fn multiply_fft_inner(mut p: Processor, mut z: [u64], x: [u64], y: [u64], q: Parameters) {
+    let omega = 2 * q.r
+    let theta = q.r
+    let a = FftContainer.new(q)
+    a.start_default(x, q.s, theta, omega)
+    if std.slice.eq(x, y) {
+        a.pointwise_square(mut p)
+    } else {
+        let b = FftContainer.new(q)
+        b.start_default(y, q.s, theta, omega)
+        a.pointwise_multiply(b, mut p)
+    }
+    if p.interrupted { return }
+    a.backward_fft(0, q.n, omega)
+    a.counter_weight_and_recombine(theta, q.m, mut z, q.s)
+}
+
+/// The products of the parts of `a` and `b`, and the first level of the backward transform.
+priv fn FftContainer.pointwise_multiply(mut a: FftContainer, b: FftContainer, mut p: Processor) {
+    let len = a.length
+    let use_fft = len >= FFT_INNER_THRESHOLD && (a.k & 3) == 0
+    for i in 0..a.n {
+        let at = i * len
+        if use_fft {
+            multiply_fft_inner(mut p, mut a.temp, a.st[at..at + len], b.st[at..at + len], compute_parameters_inner(a.k))
+        } else {
+            multiply_impl(mut p, mut a.temp, a.st[at..at + len], b.st[at..at + len])
+        }
+        if p.interrupted { return }
+        a.finish_product(i)
+    }
+}
+
+priv fn FftContainer.pointwise_square(mut a: FftContainer, mut p: Processor) {
+    let len = a.length
+    let use_fft = len >= FFT_INNER_THRESHOLD && (a.k & 3) == 0
+    for i in 0..a.n {
+        let at = i * len
+        if use_fft {
+            multiply_fft_inner(mut p, mut a.temp, a.st[at..at + len], a.st[at..at + len], compute_parameters_inner(a.k))
+        } else {
+            multiply_impl(mut p, mut a.temp, a.st[at..at + len], a.st[at..at + len])
+        }
+        if p.interrupted { return }
+        a.finish_product(i)
+    }
+}
+
+priv fn FftContainer.finish_product(mut a: FftContainer, i: u64) {
+    let len = a.length
+    mod_fn_double_width(mut a.st[i * len..(i + 1) * len], a.temp)
+    if (i & 1) == 1 { sum_diff(mut a.st, (i - 1) * len, i * len, len) }
+}
+
+/// Above this ratio of lengths, proceed in chunks.
+priv const ASYMMETRIC_CHUNKING_THRESHOLD: u64 = 100
+
+priv fn multiply_fft(mut p: Processor, mut z: [u64], x: [u64], y: [u64]) {
+    if x.len() == y.len() && std.slice.eq(x, y) {
+        let q = get_parameters(x.len() * 2)
+        let a = FftContainer.new(q)
+        a.start(x, q.s, q.r)
+        a.pointwise_square(mut p)
+        if p.interrupted { return }
+        a.backward_fft(0, q.n, q.r)
+        a.normalize_and_recombine(q.r, q.m, mut z, q.s)
+        return
+    }
+    if x.len() > y.len() * ASYMMETRIC_CHUNKING_THRESHOLD {
+        // The transform of y is computed once, and that of x chunk by chunk.
+        let k = y.len()
+        let q = get_parameters(k * 2)
+        let b = FftContainer.new(q)
+        b.start(y, q.s, q.r)
+        let a = FftContainer.new(q)
+        let t = Vec.filled(2 * k, 0u64)
+        clear(mut z)
+        let i: u64 = 0
+        while i < x.len() {
+            a.start(part(x, i, k), q.s, q.r)
+            a.pointwise_multiply(b, mut p)
+            if p.interrupted { return }
+            a.backward_fft(0, q.n, q.r)
+            a.normalize_and_recombine(q.r, q.m, mut t, q.s)
+            let _ = add_and_return_overflow(mut z[i..], t)
+            i += k
+        }
+        return
+    }
+    let q = get_parameters(x.len() + y.len())
+    let a = FftContainer.new(q)
+    a.start(x, q.s, q.r)
+    let b = FftContainer.new(q)
+    b.start(y, q.s, q.r)
+    a.pointwise_multiply(b, mut p)
+    if p.interrupted { return }
+    a.backward_fft(0, q.n, q.r)
+    a.normalize_and_recombine(q.r, q.m, mut z, q.s)
+}

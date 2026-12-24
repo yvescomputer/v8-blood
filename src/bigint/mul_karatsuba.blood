@@ -1,0 +1,149 @@
+/// Port of V8 src/bigint/mul-karatsuba.cc
+///
+/// V8 carves one scratch buffer into regions; here every recursion level owns its buffers.
+namespace v8.bigint
+
+/// Rounds a length up a bit where that finishes faster. Experimentally determined by V8.
+priv fn round_up_len(len: u64) -> u64 {
+    if len <= 36 { return round_up(len, 2) }
+    // Keep the 4 or 5 most significant nonzero bits.
+    let shift = (64 - len.leading_zeros()) - 5
+    if (len >> shift) >= 0x18 { shift += 1 }
+    // Round up, unless just above the threshold: this smooths the steps in run time.
+    let additive = (1u64 << shift) - 1
+    if shift >= 2 && (len & additive) < (1u64 << (shift - 2)) { return len }
+    ((len + additive) >> shift) << shift
+}
+
+/// The size to multiply at for inputs of `n0` digits: a small number times a power of two.
+priv fn karatsuba_length(n0: u64) -> u64 {
+    let n = round_up_len(n0)
+    let i: u64 = 0
+    while n > KARATSUBA_THRESHOLD {
+        n = n >> 1
+        i += 1
+    }
+    n << i
+}
+
+/// The buffers of one recursion level for size `n`: `n` digits each.
+priv struct KaratsubaLevel { a: Vec<u64>, b: Vec<u64> }
+
+/// Levels for sizes `k`, `k / 2`, ... with the largest last.
+priv fn karatsuba_scratch(k: u64) -> Vec<KaratsubaLevel> {
+    let sizes: Vec<u64> = []
+    let n = k
+    while n >= KARATSUBA_THRESHOLD {
+        sizes.push(n)
+        n = n >> 1
+    }
+    let r: Vec<KaratsubaLevel> = []
+    while sizes.len() > 0 {
+        let s = sizes[sizes.len() - 1]
+        sizes.truncate(sizes.len() - 1)
+        r.push(KaratsubaLevel { a: Vec.filled(s, 0), b: Vec.filled(s, 0) })
+    }
+    r
+}
+
+priv fn multiply_karatsuba(mut p: Processor, mut z: [u64], x: [u64], y: [u64]) {
+    let k = karatsuba_length(y.len())
+    let scratch = karatsuba_scratch(k)
+    karatsuba_start(mut p, mut z, x, y, mut scratch, k)
+}
+
+/// Handles inputs of unequal lengths by chopping them into chunks of `k` digits.
+priv fn karatsuba_start(mut p: Processor, mut z: [u64], x: [u64], y: [u64], mut scratch: Vec<KaratsubaLevel>, k: u64) {
+    karatsuba_main(mut p, mut z, part(x, 0, k), part(y, 0, k), mut scratch, k)
+    for i in 2 * k..z.len() { z[i] = 0 }
+    if k >= y.len() && x.len() == y.len() { return }
+    let t = Vec.filled(2 * k, 0u64)
+    // Add x0 * y1 * b.
+    let y1 = part(y, k, y.len())
+    if y1.len() > 0 {
+        karatsuba_chunk(mut p, mut t, part(x, 0, k), y1, mut scratch)
+        let _ = add_and_return_overflow(mut z[k..], t)
+    }
+    // Add xi * y0 << i and xi * y1 * b << (i + k).
+    let y0 = part(y, 0, k)
+    let i = k
+    while i < x.len() {
+        let xi = part(x, i, k)
+        karatsuba_chunk(mut p, mut t, xi, y0, mut scratch)
+        let _ = add_and_return_overflow(mut z[i..], t)
+        if y1.len() > 0 {
+            karatsuba_chunk(mut p, mut t, xi, y1, mut scratch)
+            let _ = add_and_return_overflow(mut z[i + k..], t)
+        }
+        i += k
+    }
+}
+
+/// Multiplies a chunk, with the algorithm that suits its size.
+priv fn karatsuba_chunk(mut p: Processor, mut z: [u64], x0: [u64], y0: [u64], mut scratch: Vec<KaratsubaLevel>) {
+    let x = normalized(x0)
+    let y = normalized(y0)
+    if x.len() < y.len() { return karatsuba_chunk_ordered(mut p, mut z, y, x, mut scratch) }
+    karatsuba_chunk_ordered(mut p, mut z, x, y, mut scratch)
+}
+
+priv fn karatsuba_chunk_ordered(mut p: Processor, mut z: [u64], x: [u64], y: [u64], mut scratch: Vec<KaratsubaLevel>) {
+    if y.len() < KARATSUBA_THRESHOLD { return multiply_ordered(mut p, mut z, x, y) }
+    karatsuba_start(mut p, mut z, x, y, mut scratch, karatsuba_length(y.len()))
+}
+
+/// `result = |x - y|`; returns whether `x < y`.
+priv fn karatsuba_difference(mut result: [u64], x0: [u64], y0: [u64]) -> bool {
+    let x = normalized(x0)
+    let y = normalized(y0)
+    if compare_no_normalize(x, y) >= 0 {
+        subtract(mut result, x, y)
+        return false
+    }
+    subtract(mut result, y, x)
+    true
+}
+
+/// The recursion: `x` and `y` have at most `n` digits, `z` gets the low `2 * n` if it has them.
+priv fn karatsuba_main(mut p: Processor, mut z: [u64], x: [u64], y: [u64], mut scratch: Vec<KaratsubaLevel>, n: u64) {
+    if n < KARATSUBA_THRESHOLD {
+        let xn = normalized(x)
+        let yn = normalized(y)
+        let end = std.num.min(2 * n, z.len())
+        if xn.len() >= yn.len() {
+            multiply_schoolbook(mut z[0..end], xn, yn)
+        } else {
+            multiply_schoolbook(mut z[0..end], yn, xn)
+        }
+        add_work_estimate(mut p, xn.len() * yn.len())
+        return
+    }
+    assert (n & 1) == 0
+    let n2 = n >> 1
+    let x0 = part(x, 0, n2)
+    let x1 = part(x, n2, n2)
+    let y0 = part(y, 0, n2)
+    let y1 = part(y, n2, n2)
+    let level = scratch.pop() ?? unreachable("Karatsuba scratch space is too small")
+    // a = x0 * y0
+    karatsuba_main(mut p, mut level.a[0..n], x0, y0, mut scratch, n2)
+    for i in 0..n { z[i] = level.a[i] }
+    // b = x1 * y1
+    karatsuba_main(mut p, mut level.b[0..n], x1, y1, mut scratch, n2)
+    let end = std.num.min(z.len() - n, n)
+    for i in 0..end { z[n + i] = level.b[i] }
+    // The intermediate result can be one digit too large; the subtraction below fixes that.
+    let overflow = add_and_return_overflow(mut z[n2..], level.a[0..n])
+    overflow += add_and_return_overflow(mut z[n2..], level.b[0..n])
+    // b = |x1 - x0| * |y0 - y1|
+    let negative = karatsuba_difference(mut level.a[0..n2], x1, x0)
+    if karatsuba_difference(mut level.a[n2..n], y0, y1) { negative = !negative }
+    karatsuba_main(mut p, mut level.b[0..n], level.a[0..n2], level.a[n2..n], mut scratch, n2)
+    if negative {
+        overflow = overflow.wrapping_sub(sub_and_return_borrow(mut z[n2..], level.b[0..n]))
+    } else {
+        overflow += add_and_return_overflow(mut z[n2..], level.b[0..n])
+    }
+    assert overflow == 0
+    scratch.push(move level)
+}
