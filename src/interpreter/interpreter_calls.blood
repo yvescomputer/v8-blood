@@ -108,7 +108,9 @@ fn function_callee(iso: Iso, f: Val, argc: u64) -> Callee needs { Rt } fails { J
     let slots = if argc + 1 >= formal || formal == DONT_ADAPT_ARGUMENTS.to_u64() { argc + 1 } else { formal }
     let args = iso.g(ISO_REGISTERS_TOP) - slots * 8
     let need = if bytecode == NO_VAL { BUILTIN_FRAME_BYTES } else { INTERPRETER_FRAME_BYTES + bytecode.u32_at(BYTECODE_ARRAY_FRAME_SIZE).to_u64() }
-    if args - need < iso.g(ISO_REGISTERS_LIMIT) { let _ = stack_overflow_value(iso)? }
+    if args - need < iso.g(ISO_REGISTERS_LIMIT) {
+        if bytecode == NO_VAL { if registers_overflow(iso, args - need) { throw_stack_overflow(iso)? } } else { entry_stack_guard(iso, args - need)? }
+    }
     let i = argc + 1
     while i < slots {
         st(args + i * 8, iso.undefined().bits)
@@ -121,7 +123,7 @@ fn function_callee(iso: Iso, f: Val, argc: u64) -> Callee needs { Rt } fails { J
 @overflow(wrap)
 fn other_callee(iso: Iso, argc: u64) -> Callee needs { Rt } fails { JsThrow } {
     let args = iso.g(ISO_REGISTERS_TOP) - (argc + 1) * 8
-    if args < iso.g(ISO_REGISTERS_LIMIT) { let _ = stack_overflow_value(iso)? }
+    if registers_overflow(iso, args) { throw_stack_overflow(iso)? }
     Callee { args: args, shared: NO_VAL, bytecode: NO_VAL }
 }
 @inline(always)
@@ -136,7 +138,9 @@ fn enter_call(iso: Iso, fp: u64, f: Val, c: Callee, argc: u64, size: u64) -> Val
     // Generate_CallFunction: sloppy functions get an object as their receiver.
     if sfi_flags(c.shared) & (SFI_NATIVE | SFI_STRICT) == 0 {
         let receiver = Val { bits: ld(c.args) }
-        if !is_js_receiver(receiver) { convert_receiver_in_place(iso, f, c.args)? }
+        if receiver == iso.undefined() {
+            st(c.args, ctx_get(function_native_context(f), NC_GLOBAL_PROXY).bits)
+        } else if !is_js_receiver(receiver) { convert_receiver_in_place(iso, f, c.args)? }
     }
     if c.bytecode == NO_VAL { return run_builtin(iso, fp, c.args, f, c.shared, argc, iso.undefined(), FRAME_BUILTIN)? }
     push_interpreted_frame(iso, c.args, fp, FRAME_FROM_JS.to_u64() | (size << FRAME_RETURN_SIZE_SHIFT), f, c.bytecode, argc, iso.undefined())
@@ -259,11 +263,17 @@ fn enter_construct(iso: Iso, fp: u64, f: Val, new_target: Val, c: Callee, argc: 
     // JSConstructStubGeneric: base constructors get a new object, derived ones and builtins the hole.
     st(c.args, iso.the_hole().bits)
     if c.shared == NO_VAL { return construct_other(iso, f, new_target, c.args, argc)? }
-    if c.bytecode == NO_VAL { return run_builtin(iso, fp, c.args, f, c.shared, argc, new_target, FRAME_BUILTIN | FRAME_CONSTRUCT)? }
+    if c.bytecode == NO_VAL {
+        let r = run_builtin(iso, fp, c.args, f, c.shared, argc, new_target, FRAME_BUILTIN | FRAME_CONSTRUCT)?
+        return if is_js_receiver(r) { r } else { construct_api_receiver(iso, f, new_target)? }
+    }
     if !is_derived_constructor(sfi_kind(c.shared)) { construct_receiver(iso, f, new_target, c.args)? }
     push_interpreted_frame(iso, c.args, fp, (FRAME_FROM_JS | FRAME_CONSTRUCT).to_u64() | (size << FRAME_RETURN_SIZE_SHIFT), f, c.bytecode, argc, new_target)
     iso.undefined()
 }
+/// The object of an embedder's function that returned none: HandleApiCallConstruct
+@cold
+fn construct_api_receiver(iso: Iso, f: Val, new_target: Val) -> Val needs { Rt } fails { JsThrow } { new_js_object_from_map(iso, derived_map(iso, f, new_target)?) }
 /// FastNewObject for the receiver. Finding the map can run scripts, which must not overwrite the arguments.
 @inline(always)
 fn construct_receiver(iso: Iso, f: Val, new_target: Val, args: u64) needs { Rt } fails { JsThrow } {

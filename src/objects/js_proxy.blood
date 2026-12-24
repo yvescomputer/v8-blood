@@ -28,19 +28,27 @@ fn proxy_trap(iso: Iso, p: Val, name: Val) -> Val needs { Rt } fails { JsThrow }
     if proxy_is_revoked(p) { return type_error<Val>(iso, .ProxyRevoked, [name])? }
     get_method(iso, p.f(JS_PROXY_HANDLER), name)?
 }
+/// The same for CallProxy and ConstructProxy, where Call finds out that a trap is not callable.
+pub fn proxy_call_trap(iso: Iso, p: Val, name: Val) -> Val needs { Rt } fails { JsThrow } {
+    stack_check(iso)?
+    if proxy_is_revoked(p) { return type_error<Val>(iso, .ProxyRevoked, [name])? }
+    let trap = get_named(iso, p.f(JS_PROXY_HANDLER), name)?
+    if trap == iso.null() { iso.undefined() } else { trap }
+}
 fn key_as_name(iso: Iso, name: Val) -> Key needs { Rt } { key_of_name(iso, name) }
 
 /// JSProxy::GetProperty. `found` is false when the target has no such property.
 fn proxy_get(iso: Iso, p: Val, name: Val, receiver: Val, mut found: bool) -> Val needs { Rt } fails { JsThrow } {
-    let trap = proxy_trap(iso, p, iso.root(R_GET_STRING))?
+    let handler = p.f(JS_PROXY_HANDLER)
     let target = p.f(JS_PROXY_TARGET)
+    let trap = proxy_trap(iso, p, iso.root(R_GET_STRING))?
     if trap == iso.undefined() {
         let l = lookup_from(iso, receiver, key_as_name(iso, name), target, false)
         let v = l.get(false)?
         found = l.is_found()
         return v
     }
-    let v = call(iso, trap, p.f(JS_PROXY_HANDLER), [target, name, receiver])?
+    let v = call(iso, trap, handler, [target, name, receiver])?
     check_get_set_trap(iso, name, target, v, true)?
     v
 }
@@ -62,24 +70,26 @@ fn check_get_set_trap(iso: Iso, name: Val, target: Val, v: Val, get: bool) needs
 /// JSProxy::SetProperty
 fn proxy_set(iso: Iso, p: Val, name: Val, v: Val, receiver: Val, f: OnFailure) -> bool needs { Rt } fails { JsThrow } {
     let trap_name = iso.root(R_SET_STRING)
-    let trap = proxy_trap(iso, p, trap_name)?
+    let handler = p.f(JS_PROXY_HANDLER)
     let target = p.f(JS_PROXY_TARGET)
+    let trap = proxy_trap(iso, p, trap_name)?
     if trap == iso.undefined() {
         let l = lookup_from(iso, receiver, key_as_name(iso, name), target, false)
         return l.set_super(v, f)?
     }
-    let r = call(iso, trap, p.f(JS_PROXY_HANDLER), [target, name, v, receiver])?
+    let r = call(iso, trap, handler, [target, name, v, receiver])?
     if !boolean_value(iso, r) { return failure(iso, f, .ProxyTrapReturnedFalsishFor, [trap_name, name])? }
     check_get_set_trap(iso, name, target, v, false)?
     true
 }
 /// JSProxy::HasProperty
 fn proxy_has(iso: Iso, p: Val, name: Val) -> bool needs { Rt } fails { JsThrow } {
-    let trap = proxy_trap(iso, p, iso.root(R_HAS_STRING))?
+    let handler = p.f(JS_PROXY_HANDLER)
     let target = p.f(JS_PROXY_TARGET)
+    let trap = proxy_trap(iso, p, iso.root(R_HAS_STRING))?
     let k = key_as_name(iso, name)
     if trap == iso.undefined() { return has_property(iso, target, k)? }
-    if boolean_value(iso, call(iso, trap, p.f(JS_PROXY_HANDLER), [target, name])?) { return true }
+    if boolean_value(iso, call(iso, trap, handler, [target, name])?) { return true }
     // JSProxy::CheckHasTrap
     if own_property_descriptor(iso, target, k)? is .Some(d) {
         if !d.configurable() { return type_error<bool>(iso, .ProxyHasNonConfigurable, [name])? }
@@ -90,11 +100,12 @@ fn proxy_has(iso: Iso, p: Val, name: Val) -> bool needs { Rt } fails { JsThrow }
 /// JSProxy::DeletePropertyOrElement
 fn proxy_delete(iso: Iso, p: Val, name: Val, f: OnFailure) -> bool needs { Rt } fails { JsThrow } {
     let trap_name = iso.root(R_DELETEPROPERTY_STRING)
-    let trap = proxy_trap(iso, p, trap_name)?
+    let handler = p.f(JS_PROXY_HANDLER)
     let target = p.f(JS_PROXY_TARGET)
+    let trap = proxy_trap(iso, p, trap_name)?
     let k = key_as_name(iso, name)
     if trap == iso.undefined() { return delete_property(iso, target, k, f)? }
-    let r = call(iso, trap, p.f(JS_PROXY_HANDLER), [target, name])?
+    let r = call(iso, trap, handler, [target, name])?
     if !boolean_value(iso, r) { return failure(iso, f, .ProxyTrapReturnedFalsishFor, [trap_name, name])? }
     // JSProxy::CheckDeleteTrap
     if own_property_descriptor(iso, target, k)? is .Some(d) {
@@ -105,11 +116,12 @@ fn proxy_delete(iso: Iso, p: Val, name: Val, f: OnFailure) -> bool needs { Rt } 
 }
 /// JSProxy::GetOwnPropertyDescriptor
 fn proxy_own_descriptor(iso: Iso, p: Val, name: Val) -> Option<PropertyDescriptor> needs { Rt } fails { JsThrow } {
-    let trap = proxy_trap(iso, p, iso.root(R_GETOWNPROPERTYDESCRIPTOR_STRING))?
+    let handler = p.f(JS_PROXY_HANDLER)
     let target = p.f(JS_PROXY_TARGET)
+    let trap = proxy_trap(iso, p, iso.root(R_GETOWNPROPERTYDESCRIPTOR_STRING))?
     let k = key_as_name(iso, name)
     if trap == iso.undefined() { return own_property_descriptor(iso, target, k)? }
-    let r = call(iso, trap, p.f(JS_PROXY_HANDLER), [target, name])?
+    let r = call(iso, trap, handler, [target, name])?
     if !is_js_receiver(r) && r != iso.undefined() { throw_type_error(iso, .ProxyGetOwnPropertyDescriptorInvalid, [name])? }
     let current = own_property_descriptor(iso, target, k)?
     if r == iso.undefined() {
@@ -138,12 +150,13 @@ fn proxy_own_descriptor(iso: Iso, p: Val, name: Val) -> Option<PropertyDescripto
 fn proxy_define_own_property(iso: Iso, p: Val, k: Key, d: PropertyDescriptor, f: OnFailure) -> bool needs { Rt } fails { JsThrow } {
     if !k.is_element() && is_symbol(k.name) && is_private_internal(k.name) { return proxy_set_private_symbol(iso, p, k.name, d, f)? }
     let trap_name = iso.root(R_DEFINEPROPERTY_STRING)
-    let trap = proxy_trap(iso, p, trap_name)?
+    let handler = p.f(JS_PROXY_HANDLER)
     let target = p.f(JS_PROXY_TARGET)
+    let trap = proxy_trap(iso, p, trap_name)?
     if trap == iso.undefined() { return define_own_property(iso, target, k, d, f)? }
     let o = d.to_object(iso)
     let name = k.get_name(iso)
-    let r = call(iso, trap, p.f(JS_PROXY_HANDLER), [target, name, o])?
+    let r = call(iso, trap, handler, [target, name, o])?
     if !boolean_value(iso, r) { return failure(iso, f, .ProxyTrapReturnedFalsishFor, [trap_name, name])? }
     let current = own_property_descriptor(iso, target, k)?
     let extensible = is_extensible(iso, target)?
@@ -172,10 +185,11 @@ fn proxy_set_private_symbol(iso: Iso, p: Val, symbol: Val, d: PropertyDescriptor
 }
 /// JSProxy::GetPrototype
 fn proxy_get_prototype(iso: Iso, p: Val) -> Val needs { Rt } fails { JsThrow } {
-    let trap = proxy_trap(iso, p, iso.root(R_GETPROTOTYPEOF_STRING))?
+    let handler = p.f(JS_PROXY_HANDLER)
     let target = p.f(JS_PROXY_TARGET)
+    let trap = proxy_trap(iso, p, iso.root(R_GETPROTOTYPEOF_STRING))?
     if trap == iso.undefined() { return get_prototype(iso, target)? }
-    let r = call(iso, trap, p.f(JS_PROXY_HANDLER), [target])?
+    let r = call(iso, trap, handler, [target])?
     if !is_js_receiver(r) && r != iso.null() { return type_error<Val>(iso, .ProxyGetPrototypeOfInvalid, [])? }
     if is_extensible(iso, target)? { return r }
     if r != get_prototype(iso, target)? { return type_error<Val>(iso, .ProxyGetPrototypeOfNonExtensible, [])? }
@@ -186,10 +200,11 @@ pub const PROXY_ITERATION_LIMIT: u64 = 100 * 1024
 /// JSProxy::SetPrototype
 fn proxy_set_prototype(iso: Iso, p: Val, v: Val, from_javascript: bool, f: OnFailure) -> bool needs { Rt } fails { JsThrow } {
     let trap_name = iso.root(R_SETPROTOTYPEOF_STRING)
-    let trap = proxy_trap(iso, p, trap_name)?
+    let handler = p.f(JS_PROXY_HANDLER)
     let target = p.f(JS_PROXY_TARGET)
+    let trap = proxy_trap(iso, p, trap_name)?
     if trap == iso.undefined() { return set_prototype(iso, target, v, from_javascript, f)? }
-    let r = call(iso, trap, p.f(JS_PROXY_HANDLER), [target, v])?
+    let r = call(iso, trap, handler, [target, v])?
     if !boolean_value(iso, r) { return failure(iso, f, .ProxyTrapReturnedFalsish, [trap_name])? }
     if is_extensible(iso, target)? { return true }
     if v != get_prototype(iso, target)? { return type_error<bool>(iso, .ProxySetPrototypeOfNonExtensible, [])? }
@@ -198,20 +213,22 @@ fn proxy_set_prototype(iso: Iso, p: Val, v: Val, from_javascript: bool, f: OnFai
 /// JSProxy::PreventExtensions
 fn proxy_prevent_extensions(iso: Iso, p: Val, f: OnFailure) -> bool needs { Rt } fails { JsThrow } {
     let trap_name = iso.root(R_PREVENTEXTENSIONS_STRING)
-    let trap = proxy_trap(iso, p, trap_name)?
+    let handler = p.f(JS_PROXY_HANDLER)
     let target = p.f(JS_PROXY_TARGET)
+    let trap = proxy_trap(iso, p, trap_name)?
     if trap == iso.undefined() { return prevent_extensions(iso, target, f)? }
-    let r = call(iso, trap, p.f(JS_PROXY_HANDLER), [target])?
+    let r = call(iso, trap, handler, [target])?
     if !boolean_value(iso, r) { return failure(iso, f, .ProxyTrapReturnedFalsish, [trap_name])? }
     if is_extensible(iso, target)? { return type_error<bool>(iso, .ProxyPreventExtensionsExtensible, [])? }
     true
 }
 /// JSProxy::IsExtensible
 fn proxy_is_extensible(iso: Iso, p: Val) -> bool needs { Rt } fails { JsThrow } {
-    let trap = proxy_trap(iso, p, iso.root(R_ISEXTENSIBLE_STRING))?
+    let handler = p.f(JS_PROXY_HANDLER)
     let target = p.f(JS_PROXY_TARGET)
+    let trap = proxy_trap(iso, p, iso.root(R_ISEXTENSIBLE_STRING))?
     if trap == iso.undefined() { return is_extensible(iso, target)? }
-    let r = boolean_value(iso, call(iso, trap, p.f(JS_PROXY_HANDLER), [target])?)
+    let r = boolean_value(iso, call(iso, trap, handler, [target])?)
     let e = is_extensible(iso, target)?
     if r != e { return type_error<bool>(iso, .ProxyIsExtensibleInconsistent, [iso.boolean(e)])? }
     e

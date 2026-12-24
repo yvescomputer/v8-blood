@@ -26,7 +26,7 @@ class Variables(dict):
 
 
 def rules():
-    v = Variables(arch='x64', system='linux', mode='release', byteorder='little')
+    v = Variables(arch='x64', system='linux', mode='release', byteorder='little', promise_hooks=True)
     text = open(os.path.join(ROOT, 'mjsunit.status')).read()
     exact, prefix = statusfile.ReadStatusFile(text, v)
     return exact[''], prefix['']

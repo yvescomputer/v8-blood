@@ -64,3 +64,5 @@ Iterator.concat(5)
 Iterator.concat("ab")
 let i = [1, 2].values().map((x) => x); i[Symbol.dispose](); i.next()
 [1, 2].values()[Symbol.dispose]()
+let P = [].values().__proto__, log = []; P.return = function (v) { log.push(this.next().value); return {} }; for (let C of [Set, Map, WeakSet, WeakMap]) { try { new C([1, 2, 3]); log.push(C.name) } catch (e) { log.push(e.message) } } delete P.return; log
+let a = [1]; class S2 extends WeakSet { add() { throw 5 } } let n = 0; a[Symbol.iterator] = () => ({ next: () => ({ value: 1 }), return() { n++; return 1 } }); try { new S2(a) } catch (e) { n += e } n

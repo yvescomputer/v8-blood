@@ -23,6 +23,9 @@ fn no_time_fields() -> TimeFields { TimeFields { hour: .None, minute: .None, sec
 
 /// CombinedRecord
 struct CalendarFields {
+    calendar: v8.temporal.Calendar
+    era: Option<str>
+    era_year: Option<f64>
     year: Option<f64>
     month: Option<f64>
     month_code: Option<str>
@@ -71,12 +74,16 @@ fn to_offset_string(iso: Iso, v0: Val) -> str needs { Rt } fails { JsThrow } {
     let _ = temporal_result<i64>(iso, try v8.temporal.parse_offset(s))?
     s
 }
-/// PrepareCalendarFields. The names are in alphabetical order; there are no eras in the ISO 8601 calendar.
-fn prepare_calendar_fields(iso: Iso, o: Val, which: u64, required: RequiredFields) -> CalendarFields needs { Rt } fails { JsThrow } {
-    let r = CalendarFields { year: .None, month: .None, month_code: .None, day: .None, time: no_time_fields(), offset: .None, zone: .None }
+/// PrepareCalendarFields. The names are in alphabetical order.
+fn prepare_calendar_fields(iso: Iso, o: Val, calendar: v8.temporal.Calendar, which: u64, required: RequiredFields) -> CalendarFields needs { Rt } fails { JsThrow } {
+    let r = CalendarFields { calendar, era: .None, era_year: .None, year: .None, month: .None, month_code: .None, day: .None, time: no_time_fields(), offset: .None, zone: .None }
     let any = false
     let has_time = which & FIELD_TIME != 0
     if which & FIELD_DAY != 0 { r.day = positive_field(iso, o, "day", mut any)? }
+    if which & FIELD_YEAR != 0 && calendar.has_eras() {
+        if defined_field(iso, o, "era", mut any)? is .Some(v) { r.era = .Some(string_text(iso, to_string(iso, v)?)) }
+        r.era_year = integer_field(iso, o, "eraYear", mut any)?
+    }
     if has_time {
         r.time.hour = integer_field(iso, o, "hour", mut any)?
         r.time.microsecond = integer_field(iso, o, "microsecond", mut any)?
@@ -116,6 +123,9 @@ fn CalendarFields.partial_date(f: CalendarFields, iso: Iso, overflow: v8.tempora
         month: regulate_number(iso, f.month, 0.0, most, overflow)?
         month_code: f.month_code.clone()
         day: regulate_number(iso, f.day, 0.0, most, overflow)?
+        era: f.era.clone()
+        era_year: regulate_number(iso, f.era_year, -2147483648.0, 2147483647.0, overflow)?
+        calendar: f.calendar
     }
 }
 /// TimeRecord::Regulate
@@ -132,6 +142,7 @@ fn TimeFields.regulate(t: TimeFields, iso: Iso, overflow: v8.temporal.Overflow) 
 }
 /// ReduceIsoYearForMonthDay: only whether it is a leap year matters.
 fn CalendarFields.reduce_year(mut f: CalendarFields) {
+    if !(f.calendar is .Iso) { return }
     if f.year is .Some(y) {
         let rem = y % 400.0
         f.year = .Some(if rem < 0.0 { rem + 400.0 } else { rem + 0.0 })
@@ -165,33 +176,32 @@ fn check_partial(iso: Iso, v: Val) needs { Rt } fails { JsThrow } {
 
 // ---- calendars and time zones
 
-/// ToTemporalCalendarIdentifier, of which only the ISO 8601 calendar is left
-pub fn to_calendar(iso: Iso, v: Val) needs { Rt } fails { JsThrow } {
-    if v.is_heap() && is_calendared(instance_type(v)) { return }
+/// ToTemporalCalendarIdentifier
+pub fn to_calendar(iso: Iso, v: Val) -> v8.temporal.Calendar needs { Rt } fails { JsThrow } {
+    if v.is_heap() && is_calendared(instance_type(v)) { return calendar_of(v) }
     if !is_string(v) { temporal_type_error<u64>(iso, "Calendar must be string or calendared Temporal object.")? }
-    temporal_result<()>(iso, try v8.temporal.check_calendar_string(string_text(iso, v)))?
+    temporal_result<v8.temporal.Calendar>(iso, try v8.temporal.parse_calendar_string(string_text(iso, v)))?
 }
+/// The calendar of an object that has one
+pub fn calendar_of(o: Val) -> v8.temporal.Calendar needs { Rt } { if has_type(o, JS_TEMPORAL_ZONED_DATE_TIME_TYPE) { v8.temporal.calendar_at(temporal_word(o, 2)) } else { date_of(o).calendar } }
 /// GetTemporalCalendarIdentifierWithISODefault
-fn read_calendar(iso: Iso, o: Val) needs { Rt } fails { JsThrow } {
-    if is_calendared(instance_type(o)) { return }
+fn read_calendar(iso: Iso, o: Val) -> v8.temporal.Calendar needs { Rt } fails { JsThrow } {
+    if is_calendared(instance_type(o)) { return calendar_of(o) }
     let c = get_named(iso, o, intern(iso, "calendar"))?
-    if c != iso.undefined() { to_calendar(iso, c)? }
+    if c == iso.undefined() { .Iso } else { to_calendar(iso, c)? }
 }
 /// The calendar argument of a constructor
-pub fn constructor_calendar(iso: Iso, v: Val) needs { Rt } fails { JsThrow } {
-    if v == iso.undefined() { return }
+pub fn constructor_calendar(iso: Iso, v: Val) -> v8.temporal.Calendar needs { Rt } fails { JsThrow } {
+    if v == iso.undefined() { return .Iso }
     if !is_string(v) { temporal_type_error<u64>(iso, "Calendar must be string.")? }
-    match try v8.temporal.check_calendar(string_text(iso, v)) {
-        .Ok(_) => {}
-        .Err(e) => {
-            if e.kind is .Unported { temporal_result<()>(iso, .Err(e))? }
-            let _ = range_error<u64>(iso, .TemporalWithArg, [new_string(iso, "Unknown calendar type"), v])?
-        }
+    match try v8.temporal.parse_calendar(string_text(iso, v)) {
+        .Ok(c) => c,
+        .Err(_) => range_error<v8.temporal.Calendar>(iso, .TemporalWithArg, [new_string(iso, "Unknown calendar type"), v])?,
     }
 }
 /// The calendar of a string with a date
-fn check_parsed_calendar(iso: Iso, p: v8.temporal.ParsedIso) needs { Rt } fails { JsThrow } {
-    if !p.calendar.is_empty() { temporal_result<()>(iso, try v8.temporal.check_calendar(p.calendar))? }
+fn parsed_calendar(iso: Iso, p: v8.temporal.ParsedIso) -> v8.temporal.Calendar needs { Rt } fails { JsThrow } {
+    if p.calendar.is_empty() { .Iso } else { temporal_result<v8.temporal.Calendar>(iso, try v8.temporal.parse_calendar(p.calendar))? }
 }
 /// ToTemporalTimeZoneIdentifier
 pub fn to_time_zone(iso: Iso, v: Val) -> v8.temporal.Zone needs { Rt } fails { JsThrow } {
@@ -248,9 +258,6 @@ pub fn to_instant(iso: Iso, v0: Val) -> v8.temporal.Wide needs { Rt } fails { Js
     if !is_string(v) { temporal_type_error<u64>(iso, "Instant argument must be Instant or string.")? }
     temporal_result<v8.temporal.Wide>(iso, try v8.temporal.parse_instant(string_text(iso, v)))?
 }
-/// The local time of a ZonedDateTime
-pub fn zoned_date_time_of(iso: Iso, o: Val) -> v8.temporal.IsoDateTime needs { Rt } { zone_of(iso, o).date_time_at(instant_of(o)) }
-
 /// ToTemporalTime
 pub fn to_plain_time(iso: Iso, v: Val, options: Val, method: str) -> v8.temporal.IsoTime needs { Rt } fails { JsThrow } {
     if is_js_receiver(v) {
@@ -291,8 +298,8 @@ pub fn to_plain_date(iso: Iso, v: Val, options: Val, method: str) -> v8.temporal
             JS_TEMPORAL_PLAIN_DATE_TYPE | JS_TEMPORAL_PLAIN_DATE_TIME_TYPE => date_of(v),
             JS_TEMPORAL_ZONED_DATE_TIME_TYPE => zoned_date_time_of(iso, v).date,
             _ => {
-                read_calendar(iso, v)?
-                let fields = prepare_calendar_fields(iso, v, FIELD_DATE, .Nothing)?
+                let calendar = read_calendar(iso, v)?
+                let fields = prepare_calendar_fields(iso, v, calendar, FIELD_DATE, .Nothing)?
                 let overflow = read_overflow(iso, options, method)?
                 let partial = fields.partial_date(iso, overflow)?
                 return check_date(iso, temporal_result<v8.temporal.IsoDate>(iso, try partial.resolve_plain(overflow))?)?
@@ -303,7 +310,7 @@ pub fn to_plain_date(iso: Iso, v: Val, options: Val, method: str) -> v8.temporal
     }
     if !is_string(v) { temporal_type_error<u64>(iso, "Date argument must be object or string.")? }
     let p = temporal_result<v8.temporal.ParsedIso>(iso, try v8.temporal.parse_plain_date_time(string_text(iso, v), "UTC designator is not valid for DateTime parsing."))?
-    check_parsed_calendar(iso, p)?
+    p.date.calendar = parsed_calendar(iso, p)?
     let _ = read_overflow(iso, options, method)?
     check_date(iso, p.date)?
 }
@@ -315,8 +322,8 @@ pub fn to_plain_date_time(iso: Iso, v: Val, options: Val, method: str) -> v8.tem
             JS_TEMPORAL_ZONED_DATE_TIME_TYPE => zoned_date_time_of(iso, v),
             JS_TEMPORAL_PLAIN_DATE_TYPE => v8.temporal.IsoDateTime { date: date_of(v), time: v8.temporal.MIDNIGHT },
             _ => {
-                read_calendar(iso, v)?
-                let fields = prepare_calendar_fields(iso, v, FIELD_DATE | FIELD_TIME, .Nothing)?
+                let calendar = read_calendar(iso, v)?
+                let fields = prepare_calendar_fields(iso, v, calendar, FIELD_DATE | FIELD_TIME, .Nothing)?
                 let overflow = read_overflow(iso, options, method)?
                 let partial = fields.partial_date(iso, overflow)?
                 let date = temporal_result<v8.temporal.IsoDate>(iso, try partial.resolve(.Date, overflow))?
@@ -329,7 +336,7 @@ pub fn to_plain_date_time(iso: Iso, v: Val, options: Val, method: str) -> v8.tem
     }
     if !is_string(v) { temporal_type_error<u64>(iso, "DateTime argument must be object or string.")? }
     let p = temporal_result<v8.temporal.ParsedIso>(iso, try v8.temporal.parse_plain_date_time(string_text(iso, v), "UTC designator is not valid for DateTime parsing."))?
-    check_parsed_calendar(iso, p)?
+    p.date.calendar = parsed_calendar(iso, p)?
     let _ = read_overflow(iso, options, method)?
     check_date_time(iso, v8.temporal.IsoDateTime { date: p.date, time: p.time ?? v8.temporal.MIDNIGHT })?
 }
@@ -341,16 +348,18 @@ pub fn to_year_month(iso: Iso, v: Val, options: Val, method: str) -> v8.temporal
         return date_of(v)
     }
     if is_js_receiver(v) {
-        read_calendar(iso, v)?
-        let fields = prepare_calendar_fields(iso, v, FIELD_YEAR | FIELD_MONTH, .Nothing)?
+        let calendar = read_calendar(iso, v)?
+        let fields = prepare_calendar_fields(iso, v, calendar, FIELD_YEAR | FIELD_MONTH, .Nothing)?
         let overflow = read_overflow(iso, options, method)?
         r = temporal_result<v8.temporal.IsoDate>(iso, try fields.partial_date(iso, overflow)?.resolve(.YearMonth, overflow))?
     } else {
         if !is_string(v) { temporal_type_error<u64>(iso, "YearMonth argument must be object or string.")? }
         let p = temporal_result<v8.temporal.ParsedIso>(iso, try v8.temporal.parse_partial_date(string_text(iso, v), true))?
-        check_parsed_calendar(iso, p)?
+        p.date.calendar = parsed_calendar(iso, p)?
         let _ = read_overflow(iso, options, method)?
-        r = v8.temporal.IsoDate { year: p.date.year, month: p.date.month, day: 1 }
+        // The day has to be in range where it matters.
+        if !(p.date.calendar is .Iso) { let _ = check_date(iso, p.date)? }
+        r = p.date.first_of_month()
     }
     if !v8.temporal.is_year_month_in_limits(r.year, r.month) { temporal_range_error<u64>(iso, "Exceeded valid range.")? }
     r
@@ -362,24 +371,22 @@ pub fn to_month_day(iso: Iso, v: Val, options: Val, method: str) -> v8.temporal.
         return date_of(v)
     }
     if is_js_receiver(v) {
-        read_calendar(iso, v)?
-        let fields = prepare_calendar_fields(iso, v, FIELD_DATE, .Nothing)?
+        let calendar = read_calendar(iso, v)?
+        let fields = prepare_calendar_fields(iso, v, calendar, FIELD_DATE, .Nothing)?
         let overflow = read_overflow(iso, options, method)?
         fields.reduce_year()
         return temporal_result<v8.temporal.IsoDate>(iso, try fields.partial_date(iso, overflow)?.resolve(.MonthDay, overflow))?
     }
     if !is_string(v) { temporal_type_error<u64>(iso, "MonthDay argument must be object or string.")? }
     let p = temporal_result<v8.temporal.ParsedIso>(iso, try v8.temporal.parse_partial_date(string_text(iso, v), false))?
-    if !p.calendar.is_empty() && !v8.temporal.is_iso_calendar(p.calendar) { let _ = check_date(iso, p.date)? }
-    check_parsed_calendar(iso, p)?
+    p.date.calendar = parsed_calendar(iso, p)?
     let _ = read_overflow(iso, options, method)?
-    v8.temporal.IsoDate { year: 1972, month: p.date.month, day: p.date.day }
+    // The year counts in other calendars.
+    if !(p.date.calendar is .Iso) { let _ = check_date(iso, p.date)? }
+    temporal_result<v8.temporal.IsoDate>(iso, try p.date.month_day_reference())?
 }
 
 // ---- zoned date-times
-
-/// An instant with its time zone
-pub struct Zoned { instant: v8.temporal.Wide, zone: v8.temporal.Zone }
 
 struct ZonedOptions { disambiguation: v8.temporal.Disambiguation, offset: v8.temporal.OffsetOption, overflow: v8.temporal.Overflow }
 /// GetZDTOptions
@@ -395,7 +402,7 @@ fn zoned_from_fields(iso: Iso, f: CalendarFields, zone: v8.temporal.Zone, o: Zon
     let date = temporal_result<v8.temporal.IsoDate>(iso, try partial.resolve(.Date, o.overflow))?
     let time = f.time.regulate(iso, o.overflow)?.over(v8.temporal.MIDNIGHT)
     let instant = temporal_result<v8.temporal.Wide>(iso, try zone.interpret(date, .Some(time), offset_behaviour(iso, f.offset)?, o.disambiguation, o.offset, false))?
-    Zoned { instant, zone: zone.clone() }
+    Zoned { instant, zone: zone.with_calendar(f.calendar) }
 }
 fn offset_behaviour(iso: Iso, offset: Option<str>) -> v8.temporal.OffsetBehaviour needs { Rt } fails { JsThrow } {
     match offset {
@@ -415,17 +422,17 @@ fn zoned_from_parsed(iso: Iso, p: v8.temporal.ParsedIso, zone: v8.temporal.Zone,
         }
     }
     let instant = temporal_result<v8.temporal.Wide>(iso, try zone.interpret(p.date, p.time, behaviour, disambiguation, offset, match_minutes))?
-    Zoned { instant, zone: zone.clone() }
+    Zoned { instant, zone: zone.with_calendar(p.date.calendar) }
 }
 /// ToTemporalZonedDateTime
 pub fn to_zoned(iso: Iso, v: Val, options: Val, method: str) -> Zoned needs { Rt } fails { JsThrow } {
     if has_type(v, JS_TEMPORAL_ZONED_DATE_TIME_TYPE) {
         let _ = get_zoned_options(iso, options, .Reject, method)?
-        return Zoned { instant: instant_of(v), zone: zone_of(iso, v) }
+        return zoned_of(iso, v)
     }
     if is_js_receiver(v) {
-        read_calendar(iso, v)?
-        let fields = prepare_calendar_fields(iso, v, FIELD_DATE | FIELD_TIME | FIELD_OFFSET | FIELD_TIME_ZONE, .TimeZone)?
+        let calendar = read_calendar(iso, v)?
+        let fields = prepare_calendar_fields(iso, v, calendar, FIELD_DATE | FIELD_TIME | FIELD_OFFSET | FIELD_TIME_ZONE, .TimeZone)?
         let o = get_zoned_options(iso, options, .Reject, method)?
         return zoned_from_fields(iso, fields, fields.zone ?? v8.temporal.Zone.of_minutes(0), o)?
     }
@@ -433,7 +440,7 @@ pub fn to_zoned(iso: Iso, v: Val, options: Val, method: str) -> Zoned needs { Rt
     let p = temporal_result<v8.temporal.ParsedIso>(iso, try v8.temporal.parse_date_time(string_text(iso, v)))?
     if p.zone.is_empty() { temporal_range_error<u64>(iso, "Time zone annotation is required for parsing a zoned date time.")? }
     let zone = existing_time_zone(iso, try p.zone_text(), "Unknown time zone identifier")?
-    check_parsed_calendar(iso, p)?
+    p.date.calendar = parsed_calendar(iso, p)?
     let o = get_zoned_options(iso, options, .Reject, method)?
     zoned_from_parsed(iso, p, zone, o.disambiguation, o.offset)?
 }
@@ -445,12 +452,15 @@ pub fn get_relative_to(iso: Iso, options: Val) -> v8.temporal.RelativeTo needs {
     if v == iso.undefined() { return .Nothing }
     if is_js_receiver(v) {
         match instance_type(v) {
-            JS_TEMPORAL_ZONED_DATE_TIME_TYPE => return .Zoned { instant: instant_of(v), zone: zone_of(iso, v) },
+            JS_TEMPORAL_ZONED_DATE_TIME_TYPE => {
+                let z = zoned_of(iso, v)
+                return .Zoned { instant: z.instant, zone: z.zone }
+            }
             JS_TEMPORAL_PLAIN_DATE_TYPE | JS_TEMPORAL_PLAIN_DATE_TIME_TYPE => return .Date(check_date(iso, date_of(v))?),
             _ => {}
         }
-        read_calendar(iso, v)?
-        let fields = prepare_calendar_fields(iso, v, FIELD_DATE | FIELD_TIME | FIELD_OFFSET | FIELD_TIME_ZONE, .Nothing)?
+        let calendar = read_calendar(iso, v)?
+        let fields = prepare_calendar_fields(iso, v, calendar, FIELD_DATE | FIELD_TIME | FIELD_OFFSET | FIELD_TIME_ZONE, .Nothing)?
         if fields.zone is .Some(zone) {
             let z = zoned_from_fields(iso, fields, zone, ZonedOptions { disambiguation: .Compatible, offset: .Reject, overflow: .Constrain })?
             return .Zoned { instant: z.instant, zone: z.zone }
@@ -460,7 +470,7 @@ pub fn get_relative_to(iso: Iso, options: Val) -> v8.temporal.RelativeTo needs {
     }
     if !is_string(v) { temporal_type_error<u64>(iso, "relativeTo must be object or string.")? }
     let p = temporal_result<v8.temporal.ParsedIso>(iso, try v8.temporal.parse_date_time(string_text(iso, v)))?
-    check_parsed_calendar(iso, p)?
+    p.date.calendar = parsed_calendar(iso, p)?
     if p.zone.is_empty() {
         if p.offset is .Utc { temporal_range_error<u64>(iso, "UTC designator is not valid for DateTime parsing.")? }
         return .Date(check_date(iso, p.date)?)

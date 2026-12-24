@@ -108,7 +108,8 @@ fn interpreter_entry(iso: Iso, args: u64, argc: u64) -> Val needs { Rt } {
     match try function_bytecode(iso, f, function_shared(f)) {
         .Err(_) => iso.root(R_EXCEPTION),
         .Ok(bytecode) => {
-            if args - INTERPRETER_FRAME_BYTES - bytecode.u32_at(BYTECODE_ARRAY_FRAME_SIZE).to_u64() < iso.g(ISO_REGISTERS_LIMIT) { return js(iso, try stack_overflow_value(iso)) }
+            let lowest = args - INTERPRETER_FRAME_BYTES - bytecode.u32_at(BYTECODE_ARRAY_FRAME_SIZE).to_u64()
+            if lowest < iso.g(ISO_REGISTERS_LIMIT) && failed(try entry_stack_guard(iso, lowest)) { return iso.root(R_EXCEPTION) }
             // A resumed generator is in the place of new.target.
             let flags = if new_target == iso.undefined() || !is_callable(new_target) { 0 } else { FRAME_CONSTRUCT }
             push_interpreted_frame(iso, args, iso.g(ISO_FRAME), flags.to_u64(), f, bytecode, argc, new_target)
@@ -185,7 +186,10 @@ fn interpret<W: OperandWidth>(iso: Iso, acc0: Val) -> Val needs { Rt } {
                 BC_LDA_CONTEXT_SLOT => {
                     let c = context_at_depth(reg<W>(fp, pc + 1), uop<W>(pc + 1 + 2 * n))
                     acc = ctx_get(c, uop<W>(pc + 1 + n))
-                    if acc.is_heap() && acc.map() == iso.root(R_CONTEXT_CELL_MAP) { acc = context_load(iso, c, uop<W>(pc + 1 + n)) }
+                    if acc.is_heap() && acc.map() == iso.root(R_CONTEXT_CELL_MAP) {
+                        acc = small_cell_value(acc)
+                        if acc == NO_VAL { acc = context_load(iso, c, uop<W>(pc + 1 + n)) }
+                    }
                     pc += 1 + 3 * n
                 }
                 BC_LDA_CURRENT_CONTEXT_SLOT_NO_CELL | BC_LDA_IMMUTABLE_CURRENT_CONTEXT_SLOT => {
@@ -195,7 +199,10 @@ fn interpret<W: OperandWidth>(iso: Iso, acc0: Val) -> Val needs { Rt } {
                 BC_LDA_CURRENT_CONTEXT_SLOT => {
                     let c = iso.root(R_CURRENT_CONTEXT)
                     acc = ctx_get(c, uop<W>(pc + 1))
-                    if acc.is_heap() && acc.map() == iso.root(R_CONTEXT_CELL_MAP) { acc = context_load(iso, c, uop<W>(pc + 1)) }
+                    if acc.is_heap() && acc.map() == iso.root(R_CONTEXT_CELL_MAP) {
+                        acc = small_cell_value(acc)
+                        if acc == NO_VAL { acc = context_load(iso, c, uop<W>(pc + 1)) }
+                    }
                     pc += 1 + n
                 }
                 BC_STA_CONTEXT_SLOT_NO_CELL => {
@@ -203,7 +210,8 @@ fn interpret<W: OperandWidth>(iso: Iso, acc0: Val) -> Val needs { Rt } {
                     pc += 1 + 3 * n
                 }
                 BC_STA_CONTEXT_SLOT => {
-                    context_store(iso, context_at_depth(reg<W>(fp, pc + 1), uop<W>(pc + 1 + 2 * n)), uop<W>(pc + 1 + n), acc)
+                    let c = context_at_depth(reg<W>(fp, pc + 1), uop<W>(pc + 1 + 2 * n))
+                    if !store_small_in_cell(iso, c, uop<W>(pc + 1 + n), acc) { context_store(iso, c, uop<W>(pc + 1 + n), acc) }
                     pc += 1 + 3 * n
                 }
                 BC_STA_CURRENT_CONTEXT_SLOT_NO_CELL => {
@@ -211,7 +219,8 @@ fn interpret<W: OperandWidth>(iso: Iso, acc0: Val) -> Val needs { Rt } {
                     pc += 1 + n
                 }
                 BC_STA_CURRENT_CONTEXT_SLOT => {
-                    context_store(iso, iso.root(R_CURRENT_CONTEXT), uop<W>(pc + 1), acc)
+                    let c = iso.root(R_CURRENT_CONTEXT)
+                    if !store_small_in_cell(iso, c, uop<W>(pc + 1), acc) { context_store(iso, c, uop<W>(pc + 1), acc) }
                     pc += 1 + n
                 }
                 BC_STAR => {
@@ -287,6 +296,14 @@ fn interpret<W: OperandWidth>(iso: Iso, acc0: Val) -> Val needs { Rt } {
                     if !store_cached_field(iso, frame_vector(fp), uop<W>(pc + 1 + 2 * n), o, acc) {
                         save<W>(fp, ba, pc)
                         store_ic(iso, frame_vector(fp), uop<W>(pc + 1 + 2 * n), o, constant(ba, uop<W>(pc + 1 + n)), acc) catch { JsThrow => { break } }
+                    }
+                    pc += 1 + 3 * n
+                }
+                BC_DEFINE_NAMED_OWN_PROPERTY_IN_LITERAL => {
+                    let o = reg<W>(fp, pc + 1)
+                    if !store_cached_field(iso, frame_vector(fp), uop<W>(pc + 1 + 2 * n), o, acc, true) {
+                        save<W>(fp, ba, pc)
+                        define_named_own_ic(iso, frame_vector(fp), uop<W>(pc + 1 + 2 * n), o, constant(ba, uop<W>(pc + 1 + n)), acc, STORE_OWN_IN_LITERAL) catch { JsThrow => { break } }
                     }
                     pc += 1 + 3 * n
                 }
@@ -689,7 +706,7 @@ fn interpret<W: OperandWidth>(iso: Iso, acc0: Val) -> Val needs { Rt } {
                 }
                 BC_JUMP_LOOP => {
                     let distance = uop<W>(pc + 1)
-                    if budget_is_gone(fp, distance) {
+                    if budget_is_gone(fp, distance + 1 + 3 * n) {
                         save<W>(fp, ba, pc)
                         interrupt_budget_used(iso, fp, true) catch { JsThrow => { break } }
                     }
@@ -746,7 +763,7 @@ fn interpret<W: OperandWidth>(iso: Iso, acc0: Val) -> Val needs { Rt } {
                 }
                 BC_RETURN | BC_SUSPEND_GENERATOR => {
                     if suspended { suspended = false } else if ld8(pc) == BC_SUSPEND_GENERATOR { suspend_generator<W>(iso, fp, pc) }
-                    if budget_is_gone(fp, pc - first_bytecode(ba)) {
+                    if budget_is_gone(fp, pc - first_bytecode(ba) + 1) {
                         save<W>(fp, ba, pc)
                         interrupt_budget_used(iso, fp, false) catch { JsThrow => { break } }
                     }

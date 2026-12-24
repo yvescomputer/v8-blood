@@ -33,7 +33,10 @@ pub fn call(iso: Iso, f: Val, receiver: Val, args: [Val]) -> Val needs { Rt } fa
     }
     // Generate_CallFunction: sloppy functions get an object as their receiver.
     let r = receiver
-    if !sfi_is_strict(s) && !sfi_is_native(s) && !is_js_receiver(r) {
+    if sfi_is_strict(s) || sfi_is_native(s) {
+    } else if r == iso.undefined() {
+        r = ctx_get(function_native_context(f), NC_GLOBAL_PROXY)
+    } else if !is_js_receiver(r) {
         let top = hold_arguments(iso, args)
         // The object is one of the function's realm.
         let context = iso.root(R_CURRENT_CONTEXT)
@@ -49,7 +52,7 @@ pub fn call(iso: Iso, f: Val, receiver: Val, args: [Val]) -> Val needs { Rt } fa
 /// may have them in a Vec, which the collector does not see. Returns the old top.
 fn hold_arguments(iso: Iso, args: [Val]) -> u64 needs { std.Unsafe } {
     let top = iso.g(ISO_REGISTERS_TOP)
-    if iso.g(ISO_REGISTERS_LIMIT) + args.len() * 8 > top { return top }
+    if registers_overflow(iso, top - args.len() * 8) { return top }
     let base = top - args.len() * 8
     for i in 0..args.len() { st(base + i * 8, args[i].bits) }
     iso.s(ISO_REGISTERS_TOP, base)
@@ -65,7 +68,9 @@ fn enter_function(iso: Iso, f: Val, s: Val, new_target: Val, receiver: Val, args
     let formal = sfi_formal_parameter_count(s)
     let slots = if formal == DONT_ADAPT_ARGUMENTS { n + 1 } else { std.num.max(n + 1, formal.to_u64()) }
     let top = iso.g(ISO_REGISTERS_TOP)
-    if iso.g(ISO_REGISTERS_LIMIT) + slots * 8 + INTERPRETER_FRAME_BYTES > top { return stack_overflow_value(iso)? }
+    if top - slots * 8 - INTERPRETER_FRAME_BYTES < iso.g(ISO_REGISTERS_LIMIT) {
+        if builtin { if registers_overflow(iso, top - slots * 8 - INTERPRETER_FRAME_BYTES) { return stack_overflow_value(iso)? } } else { entry_stack_guard(iso, top - slots * 8 - INTERPRETER_FRAME_BYTES)? }
+    }
     let base = top - slots * 8
     st(base, receiver.bits)
     for i in 0..n { st(base + 8 + i * 8, args[i].bits) }
@@ -113,10 +118,11 @@ fn prepend_arguments(bound: Val, args: [Val]) -> Vec<Val> needs { std.Unsafe } {
 }
 /// CallProxy: V8 src/builtins/builtins-proxy-gen.cc
 fn call_proxy(iso: Iso, p: Val, receiver: Val, args: [Val]) -> Val needs { Rt } fails { JsThrow } {
-    let trap = proxy_trap(iso, p, iso.root(R_APPLY_STRING))?
+    let handler = p.f(JS_PROXY_HANDLER)
     let target = p.f(JS_PROXY_TARGET)
+    let trap = proxy_call_trap(iso, p, iso.root(R_APPLY_STRING))?
     if trap == iso.undefined() { return call(iso, target, receiver, args)? }
-    call(iso, trap, p.f(JS_PROXY_HANDLER), [target, receiver, js_array_from(iso, args)])?
+    call(iso, trap, handler, [target, receiver, js_array_from(iso, args)])?
 }
 /// Execution::New
 pub fn construct(iso: Iso, f: Val, args: [Val], new_target: Val) -> Val needs { Rt } fails { JsThrow } {
@@ -125,10 +131,11 @@ pub fn construct(iso: Iso, f: Val, args: [Val], new_target: Val) -> Val needs { 
     let t = instance_type(f)
     if t == JS_PROXY_TYPE {
         // ConstructProxy
-        let trap = proxy_trap(iso, f, iso.root(R_CONSTRUCT_STRING))?
+        let handler = f.f(JS_PROXY_HANDLER)
         let target = f.f(JS_PROXY_TARGET)
+        let trap = proxy_call_trap(iso, f, iso.root(R_CONSTRUCT_STRING))?
         if trap == iso.undefined() { return construct(iso, target, args, new_target)? }
-        let r = call(iso, trap, f.f(JS_PROXY_HANDLER), [target, js_array_from(iso, args), new_target])?
+        let r = call(iso, trap, handler, [target, js_array_from(iso, args), new_target])?
         return if is_js_receiver(r) { r } else { type_error<Val>(iso, .ProxyConstructNonObject, [r])? }
     }
     if t == JS_BOUND_FUNCTION_TYPE {
