@@ -33,7 +33,6 @@
   check callback is the one of d8's tests.
 - `Object.assign` and spread use the general path (`copy_data_properties`), not FastAssign.
 - A failed store to a private member always throws. Context lookup traps where debug-evaluate's block lists would be used.
-- Error objects do not capture stack traces before there are frames.
 - `expected_properties` counts only what the shared function info already knows; nothing is compiled for it.
 
 ## Numbers, BigInts, dates, JSON
@@ -61,6 +60,31 @@
 - **Heap-free interfaces.** URI functions, number and BigInt parsing, JSON scanning and quoting work on slices and
   append to buffers. Whoever calls them flattens strings, throws the errors and allocates the results.
 - **The hash seed** is a value that the isolate owns, not a read-only root.
+- **JSON.** `JSON.parse` always uses the iterative parser. The strings of preallocated numbers are made when they are first asked for.
+
+## Strings, dates and regexps as builtins
+- **Intl is not ported** (todo). `toLocaleString` and its relatives give what Node gives for en-US, for Number, BigInt and Date, and only
+  without arguments that ask for something else: another locale or an option that needs Intl traps with "unimplemented". Temporal's
+  `toLocaleString` is that of a V8 built without Intl, which is `toString`. `toLocaleLowerCase` and `toLocaleUpperCase` ignore Turkish,
+  Azeri and Lithuanian rules.
+- **`localeCompare`** has no ICU. `src/strings/collation.blood` approximates the root collation: letters, accents, then case. Text outside Latin
+  scripts is compared by code point.
+- **Normalization and case mapping** use tables that `tools/strings/gen_unicode_text.py` makes from the UCD, where V8 asks ICU.
+- **String builder.** `StringBuilder` doubles its buffer; V8 makes a cons string of parts. `String.prototype.replace` of one character works
+  on the flat string, and names made by adding strings are internalized without the feedback cache.
+- **RegExp.** Patterns are always interpreted: there is no native regexp code and no tier-up. A replacement pattern is expanded for each match
+  instead of being compiled to parts. The code of the linear engine is not cached.
+
+## Temporal
+- V8 calls the Rust library `temporal_rs` and through it ICU4X. Neither is in the reference clone, so `src/temporal` implements the
+  proposal from its specification, with test262 and Node 26 as the judges of behaviour and of messages. `js-temporal-objects.cc` itself is ported.
+- An object has a ByteArray with the words of its value where V8 has a pointer to a Rust object. The time zone of a ZonedDateTime is a string next to it.
+  The instance types of the Temporal objects are at the end of the list.
+- Strings are parsed by the grammar of the specification, also where V8's status file expects a test to fail.
+- Time zones come from the system's TZif files, and their names and links from `tzdata.zi` and `zone.tab`, instead of ICU's `zoneinfo64`.
+- **Calendars.** The Chinese, the Korean and the Umm al-Qura years are tables that `tools/temporal/gen_calendar_tables.mjs` reads from Node, because
+  they follow astronomical data; outside of the tables and in the other calendars, arithmetic whose constants were checked against Node.
+  In the code a `Zone` carries the calendar of a ZonedDateTime.
 
 ## Front end (src/ast, src/parsing, src/strings, src/common/message-template.h)
 
@@ -80,8 +104,7 @@ Heap:
 - The front end has no heap values. Strings are interned in `AstStrings` with a hash of their own; the heap stage makes `String`s of them.
 - Scopes around an eval or a lazily parsed function come as `ScopeInfoData`, a plain description of a `ScopeInfo`. `Ast.outer_scope_infos` makes it
   from scopes; the heap stage has to make it from `ScopeInfo` objects, and those from scopes.
-- Preparse data are a vector in the parser, with children by index, in V8's byte format. They are not packed into heap objects.
-- Boilerplate descriptions of literals are not built. `Ast.init_depth_and_flags` gives their flags and kinds.
+- Preparse data are a vector in the parser, with children by index, in V8's byte format. `preparse_data_heap.blood` packs them into heap objects.
 - Module requests keep the order in which they are first seen, with an index. V8 sorts them in a set by specifier and attributes, but then gives them out by the
   same index.
 - Arguments of error messages are interned strings, or numbers turned to strings when the error is reported.
@@ -98,7 +121,7 @@ Behaviour that is left out or done elsewhere:
 
 - Every regular expression literal is parsed once with `v8.regexp` for its early errors. The result is dropped, and the literal is compiled when it runs.
 - `FindVariableDeclaredIn` looks at declarations in source order and not in the order of a hash table. The first conflict is reported.
-- The callback for compile hints from the embedder, the intrinsics allowed with `--fuzzing`, parse tasks on other threads, use of the logger and
+- The callback for compile hints from the embedder, parse tasks on other threads, use of the logger and
   runtime call statistics are left out. Use counters are in `Parser.use_counts`.
 - The AST and scope printers print ids where V8 prints addresses, and can leave those out so that two parses can be compared.
 
@@ -109,6 +132,32 @@ Behaviour that is left out or done elsewhere:
 - Flags belong to an isolate, not to the process, and are not frozen. There is no `--help`, no flag hash, no `ResolveContradictionsWhenFuzzing` and no check of
   `DEFINE_REQUIREMENT`. `--stack-size` limits the native stack only. Values are those of a release build for x64 on Linux.
 - The bytecode decoder prints a constant that is not a string or a number as `<TYPE>`.
+
+## Bytecode compiler (`src/interpreter/bytecode_*`, `src/codegen/compiler.blood`)
+
+- The builder, the register optimizer, the writer and the constant array builder are structs that the generator owns. Constants are AST values until the function is
+  finished; `bytecode_generator_heap.blood` then makes heap objects of them, in V8's order.
+- The control flow builders and the scopes of the generator are plain values that the visiting functions open and close by hand; C++ does it in destructors.
+- How deep a tree may be is counted in levels and not measured with the stack pointer. The limit follows from the frame size of the build: about 2300 levels in a
+  release build, 500 in a build without optimization. V8 gives a RangeError at another depth.
+- The compilation cache keeps an entry until it was not used for some full collections and the table has to grow; V8 drops it when the bytecode is flushed.
+- The coverage counters of a function are a byte array that is found by the unique id of its `SharedFunctionInfo`, not by a `DebugInfo`. The binary coverage modes are left out.
+- `--print-bytecode` prints objects of the constant pool by type and name, without addresses.
+- There is one compilation at a time, on the main thread.
+
+## Builtins of objects, functions, arrays, iterators, errors and proxies
+- An array method that V8 has as a fast and a slow Torque path is one function with a fast loop that hands over to the generic one.
+  The continuations for deoptimized code are left out, and so are allocation sites in `new Array` and in literals.
+- `CallSiteInfo` keeps bytecode offsets, and no code object. The raw stack of an error is a list of those, taken when the error is made.
+- The accessors of `stack` are recognized by their identity; V8 makes them from a `FunctionTemplateInfo`.
+- A builtin that V8 ends with a tail call into JavaScript (`Function.prototype.call`, `Reflect.apply`, traps) has a flag in its frame, and
+  stack traces leave such a frame out.
+- `Builtins::Generate` order: the properties of the global object are renumbered at the end of the setup (`order_globals`), since the areas
+  install themselves in another order than `Genesis::InitializeGlobal`.
+- Without Intl, methods like `Array.prototype.toLocaleString` pass no locale arguments on.
+- The `zipKeyed` helper has the type of the `zip` helper with keys, and `windows` keeps its window in a ring buffer.
+- The callbacks of an embedder that decide about code from strings are absent; only the flag of the context counts. There are no trace categories.
+- `%GetPrivateMember`, `%SetPrivateMember` and `%HasPrivateMember` are not there.
 
 ## Promises, collections, buffers, modules
 - Microtasks: one loop in Blood stands for the CSA builtin RunMicrotasks and the C++ entry around it. A queue that belongs to a context
@@ -154,7 +203,7 @@ Execution:
 - Interrupts are not polled and subjects cannot change representation during a match. The caller that owns the isolate has to add
   that when it exists; `MatchResult.Retry` is kept for it.
 - Atoms are searched with `v8.strings.StringSearch`, which is built for each search instead of kept in the isolate.
-- `RegExp` holds its own code. There is no compilation cache, no results cache and no tier-up, because all three live on the heap.
+- `RegExp` holds its own code. The compilation cache and the results cache are with the heap objects, in `src/objects/js_regexp.blood` and `src/builtins/regexp_match.blood`.
 - After a zero-length match at the end of a batch, `GlobalExecRunner` advances the index for every engine; V8 only does it for
   Irregexp and relies on the linear engine to do it.
 - The linear engine keeps thread state in pooled slots. The code fragments V8 passes as closures are the enum `NfaBody`.
@@ -223,7 +272,7 @@ information, no CET landing pads (`endbr64` emits nothing). Macros that exist on
   returns the stack pointer.
 - The defaults of `HeapLayout`, `IsolateLayout` and `RootLayout` repeat numbers of the runtime. `macro_assembler_layout_tests.blood` compares them.
 - Not connected yet: the heap does not allocate code objects from a `CodeRange`, the front end's scopes and literals do not become
-  heap objects (strings and BigInts do), and the regexp engine has no `JSRegExp`.
+  heap objects (strings and BigInts do).
 - The parser's strings are internalized when they are first asked for, not all at once after the parse.
 - Every BigInt operation has a `Processor` of its own, so the cached inverse of a divisor (`CachedMod`) does not last from one `%` to the next, and
   long operations are not interrupted.

@@ -387,7 +387,7 @@ fn add_in_calendar(d: IsoDate, by: DateDuration, overflow: Overflow) -> IsoDate 
     let from = d.in_calendar()
     let (y, month) = move_months(c, from, by.years, by.months, overflow)?
     let length = c.year(y).length(month)
-    if from.day > length && overflow is .Reject { fail range_failure("Day out of range.") }
+    if from.day > length && overflow is .Reject { fail range_failure("Day out of range") }
     let r = c.date(y, month, std.num.min(from.day, length)).add_days(by.days + 7 * by.weeks)
     r.check_limits()?
     r
@@ -418,6 +418,22 @@ fn move_months(c: Calendar, from: CalendarDate, years: i64, months: i64, overflo
 /// CompareSurpasses
 fn compare_parts(y: i64, month: i64, day: i64, to: CalendarDate) -> i64 { if y != to.year { y - to.year } else if month != to.month { month - to.month } else { day - to.day } }
 
+/// The month after or before one
+fn Calendar.next_month(c: Calendar, at: (i64, i64), step: i64) -> (i64, i64) {
+    let month = at.1 + step
+    if month < 1 { return (at.0 - 1, c.year(at.0 - 1).months) }
+    if month > c.year(at.0).months { return (at.0 + 1, 1) }
+    (at.0, month)
+}
+/// How many months are between two months
+fn Calendar.months_between(c: Calendar, a: (i64, i64), b: (i64, i64)) -> i64 {
+    if c is .Chinese | .Dangi | .Hebrew {
+        // Months start within a day or two of the mean ones, which are 29.5305888 days long.
+        let days = c.year(b.0).before(b.1) - c.year(a.0).before(a.1)
+        return floor_div(2 * days * 1_000_000_000 + 29_530_588_843, 2 * 29_530_588_843)
+    }
+    (b.0 - a.0) * c.year(a.0).months + b.1 - a.1
+}
 /// NonISODateUntil
 fn until_in_calendar(a: IsoDate, b: IsoDate, largest: Unit) -> DateDuration {
     let sign = b.compare(a)
@@ -443,37 +459,16 @@ fn until_in_calendar(a: IsoDate, b: IsoDate, largest: Unit) -> DateDuration {
     }
     let at = (from.year + r.years, if r.years == 0 { from.month } else { c.month_or_nearest(c.year(from.year + r.years), from_code) })
     if largest is .Year | .Month {
-        // No month is longer than 31 days, so this many are never too many but for the last ones.
-        let days = (b.epoch_days() - (c.year(at.0).before(at.1) + from.day)).abs()
-        let months = std.num.max(days / 31 - 1, 0) * sign
-        let info = c.year(at.0)
-        let y = at.0
-        let month = at.1 + months
-        while month < 1 {
-            y -= 1
-            info = c.year(y)
-            month += info.months
+        // From one month before that of `b`, or from the start if that is nearer
+        let between = c.months_between(at, (to.year, to.month))
+        if between * sign > 1 {
+            r.months = between - sign
+            at = c.next_month((to.year, to.month), -sign)
         }
-        while month > info.months {
-            month -= info.months
-            y += 1
-            info = c.year(y)
-        }
-        at = (y, month)
-        r.months = months
         loop {
-            month += sign
-            if month < 1 {
-                y -= 1
-                info = c.year(y)
-                month = info.months
-            } else if month > info.months {
-                y += 1
-                info = c.year(y)
-                month = 1
-            }
-            if sign * compare_parts(y, month, from.day, to) > 0 { break }
-            at = (y, month)
+            let next = c.next_month(at, sign)
+            if sign * compare_parts(next.0, next.1, from.day, to) > 0 { break }
+            at = next
             r.months += sign
         }
     }
@@ -520,7 +515,7 @@ fn Calendar.reference_day(c: Calendar, code: MonthCode, day: i64) -> Option<IsoD
 fn Calendar.month_day(c: Calendar, code: MonthCode, day0: i64, overflow: Overflow) -> IsoDate fails { TemporalError } {
     let day = day0
     if c.reference_day(code, day) is .Some(d) { return d }
-    if overflow is .Reject { fail range_failure(if c.reference_day(code, 1) is .Some(_) && !(code.is_leap && day == 30) { "Day out of range." } else { "Month code not in year." }) }
+    if overflow is .Reject { fail range_failure(if c.reference_day(code, 1) is .Some(_) && !(code.is_leap && day >= 30) { "Day out of range" } else { "Month code not in year." }) }
     let most: i64 = if c is .Chinese | .Dangi { 30 } else { 31 }
     day = std.num.min(day, most)
     while day > 0 && !(code.is_leap && c is .Chinese | .Dangi) {
@@ -534,15 +529,20 @@ fn Calendar.month_day(c: Calendar, code: MonthCode, day0: i64, overflow: Overflo
 /// CalendarResolveFields, CalendarDateFromFields, CalendarYearMonthFromFields and CalendarMonthDayFromFields for the other calendars
 fn PartialDate.resolve_in_calendar(p: PartialDate, kind: DateKind, overflow: Overflow) -> IsoDate fails { TemporalError } {
     let c = p.calendar
-    let year = p.resolve_year(kind)?
-    let day: i64 = 1
-    if !(kind is .YearMonth) {
-        match p.day {
-            .Some(d) => { day = d }
-            .None => fail type_failure("Required day field is empty."),
-        }
-    }
-    if p.month is .None && p.month_code is .None { fail type_failure("Required month/monthCode field is empty.") }
+    // What is missing comes before what is wrong, but for the era.
+    let has_era = p.era is .Some(_) && p.era_year is .Some(_)
+    let has_year = p.year is .Some(_) || has_era
+    if kind is .YearMonth && !has_year && p.era_year is .None { fail type_failure("Must specify year for YearMonth") }
+    if kind is .MonthDay && !has_year && p.day is .None { fail type_failure("Must specify day for MonthDay") }
+    if !has_era && (p.era is .Some(_) || p.era_year is .Some(_)) { fail type_failure("Insufficient fields.") }
+    // The number of a month says nothing without a year.
+    let has_month = p.month is .Some(_) || p.month_code is .Some(_)
+    let needs_year = !(kind is .MonthDay) || p.month is .Some(_)
+    let misses_any = (needs_year && !has_year) || !has_month || (p.day is .None && !(kind is .YearMonth))
+    if misses_any && !(kind is .MonthDay) { fail type_failure("Insufficient fields.") }
+    let year = p.resolve_year()?
+    if misses_any { fail type_failure("Insufficient fields.") }
+    let day = if kind is .YearMonth { 1 } else { p.day ?? 1 }
     let code: Option<MonthCode> = match p.month_code {
         .Some(s) => {
             let m = MonthCode { number: (s.byte(1) - '0').to_i64() * 10 + (s.byte(2) - '0').to_i64(), is_leap: s.len() == 4 }
@@ -552,9 +552,7 @@ fn PartialDate.resolve_in_calendar(p: PartialDate, kind: DateKind, overflow: Ove
         .None => .None,
     }
     let .Some(y) = year else {
-        // The number of a month says nothing without a year.
-        if p.month is .Some(_) { fail type_failure("Required year field is empty.") }
-        let .Some(m) = code else { fail type_failure("Required month/monthCode field is empty.") }
+        let .Some(m) = code else { fail type_failure("Insufficient fields.") }
         return c.month_day(m, day, overflow)?
     }
     if y.abs() > MOST_YEARS { fail range_failure(NOT_IN_DATE_LIMITS) }
@@ -564,14 +562,14 @@ fn PartialDate.resolve_in_calendar(p: PartialDate, kind: DateKind, overflow: Ove
         .Some(m) => {
             if overflow is .Reject && info.month_of(m) is .None { fail range_failure("Month code not in year.") }
             month = c.month_or_nearest(info, m)
-            if p.month is .Some(n) { if n != month { fail range_failure("Month does not match monthCode.") } }
+            if p.month is .Some(n) { if n != month { fail range_failure("Inconsistent month/monthCode.") } }
         }
         .None => {
-            if overflow is .Reject && (month < 1 || month > info.months) { fail range_failure("Month out of range.") }
+            if overflow is .Reject && (month < 1 || month > info.months) { fail range_failure("Month out of range") }
             month = std.num.clamp(month, 1, info.months)
         }
     }
-    if overflow is .Reject && (day < 1 || day > info.length(month)) { fail range_failure("Day out of range.") }
+    if overflow is .Reject && (day < 1 || day > info.length(month)) { fail range_failure("Day out of range") }
     day = std.num.clamp(day, 1, info.length(month))
     let r = c.date(y, month, day)
     if kind is .MonthDay {
@@ -580,15 +578,10 @@ fn PartialDate.resolve_in_calendar(p: PartialDate, kind: DateKind, overflow: Ove
     }
     r
 }
-fn PartialDate.resolve_year(p: PartialDate, kind: DateKind) -> Option<i64> fails { TemporalError } {
-    let year = p.year
-    if p.era is .Some(_) || p.era_year is .Some(_) {
-        let .Some(era) = p.era else { fail type_failure("Required era field is empty.") }
-        let .Some(n) = p.era_year else { fail type_failure("Required eraYear field is empty.") }
-        let .Some(y) = p.calendar.year_of_era(era, n) else { fail range_failure("Era is not valid for the calendar.") }
-        if year is .Some(given) { if given != y { fail range_failure("Year does not match era and eraYear.") } }
-        year = .Some(y)
-    }
-    if year is .None && !(kind is .MonthDay) { fail type_failure("Required year field is empty.") }
-    year
+/// None if neither a year nor an era is given
+fn PartialDate.resolve_year(p: PartialDate) -> Option<i64> fails { TemporalError } {
+    let .Some(era) = p.era else { return p.year }
+    let .Some(y) = p.calendar.year_of_era(era, p.era_year ?? 0) else { fail range_failure("Unknown era.") }
+    if p.year is .Some(given) { if given != y { fail range_failure("Inconsistent year.") } }
+    .Some(y)
 }
