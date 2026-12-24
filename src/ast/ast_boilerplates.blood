@@ -1,0 +1,142 @@
+/// The descriptions that literals are cloned from: heap objects made from the syntax tree after the bytecode of a function is there.
+/// Port of V8 src/ast/ast.cc (Literal::BuildValue, the BuildBoilerplateDescription functions, GetTemplateObject::GetOrBuildDescription) and
+/// src/interpreter/prototype-assignment-sequence-builder.cc
+///
+/// V8 keeps the descriptions in the tree. Here a nested literal gets its description only where the outer one holds it, so that each is made
+/// once; the literals that are not constant ask for theirs by themselves.
+namespace v8
+
+/// Literal::BuildValue
+pub fn ast_literal_value(iso: Iso, a: v8.ast.Ast, names: Val, v: v8.ast.LiteralValue) -> Val needs { Rt } {
+    match v {
+        .Smi { value } => smi(value)
+        .HeapNumber { .. } => new_number(iso, v.as_number())
+        .BigInt { text } => bigint_from_literal(iso, a.strings.one_byte_chars(text))
+        .String { value } => ast_string(iso, names, a.strings, value)
+        .ConsString { index } => ast_name_flat(iso, a, names, a.cons_strings[index.to_u64()])
+        .Boolean { value } => iso.boolean(value)
+        .Undefined => iso.undefined()
+        .Null => iso.null()
+        .TheHole => iso.the_hole()
+    }
+}
+/// The list of strings that a function's name or a constant string is made of, as one flat string.
+pub fn ast_name_flat(iso: Iso, a: v8.ast.Ast, names: Val, parts: v8.ast.NodeList) -> Val needs { Rt } {
+    let c = v8.ast.ConsString.new()
+    for i in 0..parts.len.to_u64() { c.add(v8.ast.StringId { raw: a.list_at(parts, i) }) }
+    ast_cons_string_flat(iso, names, a.strings, c)
+}
+
+/// LiteralBoilerplateBuilder::GetBoilerplateValue: the uninitialized oddball stands for what the code has to compute.
+fn ast_boilerplate_value(iso: Iso, a: v8.ast.Ast, names: Val, n: v8.ast.NodeId) -> Val needs { Rt } {
+    if a.literal(n) is .Some(v) { return ast_literal_value(iso, a, names, v) }
+    if !a.is_compile_time_value(n) { return iso.root(R_UNINITIALIZED_VALUE) }
+    match a.kind(n) {
+        .ObjectLiteral { index } => build_object_boilerplate(iso, a, names, a.object_literals[index.to_u64()])
+        .ArrayLiteral { index } => build_array_boilerplate(iso, a, names, a.array_literals[index.to_u64()])
+        _ => fatal<Val>("a compile-time value")
+    }
+}
+
+/// ObjectLiteralBoilerplateBuilder::BuildBoilerplateDescription
+pub fn build_object_boilerplate(iso: Iso, a: v8.ast.Ast, names: Val, l: v8.ast.ObjectLiteralData) -> Val needs { Rt } {
+    let n = l.properties.len.to_u64()
+    let backing_store_size: u64 = 0
+    let saw_computed_name = false
+    let count: u64 = 0
+    for i in 0..n {
+        let p = a.object_property(l, i)
+        if p.kind == .Prototype { continue }
+        if p.is_computed_name {
+            saw_computed_name = true
+            backing_store_size += 1
+            continue
+        }
+        if saw_computed_name {
+            // The number of properties is an estimate here, since a computed name can be any of them.
+            if a.is_property_name(p.key) { backing_store_size += 1 }
+            continue
+        }
+        if p.is_first_instance_of_key {
+            count += 1
+            if a.is_property_name(p.key) { backing_store_size += 1 }
+        }
+    }
+    let d = new_object_boilerplate(iso, count, backing_store_size)
+    let position: u64 = 0
+    for i in 0..n {
+        let p = a.object_property(l, i)
+        if p.kind == .Prototype { continue }
+        if p.is_computed_name { break }
+        if !p.is_first_instance_of_key { continue }
+        // The first instance decides the order, the last one the value.
+        let value = if p.emit_store { p.value } else { a.object_property(l, p.last_instance_index.to_u64()).value }
+        let key = if p.emit_store { p.key } else { a.object_property(l, p.last_instance_index.to_u64()).key }
+        let name = if a.as_array_index(key) is .Some(e) { number_from_u32(iso, e) } else { ast_string(iso, names, a.strings, a.string_literal(key)) }
+        obd_set(iso, d, position, name, ast_boilerplate_value(iso, a, names, value))
+        position += 1
+    }
+    check(position == count, "every property has a place in the boilerplate")
+    obd_set_flags(d, (if l.fast_elements { OBJECT_LITERAL_FAST_ELEMENTS } else { 0 }) | (if l.has_null_prototype { OBJECT_LITERAL_HAS_NULL_PROTOTYPE } else { 0 }))
+    d
+}
+/// AggregateLiteral::Flags, ObjectLiteral::Flags
+pub const OBJECT_LITERAL_FAST_ELEMENTS: u64 = 8
+pub const OBJECT_LITERAL_HAS_NULL_PROTOTYPE: u64 = 16
+
+fn boilerplate_elements_kind(k: v8.ast.BoilerplateElementsKind) -> u8 {
+    match k { .PackedSmi => 0, .HoleySmi => 1, .Packed => 2, .Holey => 3, .PackedDouble => 4, .HoleyDouble => 5 }
+}
+/// Arrays that hold nothing but holes are not worth a copy-on-write array up to this length.
+const MAX_HOLE_ONLY_ARRAY_WITHOUT_COW: u64 = 8
+
+/// ArrayLiteralBoilerplateBuilder::BuildBoilerplateDescription
+pub fn build_array_boilerplate(iso: Iso, a: v8.ast.Ast, names: Val, l: v8.ast.ArrayLiteralData) -> Val needs { Rt } {
+    let n = if l.first_spread_index >= 0 { l.first_spread_index.to_u64() } else { l.values.len.to_u64() }
+    let kind = boilerplate_elements_kind(l.kind)
+    let use_doubles = l.kind == .PackedDouble || l.kind == .HoleyDouble
+    let has_non_hole = false
+    let elements = if use_doubles { new_fixed_double_array_with_holes(iso, n) } else { new_fixed_array_with_holes(iso, n) }
+    for i in 0..n {
+        let e = a.node_at(l.values, i)
+        if a.is_the_hole_literal(e) { continue }
+        has_non_hole = true
+        if use_doubles {
+            // What is not a number is stored by the code.
+            let x = if a.literal(e) is .Some(v) { v.as_number() } else { 0.0 }
+            fda_set(elements, i, x)
+            continue
+        }
+        let v = ast_boilerplate_value(iso, a, names, e)
+        // The code stores it, and any value will do until then.
+        if v == iso.root(R_UNINITIALIZED_VALUE) { v = SMI_ZERO }
+        fa_set(iso, elements, i, v)
+    }
+    let short_hole_only = !has_non_hole && n <= MAX_HOLE_ONLY_ARRAY_WITHOUT_COW
+    if l.is_simple && l.depth == .Shallow && n > 0 && !short_hole_only && !use_doubles { store_init(elements, 0, iso.root(R_FIXED_COW_ARRAY_MAP)) }
+    new_array_boilerplate(iso, kind, elements)
+}
+
+/// GetTemplateObject::GetOrBuildDescription
+pub fn build_template_object_description(iso: Iso, a: v8.ast.Ast, names: Val, cooked: v8.ast.NodeList, raw: v8.ast.NodeList) -> Val needs { Rt } {
+    let n = raw.len.to_u64()
+    let raw_strings = new_fixed_array(iso, n)
+    let same = true
+    for i in 0..n {
+        if a.list_at(raw, i) != a.list_at(cooked, i) { same = false }
+        fa_set(iso, raw_strings, i, ast_string(iso, names, a.strings, v8.ast.StringId { raw: a.list_at(raw, i) }))
+    }
+    let cooked_strings = raw_strings
+    if !same {
+        // A string with a bad escape sequence has no cooked value: it stays undefined.
+        cooked_strings = new_fixed_array(iso, n)
+        for i in 0..n {
+            let s = v8.ast.StringId { raw: a.list_at(cooked, i) }
+            if s.is_some() { fa_set(iso, cooked_strings, i, ast_string(iso, names, a.strings, s)) }
+        }
+    }
+    let d = new_struct(iso, R_TEMPLATE_OBJECT_DESCRIPTION_MAP, TEMPLATE_OBJECT_DESCRIPTION_SIZE)
+    store_init(d, TEMPLATE_OBJECT_DESCRIPTION_RAW_STRINGS, raw_strings)
+    store_init(d, TEMPLATE_OBJECT_DESCRIPTION_COOKED_STRINGS, cooked_strings)
+    d
+}

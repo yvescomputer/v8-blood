@@ -1,0 +1,273 @@
+/// A program that compares bytecode with V8's golden files, which are in test/unittests/interpreter/bytecode_expectations.
+/// Port of V8 test/unittests/interpreter/bytecode-expectations-printer.cc, bytecode-expectations-parser.cc and bytecode-generator-unittest.cc
+///
+///     blood run src/interpreter/bytecode_expectations.blood -- [--all] [--print] FILE...
+///
+/// `--all` shows every line that differs and not only the first one of each snippet, `--print` the whole output for the snippets that differ.
+namespace v8.bytecode_expectations
+
+struct Options { wrap: bool = false, module: bool = false, top_level: bool = false, print_callee: bool = false, name: str = "__genbckexp_wrapper__", flags: Vec<str> = [] }
+struct Case { snippet: str, expected: Vec<str>, line: u64 }
+struct Golden { options: Options, cases: Vec<Case> }
+
+/// UnescapeString
+fn unescape(line: str) -> str {
+    let out = ""
+    let escaped = false
+    let start: u64 = 0
+    let bytes = std.bytes.of_str(line)
+    for i in 0..bytes.len() {
+        if !escaped && bytes[i] == 92 && i + 1 < bytes.len() && (bytes[i + 1] == 92 || bytes[i + 1] == 34) {
+            out.push(line[start..i])
+            start = i + 1
+            escaped = true
+        } else { escaped = false }
+    }
+    out.push(line[start..])
+    out
+}
+fn parse_golden(text: str) -> Golden {
+    let options = Options {}
+    let cases: Vec<Case> = []
+    // 0: before the header, 1: in the header, 2: between cases, 3: in a snippet, 4: in an expectation
+    let state: u32 = 0
+    let number: u64 = 0
+    for line in text.split("\n") {
+        number += 1
+        if state == 0 { if line == "---" { state = 1 } } else if state == 1 {
+            if line == "---" { state = 2 } else if line.starts_with("wrap: ") { options.wrap = line.ends_with("yes") } else if line.starts_with("module: ") { options.module = line.ends_with("yes") } else if line.starts_with("top level: ") {
+                options.top_level = line.ends_with("yes")
+            } else if line.starts_with("print callee: ") { options.print_callee = line.ends_with("yes") } else if line.starts_with("test function name: ") { options.name = line[20..].clone() } else if line.starts_with("extra flags: ") {
+                let list = line[13..].clone()
+                for f in list.split(" ") { options.flags.push(f.clone()) }
+            }
+        } else if state == 2 {
+            if line == "snippet: \"" {
+                state = 3
+                cases.push(Case { snippet: "", expected: [], line: number })
+            }
+        } else {
+            let i = cases.len() - 1
+            if state == 3 {
+                if line == "\"" { state = 4 } else { cases[i].snippet.push("${if line.len() == 0 { "" } else { unescape(line)[2..].clone() }}\n") }
+            } else if line == "---" { state = 2 } else { cases[i].expected.push(line.clone()) }
+        }
+    }
+    Golden { options: move options, cases: move cases }
+}
+
+fn quoted(iso: v8.Iso, s: v8.Val) -> str needs { v8.Rt } {
+    let out = "\""
+    for i in 0..v8.str_len(s) {
+        let c = v8.char_at(s, i).to_u32()
+        out.push(match c {
+            10 => "\\n", 13 => "\\r", 9 => "\\t", 34 => "\\\"", 92 => "\\\\",
+            _ => {
+                if c >= 32 && c < 127 { std.text.from_scalar(c) } else {
+                    let hex = v8.base.to_hex(c.to_u64())
+                    let zeros = ""
+                    for _ in hex.len()..4 { zeros.push("0") }
+                    "\\u$zeros$hex"
+                }
+            }
+        })
+    }
+    out.push("\"")
+    out
+}
+fn constant_text(iso: v8.Iso, v: v8.Val) -> str needs { v8.Rt } {
+    if v.is_smi() { return "Smi [${v.smi()}]" }
+    let name = v8.instance_type_name(v8.instance_type(v))
+    if v8.is_heap_number(v) { return "$name [${v8.string_text(iso, v8.number_to_string(iso, v))}]" }
+    if v8.is_string(v) { return "$name [${quoted(iso, v)}]" }
+    name
+}
+fn operand_text(iso: v8.Iso, it: v8.BytecodeArrayIterator, i: u64) -> str needs { v8.Rt } {
+    let t = v8.bc_operand_type(it.bytecode, i)
+    let tag = match t.size(it.scale) { 1 => "8", 2 => "16", _ => "32" }
+    if t.is_register() {
+        let r = it.register(i)
+        let wide = if tag == "8" { "" } else { tag }
+        let place = if r.index == v8.REGISTER_CONTEXT { "context" } else if r.index == v8.REGISTER_FUNCTION { "closure" } else if r.is_parameter() {
+            let n = r.to_parameter()
+            if n == 0 { "this" } else { "arg${n - 1}" }
+        } else { "${r.index}" }
+        return "R$wide($place)"
+    }
+    match t {
+        .Flag8 => "Flag$tag(0x${v8.base.to_hex(it.flag8(i).to_u64())})",
+        .Flag16 => "Flag$tag(0x${v8.base.to_hex(it.flag16(i).to_u64())})",
+        .EmbeddedFeedback => "EmbeddedFeedback()",
+        .ConstantPoolIndex => {
+            let v = it.constant(i)
+            "U$tag(${it.constant_index(i)}:${if v.is_heap() && v8.is_string(v) { quoted(iso, v) } else { constant_text(iso, v) }})"
+        }
+        .FeedbackSlot => "FBV${if tag == "8" { "" } else { tag }}(${it.feedback_slot(i)})",
+        .ContextSlot => "C$tag(${it.context_slot(i)})",
+        .CoverageSlot => "c$tag(${it.coverage_slot(i)})",
+        .UImm => "U$tag(${it.uimm(i)})",
+        .Imm => "I$tag(${it.imm(i)})",
+        .RegCount => "RegCount$tag(${it.register_count(i)})",
+        .RuntimeId => "U$tag(Runtime::k${v8.RUNTIME_NAMES[it.runtime_id(i)]})",
+        .IntrinsicId => "U$tag(Runtime::k${v8.RUNTIME_NAMES[it.intrinsic_id(i)]})",
+        .NativeContextIndex => "U$tag(%${match it.native_context_index(i) { v8.NC_REFLECT_APPLY => "reflect_apply", v8.NC_REFLECT_CONSTRUCT => "reflect_construct", _ => "UnknownIntrinsicIndex" }})",
+        .AbortReason => "U$tag(AbortReason::${v8.codegen.abort_message(it.abort_reason(i).to_i64())})",
+        _ => "?",
+    }
+}
+/// PrintBytecodeArray
+pub fn bytecode_array_lines(iso: v8.Iso, a: v8.Val) -> Vec<str> needs { v8.Rt } {
+    let out: Vec<str> = []
+    out.push("frame size: ${a.u32_at(v8.BYTECODE_ARRAY_FRAME_SIZE) / 8}")
+    out.push("parameter count: ${a.u16_at(v8.BYTECODE_ARRAY_PARAMETER_SIZE)}")
+    out.push("bytecode array length: ${v8.bytecode_len(a)}")
+    out.push("bytecodes: [")
+    let table: Vec<u8> = []
+    let t = a.f(v8.BYTECODE_ARRAY_SOURCE_POSITION_TABLE)
+    if t.is_heap() && v8.instance_type(t) == v8.BYTE_ARRAY_TYPE { for i in 0..v8.byte_array_len(t) { table.push(t.u8_at(v8.FIXED_ARRAY_BASE_SIZE + i)) } }
+    let positions = v8.codegen.SourcePositionTableIterator.new(table, .JavaScriptOnly, false)
+    let it = v8.BytecodeArrayIterator.new(a)
+    while !it.done() {
+        let line = "  "
+        if !positions.done && positions.current.code_offset.to_u64() == it.offset() {
+            let p = "${positions.source_position().script_offset()}"
+            let blanks = ""
+            for _ in p.len()..4 { blanks.push(" ") }
+            line.push("/* $blanks$p ${if positions.current.is_statement { if positions.current.is_breakable { "S" } else { "s" } } else if positions.current.is_breakable { "E" } else { "e" }}> */ ")
+            positions.advance(table)
+        } else { line.push("              ") }
+        match it.scale {
+            .Double => line.push("B(Wide), ")
+            .Quadruple => line.push("B(ExtraWide), ")
+            _ => {}
+        }
+        line.push("B(${v8.bc_name(it.bytecode)})")
+        for i in 0..v8.bc_operand_count(it.bytecode) { line.push(", ${operand_text(iso, it, i)}") }
+        out.push("$line,")
+        it.advance()
+    }
+    out.push("]")
+    out.push("constant pool: [")
+    let pool = a.f(v8.BYTECODE_ARRAY_CONSTANT_POOL)
+    for i in 0..v8.fa_len(pool) { out.push("  ${constant_text(iso, v8.fa_get(pool, i))},") }
+    out.push("]")
+    out.push("handlers: [")
+    let handlers = v8.bytecode_handlers(a)
+    for i in 0..v8.byte_array_len(handlers) / 16 {
+        let at = v8.FIXED_ARRAY_BASE_SIZE + i * 16
+        out.push("  [${handlers.u32_at(at)}, ${handlers.u32_at(at + 4)}, ${handlers.u32_at(at + 8) >> 4}],")
+    }
+    out.push("]")
+    out
+}
+
+/// The outermost function of a script with this name
+fn find_function(iso: v8.Iso, script: v8.Val, name: str) -> v8.Val needs { v8.Rt } {
+    let infos = script.f(v8.SCRIPT_INFOS)
+    for i in 0..v8.fa_len(infos) {
+        let m = v8.wfa_get(infos, i)
+        if m.is_weak() && v8.has_type(m.val(), v8.SHARED_FUNCTION_INFO_TYPE) && v8.string_text(iso, v8.sfi_name(iso, m.val())) == name { return m.val() }
+    }
+    v8.fatal<v8.Val>("no function $name")
+}
+fn compile_case(iso: v8.Iso, o: Options, snippet: str) -> Vec<str> needs { v8.Rt } {
+    let source = if o.wrap { "function ${o.name}() {$snippet}\n${o.name}();" } else { snippet.clone() }
+    let details = v8.new_script_details(v8.NO_VAL)
+    if o.module { details.origin_options = v8.ORIGIN_IS_MODULE }
+    let compiled = try v8.compile_script(iso, v8.new_string(iso, source), details, false)
+    if compiled is .Ok(top) {
+        let shared = top
+        if o.print_callee {
+            let native = v8.native_context(iso)
+            let f = v8.new_js_function(iso, top, native)
+            if (try v8.call(iso, f, v8.ctx_get(native, v8.NC_GLOBAL_PROXY), [])) is .Ok(g) { shared = v8.function_shared(g) }
+        } else if !o.top_level { shared = find_function(iso, top.f(v8.SHARED_FUNCTION_INFO_SCRIPT), o.name) }
+        return bytecode_array_lines(iso, v8.sfi_data(shared))
+    }
+    let e = iso.root(v8.R_PENDING_EXCEPTION)
+    v8.clear_exception(iso)
+    ["threw ${v8.string_text(iso, v8.no_side_effects_to_string(iso, e))}"]
+}
+
+/// The golden files are read by `main`, which may not touch memory by address. The rest starts behind a C function, which may.
+extern service Runner {
+    fn run(text: [u8], name: [u8], options: u64) -> u64 = "v8b_run_golden";
+    /// Keeps the C function in the program.
+    @c_symbol("v8b_run_golden") fn address() -> std.ffi.CFn<u64>;
+}
+const ALL: u64 = 1
+const PRINT: u64 = 2
+@c_fn("v8b_run_golden")
+fn run_golden_entry(text: u64, text_len: u64, name: u64, name_len: u64, options: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { v8.Sys } {
+            let source = v8.with_bytes(text, text_len, |b| (std.text.from_utf8_slice(b) ?? "").clone())
+            let file = v8.with_bytes(name, name_len, |b| (std.text.from_utf8_slice(b) ?? "").clone())
+            let (good, bad) = run_golden(source, file, options & ALL != 0, options & PRINT != 0)
+            good << 32 | bad
+        }
+    }
+}
+fn write_line(line: str) needs { v8.Rt } {
+    let _ = v8.Sys.write(1, std.bytes.of_str(line))
+    let _ = v8.Sys.write(1, std.bytes.of_str("\n"))
+}
+/// Runs a golden file. Returns the numbers of the cases that match and of those that do not.
+pub fn run_golden(text: str, name: str, all: bool, print: bool) -> (u64, u64) needs { v8.Rt } {
+    let golden = parse_golden(text)
+    let flags: Vec<str> = ["--allow-natives-syntax", "--no-enable-lazy-source-positions", "--no-lazy", "--no-flush-bytecode", "--no-function-context-cells", "--no-compilation-cache"]
+    for f in golden.options.flags { flags.push(f.clone()) }
+    let iso = match v8.new_isolate_with_flags(flags.view_of()) {
+        .Ok((i, _)) => i,
+        .Err(e) => {
+            write_line("$name: $e")
+            return (0, golden.cases.len())
+        }
+    }
+    let _ = v8.create_environment(iso)
+    let good: u64 = 0
+    let bad: u64 = 0
+    for c in golden.cases {
+        let actual = compile_case(iso, golden.options, c.snippet)
+        let expected: Vec<str> = []
+        for l in c.expected { if l.trim().len() != 0 || expected.len() > 0 { expected.push(l.clone()) } }
+        while expected.len() > 0 && expected[expected.len() - 1].trim().len() == 0 { let _ = expected.try_pop() }
+        let same = actual.len() == expected.len()
+        for i in 0..std.num.min(actual.len(), expected.len()) { if actual[i].trim() != expected[i].trim() { same = false } }
+        if same {
+            good += 1
+            continue
+        }
+        bad += 1
+        write_line("$name:${c.line}: differs")
+        if print { for l in actual { write_line(l) } }
+        for i in 0..std.num.max(actual.len(), expected.len()) {
+            let a = if i < actual.len() { actual[i].trim() } else { "" }
+            let e = if i < expected.len() { expected[i].trim() } else { "" }
+            if a == e { continue }
+            write_line("    expected $e")
+            write_line("    actual   $a")
+            if !all { break }
+        }
+    }
+    iso.dispose()
+    (good, bad)
+}
+pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    let good: u64 = 0
+    let bad: u64 = 0
+    let options: u64 = 0
+    for a in std.os.args() {
+        if a == "--all" { options |= ALL } else if a == "--print" { options |= PRINT } else {
+            let bytes = std.sys.Fs.read(a)?
+            let r = provide { Runner } {
+                let _ = Runner.address()
+                Runner.run(bytes, std.bytes.of_str(a), options)
+            }
+            good += r >> 32
+            bad += r & 0xffff_ffff
+        }
+    }
+    std.sys.Stdio.write_out(std.bytes.of_str("$good match, $bad differ\n"))?
+    if bad == 0 { 0 } else { 1 }
+}
