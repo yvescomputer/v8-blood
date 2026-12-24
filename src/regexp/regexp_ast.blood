@@ -1,0 +1,533 @@
+/// Port of V8 src/regexp/regexp-ast.h, src/regexp/regexp-ast.cc
+///
+/// Trees live in a `Zone` arena and are addressed by u32 ids. Child lists, range lists, class strings and names are
+/// pooled in the zone too, so V8's in-place mutation of a shared `ZoneList` maps to mutation of one pooled list.
+namespace v8.regexp
+
+/// The null id.
+pub const NONE: u32 = 0xffffffff
+
+/// `Tree::kInfinity`
+pub const K_INFINITY: i32 = 0x7fffffff
+
+/// Budget of a recursive walk over trees or nodes (`Node::kRecursionBudget`).
+pub const RECURSION_BUDGET: i32 = 200
+
+@derive(Copy, Eq)
+pub enum TreeKind {
+    Disjunction
+    Alternative
+    Assertion
+    ClassRanges
+    ClassSetOperand
+    ClassSetExpression
+    Atom
+    Quantifier
+    Capture
+    Group
+    Lookaround
+    BackReference
+    Empty
+    Text
+}
+
+@derive(Copy, Eq)
+pub enum AssertionType { StartOfLine, StartOfInput, EndOfLine, EndOfInput, EndOfBuffer, Boundary, NonBoundary }
+
+@derive(Copy, Eq)
+pub enum QuantifierType { Greedy, NonGreedy, Possessive }
+
+@derive(Copy, Eq)
+pub enum LookaroundType { Lookahead, Lookbehind }
+
+@derive(Copy, Eq)
+pub enum SetOperation { Union, Intersection, Subtraction }
+
+/// V8's enum values are the class characters: `/\s/`, `/\S/`, `/\w/`, `/\W/`, `/\d/`, `/\D/`, the inverse of `/./`
+/// (`n`), `/./` and `/./s` (`*`). `Unset` stands for the empty optional.
+@derive(Copy, Eq)
+pub enum StandardCharacterSet {
+    Unset
+    Whitespace
+    NotWhitespace
+    Word
+    NotWord
+    Digit
+    NotDigit
+    LineTerminator
+    NotLineTerminator
+    Everything
+}
+
+/// The character V8 uses as the enum value.
+pub fn StandardCharacterSet.char(s: StandardCharacterSet) -> u8 {
+    match s {
+        .Unset => 0
+        .Whitespace => 's'
+        .NotWhitespace => 'S'
+        .Word => 'w'
+        .NotWord => 'W'
+        .Digit => 'd'
+        .NotDigit => 'D'
+        .LineTerminator => 'n'
+        .NotLineTerminator => '.'
+        .Everything => '*'
+    }
+}
+
+pub fn StandardCharacterSet.from_char(c: u32) -> StandardCharacterSet {
+    match c {
+        's' => .Whitespace
+        'S' => .NotWhitespace
+        'w' => .Word
+        'W' => .NotWord
+        'd' => .Digit
+        'D' => .NotDigit
+        'n' => .LineTerminator
+        '.' => .NotLineTerminator
+        '*' => .Everything
+        _ => .Unset
+    }
+}
+
+/// `ClassRanges::Flag`
+pub const CR_NEGATED: u32 = 1
+pub const CR_CONTAINS_SPLIT_SURROGATE: u32 = 2
+pub const CR_NO_CASE_FOLDING_NEEDED: u32 = 4
+pub const CR_IS_CERTAINLY_ONE_CODE_POINT: u32 = 8
+pub const CR_IS_CERTAINLY_TWO_CODE_POINTS: u32 = 16
+
+/// One entry of `CharacterClassStrings`: a string of code points and the tree that matches it.
+pub struct ClassString { chars: Vec<u32>, tree: u32 }
+
+@derive(Copy, Eq)
+pub struct TextElement { cp_offset: i32, is_atom: bool, tree: u32 }
+
+/// A parse tree. One flat record for every kind; the comment on a field names the kinds that use it.
+@derive(Copy)
+pub struct Tree {
+    kind: TreeKind
+    min_match: i32 = 0
+    max_match: i32 = 0
+    /// Quantifier, Capture (`NONE` until set), Group, Lookaround
+    body: u32 = 0xffffffff
+    /// Disjunction, Alternative, ClassSetExpression operands, BackReference captures: id in `Zone.lists`.
+    /// Text: id in `Zone.elements`
+    list: u32 = 0xffffffff
+    /// ClassRanges, ClassSetOperand: id in `Zone.ranges`
+    ranges: u32 = 0xffffffff
+    /// ClassSetOperand: id in `Zone.strings`, or `NONE`
+    strings: u32 = 0xffffffff
+    /// ClassRanges: `CR_*`
+    class_flags: u32 = 0
+    /// ClassRanges
+    standard: StandardCharacterSet = .Unset
+    /// Quantifier, Capture, Lookaround
+    index: i32 = 0
+    /// Quantifier
+    min: i32 = 0
+    max: i32 = 0
+    quantifier: QuantifierType = .Greedy
+    /// Assertion
+    assertion: AssertionType = .StartOfInput
+    /// ClassSetExpression
+    operation: SetOperation = .Union
+    is_negated: bool = false
+    may_contain_strings: bool = false
+    /// Capture, BackReference: id in `Zone.names`, or `NONE`
+    name: u32 = 0xffffffff
+    /// Capture
+    is_backreferenced: bool = false
+    /// Group
+    flags: u32 = 0
+    /// Lookaround
+    is_positive: bool = false
+    lookaround: LookaroundType = .Lookahead
+    capture_count: i32 = 0
+    capture_from: i32 = 0
+    /// Atom: a range of `Zone.chars`
+    data_start: u32 = 0
+    data_len: u32 = 0
+}
+
+pub struct Zone {
+    trees: Vec<Tree>
+    lists: Vec<Vec<u32>>
+    ranges: Vec<Vec<CharacterRange>>
+    elements: Vec<Vec<TextElement>>
+    strings: Vec<Vec<ClassString>>
+    names: Vec<Vec<u16>>
+    chars: Vec<u16>
+}
+
+pub fn Zone.new() -> Zone {
+    Zone { trees: [], lists: [], ranges: [], elements: [], strings: [], names: [], chars: [] }
+}
+
+pub fn Zone.tree(z: Zone, t: u32) -> Tree { z.trees[t.to_u64()] }
+pub fn Zone.add_tree(mut z: Zone, t: Tree) -> u32 {
+    z.trees.push(t)
+    (z.trees.len() - 1).to_u32()
+}
+pub fn Zone.add_list(mut z: Zone, move l: Vec<u32>) -> u32 {
+    z.lists.push(move l)
+    (z.lists.len() - 1).to_u32()
+}
+pub fn Zone.add_ranges(mut z: Zone, move l: Vec<CharacterRange>) -> u32 {
+    z.ranges.push(move l)
+    (z.ranges.len() - 1).to_u32()
+}
+pub fn Zone.add_strings(mut z: Zone, move l: Vec<ClassString>) -> u32 {
+    z.strings.push(move l)
+    (z.strings.len() - 1).to_u32()
+}
+pub fn Zone.add_name(mut z: Zone, move n: Vec<u16>) -> u32 {
+    z.names.push(move n)
+    (z.names.len() - 1).to_u32()
+}
+
+/// A code unit of an atom.
+@inline
+pub fn Zone.atom_char(z: Zone, atom: Tree, i: u64) -> u16 { z.chars[atom.data_start.to_u64() + i] }
+
+pub fn Zone.new_atom(mut z: Zone, data: [u16]) -> u32 {
+    let start = z.chars.len().to_u32()
+    for c in data { z.chars.push(c) }
+    z.new_atom_at(start, data.len().to_u32())
+}
+
+/// An atom over a part of `Zone.chars` that is already filled.
+pub fn Zone.new_atom_at(mut z: Zone, start: u32, len: u32) -> u32 {
+    z.add_tree(Tree {
+        kind: .Atom
+        min_match: len.to_i32()
+        max_match: len.to_i32()
+        data_start: start
+        data_len: len
+    })
+}
+
+pub fn Zone.new_empty(mut z: Zone) -> u32 { z.add_tree(Tree { kind: .Empty }) }
+
+pub fn Zone.new_assertion(mut z: Zone, t: AssertionType) -> u32 { z.add_tree(Tree { kind: .Assertion, assertion: t }) }
+
+pub fn Zone.new_disjunction(mut z: Zone, move alternatives: Vec<u32>) -> u32 {
+    let first = z.tree(alternatives[0])
+    let min_match = first.min_match
+    let max_match = first.max_match
+    for a in alternatives {
+        let t = z.tree(a)
+        min_match = std.num.min(min_match, t.min_match)
+        max_match = std.num.max(max_match, t.max_match)
+    }
+    let list = z.add_list(move alternatives)
+    z.add_tree(Tree { kind: .Disjunction, min_match, max_match, list })
+}
+
+priv fn increase_by(previous: i32, increase: i32) -> i32 {
+    if K_INFINITY - previous < increase { K_INFINITY } else { previous + increase }
+}
+
+pub fn Zone.new_alternative(mut z: Zone, move nodes: Vec<u32>) -> u32 {
+    let min_match: i32 = 0
+    let max_match: i32 = 0
+    for n in nodes {
+        let t = z.tree(n)
+        min_match = increase_by(min_match, t.min_match)
+        max_match = increase_by(max_match, t.max_match)
+    }
+    let list = z.add_list(move nodes)
+    z.add_tree(Tree { kind: .Alternative, min_match, max_match, list })
+}
+
+priv fn saturating_scale(count: i32, m: i32) -> i32 {
+    if count > 0 && m > K_INFINITY / count { K_INFINITY } else { count * m }
+}
+
+pub fn Zone.new_quantifier(mut z: Zone, min: i32, max: i32, quantifier: QuantifierType, index: i32, body: u32) -> u32 {
+    let b = z.tree(body)
+    z.add_tree(Tree {
+        kind: .Quantifier
+        min_match: saturating_scale(min, b.min_match)
+        max_match: saturating_scale(max, b.max_match)
+        body
+        min
+        max
+        quantifier
+        index
+    })
+}
+
+pub fn Zone.new_capture(mut z: Zone, index: i32) -> u32 { z.add_tree(Tree { kind: .Capture, index }) }
+
+pub fn Zone.set_capture_body(mut z: Zone, capture: u32, body: u32) {
+    let b = z.tree(body)
+    let c = capture.to_u64()
+    z.trees[c].body = body
+    z.trees[c].min_match = b.min_match
+    z.trees[c].max_match = b.max_match
+}
+
+pub fn Zone.new_group(mut z: Zone, body: u32, flags: Flags) -> u32 {
+    let b = z.tree(body)
+    z.add_tree(Tree { kind: .Group, min_match: b.min_match, max_match: b.max_match, body, flags: flags.bits })
+}
+
+pub fn Zone.new_lookaround(
+    mut z: Zone, body: u32, is_positive: bool, capture_count: i32, capture_from: i32, lookaround: LookaroundType, index: i32
+) -> u32 {
+    z.add_tree(Tree { kind: .Lookaround, body, is_positive, capture_count, capture_from, lookaround, index })
+}
+
+/// `captures` may be empty: a named back reference is patched after parsing.
+pub fn Zone.new_back_reference(mut z: Zone, move captures: Vec<u32>, name: u32) -> u32 {
+    let list = z.add_list(move captures)
+    z.add_tree(Tree { kind: .BackReference, max_match: K_INFINITY, list, name })
+}
+
+pub fn Zone.new_text(mut z: Zone) -> u32 {
+    z.elements.push([])
+    z.add_tree(Tree { kind: .Text, list: (z.elements.len() - 1).to_u32() })
+}
+
+/// The lengths of a class: `ClassRanges::min_match` and `max_match`.
+priv fn class_ranges_tree(ranges: u32, class_flags: u32, standard: StandardCharacterSet) -> Tree {
+    Tree {
+        kind: .ClassRanges
+        min_match: if (class_flags & CR_IS_CERTAINLY_TWO_CODE_POINTS) != 0 { 2 } else { 1 }
+        max_match: if (class_flags & CR_IS_CERTAINLY_ONE_CODE_POINT) != 0 { 1 } else { 2 }
+        ranges
+        class_flags
+        standard
+    }
+}
+
+/// `ranges` is an id in `Zone.ranges`. An empty set becomes the negated `Everything` range, in place.
+pub fn Zone.new_class_ranges(mut z: Zone, ranges: u32, class_flags: u32) -> u32 {
+    let flags = class_flags
+    let r = ranges.to_u64()
+    if z.ranges[r].len() == 0 {
+        z.ranges[r].push(CharacterRange.everything())
+        flags ^= CR_NEGATED
+    }
+    if (flags & (CR_NEGATED | CR_IS_CERTAINLY_TWO_CODE_POINTS)) == 0 && (flags & CR_NO_CASE_FOLDING_NEEDED) != 0 {
+        // Perhaps we can detect that it is always two code points.
+        let found_basic_plane = false
+        for x in z.ranges[r] {
+            if x.from < 0x10000 {
+                found_basic_plane = true
+                break
+            }
+        }
+        if !found_basic_plane { flags |= CR_IS_CERTAINLY_TWO_CODE_POINTS }
+    }
+    z.add_tree(class_ranges_tree(ranges, flags, .Unset))
+}
+
+/// A class that holds one standard set; its ranges are filled in on demand by `class_ranges_ranges`.
+pub fn Zone.new_standard_class(mut z: Zone, standard: StandardCharacterSet) -> u32 {
+    z.add_tree(class_ranges_tree(NONE, 0, standard))
+}
+
+/// `CharacterSet::ranges`: the id of the class's range list, created for a standard set on first use.
+pub fn Zone.class_ranges_ranges(mut z: Zone, class: u32) -> u32 {
+    let t = z.tree(class)
+    if t.ranges != NONE { return t.ranges }
+    let list: Vec<CharacterRange> = []
+    add_class_escape(t.standard, mut list, false)
+    let id = z.add_ranges(move list)
+    z.trees[class.to_u64()].ranges = id
+    id
+}
+
+pub fn Zone.new_class_set_operand(mut z: Zone, ranges: u32, strings: u32) -> u32 {
+    let min_match: i32 = 0
+    let max_match: i32 = 0
+    if z.ranges[ranges.to_u64()].len() != 0 {
+        min_match = 1
+        max_match = 2
+    }
+    if strings != NONE {
+        for i in 0..z.strings[strings.to_u64()].len() {
+            let t = z.tree(z.strings[strings.to_u64()][i].tree)
+            min_match = std.num.min(min_match, t.min_match)
+            max_match = std.num.max(max_match, t.max_match)
+        }
+    }
+    z.add_tree(Tree { kind: .ClassSetOperand, min_match, max_match, ranges, strings })
+}
+
+pub fn Zone.new_class_set_expression(
+    mut z: Zone, operation: SetOperation, is_negated: bool, may_contain_strings: bool, move operands: Vec<u32>
+) -> u32 {
+    let max_match: i32 = 0
+    if is_negated {
+        // Nothing is known about max matches of negated classes. Without strings a class matches one code point.
+        max_match = 2
+    } else {
+        for o in operands { max_match = std.num.max(max_match, z.tree(o).max_match) }
+    }
+    let list = z.add_list(move operands)
+    z.add_tree(Tree { kind: .ClassSetExpression, max_match, list, operation, is_negated, may_contain_strings })
+}
+
+/// `ClassSetExpression::Empty`
+pub fn Zone.new_empty_class_set(mut z: Zone, is_negated: bool) -> u32 {
+    let ranges = z.add_ranges([])
+    let op = z.new_class_set_operand(ranges, NONE)
+    z.new_class_set_expression(.Union, is_negated, false, [op])
+}
+
+pub fn Zone.has_strings(z: Zone, operand: Tree) -> bool {
+    operand.strings != NONE && z.strings[operand.strings.to_u64()].len() != 0
+}
+
+pub fn TreeKind.is_text_element(k: TreeKind) -> bool {
+    k is .ClassRanges | .ClassSetOperand | .ClassSetExpression | .Atom | .Text
+}
+
+/// `TextElement::length`
+pub fn Zone.element_length(z: Zone, e: TextElement) -> i32 {
+    if e.is_atom { z.tree(e.tree).data_len.to_i32() } else { 1 }
+}
+
+priv fn Zone.add_text_element(mut z: Zone, text: u32, e: TextElement) {
+    let len = z.element_length(e)
+    let t = text.to_u64()
+    let list = z.trees[t].list
+    z.elements[list.to_u64()].push(e)
+    z.trees[t].min_match += len
+    z.trees[t].max_match += len
+}
+
+/// `Tree::AppendToText`
+pub fn Zone.append_to_text(mut z: Zone, tree: u32, text: u32) {
+    let t = z.tree(tree)
+    match t.kind {
+        .Atom => z.add_text_element(text, TextElement { cp_offset: -1, is_atom: true, tree })
+        .ClassRanges => z.add_text_element(text, TextElement { cp_offset: -1, is_atom: false, tree })
+        .Text => {
+            for i in 0..z.elements[t.list.to_u64()].len() {
+                let e = z.elements[t.list.to_u64()][i]
+                z.add_text_element(text, e)
+            }
+        }
+        _ => trap("unreachable: tree is not a text element")
+    }
+}
+
+/// `CharacterClassStringLess`: longer strings first, then by code point.
+pub fn class_string_less(lhs: [u32], rhs: [u32]) -> bool {
+    if lhs.len() != rhs.len() { return lhs.len() > rhs.len() }
+    for i in 0..lhs.len() {
+        if lhs[i] != rhs[i] { return lhs[i] < rhs[i] }
+    }
+    false
+}
+
+/// The position of `chars` in the sorted `strings`, and whether it is there.
+pub fn class_strings_find(strings: [ClassString], chars: [u32]) -> (u64, bool) {
+    let lo: u64 = 0
+    let hi = strings.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if class_string_less(strings[mid].chars, chars) { lo = mid + 1 } else { hi = mid }
+    }
+    (lo, lo < strings.len() && !class_string_less(chars, strings[lo].chars))
+}
+
+/// `CharacterClassStrings::emplace`: keeps an existing entry.
+pub fn class_strings_insert(mut strings: Vec<ClassString>, move chars: Vec<u32>, tree: u32) {
+    let at = class_strings_find(strings, chars)
+    if !at.1 { strings.insert(at.0, ClassString { chars: move chars, tree }) }
+}
+
+/// `Interval`: closed; `from == -1` is empty, `from == -2` is invalid (the walk ran out of budget).
+@derive(Copy, Eq)
+pub struct Interval { from: i32, to: i32 }
+
+pub fn Interval.empty() -> Interval { Interval { from: -1, to: -2 } }
+pub fn Interval.invalid() -> Interval { Interval { from: -2, to: -2 } }
+pub fn Interval.is_empty(i: Interval) -> bool { i.from == -1 }
+pub fn Interval.is_valid(i: Interval) -> bool { i.from != -2 }
+pub fn Interval.contains(i: Interval, v: i32) -> bool { i.from <= v && v <= i.to }
+pub fn Interval.size(i: Interval) -> i32 { i.to - i.from + 1 }
+pub fn Interval.union(a: Interval, b: Interval) -> Interval {
+    if !a.is_valid() { return a }
+    if !b.is_valid() { return b }
+    if b.is_empty() { return a }
+    if a.is_empty() { return b }
+    Interval { from: std.num.min(a.from, b.from), to: std.num.max(a.to, b.to) }
+}
+
+/// `Tree::CaptureRegisters`. Recursion is bounded by the parser's nesting limit, so V8's `StackLimiter` never fires.
+pub fn Zone.capture_registers(z: Zone, tree: u32) -> Interval {
+    let t = z.trees[tree.to_u64()]
+    match t.kind {
+        .Group | .Lookaround | .Quantifier => z.capture_registers(t.body)
+        .Capture => {
+            let own = Interval { from: t.index * 2, to: t.index * 2 + 1 }
+            own.union(z.capture_registers(t.body))
+        }
+        .Alternative | .Disjunction => {
+            let result = Interval.empty()
+            for c in z.lists[t.list.to_u64()] { result = result.union(z.capture_registers(c)) }
+            result
+        }
+        _ => Interval.empty()
+    }
+}
+
+/// `Tree::IsCertainlyAnchoredAtStart`
+pub fn Zone.is_certainly_anchored_at_start(z: Zone, tree: u32, budget: i32) -> bool {
+    let t = z.trees[tree.to_u64()]
+    if t.kind is .Assertion { return t.assertion is .StartOfInput }
+    if budget < 0 { return false }
+    match t.kind {
+        .Alternative => {
+            for n in z.lists[t.list.to_u64()] {
+                if z.is_certainly_anchored_at_start(n, budget - 1) { return true }
+                if z.tree(n).max_match > 0 { return false }
+            }
+            false
+        }
+        .Disjunction => {
+            for n in z.lists[t.list.to_u64()] {
+                if !z.is_certainly_anchored_at_start(n, budget - 1) { return false }
+            }
+            true
+        }
+        .Lookaround => {
+            t.is_positive && t.lookaround is .Lookahead && z.is_certainly_anchored_at_start(t.body, budget - 1)
+        }
+        .Capture | .Group => z.is_certainly_anchored_at_start(t.body, budget - 1)
+        _ => false
+    }
+}
+
+/// `Tree::IsCertainlyAnchoredAtEnd`
+pub fn Zone.is_certainly_anchored_at_end(z: Zone, tree: u32, budget: i32) -> bool {
+    let t = z.trees[tree.to_u64()]
+    if t.kind is .Assertion { return t.assertion is .EndOfInput }
+    if budget < 0 { return false }
+    match t.kind {
+        .Alternative => {
+            let i = z.lists[t.list.to_u64()].len()
+            while i > 0 {
+                i -= 1
+                let n = z.lists[t.list.to_u64()][i]
+                if z.is_certainly_anchored_at_end(n, budget - 1) { return true }
+                if z.tree(n).max_match > 0 { return false }
+            }
+            false
+        }
+        .Disjunction => {
+            for n in z.lists[t.list.to_u64()] {
+                if !z.is_certainly_anchored_at_end(n, budget - 1) { return false }
+            }
+            true
+        }
+        .Capture | .Group => z.is_certainly_anchored_at_end(t.body, budget - 1)
+        _ => false
+    }
+}

@@ -1,0 +1,222 @@
+/// Port of V8 src/regexp/regexp-ast.h (CharacterRange), src/regexp/regexp-compiler-tonode.cc (CharacterRange set
+/// operations)
+namespace v8.regexp
+
+pub const MAX_CODE_POINT: u32 = 0x10ffff
+
+/// A closed interval of code points.
+@derive(Copy, Eq)
+pub struct CharacterRange { from: u32, to: u32 }
+
+pub fn CharacterRange.singleton(c: u32) -> CharacterRange { CharacterRange { from: c, to: c } }
+pub fn CharacterRange.range(from: u32, to: u32) -> CharacterRange requires from <= to && to <= MAX_CODE_POINT {
+    CharacterRange { from, to }
+}
+pub fn CharacterRange.everything() -> CharacterRange { CharacterRange { from: 0, to: MAX_CODE_POINT } }
+pub fn CharacterRange.contains(r: CharacterRange, c: u32) -> bool { r.from <= c && c <= r.to }
+pub fn CharacterRange.is_everything(r: CharacterRange, max: u32) -> bool { r.from == 0 && r.to >= max }
+pub fn CharacterRange.is_singleton(r: CharacterRange) -> bool { r.from == r.to }
+
+/// Canonical: increasing, non-overlapping, non-adjacent.
+pub fn ranges_is_canonical(ranges: [CharacterRange]) -> bool {
+    let n = ranges.len()
+    for i in 1..n {
+        if ranges[i].from <= ranges[i - 1].to + 1 { return false }
+    }
+    true
+}
+
+/// Inserts `insert` into the canonical prefix of length `count`; returns the prefix's new length.
+priv fn insert_range_in_canonical_list(mut list: Vec<CharacterRange>, count: u64, insert: CharacterRange) -> u64 {
+    let from = insert.from
+    let to = insert.to
+    let start_pos: u64 = 0
+    let end_pos = count
+    let i = count
+    while i > 0 {
+        i -= 1
+        let current = list[i]
+        if current.from > to + 1 {
+            end_pos = i
+        } else if current.to + 1 < from {
+            start_pos = i + 1
+            break
+        }
+    }
+    if start_pos == end_pos {
+        // Insert between existing ranges. The slot at `count` is free: it held the inserted range or an earlier hole.
+        let k = count
+        while k > start_pos {
+            list[k] = list[k - 1]
+            k -= 1
+        }
+        list[start_pos] = insert
+        return count + 1
+    }
+    let new_from = std.num.min(list[start_pos].from, from)
+    let new_to = std.num.max(list[end_pos - 1].to, to)
+    // Replace the ranges from start_pos to end_pos - 1 and move the rest down.
+    let dst = start_pos + 1
+    if dst != end_pos {
+        for src in end_pos..count {
+            list[dst] = list[src]
+            dst += 1
+        }
+    }
+    list[start_pos] = CharacterRange.range(new_from, new_to)
+    count + 1 - (end_pos - start_pos)
+}
+
+/// `CharacterRange::Canonicalize`
+pub fn ranges_canonicalize(mut list: Vec<CharacterRange>) {
+    let n = list.len()
+    if n <= 1 { return }
+    let max = list[0].to
+    let i: u64 = 1
+    while i < n {
+        let current = list[i]
+        if current.from <= max + 1 { break }
+        max = current.to
+        i += 1
+    }
+    if i == n { return }
+    let num_canonical = i
+    for read in i..n {
+        let r = list[read]
+        num_canonical = insert_range_in_canonical_list(mut list, num_canonical, r)
+    }
+    list.truncate(num_canonical)
+}
+
+/// `CharacterRange::Negate`; `ranges` must be canonical.
+pub fn ranges_negate(ranges: [CharacterRange]) -> Vec<CharacterRange> {
+    let out: Vec<CharacterRange> = []
+    let n = ranges.len()
+    let from: u32 = 0
+    let i: u64 = 0
+    if n > 0 && ranges[0].from == 0 {
+        from = ranges[0].to + 1
+        i = 1
+    }
+    while i < n {
+        let r = ranges[i]
+        out.push(CharacterRange.range(from, r.from - 1))
+        from = r.to + 1
+        i += 1
+    }
+    if from <= MAX_CODE_POINT { out.push(CharacterRange.range(from, MAX_CODE_POINT)) }
+    out
+}
+
+/// `CharacterRange::Intersect`; both sides canonical.
+pub fn ranges_intersect(lhs: [CharacterRange], rhs: [CharacterRange]) -> Vec<CharacterRange> {
+    let out: Vec<CharacterRange> = []
+    let l: u64 = 0
+    let r: u64 = 0
+    while l < lhs.len() && r < rhs.len() {
+        if lhs[l].to < rhs[r].from { l += 1; continue }
+        if rhs[r].to < lhs[l].from { r += 1; continue }
+        let from = std.num.max(lhs[l].from, rhs[r].from)
+        let to = std.num.min(lhs[l].to, rhs[r].to)
+        out.push(CharacterRange.range(from, to))
+        if to == lhs[l].to { l += 1 } else { r += 1 }
+    }
+    out
+}
+
+/// `CharacterRange::Intersects`
+pub fn ranges_intersects(lhs: [CharacterRange], rhs: [CharacterRange]) -> bool {
+    let l: u64 = 0
+    let r: u64 = 0
+    while l < lhs.len() && r < rhs.len() {
+        if lhs[l].to < rhs[r].from {
+            l += 1
+        } else if rhs[r].to < lhs[l].from {
+            r += 1
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+/// `CharacterRange::Subtract`; both sides canonical.
+pub fn ranges_subtract(src: [CharacterRange], to_remove: [CharacterRange]) -> Vec<CharacterRange> {
+    let out: Vec<CharacterRange> = []
+    if src.len() == 0 { return out }
+    let si: u64 = 0
+    let ri: u64 = 0
+    let from = src[0].from
+    let to = src[0].to
+    while si < src.len() && ri < to_remove.len() {
+        let rem = to_remove[ri]
+        if rem.to < from {
+            // (a) Non-overlapping, ignore the current to_remove range.
+            ri += 1
+            continue
+        }
+        let advance = false
+        if to < rem.from {
+            // (b) Non-overlapping, add the full current range.
+            out.push(CharacterRange.range(from, to))
+            advance = true
+        } else if from >= rem.from && to <= rem.to {
+            // (c) Fully covered.
+            advance = true
+        } else if from < rem.from && to > rem.to {
+            // (d) Split the current range.
+            out.push(CharacterRange.range(from, rem.from - 1))
+            from = rem.to + 1
+            ri += 1
+        } else if from < rem.from {
+            // (e) End the current range.
+            to = rem.from - 1
+            out.push(CharacterRange.range(from, to))
+            advance = true
+        } else {
+            // (f) Modify the start of the current range.
+            from = rem.to + 1
+            ri += 1
+        }
+        if advance {
+            si += 1
+            if si < src.len() {
+                from = src[si].from
+                to = src[si].to
+            } else {
+                from = MAX_CODE_POINT + 1
+            }
+        }
+    }
+    // The last range may have been modified by the last to_remove range (cases d and f).
+    if from <= to { out.push(CharacterRange.range(from, to)) }
+    si += 1
+    while si < src.len() {
+        out.push(src[si])
+        si += 1
+    }
+    out
+}
+
+/// `CharacterRange::ClampToOneByte`; `ranges` must be canonical.
+pub fn ranges_clamp_to_one_byte(mut ranges: Vec<CharacterRange>) {
+    let n = ranges.len()
+    while n > 0 {
+        let r = ranges[n - 1]
+        if r.from <= 0xff {
+            ranges[n - 1] = CharacterRange { from: r.from, to: std.num.min(r.to, 0xff) }
+            break
+        }
+        n -= 1
+    }
+    ranges.truncate(n)
+}
+
+/// `CharacterRange::Equals`
+pub fn ranges_equal(lhs: [CharacterRange], rhs: [CharacterRange]) -> bool {
+    if lhs.len() != rhs.len() { return false }
+    for i in 0..lhs.len() {
+        if lhs[i] != rhs[i] { return false }
+    }
+    true
+}
