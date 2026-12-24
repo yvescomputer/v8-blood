@@ -1,0 +1,427 @@
+/// Port of V8 src/codegen/x64/macro-assembler-x64.cc (fields of heap objects, write barriers, type checks and the
+/// assertions of `--debug-code`)
+///
+/// This build has no pointer compression and no sandbox, so a tagged field is a full word, protected and trusted
+/// pointers are tagged fields, and the code that only sandboxed builds emit is left out.
+namespace v8.codegen.x64
+
+/// `[object + offset]` for a tagged object pointer.
+pub fn FieldOperand(object: Register, offset: i32) -> Operand { mem(object, offset - 1) }
+pub fn FieldOperand_indexed(object: Register, index: Register, scale: ScaleFactor, offset: i32) -> Operand {
+    mem_indexed(object, index, scale, offset - 1)
+}
+fn not_aliased(regs: [Register]) {
+    let seen = RegList {}
+    for r in regs {
+        if r.is_valid() {
+            v8.codegen.check(!seen.has(r), "registers must be different")
+            seen.set(r)
+        }
+    }
+}
+
+pub fn Assembler.LoadTaggedField(mut a: Assembler, destination: Register, field_operand: Operand) { a.movq(destination, field_operand) }
+pub fn Assembler.LoadTaggedFieldWithoutDecompressing(mut a: Assembler, destination: Register, field_operand: Operand) { a.movq(destination, field_operand) }
+pub fn Assembler.LoadTaggedSignedField(mut a: Assembler, destination: Register, field_operand: Operand) { a.movq(destination, field_operand) }
+pub fn Assembler.LoadProtectedPointerField(mut a: Assembler, destination: Register, field_operand: Operand) { a.LoadTaggedField(destination, field_operand) }
+pub fn Assembler.LoadTrustedPointerField(mut a: Assembler, destination: Register, field_operand: Operand) { a.LoadTaggedField(destination, field_operand) }
+pub fn Assembler.StoreTrustedPointerField(mut a: Assembler, dst_field_operand: Operand, value: Register) { a.StoreTaggedField(dst_field_operand, value) }
+pub fn Assembler.LoadCodePointerField(mut a: Assembler, destination: Register, field_operand: Operand) { a.LoadTrustedPointerField(destination, field_operand) }
+pub fn Assembler.StoreCodePointerField(mut a: Assembler, dst_field_operand: Operand, value: Register) { a.StoreTrustedPointerField(dst_field_operand, value) }
+/// A pointer to memory outside the heap; without a pointer table it is the raw address.
+pub fn Assembler.LoadExternalPointerField(mut a: Assembler, destination: Register, field_operand: Operand) { a.movq(destination, field_operand) }
+pub fn Assembler.PushTaggedField(mut a: Assembler, field_operand: Operand) { a.Push(field_operand) }
+pub fn Assembler.SmiUntagField(mut a: Assembler, dst: Register, src: Operand) { a.SmiUntag2(dst, src) }
+pub fn Assembler.SmiUntagFieldUnsigned(mut a: Assembler, dst: Register, src: Operand) { a.SmiUntagUnsigned2(dst, src) }
+pub fn Assembler.StoreTaggedField<S: RegImm>(mut a: Assembler, dst_field_operand: Operand, value: S) { a.movq(dst_field_operand, value.loc()) }
+pub fn Assembler.StoreTaggedSignedField(mut a: Assembler, dst_field_operand: Operand, value: v8.codegen.Smi) {
+    a.Move_smi(kScratchRegister, value)
+    a.movq(dst_field_operand, kScratchRegister)
+}
+pub fn Assembler.AtomicStoreTaggedField(mut a: Assembler, dst_field_operand: Operand, value: Register) {
+    a.movq(kScratchRegister, value)
+    a.xchgq(kScratchRegister, dst_field_operand)
+}
+
+pub fn Assembler.LoadMap(mut a: Assembler, destination: Register, object: Register) { a.LoadTaggedField(destination, FieldOperand(object, 0)) }
+pub fn Assembler.LoadFeedbackCell(mut a: Assembler, dst: Register, closure: Register) {
+    a.LoadTaggedField(dst, FieldOperand(closure, a.masm.heap.js_function_feedback_cell))
+}
+/// Loads the feedback vector out of its cell, or undefined and jumps to `fbv_undef` when there is none.
+pub fn Assembler.LoadFeedbackVectorFromCell(mut a: Assembler, dst: Register, feedback_cell: Register, scratch: Register, fbv_undef: v8.codegen.Label, distance: v8.codegen.Distance = .Far) {
+    let done = a.new_label()
+    a.LoadTaggedField(dst, FieldOperand(feedback_cell, a.masm.heap.feedback_cell_value))
+    a.IsObjectType(dst, a.masm.heap.feedback_vector_type, scratch)
+    a.j_near(equal, done)
+    a.LoadRoot(dst, root(a.masm.roots.undefined_value))
+    a.jmp_d(fbv_undef, distance)
+    a.bind(done)
+}
+pub fn Assembler.LoadFeedbackVector(mut a: Assembler, dst: Register, closure: Register, fbv_undef: v8.codegen.Label, distance: v8.codegen.Distance = .Far) {
+    a.LoadFeedbackCell(dst, closure)
+    a.LoadFeedbackVectorFromCell(dst, dst, rcx, fbv_undef, distance)
+}
+pub fn Assembler.LoadInterpreterDataBytecodeArray(mut a: Assembler, destination: Register, interpreter_data: Register) {
+    a.LoadProtectedPointerField(destination, FieldOperand(interpreter_data, a.masm.heap.interpreter_data_bytecode_array))
+}
+pub fn Assembler.LoadInterpreterDataInterpreterTrampoline(mut a: Assembler, destination: Register, interpreter_data: Register) {
+    a.LoadProtectedPointerField(destination, FieldOperand(interpreter_data, a.masm.heap.interpreter_data_interpreter_trampoline))
+}
+/// Loads slot `index` of the native context of the current context.
+pub fn Assembler.LoadNativeContextSlot(mut a: Assembler, dst: Register, index: i32) {
+    a.LoadMap(dst, rsi)
+    a.LoadTaggedField(dst, FieldOperand(dst, a.masm.heap.map_constructor_or_back_pointer_or_native_context))
+    a.LoadTaggedField(dst, FieldOperand(dst, a.masm.heap.context_elements + index * 8))
+}
+/// Jumps when a weak reference is cleared, otherwise makes it a strong one.
+pub fn Assembler.LoadWeakValue(mut a: Assembler, in_out: Register, target_if_cleared: v8.codegen.Label) {
+    a.cmpl(in_out, imm(3))
+    a.j(equal, target_if_cleared)
+    a.andq(in_out, imm(-3))
+}
+/// Lower half of a cleared weak reference.
+pub fn Assembler.ClearedValue(_a: Assembler) -> Immediate { imm(3) }
+
+/// Rows of the table that maps a function's dispatch handle to its entry point and parameter count.
+fn Assembler.dispatch_row(mut a: Assembler, offset: Register, dispatch_handle: Register) {
+    let layout = a.masm.isolate
+    a.movq(kScratchRegister, a.IsolateFieldAsOperand(layout.js_dispatch_table, "JS dispatch table"))
+    a.movq(offset, dispatch_handle)
+    a.shrl(offset, imm(a.masm.heap.js_dispatch_handle_shift))
+    a.shll(offset, imm(a.masm.heap.js_dispatch_entry_size_log2))
+}
+pub fn Assembler.LoadEntrypointFromJSDispatchTable(mut a: Assembler, destination: Register, dispatch_handle: Register) {
+    not_aliased([destination, dispatch_handle, kScratchRegister])
+    a.dispatch_row(destination, dispatch_handle)
+    a.movq(destination, mem_indexed(kScratchRegister, destination, times_1, a.masm.heap.js_dispatch_entry_entrypoint))
+}
+pub fn Assembler.LoadParameterCountFromJSDispatchTable(mut a: Assembler, destination: Register, dispatch_handle: Register) {
+    not_aliased([destination, dispatch_handle, kScratchRegister])
+    a.dispatch_row(destination, dispatch_handle)
+    a.movzxwq(destination, mem_indexed(kScratchRegister, destination, times_1, a.masm.heap.js_dispatch_entry_parameter_count))
+}
+pub fn Assembler.LoadEntrypointAndParameterCountFromJSDispatchTable(mut a: Assembler, entrypoint: Register, parameter_count: Register, dispatch_handle: Register) {
+    not_aliased([entrypoint, parameter_count, dispatch_handle, kScratchRegister])
+    a.dispatch_row(parameter_count, dispatch_handle)
+    a.movq(entrypoint, mem_indexed(kScratchRegister, parameter_count, times_1, a.masm.heap.js_dispatch_entry_entrypoint))
+    a.movzxwq(parameter_count, mem_indexed(kScratchRegister, parameter_count, times_1, a.masm.heap.js_dispatch_entry_parameter_count))
+}
+/// Pushes a dispatch handle; it looks like a Smi, so the collector does not touch it.
+pub fn Assembler.PushDispatchHandle(mut a: Assembler, dispatch_handle: Register, scratch: Register) {
+    not_aliased([dispatch_handle, scratch, kScratchRegister])
+    a.Push(dispatch_handle)
+    a.AssertSmi(dispatch_handle)
+}
+pub fn Assembler.PopDispatchHandle(mut a: Assembler, dispatch_handle: Register, scratch: Register) {
+    not_aliased([dispatch_handle, scratch, kScratchRegister])
+    a.Pop(dispatch_handle)
+}
+
+/// Registers of `WriteBarrierDescriptor`.
+pub const WRITE_BARRIER_OBJECT_REGISTER: Register = rdi
+pub const WRITE_BARRIER_SLOT_ADDRESS_REGISTER: Register = rbx
+/// The registers a call of a write barrier stub with these arguments must save.
+fn write_barrier_saved_registers(object: Register, slot_address: Register) -> RegList {
+    not_aliased([object, slot_address])
+    let saved = RegList {}
+    if object != WRITE_BARRIER_OBJECT_REGISTER { saved.set(WRITE_BARRIER_OBJECT_REGISTER) }
+    if slot_address.is_valid() && slot_address != WRITE_BARRIER_SLOT_ADDRESS_REGISTER { saved.set(WRITE_BARRIER_SLOT_ADDRESS_REGISTER) }
+    saved
+}
+pub fn Assembler.CallEphemeronKeyBarrier(mut a: Assembler, object: Register, slot_address: Register, fp_mode: v8.codegen.SaveFPRegsMode) {
+    not_aliased([object, slot_address])
+    let registers = write_barrier_saved_registers(object, slot_address)
+    let _ = a.PushAll(registers)
+    a.MovePair(WRITE_BARRIER_SLOT_ADDRESS_REGISTER, slot_address, WRITE_BARRIER_OBJECT_REGISTER, object)
+    let builtins = a.masm.builtins
+    a.CallBuiltin(if fp_mode == .Save { builtins.ephemeron_key_barrier_save_fp } else { builtins.ephemeron_key_barrier_ignore_fp })
+    let _ = a.PopAll(registers)
+}
+pub fn Assembler.CallRecordWriteStubSaveRegisters(mut a: Assembler, object: Register, slot_address: Register, fp_mode: v8.codegen.SaveFPRegsMode, mode: v8.codegen.StubCallMode = .CallBuiltinPointer) {
+    not_aliased([object, slot_address])
+    let registers = write_barrier_saved_registers(object, slot_address)
+    let _ = a.PushAll(registers)
+    a.MovePair(WRITE_BARRIER_OBJECT_REGISTER, object, WRITE_BARRIER_SLOT_ADDRESS_REGISTER, slot_address)
+    a.CallRecordWriteStub(WRITE_BARRIER_OBJECT_REGISTER, WRITE_BARRIER_SLOT_ADDRESS_REGISTER, fp_mode, mode)
+    let _ = a.PopAll(registers)
+}
+/// Calls the write barrier. WebAssembly code calls through its module's jump table: the relocation entry holds
+/// the builtin's number.
+pub fn Assembler.CallRecordWriteStub(mut a: Assembler, object: Register, slot_address: Register, fp_mode: v8.codegen.SaveFPRegsMode, mode: v8.codegen.StubCallMode = .CallBuiltinPointer) {
+    v8.codegen.check(object == WRITE_BARRIER_OBJECT_REGISTER && slot_address == WRITE_BARRIER_SLOT_ADDRESS_REGISTER, "the write barrier stub has fixed registers")
+    let builtins = a.masm.builtins
+    let target = if fp_mode == .Save { builtins.record_write_save_fp } else { builtins.record_write_ignore_fp }
+    if mode == .CallWasmRuntimeStub {
+        a.near_call(required(target.id, "write barrier builtin"), v8.codegen.RelocMode.WASM_STUB_CALL)
+    } else {
+        a.CallBuiltin(target)
+    }
+}
+pub fn Assembler.CallVerifySkippedWriteBarrierStubSaveRegisters(mut a: Assembler, object: Register, value: Register, fp_mode: v8.codegen.SaveFPRegsMode) {
+    let _ = a.PushCallerSaved(fp_mode)
+    a.CallVerifySkippedWriteBarrierStub(object, value)
+    let _ = a.PopCallerSaved(fp_mode)
+}
+pub fn Assembler.CallVerifySkippedWriteBarrierStub(mut a: Assembler, object: Register, value: Register) {
+    a.MovePair(rdi, object, rsi, value)
+    a.PrepareCallCFunction(2)
+    let _ = a.CallCFunction(a.masm.runtime.verify_skipped_write_barrier, 2)
+}
+/// Write barrier for the field at `offset` of `object`, after `value` was stored there. Clobbers `value` and
+/// `slot_address`.
+pub fn Assembler.RecordWriteField(mut a: Assembler, object: Register, offset: i32, value: Register, slot_address: Register, save_fp: v8.codegen.SaveFPRegsMode, smi_check: v8.codegen.SmiCheck = .Inline) {
+    not_aliased([object, value, slot_address])
+    let done = a.new_label()
+    if smi_check == .Inline { a.JumpIfSmi(value, done) }
+    v8.codegen.check(offset & 7 == 0, "the field is not aligned")
+    a.leaq(slot_address, FieldOperand(object, offset))
+    if a.slow_debug_code() {
+        let ok = a.new_label()
+        a.testb(slot_address, imm(7))
+        a.j_near(zero, ok)
+        a.int3()
+        a.bind(ok)
+    }
+    a.RecordWrite(object, slot_address, value, save_fp, .Omit)
+    a.bind(done)
+    if a.slow_debug_code() { a.zap(value, slot_address) }
+}
+fn Assembler.zap(mut a: Assembler, first: Register, second: Register) {
+    a.Move_int(first, v8.codegen.ZAP_VALUE.to_i64())
+    a.Move_int(second, v8.codegen.ZAP_VALUE.to_i64())
+}
+/// Write barrier for `value` stored at `slot_address` inside `object`.
+pub fn Assembler.RecordWrite(mut a: Assembler, object: Register, slot_address: Register, value: Register, fp_mode: v8.codegen.SaveFPRegsMode, smi_check: v8.codegen.SmiCheck = .Inline) {
+    not_aliased([object, slot_address, value])
+    a.AssertNotSmi(object)
+    if a.masm.disable_write_barriers { return }
+    if a.slow_debug_code() {
+        let ok = a.new_label()
+        a.cmpq(value, mem(slot_address, 0))
+        a.j_near(equal, ok)
+        a.int3()
+        a.bind(ok)
+    }
+    let done = a.new_label()
+    if smi_check == .Inline { a.JumpIfSmi(value, done) }
+    a.CheckPageFlag(value, value, PAGE_POINTERS_TO_HERE_ARE_INTERESTING, zero, done)
+    a.CheckPageFlag(object, value, PAGE_POINTERS_FROM_HERE_ARE_INTERESTING, zero, done)
+    a.CallRecordWriteStub(object, slot_address, fp_mode)
+    a.bind(done)
+    if a.slow_debug_code() { a.zap(slot_address, value) }
+}
+/// Address of the page `object` is on.
+pub fn Assembler.MemoryChunkHeaderFromObject(mut a: Assembler, object: Register, header: Register) {
+    let mask = imm(~a.masm.heap.page_alignment_mask)
+    if header == object {
+        a.andq(header, mask)
+    } else {
+        a.movq(header, mask)
+        a.andq(header, object)
+    }
+}
+/// Tests flags of `object`'s page. `scratch` may be the object.
+pub fn Assembler.CheckPageFlag(mut a: Assembler, object: Register, scratch: Register, mask: i32, cc: Condition, condition_met: v8.codegen.Label, distance: v8.codegen.Distance = .Far) {
+    v8.codegen.check(cc == zero || cc == not_zero, "CheckPageFlag tests for zero or not zero")
+    let flags = required(a.masm.heap.page_flags, "page flags word")
+    a.MemoryChunkHeaderFromObject(object, scratch)
+    if mask < 256 { a.testb(mem(scratch, flags), imm(mask)) } else { a.testl(mem(scratch, flags), imm(mask)) }
+    a.j_d(cc, condition_met, distance)
+}
+pub fn Assembler.JumpIfMarking(mut a: Assembler, is_marking: v8.codegen.Label, distance: v8.codegen.Distance = .Far) {
+    a.cmpb(a.IsolateFieldAsOperand(a.masm.isolate.is_marking_flag, "marking flag"), imm(0))
+    a.j_d(not_equal, is_marking, distance)
+}
+pub fn Assembler.JumpIfNotMarking(mut a: Assembler, not_marking: v8.codegen.Label, distance: v8.codegen.Distance = .Far) {
+    a.cmpb(a.IsolateFieldAsOperand(a.masm.isolate.is_marking_flag, "marking flag"), imm(0))
+    a.j_d(equal, not_marking, distance)
+}
+/// Jumps to `ok` when leaving out the write barrier was right: the value never moves, or the object is young.
+pub fn Assembler.PreCheckSkippedWriteBarrier(mut a: Assembler, object: Register, value: Register, scratch: Register, ok: v8.codegen.Label) {
+    not_aliased([object, scratch])
+    not_aliased([value, scratch])
+    a.CheckPageFlag(value, scratch, PAGE_IS_IN_READ_ONLY_HEAP, not_zero, ok)
+    let layout = a.masm.isolate
+    let last = a.IsolateFieldAsOperand(layout.last_young_allocation, "last young allocation")
+    let check_in_young = a.new_label()
+    a.leaq(scratch, mem(object, -1))
+    a.cmpq(scratch, last)
+    a.j(equal, check_in_young)
+    let not_ok = a.new_label()
+    a.movq(scratch, last)
+    a.cmpq(scratch, a.IsolateFieldAsOperand(layout.new_allocation_info_start, "start of the allocation area"))
+    a.j(below, not_ok)
+    a.cmpq(scratch, object)
+    a.j(above_equal, not_ok)
+    a.cmpq(object, a.IsolateFieldAsOperand(layout.new_allocation_info_top, "top of the allocation area"))
+    a.j(above_equal, not_ok)
+    a.bind(check_in_young)
+    a.CheckPageFlag(object, scratch, PAGE_IS_IN_YOUNG_GENERATION, not_zero, ok)
+    a.bind(not_ok)
+}
+
+/// Compares the instance type of `heap_object` with `instance_type`; `map` receives the map.
+pub fn Assembler.IsObjectType(mut a: Assembler, heap_object: Register, instance_type: i32, map: Register) { a.CmpObjectType(heap_object, instance_type, map) }
+/// `below_equal` holds afterwards when the instance type is in the range.
+pub fn Assembler.IsObjectTypeInRange(mut a: Assembler, heap_object: Register, lower_limit: i32, higher_limit: i32, scratch: Register) {
+    a.LoadMap(scratch, heap_object)
+    a.CmpInstanceTypeRange(scratch, scratch, lower_limit, higher_limit)
+}
+pub fn Assembler.JumpIfJSAnyIsNotPrimitive(mut a: Assembler, heap_object: Register, scratch: Register, target: v8.codegen.Label, distance: v8.codegen.Distance = .Far, cc: Condition = above_equal) {
+    v8.codegen.check(cc == below || cc == above_equal, "JumpIfJSAnyIsNotPrimitive compares unsigned")
+    a.CmpObjectType(heap_object, a.masm.heap.first_js_receiver_type, scratch)
+    a.j_d(cc, target, distance)
+}
+pub fn Assembler.JumpIfJSAnyIsPrimitive(mut a: Assembler, heap_object: Register, scratch: Register, target: v8.codegen.Label, distance: v8.codegen.Distance = .Far) {
+    a.JumpIfJSAnyIsNotPrimitive(heap_object, scratch, target, distance, below)
+}
+pub fn Assembler.CmpObjectType(mut a: Assembler, heap_object: Register, instance_type: i32, map: Register) {
+    a.LoadMap(map, heap_object)
+    a.CmpInstanceType(map, instance_type)
+}
+pub fn Assembler.CmpInstanceType(mut a: Assembler, map: Register, instance_type: i32) {
+    a.cmpw(FieldOperand(map, a.masm.heap.map_instance_type), imm(instance_type))
+}
+pub fn Assembler.CmpInstanceTypeRange(mut a: Assembler, map: Register, instance_type_out: Register, lower_limit: i32, higher_limit: i32) {
+    v8.codegen.check(lower_limit < higher_limit, "empty range of instance types")
+    a.movzxwl(instance_type_out, FieldOperand(map, a.masm.heap.map_instance_type))
+    a.CompareRange(instance_type_out, lower_limit.to_u32(), higher_limit.to_u32())
+}
+pub fn Assembler.TestCodeIsMarkedForDeoptimization(mut a: Assembler, code: Register) {
+    a.testb(FieldOperand(code, a.masm.heap.code_flags), imm(1 << a.masm.heap.code_marked_for_deoptimization_bit))
+}
+pub fn Assembler.TestCodeIsTurbofanned(mut a: Assembler, code: Register) {
+    a.testl(FieldOperand(code, a.masm.heap.code_flags), imm(1 << a.masm.heap.code_is_turbofanned_bit))
+}
+
+pub fn Assembler.AssertFeedbackCell(mut a: Assembler, object: Register, scratch: Register) {
+    if !a.debug_code() { return }
+    a.IsObjectType(object, a.masm.heap.feedback_cell_type, scratch)
+    a.Assert(equal, .ExpectedFeedbackCell)
+}
+pub fn Assembler.AssertFeedbackVector(mut a: Assembler, object: Register, scratch: Register) {
+    if !a.debug_code() { return }
+    a.IsObjectType(object, a.masm.heap.feedback_vector_type, scratch)
+    a.Assert(equal, .ExpectedFeedbackVector)
+}
+/// Without pointer compression every word is a full pointer, so there is no cage to check.
+pub fn Assembler.AssertSmiOrHeapObjectInMainCompressionCage(_a: Assembler, _object: Register) {}
+pub fn Assembler.AssertZeroExtended(mut a: Assembler, int32_register: Register) {
+    if !a.slow_debug_code() { return }
+    v8.codegen.check(int32_register != kScratchRegister, "AssertZeroExtended needs the scratch register")
+    a.movl(kScratchRegister, imm(-1))
+    a.cmpq(int32_register, kScratchRegister)
+    a.Check(below_equal, .Value32BitValueInRegisterIsNotZeroExtended)
+}
+fn Assembler.assert_type(mut a: Assembler, object: Register, instance_type: i32, if_smi: v8.codegen.AbortReason, reason: v8.codegen.AbortReason) {
+    if !a.debug_code() { return }
+    a.testb(object, imm(1))
+    a.Check(not_equal, if_smi)
+    a.Push(object)
+    a.LoadMap(object, object)
+    a.CmpInstanceType(object, instance_type)
+    a.popq(object)
+    a.Check(equal, reason)
+}
+fn Assembler.assert_type_range(mut a: Assembler, object: Register, type_out: Register, first: i32, last: i32, if_smi: v8.codegen.AbortReason, reason: v8.codegen.AbortReason) {
+    if !a.debug_code() { return }
+    a.testb(object, imm(1))
+    a.Check(not_equal, if_smi)
+    a.Push(object)
+    a.LoadMap(object, object)
+    a.CmpInstanceTypeRange(object, type_out, first, last)
+    a.Pop(object)
+    a.Check(below_equal, reason)
+}
+pub fn Assembler.AssertMap(mut a: Assembler, object: Register) { a.assert_type(object, a.masm.heap.map_type, .OperandIsNotAMap, .OperandIsNotAMap) }
+pub fn Assembler.AssertCode(mut a: Assembler, object: Register) { a.assert_type(object, a.masm.heap.code_type, .OperandIsNotACode, .OperandIsNotACode) }
+pub fn Assembler.AssertBoundFunction(mut a: Assembler, object: Register) {
+    a.assert_type(object, a.masm.heap.js_bound_function_type, .OperandIsASmiAndNotABoundFunction, .OperandIsNotABoundFunction)
+}
+pub fn Assembler.AssertFunction(mut a: Assembler, object: Register) {
+    let h = a.masm.heap
+    a.assert_type_range(object, object, h.first_js_function_type, h.last_js_function_type, .OperandIsASmiAndNotAFunction, .OperandIsNotAFunction)
+}
+pub fn Assembler.AssertCallableFunction(mut a: Assembler, object: Register) {
+    let h = a.masm.heap
+    a.assert_type_range(object, object, h.first_callable_js_function_type, h.last_callable_js_function_type, .OperandIsASmiAndNotAFunction, .OperandIsNotACallableFunction)
+}
+pub fn Assembler.AssertGeneratorObject(mut a: Assembler, object: Register) {
+    let h = a.masm.heap
+    a.assert_type_range(object, kScratchRegister, h.first_js_generator_object_type, h.last_js_generator_object_type, .OperandIsASmiAndNotAGeneratorObject, .OperandIsNotAGeneratorObject)
+}
+pub fn Assembler.AssertConstructor(mut a: Assembler, object: Register) {
+    if !a.debug_code() { return }
+    a.testb(object, imm(1))
+    a.Check(not_equal, .OperandIsASmiAndNotAConstructor)
+    a.Push(object)
+    a.LoadMap(object, object)
+    a.testb(FieldOperand(object, a.masm.heap.map_bit_field), imm(a.masm.heap.map_is_constructor_mask))
+    a.Pop(object)
+    a.Check(not_zero, .OperandIsNotAConstructor)
+}
+/// V8 compares with the embedded handles of the two objects; the roots hold the same objects.
+pub fn Assembler.AssertUndefinedOrAllocationSite(mut a: Assembler, object: Register) {
+    if !a.debug_code() { return }
+    let done_checking = a.new_label()
+    a.AssertNotSmi(object)
+    a.CompareRoot(object, root(a.masm.roots.undefined_value))
+    a.j(equal, done_checking)
+    a.Push(object)
+    a.LoadMap(object, object)
+    a.CompareRoot(object, root(a.masm.roots.allocation_site_map))
+    a.Pop(object)
+    a.Assert(equal, .ExpectedUndefinedOrCell)
+    a.bind(done_checking)
+}
+pub fn Assembler.AssertJSAny(mut a: Assembler, object: Register, map_tmp: Register, abort_reason: v8.codegen.AbortReason) {
+    if !a.debug_code() { return }
+    not_aliased([object, map_tmp])
+    let ok = a.new_label()
+    let r = a.masm.roots
+    a.JumpIfSmi(object, ok, .Near)
+    a.LoadMap(map_tmp, object)
+    a.CmpInstanceType(map_tmp, a.masm.heap.last_name_type)
+    a.j_near(below_equal, ok)
+    a.CmpInstanceType(map_tmp, a.masm.heap.first_js_receiver_type)
+    a.j_near(above_equal, ok)
+    for map in [r.heap_number_map, r.big_int_map] { a.JumpIfRoot(map_tmp, root(map), ok, .Near) }
+    for oddball in [r.undefined_value, r.true_value, r.false_value, r.null_value] { a.JumpIfRoot(object, root(oddball), ok, .Near) }
+    a.Abort(abort_reason)
+    a.bind(ok)
+}
+/// Checks that the code whose first instruction rcx points at was not deoptimized.
+pub fn Assembler.AssertNotDeoptimized(mut a: Assembler, scratch: Register) {
+    a.LoadProtectedPointerField(scratch, mem(kJavaScriptCallCodeStartRegister, a.masm.heap.code_from_instruction_start))
+    a.TestCodeIsMarkedForDeoptimization(scratch)
+    a.Assert(zero, .InvalidDeoptimizedCode)
+}
+/// Which tier `TryLoadOptimizedOsrCode` accepts.
+@derive(Copy, Eq) pub enum OsrTier { Maglev, Turbofan }
+/// Loads code for on-stack replacement out of the feedback vector and jumps to `on_result`, or falls through with 0.
+pub fn Assembler.TryLoadOptimizedOsrCode(mut a: Assembler, scratch_and_result: Register, min_opt_level: OsrTier, feedback_vector: Register, slot: i32, on_result: v8.codegen.Label, distance: v8.codegen.Distance = .Far) {
+    let fallthrough = a.new_label()
+    let on_mark_deopt = a.new_label()
+    let element = FieldOperand(feedback_vector, a.masm.heap.feedback_vector_elements + slot * 8)
+    a.LoadTaggedField(scratch_and_result, element)
+    a.LoadWeakValue(scratch_and_result, fallthrough)
+    a.LoadCodePointerField(scratch_and_result, FieldOperand(scratch_and_result, a.masm.heap.code_wrapper_code))
+    a.TestCodeIsMarkedForDeoptimization(scratch_and_result)
+    if min_opt_level == .Turbofan {
+        a.j_near(not_zero, on_mark_deopt)
+        a.TestCodeIsTurbofanned(scratch_and_result)
+        a.j_d(not_zero, on_result, distance)
+        a.jmp(fallthrough)
+    } else {
+        a.j_d(equal, on_result, distance)
+    }
+    a.bind(on_mark_deopt)
+    a.StoreTaggedField(element, a.ClearedValue())
+    a.bind(fallthrough)
+    a.Move_int(scratch_and_result, 0)
+}
+/// Extracts a bit field: V8's `Field::kShift` and `Field::kMask` before the shift.
+pub fn Assembler.DecodeField(mut a: Assembler, reg: Register, shift: i32, mask: u32) {
+    if shift != 0 { a.shrq(reg, imm(shift)) }
+    a.andq(reg, imm((mask >> shift.to_u32()).to_i32()))
+}

@@ -1,0 +1,137 @@
+/// Port of V8 src/codegen/handler-table.h, src/codegen/handler-table.cc
+///
+/// Exception handler tables: by range of bytecode offsets for bytecode, by return address for machine
+/// code. Functions work on the table's bytes.
+namespace v8.codegen
+
+@derive(Copy, Eq) pub enum CatchPrediction { Uncaught, Caught, Promise, AsyncAwait, UncaughtAsyncAwait }
+
+/// Result of a lookup without a match.
+pub const NO_HANDLER_FOUND: i32 = -1
+/// Handler value that asks for a lazy deoptimization.
+pub const HANDLER_LAZY_DEOPT: i32 = 0xfff_ffff
+
+const RANGE_ENTRY_SIZE: u64 = 16
+const RETURN_ENTRY_SIZE: u64 = 8
+
+fn CatchPrediction.bits(p: CatchPrediction) -> u32 {
+    match p { .Uncaught => 0, .Caught => 1, .Promise => 2, .AsyncAwait => 3, .UncaughtAsyncAwait => 4 }
+}
+fn prediction_from_bits(bits: u32) -> CatchPrediction {
+    match bits & 7 {
+        0 => .Uncaught,
+        1 => .Caught,
+        2 => .Promise,
+        3 => .AsyncAwait,
+        4 => .UncaughtAsyncAwait,
+        _ => fatal<CatchPrediction>("bad catch prediction"),
+    }
+}
+
+/// Size of a range table with `entries` entries.
+pub fn length_for_range(entries: u32) -> u32 { entries * 16 }
+pub fn number_of_range_entries(table: [u8]) -> u32 { (table.len() / RANGE_ENTRY_SIZE).to_u32() }
+
+pub fn range_start(table: [u8], index: u32) -> i32 { read_i32(table, index.to_u64() * RANGE_ENTRY_SIZE) }
+pub fn range_end(table: [u8], index: u32) -> i32 { read_i32(table, index.to_u64() * RANGE_ENTRY_SIZE + 4) }
+fn range_handler_field(table: [u8], index: u32) -> u32 { read_u32(table, index.to_u64() * RANGE_ENTRY_SIZE + 8) }
+pub fn range_handler(table: [u8], index: u32) -> i32 { (range_handler_field(table, index) >> 4).to_i32() }
+pub fn range_data(table: [u8], index: u32) -> i32 { read_i32(table, index.to_u64() * RANGE_ENTRY_SIZE + 12) }
+pub fn range_prediction(table: [u8], index: u32) -> CatchPrediction {
+    prediction_from_bits(range_handler_field(table, index))
+}
+pub fn handler_was_used(table: [u8], index: u32) -> bool { range_handler_field(table, index) & 8 != 0 }
+pub fn mark_handler_used(mut table: [u8], index: u32) {
+    let at = index.to_u64() * RANGE_ENTRY_SIZE + 8
+    write_u32(mut table, at, read_u32(table, at) | 8)
+}
+pub fn set_range_start(mut table: [u8], index: u32, value: i32) {
+    write_u32(mut table, index.to_u64() * RANGE_ENTRY_SIZE, value.to_u32())
+}
+pub fn set_range_end(mut table: [u8], index: u32, value: i32) {
+    write_u32(mut table, index.to_u64() * RANGE_ENTRY_SIZE + 4, value.to_u32())
+}
+pub fn set_range_handler(mut table: [u8], index: u32, handler: i32, prediction: CatchPrediction) {
+    check(handler >= 0 && handler <= HANDLER_LAZY_DEOPT, "handler offset out of range")
+    write_u32(mut table, index.to_u64() * RANGE_ENTRY_SIZE + 8, handler.to_u32() << 4 | prediction.bits())
+}
+pub fn set_range_data(mut table: [u8], index: u32, value: i32) {
+    write_u32(mut table, index.to_u64() * RANGE_ENTRY_SIZE + 12, value.to_u32())
+}
+/// Index of the innermost range that contains `pc_offset`. Ranges are nested and ordered by start.
+pub fn lookup_handler_index_for_range(table: [u8], pc_offset: i32) -> i32 {
+    let innermost = NO_HANDLER_FOUND
+    for i in 0..number_of_range_entries(table) {
+        if range_end(table, i) <= pc_offset { continue }
+        if range_start(table, i) > pc_offset { break }
+        innermost = i.to_i32()
+    }
+    innermost
+}
+
+/// Starts a return-address table and returns its offset.
+pub fn emit_return_table_start<A: AssemblerInterface>(mut a: A) -> u32 {
+    a.align_data(METADATA_ALIGNMENT)
+    a.comment(";;; Exception handler table.")
+    a.position()
+}
+/// `offset` is the return address, `handler` the handler's offset. Entries must ascend by `offset`.
+pub fn emit_return_entry<A: AssemblerInterface>(mut a: A, offset: i32, handler: i32) {
+    a.emit_u32(offset.to_u32())
+    a.emit_u32(handler.to_u32() << 4)
+}
+/// The table may be followed by up to 4 bytes of padding.
+pub fn number_of_return_entries(table: [u8]) -> u32 { (table.len() / RETURN_ENTRY_SIZE).to_u32() }
+pub fn return_offset(table: [u8], index: u32) -> i32 { read_i32(table, index.to_u64() * RETURN_ENTRY_SIZE) }
+pub fn return_handler(table: [u8], index: u32) -> i32 {
+    (read_u32(table, index.to_u64() * RETURN_ENTRY_SIZE + 4) >> 4).to_i32()
+}
+/// Handler of the call that returns to `pc_offset`, or `NO_HANDLER_FOUND`.
+pub fn lookup_return(table: [u8], pc_offset: i32) -> i32 {
+    let low = 0u32
+    let high = number_of_return_entries(table)
+    while low < high {
+        let middle = low + (high - low) / 2
+        if return_offset(table, middle) < pc_offset { low = middle + 1 } else { high = middle }
+    }
+    if low < number_of_return_entries(table) && return_offset(table, low) == pc_offset { return return_handler(table, low) }
+    NO_HANDLER_FOUND
+}
+
+fn pad(value: i32, width: u64) -> str {
+    let text = "$value"
+    let out = ""
+    let n = text.len()
+    while n < width { out.push(" "); n += 1 }
+    out.push(text)
+    out
+}
+
+/// Listing of a range table.
+pub fn print_range_table(table: [u8]) -> str {
+    let out = "   from   to       hdlr (prediction,   data)\n"
+    for i in 0..number_of_range_entries(table) {
+        let prediction = range_prediction(table, i).bits()
+        out.push("  (${pad(range_start(table, i), 4)},${pad(range_end(table, i), 4)})  ->  ${pad(range_handler(table, i), 4)}")
+        out.push(" (prediction=$prediction, data=${range_data(table, i)})\n")
+    }
+    out
+}
+
+fn hex_padded(value: i32, width: u64) -> str {
+    let out = ""
+    let text = to_hex(value.to_u32().to_u64())
+    let n = text.len()
+    while n < width { out.push(" "); n += 1 }
+    out.push(text)
+    out
+}
+
+/// Listing of a return-address table.
+pub fn print_return_table(table: [u8]) -> str {
+    let out = "  offset   handler\n"
+    for i in 0..number_of_return_entries(table) {
+        out.push("    ${hex_padded(return_offset(table, i), 4)}  ->  ${hex_padded(return_handler(table, i), 4)}\n")
+    }
+    out
+}

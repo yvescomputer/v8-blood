@@ -1,0 +1,554 @@
+/// Port of V8 src/diagnostics/x64/disasm-x64.cc
+///
+/// Operand printing and the one-byte opcode map.
+namespace v8.diagnostics.x64
+
+fn DecoderX64.try_append_root_relative_name(mut d: DecoderX64, offset: i64) {
+    let maybe_name = d.names.root_relative_name(offset)
+    if maybe_name != "" { d.append(" ($maybe_name)") }
+}
+
+fn DecoderX64.print_right_operand_helper(mut d: DecoderX64, modrmp: i64, direct_register_name: RegisterNaming, cd8_scale: i64 = 1) -> i64 {
+    let (mod, _, rm) = d.get_modrm(d.at(modrmp))
+    let register_name: RegisterNaming = if (mod == 3) { direct_register_name } else { .Cpu }
+    match mod {
+        0 => {
+            if (rm & 7) == 5 {
+                d.append("[rip+0x${hex32(d.imm32(modrmp + 1))}]")
+                return 5
+            } else if (rm & 7) == 4 {
+                let sib = d.at(modrmp + 1)
+                let (scale, index, base) = d.get_sib(sib)
+                if index == 4 && (base & 7) == 4 && scale == 0 {
+                    d.append("[${d.name_of_cpu_register(base)}]")
+                    return 2
+                } else if (base & 7) == 5 {
+                    let disp = d.imm32(modrmp + 2)
+                    let text = if disp < 0 { "-" } else { "+" }
+                    d.append("[${d.name_of_cpu_register(index)}*${1 << scale}${text}0x${hex32(if disp < 0 { -disp } else { disp })}]")
+                    return 6
+                } else if index != 4 {
+                    d.append("[${d.name_of_cpu_register(base)}+${d.name_of_cpu_register(index)}*${1 << scale}]")
+                    return 2
+                } else {
+                    d.unimplemented_instruction()
+                    return 1
+                }
+            } else {
+                d.append("[${d.name_of_cpu_register(rm)}]")
+                return 1
+            }
+        }
+        1 | 2 => {
+            if (rm & 7) == 4 {
+                let sib = d.at(modrmp + 1)
+                let (scale, index, base) = d.get_sib(sib)
+                let disp = if (mod == 2) { d.imm32(modrmp + 2) } else { d.imm8(modrmp + 2) * cd8_scale }
+                if index == 4 && (base & 7) == 4 && scale == 0 {
+                    let text = if disp < 0 { "-" } else { "+" }
+                    d.append("[${d.name_of_cpu_register(base)}${text}0x${hex32(if disp < 0 { -disp } else { disp })}]")
+                } else {
+                    let text = if disp < 0 { "-" } else { "+" }
+                    d.append("[${d.name_of_cpu_register(base)}+${d.name_of_cpu_register(index)}*${1 << scale}${text}0x${hex32(if disp < 0 { -disp } else { disp })}]")
+                }
+                return if mod == 2 { 6 } else { 3 }
+            } else {
+                let disp = if (mod == 2) { d.imm32(modrmp + 1) } else { d.imm8(modrmp + 1) * cd8_scale }
+                let text = if disp < 0 { "-" } else { "+" }
+                d.append("[${d.name_of_cpu_register(rm)}${text}0x${hex32(if disp < 0 { -disp } else { disp })}]")
+                if rm == 13 { d.try_append_root_relative_name(disp) }
+                return if (mod == 2) { 5 } else { 2 }
+            }
+        }
+        3 => { d.append("${d.register_name(register_name, rm)}"); return 1 }
+        _ => { d.unimplemented_instruction(); return 1 }
+    }
+    unreachable<i64>()
+}
+
+fn DecoderX64.print_immediate(mut d: DecoderX64, data: i64, size: OperandSize) -> i64 {
+    let value: i64 = 0
+    let count: i64 = 0
+    match size {
+        .Byte => { value = d.at(data); count = 1 }
+        .Word => { value = d.imm16(data); count = 2 }
+        .Doubleword => { value = d.imm32_u(data); count = 4 }
+        .Quadword => { value = d.imm32(data); count = 4 }
+    }
+    d.append("${hex64(value)}")
+    count
+}
+
+fn DecoderX64.print_right_operand(mut d: DecoderX64, modrmp: i64) -> i64 {
+    d.print_right_operand_helper(modrmp, .Cpu)
+}
+
+fn DecoderX64.print_right_byte_operand(mut d: DecoderX64, modrmp: i64) -> i64 {
+    d.print_right_operand_helper(modrmp, .ByteCpu)
+}
+
+fn DecoderX64.print_right_xmm_operand(mut d: DecoderX64, modrmp: i64) -> i64 {
+    d.print_right_operand_helper(modrmp, .Xmm)
+}
+
+fn DecoderX64.print_right_avx_operand(mut d: DecoderX64, modrmp: i64) -> i64 {
+    d.print_right_operand_helper(modrmp, .Avx)
+}
+
+fn DecoderX64.print_right_evex_operand(mut d: DecoderX64, modrmp: i64, tuple_type: v8.codegen.x64.TupleType, mapping: RegisterNaming = .Avx) -> i64 {
+    let cd8_scale = v8.codegen.x64.tuple_type_to_n(tuple_type, if d.evex_w() { 0x80 } else { 0 }, d.evex_vector_length().to_i32()).to_i64()
+    d.print_right_operand_helper(modrmp, mapping, cd8_scale)
+}
+
+fn DecoderX64.print_operands(mut d: DecoderX64, mnem: str, op_order: OperandOrder, data: i64) -> i64 {
+    let modrm = d.at(data)
+    let (_, regop, _) = d.get_modrm(modrm)
+    let advance: i64 = 0
+    let register_name = if d.byte_size_operand { d.name_of_byte_cpu_register(regop) } else { d.name_of_cpu_register(regop) }
+    match op_order {
+        .RegOper => {
+            d.append("$mnem${d.operand_size_code()} $register_name,")
+            advance = if d.byte_size_operand { d.print_right_byte_operand(data) } else { d.print_right_operand(data) }
+        }
+        .OperReg => {
+            d.append("$mnem${d.operand_size_code()} ")
+            advance = if d.byte_size_operand { d.print_right_byte_operand(data) } else { d.print_right_operand(data) }
+            d.append(",$register_name")
+        }
+        .XmmregXmmoper => {
+            d.append("$mnem ${d.name_of_xmm_register(regop)},")
+            advance = d.print_right_xmm_operand(data)
+        }
+        .XmmoperXmmreg => {
+            d.append("$mnem ")
+            advance = d.print_right_xmm_operand(data)
+            d.append(",${d.name_of_xmm_register(regop)}")
+        }
+        .OperXmmreg => {
+            d.append("$mnem ")
+            advance = d.print_right_operand(data)
+            d.append(",${d.name_of_xmm_register(regop)}")
+        }
+        .XmmregOper => {
+            d.append("$mnem ${d.name_of_xmm_register(regop)},")
+            advance = d.print_right_operand(data)
+        }
+        _ => { unreachable<()>() }
+    }
+    advance
+}
+
+fn DecoderX64.print_immediate_op(mut d: DecoderX64, data: i64) -> i64 {
+    let byte_size_immediate = d.at(data) != 0x81
+    let modrm = d.at(data + 1)
+    let (_, regop, _) = d.get_modrm(modrm)
+    regop &= 0x7
+    let mnem = "Imm???"
+    match regop {
+        0 => { mnem = "add" }
+        1 => { mnem = "or" }
+        2 => { mnem = "adc" }
+        3 => { mnem = "sbb" }
+        4 => { mnem = "and" }
+        5 => { mnem = "sub" }
+        6 => { mnem = "xor" }
+        7 => { mnem = "cmp" }
+        _ => { d.unimplemented_instruction() }
+    }
+    d.append("$mnem${d.operand_size_code()} ")
+    let count = if d.byte_size_operand { d.print_right_byte_operand(data + 1) } else { d.print_right_operand(data + 1) }
+    d.append(",0x")
+    let immediate_size: OperandSize = if byte_size_immediate { .Byte } else { d.operand_size() }
+    count += d.print_immediate(data + 1 + count, immediate_size)
+    1 + count
+}
+
+fn DecoderX64.f6_f7_instruction(mut d: DecoderX64, data: i64) -> i64 {
+    let modrm = d.at(data + 1)
+    let (mod, regop, rm) = d.get_modrm(modrm)
+    regop &= 0x7
+    if regop != 0 {
+        let mnem = ""
+        match regop {
+            2 => { mnem = "not" }
+            3 => { mnem = "neg" }
+            4 => { mnem = "mul" }
+            5 => { mnem = "imul" }
+            6 => { mnem = "div" }
+            7 => { mnem = "idiv" }
+            _ => { d.unimplemented_instruction(); return 2 }
+        }
+        if mod == 3 {
+            d.append("$mnem${d.operand_size_code()} ${d.name_of_cpu_register(rm)}")
+            return 2
+        } else {
+            d.append("$mnem${d.operand_size_code()} ")
+            let count = d.print_right_operand(data + 1)
+            return 1 + count
+        }
+    } else if regop == 0 {
+        d.append("test${d.operand_size_code()} ")
+        let count = d.print_right_operand(data + 1)
+        d.append(",0x")
+        count += d.print_immediate(data + 1 + count, d.operand_size())
+        return 1 + count
+    } else {
+        d.unimplemented_instruction()
+        return 2
+    }
+}
+
+fn DecoderX64.shift_instruction(mut d: DecoderX64, data: i64) -> i64 {
+    let op = d.at(data) & (~1)
+    let count: i64 = 1
+    if op != 0xD0 && op != 0xD2 && op != 0xC0 { d.unimplemented_instruction(); return count }
+    let modrm = d.at(data + count)
+    let (_, regop, _) = d.get_modrm(modrm)
+    regop &= 0x7
+    let mnem = ""
+    match regop {
+        0 => { mnem = "rol" }
+        1 => { mnem = "ror" }
+        2 => { mnem = "rcl" }
+        3 => { mnem = "rcr" }
+        4 => { mnem = "shl" }
+        5 => { mnem = "shr" }
+        7 => { mnem = "sar" }
+        _ => { d.unimplemented_instruction(); return count + 1 }
+    }
+    d.append("$mnem${d.operand_size_code()} ")
+    count += d.print_right_operand(data + count)
+    if op == 0xD2 {
+        d.append(",cl")
+    } else {
+        let imm8: i64 = -1
+        if op == 0xD0 {
+            imm8 = 1
+        } else {
+            imm8 = d.at(data + count)
+            count += 1
+        }
+        d.append(",$imm8")
+    }
+    count
+}
+
+fn DecoderX64.jump_short(mut d: DecoderX64, data: i64) -> i64 {
+    let b = d.at(data + 1)
+    let dest = data + sign_extend_8(b) + 2
+    d.append("jmp ${d.name_of_address(d.address_of(dest))}")
+    2
+}
+
+fn DecoderX64.jump_conditional(mut d: DecoderX64, data: i64) -> i64 {
+    let cond = d.at(data + 1) & 0x0F
+    let dest = data + d.imm32(data + 2) + 6
+    let mnem = conditional_code_suffix(cond)
+    d.append("j$mnem ${d.name_of_address(d.address_of(dest))}")
+    6
+}
+
+fn DecoderX64.jump_conditional_short(mut d: DecoderX64, data: i64) -> i64 {
+    let cond = d.at(data) & 0x0F
+    let b = d.at(data + 1)
+    let dest = data + sign_extend_8(b) + 2
+    let mnem = conditional_code_suffix(cond)
+    d.append("j$mnem ${d.name_of_address(d.address_of(dest))}")
+    2
+}
+
+fn DecoderX64.set_cc(mut d: DecoderX64, data: i64) -> i64 {
+    let cond = d.at(data + 1) & 0x0F
+    let mnem = conditional_code_suffix(cond)
+    d.append("set$mnem${d.operand_size_code()} ")
+    2 + d.print_right_byte_operand(data + 2)
+}
+
+fn DecoderX64.instruction_decode(mut d: DecoderX64, instr: i64) -> i64 {
+    d.reset()
+    let data = instr
+    let processed = true
+    let current: i64 = 0
+    let rex2_len: i64 = 0
+    while true {
+        current = d.at(data)
+        if current == OPERAND_SIZE_OVERRIDE_PREFIX {
+            d.operand_size_prefix = current
+        } else if (current & 0xF0) == 0x40 {
+            d.set_rex(current)
+            if d.rex_w() { d.append("REX.W ") }
+        } else if (current & 0xFE) == 0xF2 {
+            d.group_1_prefix = current
+        } else if current == LOCK_PREFIX {
+            d.append("lock ")
+        } else if current == VEX3_PREFIX {
+            d.vex_byte0 = current
+            d.vex_byte1 = d.at(data + 1)
+            d.vex_byte2 = d.at(data + 2)
+            d.set_rex(0x40 | (~(d.vex_byte1 >> 5) & 7) | ((d.vex_byte2 >> 4) & 8))
+            data += 3
+            break
+        } else if current == VEX2_PREFIX {
+            d.vex_byte0 = current
+            d.vex_byte1 = d.at(data + 1)
+            d.set_rex(0x40 | (~(d.vex_byte1 >> 5) & 4))
+            data += 2
+            break
+        } else if current == EVEX_PREFIX {
+            d.evex_byte0 = current
+            d.evex_byte1 = d.at(data + 1)
+            d.evex_byte2 = d.at(data + 2)
+            d.evex_byte3 = d.at(data + 3)
+            data += 4
+            break
+        } else if current == REX2_PREFIX {
+            d.rex2_byte0 = current
+            d.rex2_byte1 = d.at(data + 1)
+            d.set_rex(0x40 | (d.rex2_byte1 & 0x0F))
+            data += 2
+            current = d.at(data)
+            break
+        } else if current == ADDRESS_SIZE_OVERRIDE_PREFIX {
+            d.address_size_prefix = current
+        } else {
+            break
+        }
+        data += 1
+    }
+    rex2_len = 0
+    if d.vex_byte0 == 0 && !d.is_evex() && d.is_rex2() { rex2_len = d.rex2_instruction(data) }
+    if d.vex_byte0 != 0 {
+        processed = true
+        data += d.avx_vector_instruction(data)
+    } else if d.is_evex() {
+        processed = true
+        if d.evex_map4() {
+            data += d.apx_instruction(data)
+        } else {
+            data += d.avx_vector_instruction(data)
+        }
+    } else if rex2_len != 0 {
+        processed = true
+        data += rex2_len
+    } else if d.is_rex2() && d.rex2_m() {
+        processed = true
+        if (d.at(data) & 0xF0) == 0x30 || (d.at(data) & 0xF0) == 0x80 {
+            d.unimplemented_instruction()
+            data += 1
+        } else {
+            data += d.two_byte_opcode_instruction(data - 1) - 1
+        }
+    } else {
+        let idesc = instruction_desc(current)
+        d.byte_size_operand = idesc.byte_size_operation
+        match idesc.type {
+            .ZeroOperands => {
+                if (current >= 0xA4 && current <= 0xA7) || (current >= 0xAA && current <= 0xAD) {
+                    if d.group_1_prefix == REP_PREFIX { d.append("rep ") }
+                    d.append("${idesc.mnem}${d.operand_size_code()}")
+                } else {
+                    d.append("${idesc.mnem}${d.operand_size_code()}")
+                }
+                data += 1
+            }
+            .TwoOperands => { data += 1; data += d.print_operands(idesc.mnem, idesc.op_order, data) }
+            .JumpConditionalShort => { data += d.jump_conditional_short(data) }
+            .Register => {
+                d.append("${idesc.mnem}${d.operand_size_code()} ${d.name_of_cpu_register(d.base_reg(current & 0x07))}")
+                data += 1
+            }
+            .Pushpop => {
+                d.append("${idesc.mnem} ${d.name_of_cpu_register(d.base_reg(current & 0x07))}")
+                data += 1
+            }
+            .MoveReg => {
+                let addr: i64 = 0
+                match d.operand_size() {
+                    .Word => { addr = d.imm16(data + 1); data += 3 }
+                    .Doubleword => { addr = d.imm32_u(data + 1); data += 5 }
+                    .Quadword => { addr = d.imm64(data + 1); data += 9 }
+                    _ => { unreachable<()>() }
+                }
+                d.append("mov${d.operand_size_code()} ${d.name_of_cpu_register(d.base_reg(current & 0x07))},${d.name_of_address(addr)}")
+            }
+            .CallJump => {
+                let addr = data + d.imm32(data + 1) + 5
+                d.append("${idesc.mnem} ${d.name_of_address(d.address_of(addr))}")
+                data += 5
+            }
+            .ShortImmediate => {
+                let imm: i64 = 0
+                if d.operand_size() == .Word {
+                    imm = d.imm16(data + 1)
+                    data += 3
+                } else {
+                    imm = d.imm32(data + 1)
+                    data += 5
+                }
+                d.append("${idesc.mnem} rax,0x${hex32(imm)}")
+            }
+            .No => { processed = false }
+        }
+    }
+    if !processed {
+        match d.at(data) {
+            0xC2 => { d.append("ret 0x${hex32(d.imm16_u(data + 1))}"); data += 3 }
+            0x69 | 0x6B => {
+                let count: i64 = 1
+                count += d.print_operands("imul", .RegOper, data + count)
+                d.append(",0x")
+                if d.at(data) == 0x69 {
+                    count += d.print_immediate(data + count, d.operand_size())
+                } else {
+                    count += d.print_immediate(data + count, .Byte)
+                }
+                data += count
+            }
+            0x80 => { d.byte_size_operand = true; data += d.print_immediate_op(data) }
+            0x81 | 0x83 => { data += d.print_immediate_op(data) }
+            0x0F => {
+                if d.at(data + 1) == 0x38 || d.at(data + 1) == 0x3A {
+                    data += d.three_byte_opcode_instruction(data)
+                } else {
+                    data += d.two_byte_opcode_instruction(data)
+                }
+            }
+            0x8F => {
+                data += 1
+                let (_, regop, _) = d.get_modrm(d.at(data))
+                if (regop & 7) == 0 { d.append("pop "); data += d.print_right_operand(data) }
+            }
+            0xFF => {
+                data += 1
+                let (_, regop, _) = d.get_modrm(d.at(data))
+                regop &= 0x7
+                let mnem = ""
+                match regop {
+                    0 => { mnem = "inc" }
+                    1 => { mnem = "dec" }
+                    2 => { mnem = "call" }
+                    4 => { mnem = "jmp" }
+                    6 => { mnem = "push" }
+                    _ => { mnem = "???" }
+                }
+                if regop <= 1 { d.append("$mnem${d.operand_size_code()} ") } else { d.append("$mnem ") }
+                data += d.print_right_operand(data)
+            }
+            0xC7 | 0xC6 => {
+                let is_byte = d.at(data) == 0xC6
+                data += 1
+                if is_byte {
+                    d.append("movb ")
+                    data += d.print_right_byte_operand(data)
+                    let imm = d.at(data)
+                    d.append(",0x${hex32(imm)}")
+                    data += 1
+                } else {
+                    d.append("mov${d.operand_size_code()} ")
+                    data += d.print_right_operand(data)
+                    if d.operand_size() == .Word {
+                        d.append(",0x${hex32(d.imm16(data))}")
+                        data += 2
+                    } else {
+                        d.append(",0x${hex32(d.imm32(data))}")
+                        data += 4
+                    }
+                }
+            }
+            0x88 | 0x89 => {
+                let is_byte = d.at(data) == 0x88
+                data += 1
+                let (_, regop, _) = d.get_modrm(d.at(data))
+                if is_byte {
+                    d.append("movb ")
+                    data += d.print_right_byte_operand(data)
+                    d.append(",${d.name_of_byte_cpu_register(regop)}")
+                } else {
+                    d.append("mov${d.operand_size_code()} ")
+                    data += d.print_right_operand(data)
+                    d.append(",${d.name_of_cpu_register(regop)}")
+                }
+            }
+            0x90 | 0x91 | 0x92 | 0x93 | 0x94 | 0x95 | 0x96 | 0x97 => {
+                let reg = d.base_reg(d.at(data) & 0x7)
+                if d.group_1_prefix == 0xF3 && d.at(data) == 0x90 {
+                    d.append("pause")
+                } else if reg == 0 {
+                    d.append("nop")
+                } else {
+                    d.append("xchg${d.operand_size_code()} rax,${d.name_of_cpu_register(reg)}")
+                }
+                data += 1
+            }
+            0xB0 | 0xB1 | 0xB2 | 0xB3 | 0xB4 | 0xB5 | 0xB6 | 0xB7 | 0xB8 | 0xB9 | 0xBA | 0xBB | 0xBC | 0xBD | 0xBE | 0xBF => {
+                let opcode = d.at(data)
+                data += 1
+                let is_32bit = (opcode >= 0xB8)
+                let reg = d.base_reg(opcode & 0x7)
+                if is_32bit {
+                    d.append("mov${d.operand_size_code()} ${d.name_of_cpu_register(reg)},")
+                    data += d.print_immediate(data, .Doubleword)
+                } else {
+                    d.append("movb ${d.name_of_byte_cpu_register(reg)},")
+                    data += d.print_immediate(data, .Byte)
+                }
+            }
+            0xFE => {
+                data += 1
+                let (_, regop, _) = d.get_modrm(d.at(data))
+                if (regop & 0x7) == 1 {
+                    d.append("decb ")
+                    data += d.print_right_byte_operand(data)
+                } else {
+                    d.unimplemented_instruction()
+                }
+            }
+            0x68 => { d.append("push 0x${hex32(d.imm32(data + 1))}"); data += 5 }
+            0x6A => { d.append("push 0x${hex32(d.imm8(data + 1))}"); data += 2 }
+            0xA1 | 0xA3 => {
+                match d.operand_size() {
+                    .Doubleword => {
+                        let memory_location = d.name_of_address(d.imm32(data + 1))
+                        if d.at(data) == 0xA1 {
+                            d.append("movzxlq rax,($memory_location)")
+                        } else {
+                            d.append("movzxlq ($memory_location),rax")
+                        }
+                        data += 5
+                    }
+                    .Quadword => {
+                        let memory_location = d.name_of_address(d.imm64(data + 1))
+                        if d.at(data) == 0xA1 {
+                            d.append("movq rax,($memory_location)")
+                        } else {
+                            d.append("movq ($memory_location),rax")
+                        }
+                        data += 9
+                    }
+                    _ => { d.unimplemented_instruction(); data += 2 }
+                }
+            }
+            0xA8 => { d.append("test al,0x${hex32(d.imm8_u(data + 1))}"); data += 2 }
+            0xA9 => {
+                let value: i64 = 0
+                match d.operand_size() {
+                    .Word => { value = d.imm16_u(data + 1); data += 3 }
+                    .Doubleword => { value = d.imm32_u(data + 1); data += 5 }
+                    .Quadword => { value = d.imm32(data + 1); data += 5 }
+                    _ => { unreachable<()>() }
+                }
+                d.append("test${d.operand_size_code()} rax,0x${hex64(value)}")
+            }
+            0xD1 | 0xD3 | 0xC1 => { data += d.shift_instruction(data) }
+            0xD0 | 0xD2 | 0xC0 => { d.byte_size_operand = true; data += d.shift_instruction(data) }
+            0xD9 | 0xDA | 0xDB | 0xDC | 0xDD | 0xDE | 0xDF => { data += d.fpu_instruction(data) }
+            0xEB => { data += d.jump_short(data) }
+            0xF6 => { d.byte_size_operand = true; data += d.f6_f7_instruction(data) }
+            0xF7 => { data += d.f6_f7_instruction(data) }
+            0x2C => { d.append("subb al,0x${hex32(d.imm8_u(data + 1))}"); data += 2 }
+            0x3C => { d.append("cmpb al,0x${hex32(d.imm8(data + 1))}"); data += 2 }
+            _ => { d.unimplemented_instruction(); data += 1 }
+        }
+    }
+    data - instr
+}

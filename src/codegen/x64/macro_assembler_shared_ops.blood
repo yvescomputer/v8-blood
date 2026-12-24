@@ -1,0 +1,183 @@
+/// Port of V8 src/codegen/shared-ia32-x64/macro-assembler-shared-ia32-x64.h,
+/// src/codegen/shared-ia32-x64/macro-assembler-shared-ia32-x64.cc (moves between register classes, shuffles,
+/// lane inserts, blends)
+namespace v8.codegen.x64
+
+pub fn Assembler.Move_u32(mut a: Assembler, dst: Register, src: u32) { a.movl(dst, imm(src.to_i32())) }
+
+fn Assembler.abs_or_neg(mut a: Assembler, dst: XMMRegister, src: XMMRegister, tmp: Register, negate: bool, constant: v8.codegen.ExternalConstant) {
+    let src = src
+    if !a.supports(AVX) && dst != src {
+        a.movaps(dst, src)
+        src = dst
+    }
+    let op = a.ConstantAsOperand(constant, tmp)
+    if negate { a.Xorps3(dst, src, op) } else { a.Andps3(dst, src, op) }
+}
+pub fn Assembler.Abspd(mut a: Assembler, dst: XMMRegister, src: XMMRegister, tmp: Register) { a.abs_or_neg(dst, src, tmp, false, .DoubleAbsConstant) }
+pub fn Assembler.Absps(mut a: Assembler, dst: XMMRegister, src: XMMRegister, tmp: Register) { a.abs_or_neg(dst, src, tmp, false, .FloatAbsConstant) }
+pub fn Assembler.Absph(mut a: Assembler, dst: XMMRegister, src: XMMRegister, tmp: Register) { a.abs_or_neg(dst, src, tmp, false, .Fp16AbsConstant) }
+pub fn Assembler.Negpd(mut a: Assembler, dst: XMMRegister, src: XMMRegister, tmp: Register) { a.abs_or_neg(dst, src, tmp, true, .DoubleNegConstant) }
+pub fn Assembler.Negps(mut a: Assembler, dst: XMMRegister, src: XMMRegister, tmp: Register) { a.abs_or_neg(dst, src, tmp, true, .FloatNegConstant) }
+pub fn Assembler.Negph(mut a: Assembler, dst: XMMRegister, src: XMMRegister, tmp: Register) { a.abs_or_neg(dst, src, tmp, true, .Fp16NegConstant) }
+
+/// The SSE4.1 blends take their mask in xmm0 and overwrite their first source.
+fn blend_registers(dst: XMMRegister, src1: XMMRegister, mask: XMMRegister) {
+    v8.codegen.check(mask == xmm0, "without AVX a blend takes its mask in xmm0")
+    v8.codegen.check(dst == src1, "without AVX a blend overwrites its first source")
+}
+/// Registers that a macro overwrites before it has read all of its inputs must differ; `codes` may contain invalid ones.
+fn distinct(codes: [u8], macro_name: str) {
+    let seen = 0u32
+    for code in codes {
+        if code == NO_REG_CODE { continue }
+        let bit = 1u32 << code.to_u32()
+        if seen & bit != 0 { v8.codegen.fatal<()>("$macro_name: registers must be different") }
+        seen = seen | bit
+    }
+}
+pub fn Assembler.Blendvps(mut a: Assembler, dst: XMMRegister, src1: XMMRegister, src2: XMMRegister, mask: XMMRegister) {
+    if a.supports(AVX) { a.vblendvps(dst, src1, src2, mask); return }
+    blend_registers(dst, src1, mask)
+    a.blendvps(dst, src2)
+}
+pub fn Assembler.Blendvpd(mut a: Assembler, dst: XMMRegister, src1: XMMRegister, src2: XMMRegister, mask: XMMRegister) {
+    if a.supports(AVX) { a.vblendvpd(dst, src1, src2, mask); return }
+    blend_registers(dst, src1, mask)
+    a.blendvpd(dst, src2)
+}
+pub fn Assembler.Pblendvb(mut a: Assembler, dst: XMMRegister, src1: XMMRegister, src2: XMMRegister, mask: XMMRegister) {
+    if a.supports(AVX) { a.vpblendvb(dst, src1, src2, mask); return }
+    blend_registers(dst, src1, mask)
+    a.pblendvb(dst, src2)
+}
+
+pub fn Assembler.Pshufb3<S: XmmMem>(mut a: Assembler, dst: XMMRegister, src: XMMRegister, mask: S) {
+    let mask = mask.loc()
+    if a.supports(AVX) { a.vpshufb(dst, src, mask); return }
+    if dst != src {
+        v8.codegen.check(mask != dst.op(), "Pshufb would overwrite its mask")
+        a.movaps(dst, src)
+    }
+    a.pshufb(dst, mask)
+}
+pub fn Assembler.Pshufb<S: XmmMem>(mut a: Assembler, dst: XMMRegister, mask: S) { a.Pshufb3(dst, dst, mask) }
+pub fn Assembler.Pshufd<S: XmmMem>(mut a: Assembler, dst: XMMRegister, src: S, shuffle: u8) {
+    let src = src.loc()
+    // vpbroadcastd is a byte shorter than vpshufd with a high source register.
+    if shuffle == 0 && a.supports(AVX2) && !src.is_memory() && src.xmm().code > 7 { a.vpbroadcastd(dst, src); return }
+    if a.supports(AVX) { a.vpshufd(dst, src, shuffle) } else { a.pshufd(dst, src, shuffle) }
+}
+
+/// Writes `src` to every byte lane.
+pub fn Assembler.I8x16Splat<S: RegMem>(mut a: Assembler, dst: XMMRegister, src: S, scratch: XMMRegister) {
+    let src = src.loc()
+    if !a.supports(AVX2) {
+        a.Movd(dst, src)
+        a.Xorps(scratch, scratch)
+        a.Pshufb(dst, scratch)
+        return
+    }
+    if src.is_memory() { a.vpbroadcastb(dst, src); return }
+    a.vmovd(scratch, src)
+    a.vpbroadcastb(dst, scratch)
+}
+/// Writes `src` to every 16-bit lane.
+pub fn Assembler.I16x8Splat<S: RegMem>(mut a: Assembler, dst: XMMRegister, src: S) {
+    let src = src.loc()
+    if !a.supports(AVX2) {
+        a.Movd(dst, src)
+        a.Pshuflw(dst, dst, 0)
+        a.Punpcklqdq(dst, dst)
+        return
+    }
+    if src.is_memory() { a.vpbroadcastw(dst, src); return }
+    a.Movd(dst, src)
+    a.vpbroadcastw(dst, dst)
+}
+
+/// The lane inserts return the position of the instruction that reads memory, for the trap handler (V8 stores it
+/// through `load_pc_offset`).
+pub fn Assembler.Pinsrb<S: RegMem>(mut a: Assembler, dst: XMMRegister, src1: XMMRegister, src2: S, imm8: u8) -> i32 {
+    let src2 = src2.loc()
+    if a.supports(AVX) { let at = a.pc_offset(); a.vpinsrb(dst, src1, src2, imm8); return at }
+    if dst != src1 { a.movaps(dst, src1) }
+    let at = a.pc_offset()
+    a.pinsrb(dst, src2, imm8)
+    at
+}
+pub fn Assembler.Pinsrw<S: RegMem>(mut a: Assembler, dst: XMMRegister, src1: XMMRegister, src2: S, imm8: u8) -> i32 {
+    let src2 = src2.loc()
+    if a.supports(AVX) { let at = a.pc_offset(); a.vpinsrw(dst, src1, src2, imm8); return at }
+    if dst != src1 { a.movaps(dst, src1) }
+    let at = a.pc_offset()
+    a.pinsrw(dst, src2, imm8)
+    at
+}
+pub fn Assembler.Pinsrd3<S: RegMem>(mut a: Assembler, dst: XMMRegister, src1: XMMRegister, src2: S, imm8: u8) -> i32 {
+    let src2 = src2.loc()
+    if a.supports(SSE4_1) && a.supports(AVX) { let at = a.pc_offset(); a.vpinsrd(dst, src1, src2, imm8); return at }
+    if dst != src1 { a.movaps(dst, src1) }
+    if !a.supports(SSE4_1) { return a.PinsrdPreSse41(dst, src2, imm8) }
+    let at = a.pc_offset()
+    a.pinsrd(dst, src2, imm8)
+    at
+}
+pub fn Assembler.Pinsrd<S: RegMem>(mut a: Assembler, dst: XMMRegister, src: S, imm8: u8) -> i32 { a.Pinsrd3(dst, dst, src, imm8) }
+/// The upper two lanes are undefined afterwards when `imm8` is 1.
+pub fn Assembler.PinsrdPreSse41<S: RegMem>(mut a: Assembler, dst: XMMRegister, src: S, imm8: u8) -> i32 {
+    a.Movd(kScratchDoubleReg, src.loc())
+    let at = a.pc_offset()
+    if imm8 == 1 { a.punpckldq(dst, kScratchDoubleReg); return at }
+    v8.codegen.check(imm8 == 0, "PinsrdPreSse41 reaches lanes 0 and 1")
+    a.Movss(dst, kScratchDoubleReg)
+    at
+}
+pub fn Assembler.Pinsrq<S: RegMem>(mut a: Assembler, dst: XMMRegister, src1: XMMRegister, src2: S, imm8: u8) -> i32 {
+    let src2 = src2.loc()
+    if a.supports(AVX) { let at = a.pc_offset(); a.vpinsrq(dst, src1, src2, imm8); return at }
+    if dst != src1 { a.movaps(dst, src1) }
+    let at = a.pc_offset()
+    a.pinsrq(dst, src2, imm8)
+    at
+}
+pub fn Assembler.Pextrd(mut a: Assembler, dst: Register, src: XMMRegister, imm8: u8) {
+    if imm8 == 0 { a.Movd(dst, src); return }
+    if a.supports(AVX) {
+        a.vpextrd(dst, src, imm8)
+    } else if a.supports(SSE4_1) {
+        a.pextrd(dst, src, imm8)
+    } else {
+        a.PextrdPreSse41(dst, src, imm8)
+    }
+}
+
+/// Shifts bytes by a constant: words are shifted and the bits that crossed into a neighbour are masked out.
+fn Assembler.mask_bytes(mut a: Assembler, dst: XMMRegister, byte: u32, tmp1: Register, tmp2: XMMRegister) {
+    a.Move_u32(tmp1, byte << 24 | byte << 16 | byte << 8 | byte)
+    a.Movd(tmp2, tmp1)
+    a.Pshufd(tmp2, tmp2, 0)
+    a.Pand(dst, tmp2)
+}
+pub fn Assembler.I8x16Shl_imm(mut a: Assembler, dst: XMMRegister, src1: XMMRegister, src2: u8, tmp1: Register, tmp2: XMMRegister) {
+    v8.codegen.check(dst != tmp2, "registers must be different")
+    let src1 = src1
+    if !a.supports(AVX) && dst != src1 {
+        a.movaps(dst, src1)
+        src1 = dst
+    }
+    let shift = src2 & 7
+    a.Psllw3_imm(dst, src1, shift)
+    a.mask_bytes(dst, (0xffu32 << shift.to_u32()) & 0xff, tmp1, tmp2)
+}
+pub fn Assembler.I8x16ShrU_imm(mut a: Assembler, dst: XMMRegister, src1: XMMRegister, src2: u8, tmp1: Register, tmp2: XMMRegister) {
+    v8.codegen.check(dst != tmp2, "registers must be different")
+    let src1 = src1
+    if !a.supports(AVX) && dst != src1 {
+        a.movaps(dst, src1)
+        src1 = dst
+    }
+    let shift = src2 & 7
+    a.Psrlw3_imm(dst, src1, shift)
+    a.mask_bytes(dst, 0xffu32 >> shift.to_u32(), tmp1, tmp2)
+}

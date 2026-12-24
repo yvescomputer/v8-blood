@@ -1,0 +1,63 @@
+namespace v8.codegen.x64
+
+/// Records what the callback saw into the three words at `stack`, and the saved registers.
+@c_fn("v8b_test_stack_visitor")
+priv fn stack_visitor(stack: u64, visitor: u64, sp: u64) {
+    provide { std.Unsafe } {
+        let out = std.ffi.MutPtr.from_raw<u64>(stack)
+        out.write_at(0, visitor)
+        out.write_at(1, sp)
+        // Saved, from sp up: r15 r14 r13 r12 rbx pad rbp return address.
+        for i in 0..8 { out.write_at(2 + i, std.ffi.Ptr.from_raw<u64>(sp).read_at(i)) }
+    }
+}
+
+priv extern service VisitorAddr { @c_symbol("v8b_test_stack_visitor") fn addr() -> std.ffi.CFn<u64> }
+priv extern service Harness { @indirect fn run(fp: u64, target: u64, a: u64, b: u64, c: u64) -> u64 }
+
+/// Loads known values into the callee-saved registers, calls target(a, b, c), restores them.
+priv fn harness_code() -> Vec<u8> {
+    [
+        0x55, 0x53, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, // push rbp rbx r12-r15
+        0x48, 0x83, 0xec, 0x08, // sub rsp, 8
+        0x48, 0x89, 0xf8, // mov rax, rdi
+        0x48, 0x89, 0xf7, // mov rdi, rsi
+        0x48, 0x89, 0xd6, // mov rsi, rdx
+        0x48, 0x89, 0xca, // mov rdx, rcx
+        0xbb, 0x11, 0, 0, 0, // mov ebx, 0x11
+        0xbd, 0x22, 0, 0, 0, // mov ebp, 0x22
+        0x41, 0xbc, 0x33, 0, 0, 0, // mov r12d, 0x33
+        0x41, 0xbd, 0x44, 0, 0, 0, // mov r13d, 0x44
+        0x41, 0xbe, 0x55, 0, 0, 0, // mov r14d, 0x55
+        0x41, 0xbf, 0x66, 0, 0, 0, // mov r15d, 0x66
+        0xff, 0xd0, // call rax
+        0x48, 0x89, 0xe1, // mov rcx, rsp
+        0x48, 0x29, 0xc8, // sub rax, rcx  (0 when spill returned our own sp)
+        0x48, 0x83, 0xc4, 0x08, // add rsp, 8
+        0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5b, 0x5d, 0xc3,
+    ]
+}
+
+test "stack stubs expose every callee-saved register and the stack pointer" {
+    if false { stack_visitor(0, 0, 0) }
+    provide { std.Unsafe } { provide { v8.codegen.CodeVm, StackStubCalls, VisitorAddr, Harness } {
+        let r = v8.codegen.CodeRange.reserve(0x1_0000, 0)?
+        defer r.release()
+        let stubs = StackStubs.install(r)?
+        let run = r.install(harness_code())?
+        let page = v8.codegen.CodeVm.mmap(0, 4096, 3, 0x22, -1, 0)
+        let words = std.ffi.Ptr.from_raw<u64>(page)
+        // spill returns the caller's sp, so the harness's difference is 0.
+        assert Harness.run(run, stubs.spill, page, 0, 0) == 0
+        assert [words.read_at(i) for i in 0..6] == [0x11, 0x22, 0x33, 0x44, 0x55, 0x66]
+        let _ = Harness.run(run, stubs.push_and_iterate, page, 0x77, VisitorAddr.addr().raw())
+        assert words.read_at(0) == 0x77 && words.read_at(1) % 16 == 0
+        assert [words.read_at(i) for i in 2..9] == [0x66, 0x55, 0x44, 0x33, 0x11, 0xcdcdcd, 0x22]
+        assert r.find_start(words.read_at(9)) == run
+        // Called straight from Blood: sp is an address in this thread's stack, above the callback's frame.
+        StackStubCalls.push_and_iterate(stubs.push_and_iterate, page, 5, VisitorAddr.addr().raw())
+        let sp = StackStubCalls.spill(stubs.spill, page + 256)
+        assert words.read_at(0) == 5 && words.read_at(1) < sp && sp - words.read_at(1) < 4096
+        let _ = v8.codegen.CodeVm.munmap(page, 4096)
+    } }
+}

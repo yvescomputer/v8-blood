@@ -1,0 +1,465 @@
+/// Tests of frames, calls, invocation of JavaScript functions, write barriers and type checks of the macro assembler, run on
+/// a model of an isolate and its heap; PreCheckSkippedWriteBarrier is ported from V8
+/// test/unittests/assembler/write-barrier-test-helper.h
+namespace v8.codegen.x64
+
+const PAGE: u64 = 0x4_0000
+/// A block of memory with the fields of an isolate, followed by one old, one young and one read-only page.
+@derive(Copy) struct FakeIsolate { base: u64, map: u64 }
+
+/// Fields the tests' own C functions write, relative to the isolate's start.
+const LOG: u64 = 0x400
+
+fn FakeIsolate.new() -> FakeIsolate needs { v8.codegen.CodeVm, std.Unsafe } {
+    let map = v8.codegen.CodeVm.mmap(0, PAGE * 6, 3, 0x22, -1, 0)
+    let f = FakeIsolate { base: (map + PAGE - 1) / PAGE * PAGE, map }
+    f.put(f.old(), (PAGE_POINTERS_FROM_HERE_ARE_INTERESTING).to_u64())
+    f.put(f.young(), (PAGE_POINTERS_TO_HERE_ARE_INTERESTING | PAGE_POINTERS_FROM_HERE_ARE_INTERESTING | 8).to_u64())
+    f.put(f.read_only(), PAGE_IS_IN_READ_ONLY_HEAP.to_u64())
+    for i in 0u64..200 { f.put(f.base + 0x2000 + i * 8, f.root(i)) }
+    f.set(0x118, f.root(4))
+    f
+}
+fn FakeIsolate.release(f: FakeIsolate) needs { v8.codegen.CodeVm, std.Unsafe } { let _ = v8.codegen.CodeVm.munmap(f.map, PAGE * 6) }
+fn FakeIsolate.old(f: FakeIsolate) -> u64 { f.base + PAGE }
+fn FakeIsolate.young(f: FakeIsolate) -> u64 { f.base + 2 * PAGE }
+fn FakeIsolate.read_only(f: FakeIsolate) -> u64 { f.base + 3 * PAGE }
+/// Tagged pointer of root `i`, an object of 16 bytes on the read-only page.
+fn FakeIsolate.root(f: FakeIsolate, i: u64) -> u64 { f.read_only() + 0x1000 + i * 64 + 1 }
+fn FakeIsolate.put(_f: FakeIsolate, at: u64, value: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(at).write(value) }
+fn FakeIsolate.at(_f: FakeIsolate, at: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(at).read() }
+fn FakeIsolate.set(f: FakeIsolate, field: u64, value: u64) needs { std.Unsafe } { f.put(f.base + field, value) }
+fn FakeIsolate.get(f: FakeIsolate, field: u64) -> u64 needs { std.Unsafe } { f.at(f.base + field) }
+
+/// Makes the object at `at` one whose map, 64 bytes behind it, has `instance_type`. Returns the tagged pointer.
+fn FakeIsolate.object(f: FakeIsolate, at: u64, instance_type: i32) -> u64 needs { std.Unsafe } {
+    f.put(at, at + 0x800 + 1)
+    f.put(at + 0x800 + 8, instance_type.to_u64() << 32)
+    at + 1
+}
+fn FakeIsolate.layout(f: FakeIsolate) -> IsolateLayout {
+    IsolateLayout {
+        address: f.base, handler: 0x100, c_entry_fp: 0x108, context: 0x110, exception: 0x118, fast_c_call_caller_fp: 0x120
+        fast_c_call_caller_pc: 0x128, js_dispatch_table: 0x130, is_marking_flag: 0x138, last_young_allocation: 0x140
+        new_allocation_info_start: 0x148, new_allocation_info_top: 0x150, execution_mode: 0x158, api_callback_thunk_argument: 0x160
+        handle_scope_next: 0x168, handle_scope_limit: 0x170, handle_scope_level: 0x178, debug_hook_on_function_call: 0x180
+    }
+}
+/// An assembler for code that runs with this isolate.
+fn FakeIsolate.masm(f: FakeIsolate, debug_code: bool = false) -> Assembler {
+    let a = Assembler.new(v8.codegen.AssemblerOptions { debug_code })
+    a.masm.isolate = f.layout()
+    a.masm.heap.page_flags = 0
+    a.masm.trap_on_abort = true
+    a.masm.builtins.c_entry_return1 = Builtin { id: 1 }
+    a.masm.builtins.record_write_save_fp = Builtin { id: 2 }
+    a.masm.builtins.record_write_ignore_fp = Builtin { id: 3 }
+    a.base.options.builtin_call_jump_mode = .Indirect
+    a
+}
+fn entry_code(mut a: Assembler) {
+    for reg in [rbp, rbx, r12, r13, r14, r15] { a.pushq(reg) }
+    a.InitializeRootRegister()
+}
+fn exit_code(mut a: Assembler) {
+    for reg in [r15, r14, r13, r12, rbx, rbp] { a.popq(reg) }
+    a.ret(0)
+}
+
+/// `f(isolate, 2, .., 8)`: checks that the call published its frame, and folds the arguments.
+@c_fn("v8b_test_masm_eight")
+priv fn masm_eight(isolate: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64) -> u64 {
+    provide { std.Unsafe } {
+        let fields = std.ffi.MutPtr.from_raw<u64>(isolate)
+        fields.write_at(LOG / 8, fields.read_at(0x120 / 8))
+        fields.write_at(LOG / 8 + 1, fields.read_at(0x128 / 8))
+        ((((((b * 10) + c) * 10 + d) * 10 + e) * 10 + f) * 10 + g) * 10 + h
+    }
+}
+/// A runtime function, `f(argc, argv, isolate)` with the first argument at the highest address.
+@c_fn("v8b_test_masm_runtime")
+priv fn masm_runtime(argc: u64, argv: u64, isolate: u64) -> u64 {
+    provide { std.Unsafe } {
+        let fields = std.ffi.MutPtr.from_raw<u64>(isolate)
+        fields.write_at(LOG / 8, fields.read_at(LOG / 8) + 1)
+        fields.write_at(LOG / 8 + 1, argc)
+        // The exit frame is published while C code runs.
+        fields.write_at(LOG / 8 + 2, fields.read_at(0x108 / 8))
+        for i in 0..argc { fields.write_at(LOG / 8 + 8 + i, std.ffi.Ptr.from_raw<u64>(argv - i * 8).read()) }
+        0x5555
+    }
+}
+/// An API callback, `f(info)`: `info[0]` is the isolate, the return value goes to `info[1]`.
+@c_fn("v8b_test_masm_api")
+priv fn masm_api(info: u64) -> u64 {
+    provide { std.Unsafe } {
+        let slots = std.ffi.MutPtr.from_raw<u64>(info)
+        let fields = std.ffi.MutPtr.from_raw<u64>(slots.read_at(0))
+        fields.write_at(LOG / 8, fields.read_at(LOG / 8) + 1)
+        // Handles the callback made.
+        fields.write_at(0x168 / 8, fields.read_at(0x168 / 8) + 24)
+        if fields.read_at(LOG / 8 + 1) == 1 { fields.write_at(0x170 / 8, 0x9999) }
+        if fields.read_at(LOG / 8 + 2) == 1 { fields.write_at(0x118 / 8, 0x1235) }
+        slots.write_at(1, 0x7700_0000_0000)
+        0
+    }
+}
+/// Frees the handle blocks above the limit, `f(isolate)`.
+@c_fn("v8b_test_masm_delete_extensions")
+priv fn masm_delete_extensions(isolate: u64) -> u64 {
+    provide { std.Unsafe } {
+        let fields = std.ffi.MutPtr.from_raw<u64>(isolate)
+        fields.write_at(LOG / 8 + 3, fields.read_at(0x170 / 8))
+        0
+    }
+}
+priv extern service MasmCallbacks {
+    @c_symbol("v8b_test_masm_eight") fn eight() -> std.ffi.CFn<u64>
+    @c_symbol("v8b_test_masm_runtime") fn runtime() -> std.ffi.CFn<u64>
+    @c_symbol("v8b_test_masm_api") fn api() -> std.ffi.CFn<u64>
+    @c_symbol("v8b_test_masm_delete_extensions") fn delete_extensions() -> std.ffi.CFn<u64>
+}
+/// Installs a C entry stub as builtin 1: rax holds the number of arguments, rbx the function; it drops the arguments.
+fn FakeIsolate.install_c_entry(f: FakeIsolate, r: v8.codegen.CodeRange) needs { v8.codegen.CodeVm, std.Unsafe } fails { v8.codegen.CodeSpaceExhausted } {
+    let a = f.masm()
+    a.EnterExitFrame(0, v8.codegen.FRAME_EXIT)
+    a.movq(r14, rax)
+    a.movq(rdi, rax)
+    // The first argument lies highest: above the frame pointer, the return address and the other arguments.
+    a.leaq(rsi, mem_indexed(rbp, rax, times_8, 8))
+    a.leaq(rdx, mem(kRootRegister, -ROOT_REGISTER_BIAS))
+    a.call_indirect(rbx)
+    a.LeaveExitFrame()
+    a.PopReturnAddressTo(rcx)
+    a.leaq(rsp, mem_indexed(rsp, r14, times_8, 0))
+    a.PushReturnAddressFrom(rcx)
+    a.ret(0)
+    f.set(0x8000 + 8, install(r, mut a)?)
+}
+
+test "macro assembler x64: C calls with arguments on the stack" {
+    // Keeps the callbacks in the test binary.
+    if false { let _ = masm_eight(0, 0, 0, 0, 0, 0, 0, 0); let _ = masm_runtime(0, 0, 0); let _ = masm_api(0); let _ = masm_delete_extensions(0) }
+    provide { std.Unsafe } { provide { v8.codegen.CodeVm, Generated, MasmCallbacks } {
+        let r = v8.codegen.CodeRange.reserve(0x1_0000, 0)?
+        defer r.release()
+        let f = FakeIsolate.new()
+        let function = v8.codegen.ExternalReference.at(MasmCallbacks.eight().raw())
+        for publish in [false, true] {
+            for misalign in [0i32, 8] {
+                let a = f.masm(true)
+                entry_code(mut a)
+                a.EnterFrame(v8.codegen.FRAME_INTERNAL)
+                a.masm.has_frame = true
+                a.AllocateStackSpace(misalign)
+                a.movq(rbx, rsp)
+                a.PrepareCallCFunction(8)
+                a.leaq(rdi, mem(kRootRegister, -ROOT_REGISTER_BIAS))
+                let value = 2i32
+                for reg in [rsi, rdx, rcx, r8, r9] { a.movl(reg, imm(value)); value += 1 }
+                a.movq(mem(rsp, 0), imm(7))
+                a.movq(mem(rsp, 8), imm(8))
+                let location = a.new_label()
+                let pc = a.CallCFunction(function, 8, if publish { .Yes } else { .No }, .Some(location))
+                assert a.base.label_position(location) == pc
+                // The stack pointer is back where it was.
+                let restored = a.new_label()
+                a.cmpq(rbx, rsp)
+                a.j(equal, restored)
+                a.movl(rax, imm(1))
+                a.bind(restored)
+                a.LeaveFrame(v8.codegen.FRAME_INTERNAL)
+                exit_code(mut a)
+                let fp = install(r, mut a)?
+                assert Generated.call0(fp) == 2345678
+                assert (f.get(LOG) != 0) == publish
+                assert f.get(LOG + 8) == if publish { fp + pc.to_u64() } else { 0 }
+                assert f.get(0x120) == 0
+            }
+        }
+        f.release()
+    } }
+}
+
+test "macro assembler x64: saved registers survive" {
+    provide { std.Unsafe } { provide { v8.codegen.CodeVm, Generated, CpuidCalls } {
+        let r = v8.codegen.CodeRange.reserve(0x1_0000, 0)?
+        defer r.release()
+        for avx in [false, true] {
+            if avx && !host_has(r, [AVX])? { continue }
+            for slot_size in [8i32, 16, 32] {
+                if slot_size == 32 && !avx { continue }
+                let a = if avx { assembler_with(AVX_FEATURES) } else { assembler_with(SSE_FEATURES) }
+                let exit = a.new_label()
+                let saved = kCallerSaved.registers()
+                let doubles = kAllocatableDoubleRegisters.registers()
+                a.movq(r11, rsp)
+                a.pushq(rbx)
+                for i in 0..saved.len() { a.movq(saved[i], imm(i.to_i32() + 100)) }
+                for i in 0..doubles.len() {
+                    a.movl(rbx, imm(i.to_i32() + 50))
+                    a.Movq(doubles[i], rbx)
+                }
+                let pushed = a.PushCallerSaved(.Save)
+                assert pushed == a.RequiredStackSizeForCallerSaved(.Save)
+                let more = a.PushAll_double(kAllocatableDoubleRegisters, slot_size)
+                for reg in saved { a.xorl(reg, reg) }
+                for reg in doubles { a.Pcmpeqd(reg, reg) }
+                assert a.PopAll_double(kAllocatableDoubleRegisters, slot_size) == more
+                for i in 0..doubles.len() {
+                    a.Movq(rbx, doubles[i])
+                    a.cmpq(rbx, imm(i.to_i32() + 50))
+                    a.movl(rbx, imm(1))
+                    a.j(not_equal, exit)
+                    a.Pcmpeqd(doubles[i], doubles[i])
+                }
+                assert a.PopCallerSaved(.Save) == pushed
+                a.movl(rbx, imm(2))
+                for i in 0..saved.len() {
+                    a.cmpq(saved[i], imm(i.to_i32() + 100))
+                    a.j(not_equal, exit)
+                }
+                a.movl(rbx, imm(3))
+                for i in 0..doubles.len() {
+                    a.Movq(rax, doubles[i])
+                    a.cmpq(rax, imm(i.to_i32() + 50))
+                    a.j(not_equal, exit)
+                }
+                a.xorl(rbx, rbx)
+                a.bind(exit)
+                a.movq(rax, rbx)
+                a.popq(rbx)
+                a.ret(0)
+                assert Generated.call0(install(r, mut a)?) == 0
+            }
+        }
+        // Left out registers are not pushed.
+        let b = new_assembler()
+        assert b.PushCallerSaved(.Ignore, rax) == 8 * (kCallerSaved.count().to_i32() - 1)
+    } }
+}
+
+test "macro assembler x64: Switch jumps through its table" {
+    provide { std.Unsafe } { provide { v8.codegen.CodeVm, Generated } {
+        let r = v8.codegen.CodeRange.reserve(0x1_0000, 0)?
+        defer r.release()
+        let a = new_assembler()
+        let done = a.new_label()
+        let labels: Vec<v8.codegen.Label> = []
+        for _ in 0..5 { labels.push(a.new_label()) }
+        a.Switch(rcx, rdi, 10, labels)
+        a.movl(rax, imm(99))
+        a.jmp(done)
+        for i in 0u64..5 {
+            a.bind(labels[i])
+            a.movl(rax, imm(i.to_i32() + 1))
+            a.jmp(done)
+        }
+        a.bind(done)
+        a.ret(0)
+        let fp = install(r, mut a)?
+        for i in 0u64..5 { assert Generated.call1(fp, 10 + i) == i + 1 }
+        for other in [0u64, 9, 15, 1000] { assert Generated.call1(fp, other) == 99 }
+    } }
+}
+
+test "macro assembler x64: arguments on the stack" {
+    provide { std.Unsafe } { provide { v8.codegen.CodeVm, Generated } {
+        let r = v8.codegen.CodeRange.reserve(0x1_0000, 0)?
+        defer r.release()
+        let page = v8.codegen.CodeVm.mmap(0, 4096, 3, 0x22, -1, 0)
+        let words = std.ffi.MutPtr.from_raw<u64>(page)
+        for i in 0u64..4 { words.write_at(i, i + 1) }
+        for order in [v8.codegen.PushArrayOrder.Normal, .Reverse] {
+            for count in [0u64, 1, 4] {
+                // f(array, count) pushes the array, folds it from the top of the stack, and drops it.
+                let a = new_assembler()
+                let next = a.new_label()
+                let done = a.new_label()
+                a.PushArray(rdi, rsi, rcx, order)
+                a.xorl(rax, rax)
+                a.xorl(rcx, rcx)
+                a.bind(next)
+                a.cmpq(rcx, rsi)
+                a.j(equal, done)
+                a.imulq3(rax, rax, imm(10))
+                a.addq(rax, mem_indexed(rsp, rcx, times_8, 0))
+                a.incq(rcx)
+                a.jmp(next)
+                a.bind(done)
+                a.DropArguments(rsi)
+                a.ret(0)
+                let expected = 0u64
+                for i in 0..count { expected = expected * 10 + if order == .Reverse { count - i } else { i + 1 } }
+                assert Generated.call2(install(r, mut a)?, page, count) == expected
+            }
+        }
+        // A callee that drops its two arguments in each of the ways there are.
+        for way in 0i32..5 {
+            let a = new_assembler()
+            let callee = a.new_label()
+            let exit = a.new_label()
+            a.movq(rdx, rsp)
+            let extra = if way == 1 { 0x1_0000i32 } else { 0 }
+            a.AllocateStackSpace(extra)
+            a.pushq(imm(7))
+            if way != 4 { a.pushq(imm(8)) }
+            a.call_label(callee)
+            a.subq(rdx, rsp)
+            a.movq(rax, rdx)
+            if way == 3 { a.popq(rcx) }
+            a.ret(0)
+            a.bind(callee)
+            match way {
+                0 => a.Ret_dropping(16, rcx),
+                1 => a.Ret_dropping(16 + extra, rcx),
+                2 => { a.DropUnderReturnAddress(2, rcx); a.ret(0) }
+                3 => { a.movl(rsi, imm(2)); a.DropArgumentsAndPushNewReceiver(rsi, rdi, rcx); a.ret(0) }
+                _ => { a.DropUnderReturnAddress(1); a.ret(0) }
+            }
+            a.bind(exit)
+            assert Generated.call1(install(r, mut a)?, 5) == if way == 3 { 8 } else { 0 }
+        }
+        let _ = v8.codegen.CodeVm.munmap(page, 4096)
+    } }
+}
+
+test "macro assembler x64: exit frames, stack handlers and calls of the runtime" {
+    // Keeps the callbacks in the test binary.
+    if false { let _ = masm_eight(0, 0, 0, 0, 0, 0, 0, 0); let _ = masm_runtime(0, 0, 0); let _ = masm_api(0); let _ = masm_delete_extensions(0) }
+    provide { std.Unsafe } { provide { v8.codegen.CodeVm, Generated, MasmCallbacks } {
+        let r = v8.codegen.CodeRange.reserve(0x1_0000, 0)?
+        defer r.release()
+        let f = FakeIsolate.new()
+        f.install_c_entry(r)?
+        let a = f.masm(true)
+        entry_code(mut a)
+        a.movq(rsi, imm(0x77))
+        let had_frame = a.enter_frame_scope(v8.codegen.FRAME_INTERNAL)
+        a.PushStackHandler()
+        a.cmpq(rsp, a.IsolateFieldAsOperand(0x100, "handler"))
+        a.Check(equal, .NoReason)
+        a.pushq(imm(11))
+        a.pushq(imm(12))
+        a.pushq(imm(13))
+        a.CallRuntime(RuntimeFunction { entry: v8.codegen.ExternalReference.at(MasmCallbacks.runtime().raw()), nargs: 3 }, 3)
+        // The context came back out of the isolate.
+        a.cmpq(rsi, imm(0x77))
+        a.Check(equal, .NoReason)
+        a.PopStackHandler()
+        a.leave_frame_scope(v8.codegen.FRAME_INTERNAL, had_frame)
+        exit_code(mut a)
+        f.set(0x100, 0x4242)
+        assert Generated.call0(install(r, mut a)?) == 0x5555
+        assert f.get(LOG) == 1 && f.get(LOG + 8) == 3
+        assert f.get(LOG + 64) == 11 && f.get(LOG + 72) == 12 && f.get(LOG + 80) == 13
+        assert f.get(LOG + 16) != 0
+        assert f.get(0x108) == 0
+        assert f.get(0x100) == 0x4242
+        f.release()
+    } }
+}
+
+test "macro assembler x64: StackOverflowCheck" {
+    provide { std.Unsafe } { provide { v8.codegen.CodeVm, Generated } {
+        let r = v8.codegen.CodeRange.reserve(0x1_0000, 0)?
+        defer r.release()
+        let f = FakeIsolate.new()
+        // f(words): the limit is 100 words below the stack pointer at the check.
+        let a = f.masm()
+        entry_code(mut a)
+        let overflow = a.new_label()
+        let done = a.new_label()
+        a.leaq(rcx, mem(rsp, -800))
+        a.movq(a.StackLimitAsOperand(.RealStackLimit), rcx)
+        a.StackOverflowCheck(rdi, overflow)
+        a.movl(rax, imm(0))
+        a.jmp(done)
+        a.bind(overflow)
+        a.movl(rax, imm(1))
+        a.bind(done)
+        exit_code(mut a)
+        let fp = install(r, mut a)?
+        for words in [0u64, 1, 99] { assert Generated.call1(fp, words) == 0 }
+        for words in [100u64, 101, 1000000] { assert Generated.call1(fp, words) == 1 }
+        f.release()
+    } }
+}
+
+test "macro assembler x64: InvokeFunction adapts the arguments" {
+    // Keeps the callbacks in the test binary.
+    if false { let _ = masm_eight(0, 0, 0, 0, 0, 0, 0, 0); let _ = masm_runtime(0, 0, 0); let _ = masm_api(0); let _ = masm_delete_extensions(0) }
+    provide { std.Unsafe } { provide { v8.codegen.CodeVm, Generated, MasmCallbacks } {
+        let r = v8.codegen.CodeRange.reserve(0x4_0000, 0)?
+        defer r.release()
+        let f = FakeIsolate.new()
+        f.install_c_entry(r)?
+        // The callee takes the receiver and three arguments. It stores the context, the new target, the argument count and
+        // the four slots, and drops as many arguments as the caller pushed.
+        let c = f.masm()
+        let args = StackArgumentsAccessor { argc: rax }
+        c.nop()
+        let base = v8.codegen.x64.ROOT_REGISTER_BIAS
+        c.movq(mem(kRootRegister, 0x400 - base), rsi)
+        c.movq(mem(kRootRegister, 0x408 - base), rdx)
+        c.movq(mem(kRootRegister, 0x410 - base), rax)
+        for i in 0i32..4 {
+            c.movq(rcx, args.GetArgumentOperand(i))
+            c.movq(mem(kRootRegister, 0x418 + i * 8 - base), rcx)
+        }
+        c.movl(rcx, imm(4))
+        c.cmpq(rax, rcx)
+        c.cmovq(less, rax, rcx)
+        c.DropArgumentsUnderReturnAddress(rax, rcx)
+        c.movl(rax, imm(0x1234))
+        c.ret(0)
+        let callee = install(r, mut c)?
+        // The function: dispatch handle 5, whose row holds the entry point and the parameter count.
+        let function = f.object(f.old() + 0x4000, 0x40a)
+        f.put(function - 1 + 24, 5 << 8)
+        f.put(function - 1 + 40, 0xc0c0)
+        let table = f.old() + 0x8000
+        f.set(0x130, table)
+        f.put(table + 5 * 32, callee)
+        f.put(table + 5 * 32 + 16, 4)
+        for debug_code in [false, true] {
+            for hook in [false, true] {
+                for with_new_target in [false, true] {
+                    for actual in 1u64..7 {
+                        let a = f.masm(debug_code)
+                        a.masm.runtime.throw_stack_overflow = RuntimeFunction { entry: v8.codegen.ExternalReference.at(MasmCallbacks.runtime().raw()), nargs: 0 }
+                        a.masm.runtime.debug_on_function_call = RuntimeFunction { entry: v8.codegen.ExternalReference.at(MasmCallbacks.runtime().raw()), nargs: 2 }
+                        entry_code(mut a)
+                        let had_frame = a.enter_frame_scope(v8.codegen.FRAME_INTERNAL)
+                        a.movq(rbx, rsp)
+                        a.pushq(rbx)
+                        let i = actual
+                        while i > 0 { i -= 1; a.pushq(imm(100 + i.to_i32())) }
+                        a.movl(rax, imm(actual.to_i32()))
+                        a.movq(rdi, imm64(function.to_i64()))
+                        if with_new_target { a.movl(rdx, imm(0xab0)) }
+                        a.InvokeFunction(rdi, if with_new_target { rdx } else { no_reg }, rax, .Call)
+                        // The callee dropped what InvokeFunction pushed.
+                        a.popq(rbx)
+                        a.cmpq(rbx, rsp)
+                        a.Check(equal, .NoReason)
+                        a.leave_frame_scope(v8.codegen.FRAME_INTERNAL, had_frame)
+                        exit_code(mut a)
+                        f.set(0x180, if hook { 1 } else { 0 })
+                        f.set(LOG, 0)
+                        let fp = install(r, mut a)?
+                        assert Generated.call0(fp) == 0x1234
+                        r.free(fp)
+                        assert f.get(LOG) == 0xc0c0
+                        assert f.get(LOG + 8) == if with_new_target { 0xab0 } else { f.root(0) }
+                        assert f.get(LOG + 16) == actual
+                        for k in 0u64..4 { assert f.get(LOG + 24 + k * 8) == if k < actual { 100 + k } else { f.root(0) } }
+                        // The hook got the function and the receiver.
+                        if hook { assert f.get(LOG + 72) == 100 }
+                    }
+                }
+            }
+        }
+        f.release()
+    } }
+}

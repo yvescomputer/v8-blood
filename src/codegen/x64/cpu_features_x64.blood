@@ -1,0 +1,204 @@
+/// Port of V8 src/base/cpu/cpu-x86.cc, `CpuFeatures::ProbeImpl` of src/codegen/x64/assembler-x64.cc,
+/// `enum CpuFeature` (x64) of src/codegen/cpu-features.h
+///
+/// CPUID and XGETBV run in a generated stub. V8 keeps the probed set in static fields; here the caller
+/// probes once and passes the set in `AssemblerOptions.cpu_features`.
+namespace v8.codegen.x64
+
+pub const SSE4_2: v8.codegen.CpuFeature = v8.codegen.CpuFeature { id: 0 }
+pub const SSE4_1: v8.codegen.CpuFeature = v8.codegen.CpuFeature { id: 1 }
+pub const SSSE3: v8.codegen.CpuFeature = v8.codegen.CpuFeature { id: 2 }
+pub const SSE3: v8.codegen.CpuFeature = v8.codegen.CpuFeature { id: 3 }
+pub const SAHF: v8.codegen.CpuFeature = v8.codegen.CpuFeature { id: 4 }
+pub const AVX: v8.codegen.CpuFeature = v8.codegen.CpuFeature { id: 5 }
+pub const AVX2: v8.codegen.CpuFeature = v8.codegen.CpuFeature { id: 6 }
+pub const AVX_VNNI: v8.codegen.CpuFeature = v8.codegen.CpuFeature { id: 7 }
+pub const AVX_VNNI_INT8: v8.codegen.CpuFeature = v8.codegen.CpuFeature { id: 8 }
+pub const FMA3: v8.codegen.CpuFeature = v8.codegen.CpuFeature { id: 9 }
+pub const BMI1: v8.codegen.CpuFeature = v8.codegen.CpuFeature { id: 10 }
+pub const BMI2: v8.codegen.CpuFeature = v8.codegen.CpuFeature { id: 11 }
+pub const LZCNT: v8.codegen.CpuFeature = v8.codegen.CpuFeature { id: 12 }
+pub const POPCNT: v8.codegen.CpuFeature = v8.codegen.CpuFeature { id: 13 }
+pub const INTEL_ATOM: v8.codegen.CpuFeature = v8.codegen.CpuFeature { id: 14 }
+pub const INTEL_JCC_ERRATUM_MITIGATION: v8.codegen.CpuFeature = v8.codegen.CpuFeature { id: 15 }
+pub const CETSS: v8.codegen.CpuFeature = v8.codegen.CpuFeature { id: 16 }
+pub const F16C: v8.codegen.CpuFeature = v8.codegen.CpuFeature { id: 17 }
+pub const APX_F: v8.codegen.CpuFeature = v8.codegen.CpuFeature { id: 18 }
+pub const AVX10_1: v8.codegen.CpuFeature = v8.codegen.CpuFeature { id: 19 }
+pub const AVX10_2: v8.codegen.CpuFeature = v8.codegen.CpuFeature { id: 20 }
+
+/// Names by feature id.
+pub const CPU_FEATURE_NAMES: [str; 21] = ["SSE4_2", "SSE4_1", "SSSE3", "SSE3", "SAHF", "AVX", "AVX2", "AVX_VNNI", "AVX_VNNI_INT8", "FMA3", "BMI1", "BMI2", "LZCNT", "POPCNT", "INTEL_ATOM", "INTEL_JCC_ERRATUM_MITIGATION", "CETSS", "F16C", "APX_F", "AVX10_1", "AVX10_2"]
+
+/// Registers after CPUID.
+@derive(Copy, Eq) pub struct CpuidLeaf { pub eax: u32 = 0, pub ebx: u32 = 0, pub ecx: u32 = 0, pub edx: u32 = 0 }
+
+pub extern service CpuidCalls {
+    /// `part` 0: ebx:eax, 1: edx:ecx.
+    @indirect fn cpuid_part(entry: u64, leaf: u64, sub_leaf: u64, part: u64) -> u64
+    @indirect fn read_xcr(entry: u64, index: u64) -> u64
+}
+
+/// Code of `cpuid_part(leaf, sub_leaf, part)`.
+pub fn cpuid_stub_code() -> Vec<u8> {
+    let a = Assembler.new(v8.codegen.AssemblerOptions {})
+    let second = a.new_label()
+    a.pushq(rbx)
+    a.movq(r8, rdx)
+    a.movl(rax, rdi)
+    a.movl(rcx, rsi)
+    a.cpuid()
+    a.testq(r8, r8)
+    a.j_near(not_zero, second)
+    a.shlq(rbx, imm(32))
+    a.orq(rax, rbx)
+    a.popq(rbx)
+    a.ret(0)
+    a.bind(second)
+    a.shlq(rdx, imm(32))
+    a.movl(rax, rcx)
+    a.orq(rax, rdx)
+    a.popq(rbx)
+    a.ret(0)
+    a.get_code(.None, .None).buffer
+}
+/// Code of `read_xcr(index)`.
+pub fn xgetbv_stub_code() -> Vec<u8> {
+    let a = Assembler.new(v8.codegen.AssemblerOptions {})
+    a.movl(rcx, rdi)
+    for b in [0x0fu8, 0x01, 0xd0] { a.db(b) }
+    a.shlq(rdx, imm(32))
+    a.orq(rax, rdx)
+    a.ret(0)
+    a.get_code(.None, .None).buffer
+}
+
+/// What CPUID says about this processor (V8's `base::CPU`).
+@derive(Copy) pub struct CpuInfo {
+    pub leaf1: CpuidLeaf = CpuidLeaf {}
+    pub leaf7: CpuidLeaf = CpuidLeaf {}
+    pub leaf7_1: CpuidLeaf = CpuidLeaf {}
+    pub leaf24: CpuidLeaf = CpuidLeaf {}
+    pub extended1: CpuidLeaf = CpuidLeaf {}
+    /// Low word of the enabled state components (XCR0), 0 without OSXSAVE.
+    pub xcr0: u64 = 0
+}
+
+fn cpuid(entry: u64, leaf: u32, sub_leaf: u32) -> CpuidLeaf needs { CpuidCalls } {
+    let low = CpuidCalls.cpuid_part(entry, leaf.to_u64(), sub_leaf.to_u64(), 0)
+    let high = CpuidCalls.cpuid_part(entry, leaf.to_u64(), sub_leaf.to_u64(), 1)
+    CpuidLeaf { eax: low.to_u32(), ebx: (low >> 32).to_u32(), ecx: high.to_u32(), edx: (high >> 32).to_u32() }
+}
+
+/// Reads the processor's features through stubs installed in `range`.
+pub fn CpuInfo.detect(range: v8.codegen.CodeRange) -> CpuInfo needs { v8.codegen.CodeVm, CpuidCalls, std.Unsafe } fails { v8.codegen.CodeSpaceExhausted } {
+    let stub = range.install(cpuid_stub_code())?
+    let info = CpuInfo {}
+    let ids = cpuid(stub, 0, 0).eax
+    if ids > 0 { info.leaf1 = cpuid(stub, 1, 0) }
+    if ids >= 7 {
+        info.leaf7 = cpuid(stub, 7, 0)
+        if info.leaf7.eax >= 1 { info.leaf7_1 = cpuid(stub, 7, 1) }
+    }
+    if info.leaf7_1.edx & 0x8_0000 != 0 && ids >= 0x24 { info.leaf24 = cpuid(stub, 0x24, 0) }
+    if cpuid(stub, 0x8000_0000, 0).eax > 0x8000_0000 { info.extended1 = cpuid(stub, 0x8000_0001, 0) }
+    range.free(stub)
+    if info.leaf1.ecx & 0x800_0000 != 0 {
+        let xgetbv = range.install(xgetbv_stub_code())?
+        info.xcr0 = CpuidCalls.read_xcr(xgetbv, 0)
+        range.free(xgetbv)
+    }
+    info
+}
+
+pub fn CpuInfo.stepping(c: CpuInfo) -> u32 { c.leaf1.eax & 0xf }
+pub fn CpuInfo.model(c: CpuInfo) -> u32 { (c.leaf1.eax >> 4 & 0xf) + (c.leaf1.eax >> 12 & 0xf0) }
+pub fn CpuInfo.family(c: CpuInfo) -> u32 { c.leaf1.eax >> 8 & 0xf }
+pub fn CpuInfo.is_atom(c: CpuInfo) -> bool {
+    c.family() == 6 && (match c.model() {
+        0x1c | 0x26 | 0x36 | 0x27 | 0x35 | 0x37 | 0x4a | 0x4d | 0x4c | 0x6e => true,
+        _ => false,
+    })
+}
+/// Processors affected by the Intel jump-conditional-code erratum.
+pub fn CpuInfo.has_intel_jcc_erratum(c: CpuInfo) -> bool {
+    if c.family() != 6 { return false }
+    let s = c.stepping()
+    match c.model() {
+        0x4e | 0x5e => s == 3,
+        0x55 => s == 4 || s == 7,
+        0x8e => s >= 9 && s <= 0xc,
+        0x9e => s >= 9 && s <= 0xb || s == 0xd,
+        0xa6 => s == 0,
+        0xae => s == 0xa,
+        _ => false,
+    }
+}
+
+/// V8's `--enable-*` flags; the defaults are V8's.
+@derive(Copy) pub struct CpuFlags {
+    /// Features that must not be used.
+    pub disabled: v8.codegen.CpuFeatureSet = v8.codegen.CpuFeatureSet {}
+    pub enable_apx_f: bool = false
+    pub enable_avx10_1: bool = false
+    pub enable_avx10_2: bool = false
+    pub intel_jcc_erratum_mitigation: bool = true
+}
+
+fn CpuFlags.allows(flags: CpuFlags, f: v8.codegen.CpuFeature, has: bool) -> bool { has && !flags.disabled.has(f) }
+
+/// The features code may use on `cpu` (`CpuFeatures::ProbeImpl`).
+pub fn supported_features(cpu: CpuInfo, flags: CpuFlags) -> v8.codegen.CpuFeatureSet {
+    let s = v8.codegen.CpuFeatureSet {}
+    v8.codegen.check(cpu.leaf1.edx & 0x400_0000 != 0 && cpu.leaf1.edx & 0x8000 != 0, "SSE2 and CMOV are required")
+    let ecx = cpu.leaf1.ecx
+    let osxsave = ecx & 0x800_0000 != 0
+    let avx = ecx & 0x1000_0000 != 0 && osxsave && cpu.xcr0 & 6 == 6
+    let avx10 = osxsave && cpu.xcr0 & 0xe6 == 0xe6
+    // Each step needs the one before it.
+    if flags.allows(SSE3, ecx & 1 != 0) { s.add(SSE3) }
+    if flags.allows(SSSE3, ecx & 0x200 != 0) && s.has(SSE3) { s.add(SSSE3) }
+    if flags.allows(SSE4_1, ecx & 0x8_0000 != 0) && s.has(SSSE3) { s.add(SSE4_1) }
+    if flags.allows(SSE4_2, ecx & 0x10_0000 != 0) && s.has(SSE4_1) { s.add(SSE4_2) }
+    if flags.allows(AVX, avx) && s.has(SSE4_2) { s.add(AVX) }
+    if s.has(AVX) {
+        if flags.allows(AVX2, cpu.leaf7.ebx & 0x20 != 0) { s.add(AVX2) }
+        if flags.allows(AVX_VNNI, cpu.leaf7_1.eax & 0x10 != 0) { s.add(AVX_VNNI) }
+        if flags.allows(AVX_VNNI_INT8, cpu.leaf7_1.edx & 0x10 != 0) { s.add(AVX_VNNI_INT8) }
+        if flags.allows(FMA3, ecx & 0x1000 != 0) { s.add(FMA3) }
+        if flags.allows(F16C, ecx & 0x2000_0000 != 0) { s.add(F16C) }
+    }
+    if flags.allows(SAHF, cpu.extended1.ecx & 1 != 0) { s.add(SAHF) }
+    if flags.allows(BMI1, cpu.leaf7.ebx & 8 != 0) { s.add(BMI1) }
+    if flags.allows(BMI2, cpu.leaf7.ebx & 0x100 != 0) { s.add(BMI2) }
+    if flags.allows(LZCNT, cpu.extended1.ecx & 0x20 != 0) { s.add(LZCNT) }
+    if flags.allows(POPCNT, ecx & 0x80_0000 != 0) { s.add(POPCNT) }
+    if cpu.is_atom() { s.add(INTEL_ATOM) }
+    if cpu.has_intel_jcc_erratum() && flags.intel_jcc_erratum_mitigation { s.add(INTEL_JCC_ERRATUM_MITIGATION) }
+    if flags.enable_apx_f && cpu.leaf7_1.edx & 0x20_0000 != 0 && osxsave && cpu.xcr0 >> 19 & 1 != 0 { s.add(APX_F) }
+    let version = cpu.leaf24.ebx & 0xff
+    if flags.enable_avx10_1 && avx10 && version >= 1 && s.has(AVX2) { s.add(AVX10_1) }
+    if flags.enable_avx10_2 && avx10 && version >= 2 && s.has(AVX10_1) { s.add(AVX10_2) }
+    if cpu.leaf7.ecx & 0x80 != 0 { s.add(CETSS) }
+    s
+}
+/// Whether WebAssembly SIMD code can be generated.
+pub fn supports_simd128(s: v8.codegen.CpuFeatureSet) -> bool { s.has(SSE4_1) }
+
+/// The set as text, for `--print-cpu-features` style output.
+pub fn feature_names(s: v8.codegen.CpuFeatureSet) -> str {
+    let out = ""
+    let id = 0u8
+    for name in CPU_FEATURE_NAMES {
+        if s.has(v8.codegen.CpuFeature { id }) {
+            if out.len() > 0 { out.push(" ") }
+            out.push(name)
+        }
+        id += 1
+    }
+    out
+}
+
+/// Port of V8 src/codegen/flush-instruction-cache.cc and src/codegen/x64/cpu-x64.cc: x64 keeps the instruction cache of the
+/// patching core coherent, so there is nothing to do.
+pub fn flush_instruction_cache(_start: u64, _size: u64) {}

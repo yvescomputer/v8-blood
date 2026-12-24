@@ -1,0 +1,342 @@
+/// Port of V8 src/codegen/x64/macro-assembler-x64.cc (conversions between integers and floating point, bit
+/// counting, floating-point constants)
+namespace v8.codegen.x64
+
+pub fn Assembler.Movq<D: RegXmm, S: RegXmm>(mut a: Assembler, dst: D, src: S) {
+    if a.supports(AVX) { a.vmovq(dst.loc(), src.loc()) } else { a.movq(dst.loc(), src.loc()) }
+}
+/// The register forms copy the upper lanes from the source, so that the result does not depend on `dst`.
+pub fn Assembler.Cvtss2sd<S: XmmMem>(mut a: Assembler, dst: XMMRegister, src: S) {
+    let src = src.loc()
+    if !a.supports(AVX) { a.cvtss2sd(dst, src); return }
+    a.vcvtss2sd(dst, if src.is_memory() { dst } else { src.xmm() }, src)
+}
+pub fn Assembler.Cvtsd2ss<S: XmmMem>(mut a: Assembler, dst: XMMRegister, src: S) {
+    let src = src.loc()
+    if !a.supports(AVX) { a.cvtsd2ss(dst, src); return }
+    a.vcvtsd2ss(dst, if src.is_memory() { dst } else { src.xmm() }, src)
+}
+/// Converts an unsigned 64-bit integer. Values with the top bit set are halved, with the lowest bit kept sticky so
+/// that rounding stays right, then doubled.
+pub fn Assembler.Cvtqui2ss<S: RegMem>(mut a: Assembler, dst: XMMRegister, src: S) {
+    let src = a.unsigned_source(src)
+    let done = a.new_label()
+    a.Cvtqsi2ss(dst, src)
+    a.testq(src, src)
+    a.j_near(positive, done)
+    a.halve_sticky(src)
+    a.Cvtqsi2ss(dst, kScratchRegister)
+    a.Addss(dst, dst)
+    a.bind(done)
+}
+pub fn Assembler.Cvtqui2sd<S: RegMem>(mut a: Assembler, dst: XMMRegister, src: S) {
+    let src = a.unsigned_source(src)
+    let done = a.new_label()
+    a.Cvtqsi2sd(dst, src)
+    a.testq(src, src)
+    a.j_near(positive, done)
+    a.halve_sticky(src)
+    a.Cvtqsi2sd(dst, kScratchRegister)
+    a.Addsd(dst, dst)
+    a.bind(done)
+}
+fn Assembler.unsigned_source<S: RegMem>(mut a: Assembler, src: S) -> Register {
+    let src = src.loc()
+    if !src.is_memory() { return src.gp() }
+    a.movq(kScratchRegister, src)
+    kScratchRegister
+}
+fn Assembler.halve_sticky(mut a: Assembler, src: Register) {
+    if src != kScratchRegister { a.movq(kScratchRegister, src) }
+    a.shrq(kScratchRegister, imm(1))
+    let msb_not_set = a.new_label()
+    a.j_near(not_carry, msb_not_set)
+    a.orq(kScratchRegister, imm(1))
+    a.bind(msb_not_set)
+}
+/// Jumps to `fail` when the value is not in the range of the unsigned type; the result is 2^64 - 1 or garbage then.
+fn Assembler.float_to_uint64(mut a: Assembler, dst: Register, src: Operand, is_double: bool, fail: Option<v8.codegen.Label>) {
+    let success = a.new_label()
+    // Values below 2^63 convert as signed ones.
+    if is_double { a.Cvttsd2siq(dst, src) } else { a.Cvttss2siq(dst, src) }
+    a.testq(dst, dst)
+    a.j(positive, success)
+    // The rest is moved into the signed range first.
+    if is_double {
+        a.Move_f64(kScratchDoubleReg, -9223372036854775808.0)
+        a.Addsd(kScratchDoubleReg, src)
+        a.Cvttsd2siq(dst, kScratchDoubleReg)
+    } else {
+        a.Move_f32(kScratchDoubleReg, -9223372036854775808.0f32)
+        a.Addss(kScratchDoubleReg, src)
+        a.Cvttss2siq(dst, kScratchDoubleReg)
+    }
+    a.testq(dst, dst)
+    a.j(negative, fail ?? success)
+    a.Move_int(kScratchRegister, -9223372036854775807 - 1)
+    a.orq(dst, kScratchRegister)
+    a.bind(success)
+}
+fn Assembler.float_to_uint32(mut a: Assembler, dst: Register, src: Operand, is_double: bool, fail: Option<v8.codegen.Label>) {
+    let success = a.new_label()
+    if is_double { a.Cvttsd2si(dst, src) } else { a.Cvttss2si(dst, src) }
+    a.testl(dst, dst)
+    a.j(positive, success)
+    if is_double {
+        a.Move_f64(kScratchDoubleReg, -2147483648.0)
+        a.Addsd(kScratchDoubleReg, src)
+        a.Cvttsd2si(dst, kScratchDoubleReg)
+    } else {
+        a.Move_f32(kScratchDoubleReg, -2147483648.0f32)
+        a.Addss(kScratchDoubleReg, src)
+        a.Cvttss2si(dst, kScratchDoubleReg)
+    }
+    a.testl(dst, dst)
+    a.j(negative, fail ?? success)
+    a.Move_int(kScratchRegister, 0x80000000)
+    a.orl(dst, kScratchRegister)
+    a.bind(success)
+}
+pub fn Assembler.Cvttsd2uiq<S: XmmMem>(mut a: Assembler, dst: Register, src: S, fail: Option<v8.codegen.Label> = .None) { a.float_to_uint64(dst, src.loc(), true, fail) }
+pub fn Assembler.Cvttsd2ui<S: XmmMem>(mut a: Assembler, dst: Register, src: S, fail: Option<v8.codegen.Label> = .None) { a.float_to_uint32(dst, src.loc(), true, fail) }
+pub fn Assembler.Cvttss2uiq<S: XmmMem>(mut a: Assembler, dst: Register, src: S, fail: Option<v8.codegen.Label> = .None) { a.float_to_uint64(dst, src.loc(), false, fail) }
+pub fn Assembler.Cvttss2ui<S: XmmMem>(mut a: Assembler, dst: Register, src: S, fail: Option<v8.codegen.Label> = .None) { a.float_to_uint32(dst, src.loc(), false, fail) }
+/// Turns a signaling NaN into a quiet one by subtracting zero.
+pub fn Assembler.CanonicalizeNaN(mut a: Assembler, dst: XMMRegister, src: XMMRegister) {
+    a.AssertFPCRState()
+    a.Xorpd(kScratchDoubleReg, kScratchDoubleReg)
+    a.Subsd3(dst, src, kScratchDoubleReg)
+}
+
+pub fn Assembler.Pextrq(mut a: Assembler, dst: Register, src: XMMRegister, imm8: u8) {
+    if a.supports(AVX) { a.vpextrq(dst, src, imm8) } else { a.pextrq(dst, src, imm8) }
+}
+
+pub fn Assembler.Cvtlsi2sd<S: RegMem>(mut a: Assembler, dst: XMMRegister, src: S) {
+    let src = src.loc()
+    if a.supports(AVX) {
+        a.vcvtlsi2sd(dst, kScratchDoubleReg, src)
+    } else {
+        a.xorpd(dst, dst)
+        a.cvtlsi2sd(dst, src)
+    }
+}
+
+pub fn Assembler.Cvtlsi2ss<S: RegMem>(mut a: Assembler, dst: XMMRegister, src: S) {
+    let src = src.loc()
+    if a.supports(AVX) {
+        a.vcvtlsi2ss(dst, kScratchDoubleReg, src)
+    } else {
+        a.xorps(dst, dst)
+        a.cvtlsi2ss(dst, src)
+    }
+}
+
+pub fn Assembler.Cvtqsi2ss<S: RegMem>(mut a: Assembler, dst: XMMRegister, src: S) {
+    let src = src.loc()
+    if a.supports(AVX) {
+        a.vcvtqsi2ss(dst, kScratchDoubleReg, src)
+    } else {
+        a.xorps(dst, dst)
+        a.cvtqsi2ss(dst, src)
+    }
+}
+
+pub fn Assembler.Cvtqsi2sd<S: RegMem>(mut a: Assembler, dst: XMMRegister, src: S) {
+    let src = src.loc()
+    if a.supports(AVX) {
+        a.vcvtqsi2sd(dst, kScratchDoubleReg, src)
+    } else {
+        a.xorpd(dst, dst)
+        a.cvtqsi2sd(dst, src)
+    }
+}
+
+pub fn Assembler.Cvtlui2ss<S: RegMem>(mut a: Assembler, dst: XMMRegister, src: S) {
+    let src = src.loc()
+    a.movl(kScratchRegister, src)
+    a.Cvtqsi2ss(dst, kScratchRegister)
+}
+
+pub fn Assembler.Cvtlui2sd<S: RegMem>(mut a: Assembler, dst: XMMRegister, src: S) {
+    let src = src.loc()
+    a.movl(kScratchRegister, src)
+    a.Cvtqsi2sd(dst, kScratchRegister)
+}
+
+pub fn Assembler.Cvttss2si<S: XmmMem>(mut a: Assembler, dst: Register, src: S) {
+    let src = src.loc()
+    if a.supports(AVX) { a.vcvttss2si(dst, src) } else { a.cvttss2si(dst, src) }
+}
+
+pub fn Assembler.Cvttsd2si<S: XmmMem>(mut a: Assembler, dst: Register, src: S) {
+    let src = src.loc()
+    if a.supports(AVX) { a.vcvttsd2si(dst, src) } else { a.cvttsd2si(dst, src) }
+}
+
+pub fn Assembler.Cvttss2siq<S: XmmMem>(mut a: Assembler, dst: Register, src: S) {
+    let src = src.loc()
+    if a.supports(AVX) { a.vcvttss2siq(dst, src) } else { a.cvttss2siq(dst, src) }
+}
+
+pub fn Assembler.Cvttsd2siq<S: XmmMem>(mut a: Assembler, dst: Register, src: S) {
+    let src = src.loc()
+    if a.supports(AVX) { a.vcvttsd2siq(dst, src) } else { a.cvttsd2siq(dst, src) }
+}
+
+pub fn Assembler.Cvtph2pd(mut a: Assembler, dst: XMMRegister, src: XMMRegister) {
+    a.vcvtph2ps(dst, src)
+    a.Cvtss2sd(dst, dst)
+}
+
+pub fn Assembler.Cvtpd2ph(mut a: Assembler, dst: XMMRegister, src: XMMRegister, tmp: Register) {
+    let tmp2 = kScratchRegister
+    v8.codegen.check(tmp != tmp2, "Cvtpd2ph: tmp must not be tmp2")
+    v8.codegen.check(dst != src, "Cvtpd2ph: dst must not be src")
+    let f32tof16 = a.new_label()
+    a.Cvtsd2ss(dst, src)
+    a.vmovd(tmp, dst)
+    a.andl(tmp, imm(0x7fffffff))
+    a.cmpl(tmp, imm(0x33000000))
+    a.j(below, f32tof16)
+    a.cmpl(tmp, imm(0x47800000))
+    a.j(above_equal, f32tof16)
+    a.cmpl(tmp, imm(0x38800000))
+    if a.use_apx_setzucc() {
+        a.setzucc(above_equal, tmp2)
+    } else {
+        a.setcc(above_equal, tmp2)
+        a.movzxbl(tmp2, tmp2)
+    }
+    a.shll(tmp2, imm(12))
+    a.andl(tmp, imm(0x1fff))
+    a.cmpl(tmp, tmp2)
+    a.j(not_equal, f32tof16)
+    a.Move_f32_bits(kScratchDoubleReg, 1)
+    a.psignd(kScratchDoubleReg, src)
+    a.paddd(dst, kScratchDoubleReg)
+    a.bind(f32tof16)
+    a.vcvtps2ph(dst, dst, 4)
+}
+
+pub fn Assembler.Cmpeqss(mut a: Assembler, dst: XMMRegister, src: XMMRegister) {
+    if a.supports(AVX) { a.vcmpeqss(dst, src) } else { a.cmpeqss(dst, src) }
+}
+
+pub fn Assembler.Cmpeqsd(mut a: Assembler, dst: XMMRegister, src: XMMRegister) {
+    if a.supports(AVX) { a.vcmpeqsd(dst, src) } else { a.cmpeqsd(dst, src) }
+}
+
+pub fn Assembler.PextrdPreSse41(mut a: Assembler, dst: Register, src: XMMRegister, imm8: u8) {
+    if imm8 == 0 { a.Movd(dst, src); return }
+    v8.codegen.check(imm8 == 1, "PextrdPreSse41: imm8 must be 1")
+    a.movq(dst, src)
+    a.shrq(dst, imm(32))
+}
+
+pub fn Assembler.Lzcntl<S: RegMem>(mut a: Assembler, dst: Register, src: S) {
+    let src = src.loc()
+    if a.supports(LZCNT) { a.lzcntl(dst, src); return }
+    let not_zero_src = a.new_label()
+    a.bsrl(dst, src)
+    a.j_near(not_zero, not_zero_src)
+    a.Move_int(dst, 63)
+    a.bind(not_zero_src)
+    a.xorl(dst, imm(31))
+}
+
+pub fn Assembler.Lzcntq<S: RegMem>(mut a: Assembler, dst: Register, src: S) {
+    let src = src.loc()
+    if a.supports(LZCNT) { a.lzcntq(dst, src); return }
+    let not_zero_src = a.new_label()
+    a.bsrq(dst, src)
+    a.j_near(not_zero, not_zero_src)
+    a.Move_int(dst, 127)
+    a.bind(not_zero_src)
+    a.xorl(dst, imm(63))
+}
+
+pub fn Assembler.Tzcntq<S: RegMem>(mut a: Assembler, dst: Register, src: S) {
+    let src = src.loc()
+    if a.supports(BMI1) { a.tzcntq(dst, src); return }
+    let not_zero_src = a.new_label()
+    a.bsfq(dst, src)
+    a.j_near(not_zero, not_zero_src)
+    a.Move_int(dst, 64)
+    a.bind(not_zero_src)
+}
+
+pub fn Assembler.Tzcntl<S: RegMem>(mut a: Assembler, dst: Register, src: S) {
+    let src = src.loc()
+    if a.supports(BMI1) { a.tzcntl(dst, src); return }
+    let not_zero_src = a.new_label()
+    a.bsfl(dst, src)
+    a.j_near(not_zero, not_zero_src)
+    a.Move_int(dst, 32)
+    a.bind(not_zero_src)
+}
+
+pub fn Assembler.Popcntl<S: RegMem>(mut a: Assembler, dst: Register, src: S) {
+    let src = src.loc()
+    if a.supports(POPCNT) { a.popcntl(dst, src); return }
+    v8.codegen.fatal<()>("Popcntl: unsupported processor")
+}
+
+pub fn Assembler.Popcntq<S: RegMem>(mut a: Assembler, dst: Register, src: S) {
+    let src = src.loc()
+    if a.supports(POPCNT) { a.popcntq(dst, src); return }
+    v8.codegen.fatal<()>("Popcntq: unsupported processor")
+}
+
+pub fn Assembler.Move_xmm(mut a: Assembler, dst: XMMRegister, src: XMMRegister) {
+    if dst != src { a.Movaps(dst, src) }
+}
+
+pub fn Assembler.Move_f32_bits(mut a: Assembler, dst: XMMRegister, src: u32) {
+    if src == 0 {
+        a.Xorps(dst, dst)
+    } else {
+        let nlz = src.leading_zeros()
+        let ntz = src.trailing_zeros()
+        let pop = src.popcount()
+        if pop + ntz + nlz == 32 {
+            a.Pcmpeqd(dst, dst)
+            if ntz != 0 { a.Pslld_imm(dst, (ntz + nlz).to_u8()) }
+            if nlz != 0 { a.Psrld_imm(dst, nlz.to_u8()) }
+        } else {
+            a.movl(kScratchRegister, imm(src.to_i32()))
+            a.Movd(dst, kScratchRegister)
+        }
+    }
+}
+
+pub fn Assembler.Move_f64_bits(mut a: Assembler, dst: XMMRegister, src: u64) {
+    if src == 0 {
+        a.Xorpd(dst, dst)
+    } else {
+        let nlz = src.leading_zeros()
+        let ntz = src.trailing_zeros()
+        let pop = src.popcount()
+        if pop + ntz + nlz == 64 {
+            a.Pcmpeqd(dst, dst)
+            if ntz != 0 { a.Psllq_imm(dst, (ntz + nlz).to_u8()) }
+            if nlz != 0 { a.Psrlq_imm(dst, nlz.to_u8()) }
+        } else {
+            let lower = src.to_u32()
+            let upper = src >> 32
+            if upper == 0 {
+                a.Move_f32_bits(dst, lower)
+            } else {
+                a.movq(kScratchRegister, imm64(src.to_i64()))
+                a.Movq(dst, kScratchRegister)
+            }
+        }
+    }
+}
+
+pub fn Assembler.Move_s128(mut a: Assembler, dst: XMMRegister, high: u64, low: u64) {
+    if high == low { a.Move_f64_bits(dst, low); a.Punpcklqdq(dst, dst); return }
+    a.Move_f64_bits(dst, low)
+    a.movq(kScratchRegister, imm64(high.to_i64()))
+    let _ = a.Pinsrq(dst, dst, kScratchRegister, 1)
+}

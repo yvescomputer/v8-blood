@@ -1,0 +1,241 @@
+/// Port of V8 src/heap/code-range.cc (reservation), src/base/region-allocator.cc (first-fit reuse) and
+/// src/common/code-memory-access.h (write scopes), reduced to what a single-process JIT needs.
+///
+/// `CodeRange` is a `Copy` handle over the address of a control block, so generated code and
+/// runtime callbacks can reach it through one word stored in the isolate. The executable region
+/// is reserved in one piece, so every rel32 between two code objects reaches. W^X: a page is either
+/// PROT_NONE, RW (inside `write`), or RX; never writable and executable at once.
+///
+/// Layout of the one reservation:
+///   [ control block | used bitmap | start bitmap | guard page | code region ... ]
+/// One bit in each bitmap stands for one 64-byte granule (V8's kCodeAlignment on x64).
+namespace v8.codegen
+
+/// The memory calls the code range makes.
+pub extern service CodeVm {
+    fn mmap(addr: u64, len: u64, prot: i32, flags: i32, fd: i32, off: i64) -> u64 = "mmap"
+    fn munmap(addr: u64, len: u64) -> i32 = "munmap"
+    fn mprotect(addr: u64, len: u64, prot: i32) -> i32 = "mprotect"
+    fn copy_in(dst: u64, @ptr src: [u8], len: u64) -> u64 = "memmove"
+    fn copy_out(@ptr mut dst: [u8], src: u64, len: u64) -> u64 = "memmove"
+    fn fill(dst: u64, byte: i32, len: u64) -> u64 = "memset"
+}
+
+pub const CODE_GRANULE: u64 = 64
+pub const CODE_PAGE: u64 = 4096
+/// V8's kMaximalCodeRangeSize on x64 without external code space (128 MiB): any two addresses are within rel32.
+pub const DEFAULT_CODE_RANGE_SIZE: u64 = 0x800_0000
+/// V8's kMaxPCRelativeCodeRangeInMB bound for rel32.
+pub const MAX_CODE_RANGE_SIZE: u64 = 0x7ff0_0000
+
+priv const PROT_NONE: i32 = 0
+priv const PROT_RW: i32 = 3
+priv const PROT_RX: i32 = 5
+// MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE
+priv const MAP_FLAGS: i32 = 0x4022
+priv const MAP_FAILED: u64 = 0xffff_ffff_ffff_ffff
+
+// Control block words.
+priv const CB_TOTAL: u64 = 0
+priv const CB_BASE: u64 = 8
+priv const CB_SIZE: u64 = 16
+priv const CB_CURSOR: u64 = 24
+priv const CB_USED_BYTES: u64 = 32
+priv const CB_BITMAP_BYTES: u64 = 40
+/// Bytes of the region that have been committed (made RX) so far; everything past it is PROT_NONE.
+priv const CB_COMMITTED: u64 = 48
+
+/// The code range could not be reserved, or has no room left.
+@derive(Copy, Eq, Show) pub struct CodeSpaceExhausted { pub requested: u64 }
+
+/// Handle to one reservation of executable memory.
+@repr(transparent) @derive(Copy, Eq)
+pub struct CodeRange { pub addr: u64 }
+
+@inline priv fn cr_load(a: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(a).read() }
+@inline priv fn cr_store(a: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(a).write(v) }
+
+@inline priv fn round_up(n: u64, to: u64) -> u64 { (n + to - 1) / to * to }
+
+/// Reserves `size` bytes of address space for code (rounded up to a page), near `hint` when the
+/// kernel can (0: anywhere). Nothing is executable yet.
+pub fn CodeRange.reserve(size: u64, hint: u64) -> CodeRange needs { CodeVm, std.Unsafe } fails { CodeSpaceExhausted } {
+    let room = round_up(size, CODE_PAGE)
+    if room == 0 || room > MAX_CODE_RANGE_SIZE { fail CodeSpaceExhausted { requested: size } }
+    // One bit per granule, in whole words.
+    let bitmap = round_up(room / CODE_GRANULE / 8, 8)
+    let head = round_up(64 + bitmap * 2, CODE_PAGE)
+    let total = head + CODE_PAGE + room
+    let at = CodeVm.mmap(hint, total, PROT_NONE, MAP_FLAGS, -1, 0)
+    if at == MAP_FAILED { fail CodeSpaceExhausted { requested: size } }
+    if CodeVm.mprotect(at, head, PROT_RW) != 0 {
+        let _ = CodeVm.munmap(at, total)
+        fail CodeSpaceExhausted { requested: size }
+    }
+    cr_store(at + CB_TOTAL, total)
+    cr_store(at + CB_BASE, at + head + CODE_PAGE)
+    cr_store(at + CB_SIZE, room)
+    cr_store(at + CB_BITMAP_BYTES, bitmap)
+    CodeRange { addr: at }
+}
+
+/// Unmaps everything. No code in the range may be on any stack.
+pub fn CodeRange.release(r: CodeRange) needs { CodeVm, std.Unsafe } {
+    assert CodeVm.munmap(r.addr, cr_load(r.addr + CB_TOTAL)) == 0
+}
+
+/// First address of the code region.
+pub fn CodeRange.base(r: CodeRange) -> u64 needs { std.Unsafe } { cr_load(r.addr + CB_BASE) }
+/// Size of the code region in bytes.
+pub fn CodeRange.size(r: CodeRange) -> u64 needs { std.Unsafe } { cr_load(r.addr + CB_SIZE) }
+/// Bytes handed out, counted in whole granules.
+pub fn CodeRange.used_bytes(r: CodeRange) -> u64 needs { std.Unsafe } { cr_load(r.addr + CB_USED_BYTES) }
+/// Whether `pc` lies in the code region (allocated or not).
+pub fn CodeRange.contains(r: CodeRange, pc: u64) -> bool needs { std.Unsafe } {
+    pc >= r.base() && pc - r.base() < r.size()
+}
+
+@inline priv fn used_word(r: CodeRange, w: u64) -> u64 { r.addr + 64 + w * 8 }
+@inline priv fn start_word(r: CodeRange, w: u64) -> u64 needs { std.Unsafe } { r.addr + 64 + cr_load(r.addr + CB_BITMAP_BYTES) + w * 8 }
+
+@inline priv fn bit_get(word_at: u64, bit: u64) -> bool needs { std.Unsafe } { (cr_load(word_at) >> bit) & 1 == 1 }
+
+priv fn mark_used(r: CodeRange, first: u64, count: u64, set: bool) needs { std.Unsafe } {
+    let i = first
+    let end = first + count
+    while i < end {
+        let bit = i % 64
+        let n = std.num.min(64 - bit, end - i)
+        let mask = if n == 64 { std.u64.MAX } else { ((1u64 << n) - 1) << bit }
+        let at = used_word(r, i / 64)
+        let old = cr_load(at)
+        cr_store(at, if set { old | mask } else { old & ~mask })
+        i += n
+    }
+}
+
+/// First run of `count` free granules in `[from, to)`, or `to` when there is none.
+priv fn find_run(r: CodeRange, from: u64, to: u64, count: u64) -> u64 needs { std.Unsafe } {
+    let i = from
+    let run_start = from
+    while i < to {
+        let w = cr_load(used_word(r, i / 64)) >> (i % 64)
+        if w & 1 == 1 {
+            // Skip the run of used granules in this word.
+            let inv = ~w
+            let ones = if inv == 0 { 64 } else { inv.trailing_zeros() }
+            i += std.num.min(ones, 64 - i % 64)
+            run_start = i
+        } else {
+            let zeros = if w == 0 { 64 } else { w.trailing_zeros() }
+            i += std.num.min(zeros, 64 - i % 64)
+            if i - run_start >= count && run_start + count <= to { return run_start }
+        }
+    }
+    to
+}
+
+/// Reserves `len` bytes of the region, 64-byte aligned. The bytes are not writable: fill them with `write`.
+pub fn CodeRange.allocate(r: CodeRange, len: u64) -> u64 needs { CodeVm, std.Unsafe } fails { CodeSpaceExhausted } {
+    let count = std.num.max(round_up(len, CODE_GRANULE) / CODE_GRANULE, 1)
+    let total = r.size() / CODE_GRANULE
+    let cursor = cr_load(r.addr + CB_CURSOR)
+    let at = find_run(r, cursor, total, count)
+    if at >= total {
+        at = find_run(r, 0, total, count)
+        if at >= total { fail CodeSpaceExhausted { requested: len } }
+    }
+    mark_used(r, at, count, true)
+    let sw = start_word(r, at / 64)
+    cr_store(sw, cr_load(sw) | (1u64 << (at % 64)))
+    cr_store(r.addr + CB_CURSOR, at + count)
+    cr_store(r.addr + CB_USED_BYTES, r.used_bytes() + count * CODE_GRANULE)
+    let end = round_up((at + count) * CODE_GRANULE, CODE_PAGE)
+    let committed = cr_load(r.addr + CB_COMMITTED)
+    if end > committed {
+        // Fresh pages: fill with int3 (V8 zaps free code space with 0xcc), then make them executable.
+        let from = r.base() + committed
+        assert CodeVm.mprotect(from, end - committed, PROT_RW) == 0
+        let _ = CodeVm.fill(from, 0xcc, end - committed)
+        assert CodeVm.mprotect(from, end - committed, PROT_RX) == 0
+        cr_store(r.addr + CB_COMMITTED, end)
+    }
+    r.base() + at * CODE_GRANULE
+}
+
+/// Size in bytes (whole granules) of the allocation starting at `start`.
+pub fn CodeRange.allocation_size(r: CodeRange, start: u64) -> u64 needs { std.Unsafe } {
+    let first = r.granule_of_start(start)
+    let total = r.size() / CODE_GRANULE
+    let i = first + 1
+    while i < total && bit_get(used_word(r, i / 64), i % 64) && !bit_get(start_word(r, i / 64), i % 64) { i += 1 }
+    (i - first) * CODE_GRANULE
+}
+
+priv fn CodeRange.granule_of_start(r: CodeRange, start: u64) -> u64 needs { std.Unsafe } {
+    assert r.contains(start) && (start - r.base()) % CODE_GRANULE == 0
+    let g = (start - r.base()) / CODE_GRANULE
+    assert bit_get(start_word(r, g / 64), g % 64)
+    g
+}
+
+/// Start of the allocation containing `pc`, or 0 when `pc` is in no live code (V8's GcSafeFindCodeForInnerPointer).
+pub fn CodeRange.find_start(r: CodeRange, pc: u64) -> u64 needs { std.Unsafe } {
+    if !r.contains(pc) { return 0 }
+    let g = (pc - r.base()) / CODE_GRANULE
+    if !bit_get(used_word(r, g / 64), g % 64) { return 0 }
+    let w = g / 64
+    let bits = cr_load(start_word(r, w)) & (std.u64.MAX >> (63 - g % 64))
+    while bits == 0 {
+        w -= 1
+        bits = cr_load(start_word(r, w))
+    }
+    r.base() + (w * 64 + 63 - bits.leading_zeros()) * CODE_GRANULE
+}
+
+/// Gives an allocation back and overwrites it with int3, so a stale jump traps.
+pub fn CodeRange.free(r: CodeRange, start: u64) needs { CodeVm, std.Unsafe } {
+    let g = r.granule_of_start(start)
+    let len = r.allocation_size(start)
+    let sw = start_word(r, g / 64)
+    cr_store(sw, cr_load(sw) & ~(1u64 << (g % 64)))
+    mark_used(r, g, len / CODE_GRANULE, false)
+    cr_store(r.addr + CB_USED_BYTES, r.used_bytes() - len)
+    if g < cr_load(r.addr + CB_CURSOR) { cr_store(r.addr + CB_CURSOR, g) }
+    let (page, span) = page_span(start, len)
+    assert CodeVm.mprotect(page, span, PROT_RW) == 0
+    let _ = CodeVm.fill(start, 0xcc, len)
+    assert CodeVm.mprotect(page, span, PROT_RX) == 0
+}
+
+priv fn page_span(at: u64, len: u64) -> (u64, u64) {
+    let page = at / CODE_PAGE * CODE_PAGE
+    (page, round_up(at + len, CODE_PAGE) - page)
+}
+
+/// Copies `code` to `at` inside the region: maps the touched pages RW, copies, flips them back to RX.
+/// x64 keeps instruction fetch coherent with stores (V8's CpuFeatures::FlushICache is empty there).
+pub fn CodeRange.write(r: CodeRange, at: u64, code: [u8]) needs { CodeVm, std.Unsafe } {
+    if code.len() == 0 { return }
+    assert r.contains(at) && r.contains(at + code.len() - 1)
+    let (page, span) = page_span(at, code.len())
+    assert CodeVm.mprotect(page, span, PROT_RW) == 0
+    let _ = CodeVm.copy_in(at, code, code.len())
+    assert CodeVm.mprotect(page, span, PROT_RX) == 0
+}
+
+/// Copies `len` bytes of installed code out, for the disassembler and for re-relocation.
+pub fn CodeRange.read(r: CodeRange, at: u64, len: u64) -> Vec<u8> needs { CodeVm, std.Unsafe } {
+    if len == 0 { return [] }
+    assert r.contains(at) && r.contains(at + len - 1)
+    let out = Vec.filled<u8>(len, 0)
+    let _ = CodeVm.copy_out(mut out.items.slice_mut(0, len), at, len)
+    out
+}
+
+/// Allocates and writes in one step; returns the entry address.
+pub fn CodeRange.install(r: CodeRange, code: [u8]) -> u64 needs { CodeVm, std.Unsafe } fails { CodeSpaceExhausted } {
+    let at = r.allocate(code.len())?
+    r.write(at, code)
+    at
+}

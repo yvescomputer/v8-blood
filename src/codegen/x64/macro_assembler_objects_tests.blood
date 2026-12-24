@@ -1,0 +1,810 @@
+/// Tests of write barriers, type checks, references and API calls of the macro assembler on the model isolate of
+/// `macro_assembler_calls_tests.blood`; PreCheckSkippedWriteBarrier is ported from V8
+/// test/unittests/assembler/write-barrier-test-helper.h
+namespace v8.codegen.x64
+
+test "macro assembler x64: PreCheckSkippedWriteBarrier" {
+    provide { std.Unsafe } { provide { v8.codegen.CodeVm, Generated } {
+        let r = v8.codegen.CodeRange.reserve(0x1_0000, 0)?
+        defer r.release()
+        let f = FakeIsolate.new()
+        let a = f.masm()
+        let ok = a.new_label()
+        let done = a.new_label()
+        a.pushq(kRootRegister)
+        a.InitializeRootRegister()
+        a.PreCheckSkippedWriteBarrier(rdi, rsi, rax, ok)
+        a.xorl(rax, rax)
+        a.jmp(done)
+        a.bind(ok)
+        a.movl(rax, imm(1))
+        a.bind(done)
+        a.popq(kRootRegister)
+        a.ret(0)
+        let fp = install(r, mut a)?
+        let mutable_value = f.young() + 0x801
+        let read_only = f.root(0)
+        for host_page in [f.old(), f.young()] {
+            let host = host_page + 0x2000
+            let expected = if host_page == f.young() { 1u64 } else { 0 }
+            // With an empty allocation area only an exact match can take the shortcut.
+            f.set(0x148, 0)
+            f.set(0x150, 0)
+            f.set(0x140, host)
+            assert Generated.call2(fp, host + 1, mutable_value) == expected
+            assert Generated.call2(fp, host + 1, read_only) == 1
+            // A folded allocation.
+            f.set(0x148, host)
+            f.set(0x150, host + 32)
+            assert Generated.call2(fp, host + 17, mutable_value) == expected
+            assert Generated.call2(fp, host + 33, mutable_value) == 0
+            // An earlier object in the same area is not part of the last allocation.
+            f.set(0x140, host + 16)
+            assert Generated.call2(fp, host + 1, mutable_value) == 0
+            f.set(0x140, 0)
+            assert Generated.call2(fp, host + 1, mutable_value) == 0
+            assert Generated.call2(fp, host + 1, read_only) == 1
+        }
+        f.release()
+    } }
+}
+
+/// Installs a write barrier as `builtin`: it logs its arguments and `mark`, and changes no register.
+fn FakeIsolate.install_record_write(f: FakeIsolate, r: v8.codegen.CodeRange, builtin: u64, mark: i32) needs { v8.codegen.CodeVm, std.Unsafe } fails { v8.codegen.CodeSpaceExhausted } {
+    let a = f.masm()
+    let log = 0x400 - ROOT_REGISTER_BIAS
+    a.movq(mem(kRootRegister, log), imm(mark))
+    a.movq(mem(kRootRegister, log + 8), WRITE_BARRIER_OBJECT_REGISTER)
+    a.movq(mem(kRootRegister, log + 16), WRITE_BARRIER_SLOT_ADDRESS_REGISTER)
+    a.ret(0)
+    f.set(0x8000 + builtin * 8, install(r, mut a)?)
+}
+
+test "macro assembler x64: RecordWriteField" {
+    provide { std.Unsafe } { provide { v8.codegen.CodeVm, Generated } {
+        let r = v8.codegen.CodeRange.reserve(0x4_0000, 0)?
+        defer r.release()
+        let f = FakeIsolate.new()
+        f.install_record_write(r, 2, 2)?
+        f.install_record_write(r, 3, 3)?
+        let old = f.old() + 0x3001
+        let young = f.young() + 0x3001
+        let constant = f.root(3)
+        for debug_code in [false, true] {
+            for mode in [v8.codegen.SaveFPRegsMode.Ignore, .Save] {
+                // The barrier has fixed registers for the object and the slot.
+                for regs in [(rdi, rax, rbx), (rdi, rcx, rbx), (rdi, r12, rbx)] {
+                    // f(object, value) stores the value into the third field.
+                    let a = f.masm(debug_code)
+                    a.masm.slow_debug_code = debug_code
+                    let bad = a.new_label()
+                    entry_code(mut a)
+                    a.masm.has_frame = true
+                    a.pushq(rdi)
+                    a.movq(r8, rdi)
+                    a.movq(r9, rsi)
+                    a.movq(regs.0, r8)
+                    a.movq(regs.1, r9)
+                    a.StoreTaggedField(FieldOperand(regs.0, 24), regs.1)
+                    a.RecordWriteField(regs.0, 24, regs.1, regs.2, mode)
+                    a.xorl(rax, rax)
+                    a.popq(rcx)
+                    a.cmpq(regs.0, rcx)
+                    a.pushq(rcx)
+                    a.j(not_equal, bad)
+                    a.movl(rax, imm(1))
+                    a.bind(bad)
+                    a.popq(rcx)
+                    exit_code(mut a)
+                    let fp = install(r, mut a)?
+                    for host in [old, young] {
+                        for value in [young, old, constant, smi(5).word().to_u64()] {
+                            f.set(LOG, 0)
+                            assert Generated.call2(fp, host, value) == 1
+                            assert f.at(host - 1 + 24) == value
+                            // Only pointers to the young page are interesting.
+                            if value == young {
+                                assert f.get(LOG) == if mode == .Save { 2 } else { 3 }
+                                assert f.get(LOG + 8) == host
+                                assert f.get(LOG + 16) == host - 1 + 24
+                            } else {
+                                assert f.get(LOG) == 0
+                            }
+                        }
+                    }
+                    r.free(fp)
+                }
+            }
+        }
+        // The stubs that save registers take the object and the slot in any registers, also in each other's.
+        for regs in [(rdi, rbx), (rbx, rdi), (rcx, rdx), (rbx, rax), (rax, rdi)] {
+            for ephemeron in [false, true] {
+                let a = f.masm()
+                a.masm.builtins.ephemeron_key_barrier_ignore_fp = Builtin { id: 2 }
+                let bad = a.new_label()
+                entry_code(mut a)
+                a.movl(rdi, imm(0x5151))
+                a.movl(rbx, imm(0x5252))
+                a.movl(regs.0, imm(0x61))
+                a.movl(regs.1, imm(0x62))
+                if ephemeron { a.CallEphemeronKeyBarrier(regs.0, regs.1, .Ignore) } else { a.CallRecordWriteStubSaveRegisters(regs.0, regs.1, .Ignore) }
+                a.movl(r8, imm(1))
+                for reg in [rdi, rbx] {
+                    if reg != regs.0 && reg != regs.1 {
+                        a.cmpl(reg, imm(if reg == rdi { 0x5151 } else { 0x5252 }))
+                        a.j(not_equal, bad)
+                    }
+                }
+                a.movl(r8, imm(0))
+                a.bind(bad)
+                a.movl(rax, r8)
+                exit_code(mut a)
+                f.set(LOG, 0)
+                assert Generated.call0(install(r, mut a)?) == 0
+                assert f.get(LOG) == if ephemeron { 2 } else { 3 }
+                assert f.get(LOG + 8) == 0x61 && f.get(LOG + 16) == 0x62
+            }
+        }
+        // A disabled barrier emits nothing.
+        let off = f.masm()
+        off.masm.disable_write_barriers = true
+        off.RecordWrite(rdi, rbx, rax, .Ignore)
+        assert off.pc_offset() == 0
+        f.release()
+    } }
+}
+
+test "macro assembler x64: marking flag and weak references" {
+    provide { std.Unsafe } { provide { v8.codegen.CodeVm, Generated } {
+        let r = v8.codegen.CodeRange.reserve(0x1_0000, 0)?
+        defer r.release()
+        let f = FakeIsolate.new()
+        let a = f.masm()
+        entry_code(mut a)
+        let marking = a.new_label()
+        let not_marking = a.new_label()
+        let cleared = a.new_label()
+        let done = a.new_label()
+        a.JumpIfMarking(marking)
+        a.JumpIfNotMarking(not_marking)
+        a.int3()
+        a.bind(marking)
+        a.movl(rax, imm(1))
+        a.jmp(done)
+        a.bind(not_marking)
+        a.movq(rax, rdi)
+        a.LoadWeakValue(rax, cleared)
+        a.jmp(done)
+        a.bind(cleared)
+        a.movl(rax, imm(2))
+        a.bind(done)
+        exit_code(mut a)
+        let fp = install(r, mut a)?
+        assert Generated.call1(fp, 0x7003) == 0x7001
+        assert Generated.call1(fp, 0x1_0000_0003) == 2
+        f.set(0x138, 1)
+        assert Generated.call1(fp, 0x7003) == 1
+        f.release()
+    } }
+}
+
+/// The type checks `--debug-code` inserts, by number.
+fn emit_type_assertion(mut a: Assembler, i: i32) {
+    match i {
+        0 => a.AssertMap(rdi),
+        1 => a.AssertCode(rdi),
+        2 => a.AssertFunction(rdi),
+        3 => a.AssertCallableFunction(rdi),
+        4 => a.AssertBoundFunction(rdi),
+        5 => a.AssertGeneratorObject(rdi),
+        6 => a.AssertFeedbackCell(rdi, rcx),
+        7 => a.AssertFeedbackVector(rdi, rcx),
+        8 => a.AssertJSAny(rdi, rcx, .APICallReturnedInvalidObject),
+        9 => a.AssertNotSmi(rdi),
+        10 => a.AssertSmi(rdi),
+        11 => a.AssertUndefinedOrAllocationSite(rdi),
+        12 => a.AssertConstructor(rdi),
+        _ => a.AssertZeroExtended(rdi),
+    }
+}
+
+test "macro assembler x64: type checks of debug code" {
+    provide { std.Unsafe } { provide { v8.codegen.CodeVm, Generated } {
+        let r = v8.codegen.CodeRange.reserve(0x1_0000, 0)?
+        defer r.release()
+        let f = FakeIsolate.new()
+        let slot = f.base + 0x500
+        let abort = install_abort_stub(r, slot)?
+        // Objects of the interesting types, 128 bytes apart.
+        let h = HeapLayout {}
+        let types = [h.map_type, h.code_type, h.first_js_function_type, h.last_js_function_type, h.js_bound_function_type, h.first_js_generator_object_type, h.last_js_generator_object_type, h.feedback_cell_type, h.feedback_vector_type, h.last_name_type, h.first_js_receiver_type, 0x90]
+        let objects: Vec<u64> = []
+        for i in 0u64..12 { objects.push(f.object(f.old() + 0x1000 + i * 128, types[i])) }
+        // A heap number, an allocation site and a constructor.
+        let number = f.old() + 0x8000
+        f.put(number, f.root(36))
+        f.put(f.root(36) - 1 + 8, 0x90u64 << 32)
+        let site = f.old() + 0x8100
+        f.put(site, f.root(107))
+        f.put(f.root(107) - 1 + 8, 0x90u64 << 32)
+        let constructor = f.object(f.old() + 0x8200, 0x40a)
+        f.put(constructor - 1 + 0x800 + 8, 0x40au64 << 32 | 32u64 << 48)
+        // Roots other than the maps are oddballs without a type of their own.
+        for i in 0u64..5 { f.put(f.root(i) - 1, objects[11] - 1 + 0x801) }
+        for i in 12u64..15 { objects.push([number + 1, site + 1, constructor][i - 12]) }
+        for i in 0u64..5 { objects.push(f.root(i)) }
+        objects.push(smi(7).word().to_u64())
+        // Indexes of the objects each check accepts: 0 to 11 by type, 12 number, 13 site, 14 constructor, 15 undefined, 16 null,
+        // 17 true, 18 false, 19 the hole, 20 a Smi.
+        let accepted: Vec<Vec<u64>> = [
+            [0], [1], [2, 3, 14], [2, 14], [4], [5, 6], [7], [8], [2, 3, 4, 5, 6, 9, 10, 12, 14, 15, 16, 17, 18, 20]
+            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19], [20], [13, 15], [14]
+        ]
+        for i in 0i32..13 {
+            let a = f.masm(true)
+            a.masm.trap_on_abort = false
+            a.masm.hard_abort = true
+            a.masm.runtime.abort_with_reason = abort
+            // The registers the abort leaves behind are restored from the stack.
+            entry_code(mut a)
+            let back = a.new_label()
+            let after = a.new_label()
+            a.call_label(back)
+            a.jmp(after)
+            a.bind(back)
+            save_stack_for_abort(mut a, slot)
+            a.movq(rax, rdi)
+            emit_type_assertion(mut a, i)
+            // The object is still in its register.
+            a.cmpq(rax, rdi)
+            a.movl(rax, imm(0))
+            a.setcc(not_equal, rax)
+            a.ret(0)
+            a.bind(after)
+            exit_code(mut a)
+            let fp = install(r, mut a)?
+            for k in 0u64..objects.len() {
+                // The checks of feedback objects follow the pointer without looking for a Smi.
+                if k == 20 && (i == 6 || i == 7) { continue }
+                let result = Generated.call1(fp, objects[k])
+                let fine = accepted[i.to_u64()].contains(k)
+                if (result == 0) != fine { std.test.assert_eq("check $i object $k", result, 0) }
+                if !fine { assert result > 1000 }
+            }
+            r.free(fp)
+            // Without --debug-code there is no check.
+            let b = f.masm()
+            emit_type_assertion(mut b, i)
+            assert b.pc_offset() == 0
+        }
+        let a = f.masm(true)
+        a.masm.slow_debug_code = true
+        a.masm.trap_on_abort = false
+        a.masm.hard_abort = true
+        a.masm.runtime.abort_with_reason = abort
+        save_stack_for_abort(mut a, slot)
+        a.AssertZeroExtended(rdi)
+        a.xorl(rax, rax)
+        a.ret(0)
+        let fp = install(r, mut a)?
+        assert Generated.call1(fp, 0xffff_ffff) == 0
+        assert Generated.call1(fp, 0x1_0000_0000) == 1000 + v8.codegen.AbortReason.Value32BitValueInRegisterIsNotZeroExtended.id().to_u64()
+        f.release()
+    } }
+}
+
+test "macro assembler x64: feedback vectors and contexts" {
+    provide { std.Unsafe } { provide { v8.codegen.CodeVm, Generated } {
+        let r = v8.codegen.CodeRange.reserve(0x1_0000, 0)?
+        defer r.release()
+        let f = FakeIsolate.new()
+        let closure = f.object(f.old() + 0x1000, 0x40a)
+        let cell = f.object(f.old() + 0x1080, 0xa7)
+        let vector = f.object(f.old() + 0x1100, 0xa8)
+        f.put(closure - 1 + 48, cell)
+        f.put(cell - 1 + 8, vector)
+        let a = f.masm()
+        entry_code(mut a)
+        let undef = a.new_label()
+        a.LoadFeedbackVector(rax, rdi, undef)
+        a.incq(rax)
+        a.bind(undef)
+        exit_code(mut a)
+        let fp = install(r, mut a)?
+        assert Generated.call1(fp, closure) == vector + 1
+        f.put(cell - 1 + 8, cell)
+        assert Generated.call1(fp, closure) == f.root(0)
+        // The native context hangs on the map of the current context.
+        let context = f.object(f.old() + 0x1200, 0x90)
+        let native = f.object(f.old() + 0x1280, 0x90)
+        f.put(context - 1 + 0x800 + 32, native)
+        f.put(native - 1 + 16 + 3 * 8, 0x3333)
+        let b = f.masm()
+        b.movq(rsi, rdi)
+        b.masm.heap.global_proxy_slot = 3
+        b.LoadGlobalProxy(rax)
+        b.ret(0)
+        assert Generated.call1(install(r, mut b)?, context) == 0x3333
+        f.release()
+    } }
+}
+
+test "macro assembler x64: TryLoadOptimizedOsrCode" {
+    provide { std.Unsafe } { provide { v8.codegen.CodeVm, Generated } {
+        let r = v8.codegen.CodeRange.reserve(0x1_0000, 0)?
+        defer r.release()
+        let f = FakeIsolate.new()
+        let vector = f.old() + 0x1001
+        let wrapper = f.old() + 0x1201
+        let code = f.old() + 0x1301
+        f.put(wrapper - 1 + 8, code)
+        for tier in [OsrTier.Maglev, .Turbofan] {
+            let a = f.masm()
+            let found = a.new_label()
+            a.TryLoadOptimizedOsrCode(rax, tier, rdi, 2, found)
+            a.ret(0)
+            a.bind(found)
+            a.ret(0)
+            let fp = install(r, mut a)?
+            let element = vector - 1 + 48 + 16
+            for flags in [0u64, 1 << 5, 1 << 7, 1 << 5 | 1 << 7] {
+                f.put(element, wrapper + 2)
+                f.put(code - 1 + 48, flags)
+                let deoptimized = flags >> 7 & 1 != 0
+                let wanted = !deoptimized && (tier == .Maglev || flags >> 5 & 1 != 0)
+                assert Generated.call1(fp, vector) == if wanted { code } else { 0 }
+                // Deoptimized code is dropped from the vector.
+                assert f.at(element) == if deoptimized { 3 } else { wrapper + 2 }
+            }
+            f.put(element, 3)
+            assert Generated.call1(fp, vector) == 0
+        }
+        f.release()
+    } }
+}
+
+test "macro assembler x64: external references and roots" {
+    provide { std.Unsafe } { provide { v8.codegen.CodeVm, Generated } {
+        let r = v8.codegen.CodeRange.reserve(0x1_0000, 0)?
+        defer r.release()
+        let f = FakeIsolate.new()
+        let outside = f.old() + 0x40
+        // Embedded addresses, distances from the root register, and slots of the isolate.
+        for how in 0i32..3 {
+            for target in [outside, f.base + 0x600] {
+                let reference = v8.codegen.ExternalReference.at(target)
+                for user in [rax, rbx] {
+                    let a = f.masm()
+                    match how {
+                        0 => {}
+                        1 => { a.base.options.enable_root_relative_access = true }
+                        _ => {
+                            a.base.options.isolate_independent_code = true
+                            a.masm.external_reference_slots.insert(outside, 0x608)
+                            f.set(0x608, outside)
+                        }
+                    }
+                    entry_code(mut a)
+                    a.Load(user, reference)
+                    a.addq(user, imm(5))
+                    a.Store(reference, user)
+                    a.LoadAddress(rcx, reference)
+                    a.addq(mem(rcx, 0), imm(1))
+                    a.PushAddress(reference)
+                    a.popq(rdx)
+                    a.subq(rdx, rcx)
+                    a.movq(rax, a.ExternalReferenceAsOperand(reference))
+                    a.addq(rax, rdx)
+                    exit_code(mut a)
+                    f.put(target, 0x100)
+                    assert Generated.call0(install(r, mut a)?) == 0x106
+                    assert f.at(target) == 0x106
+                }
+            }
+        }
+        let a = f.masm()
+        entry_code(mut a)
+        let same = a.new_label()
+        a.LoadRoot(rcx, RootIndex { index: 7 })
+        a.CompareRoot(rcx, RootIndex { index: 7 })
+        a.Check(equal, .NoReason)
+        a.PushRoot(RootIndex { index: 8 })
+        a.CompareRoot(mem(rsp, 0), RootIndex { index: 8 })
+        a.Check(equal, .NoReason)
+        a.JumpIfRoot(rcx, RootIndex { index: 8 }, same)
+        a.JumpIfNotRoot(rcx, RootIndex { index: 9 }, same)
+        a.int3()
+        a.bind(same)
+        a.popq(rax)
+        exit_code(mut a)
+        assert Generated.call0(install(r, mut a)?) == f.root(8)
+        f.release()
+    } }
+}
+
+test "macro assembler x64: builtins are called in each mode" {
+    provide { std.Unsafe } { provide { v8.codegen.CodeVm, Generated } {
+        let r = v8.codegen.CodeRange.reserve(0x1_0000, 0)?
+        defer r.release()
+        let f = FakeIsolate.new()
+        let b = f.masm()
+        b.leaq(rax, mem(rdi, 1000))
+        b.ret(0)
+        let target = install(r, mut b)?
+        f.set(0x8000 + 9 * 8, target)
+        for mode in [v8.codegen.BuiltinCallJumpMode.Absolute, .PcRelative, .Indirect] {
+            for tail in 0i32..5 {
+                let a = f.masm()
+                a.base.options.builtin_call_jump_mode = mode
+                while a.masm.builtin_entries.len() < 9 { a.masm.builtin_entries.push(0) }
+                a.masm.builtin_entries.push(target)
+                a.pushq(kRootRegister)
+                a.InitializeRootRegister()
+                let builtin = Builtin { id: 9 }
+                let after = a.new_label()
+                match tail {
+                    0 => a.CallBuiltin(builtin)
+                    1 => { a.movl(rcx, imm(9)); a.SmiTag(rcx); a.CallBuiltinByIndex(rcx) }
+                    _ => {
+                        let start = a.new_label()
+                        a.call_label(start)
+                        a.jmp(after)
+                        a.bind(start)
+                        a.testl(rdi, rdi)
+                        if tail == 2 { a.TailCallBuiltin(builtin) } else { a.TailCallBuiltin_if(builtin, if tail == 3 { not_zero } else { zero }) }
+                        a.movl(rax, imm(1))
+                        a.ret(0)
+                    }
+                }
+                a.bind(after)
+                a.popq(kRootRegister)
+                a.ret(0)
+                let desc = a.get_code(.None, .None)
+                let start = r.install(desc.buffer)?
+                let code = desc.buffer.clone()
+                let targets = a.masm.builtin_entries.clone()
+                relocate(mut code, desc, start, RelocValues { builtins: targets })
+                r.free(start)
+                let fp = r.install(code)?
+                assert fp == start
+                assert Generated.call1(fp, 5) == if tail == 4 { 1 } else { 1005 }
+                r.free(fp)
+            }
+        }
+        f.release()
+    } }
+}
+
+test "macro assembler x64: CallApiFunctionAndReturn" {
+    // Keeps the callbacks in the test binary.
+    if false { let _ = masm_eight(0, 0, 0, 0, 0, 0, 0, 0); let _ = masm_runtime(0, 0, 0); let _ = masm_api(0); let _ = masm_delete_extensions(0) }
+    provide { std.Unsafe } { provide { v8.codegen.CodeVm, Generated, MasmCallbacks } {
+        let r = v8.codegen.CodeRange.reserve(0x1_0000, 0)?
+        defer r.release()
+        let f = FakeIsolate.new()
+        f.install_c_entry(r)?
+        let runtime = v8.codegen.ExternalReference.at(MasmCallbacks.runtime().raw())
+        for by_count in [false, true] {
+            for profiling in [false, true] {
+                let a = f.masm(true)
+                a.masm.runtime.propagate_exception = RuntimeFunction { entry: runtime, nargs: 0 }
+                a.masm.runtime.delete_handle_scope_extensions = v8.codegen.ExternalReference.at(MasmCallbacks.delete_extensions().raw())
+                let callee = a.new_label()
+                entry_code(mut a)
+                a.movq(rsi, imm(0x77))
+                a.movq(mem(kRootRegister, 0x500 - ROOT_REGISTER_BIAS), rsp)
+                a.pushq(imm(1))
+                a.pushq(imm(2))
+                a.pushq(imm(3))
+                a.call_label(callee)
+                a.movq(mem(kRootRegister, 0x508 - ROOT_REGISTER_BIAS), rsp)
+                a.movq(rsp, mem(kRootRegister, 0x500 - ROOT_REGISTER_BIAS))
+                a.cmpq(rsi, imm(0x77))
+                a.Check(equal, .NoReason)
+                exit_code(mut a)
+                // The builtin around the call: an exit frame with room for what the callback is told.
+                a.bind(callee)
+                a.EnterExitFrame(4, v8.codegen.FRAME_API_CALLBACK_EXIT)
+                a.leaq(rax, mem(kRootRegister, -ROOT_REGISTER_BIAS))
+                a.movq(ExitFrameStackSlotOperand(0), rax)
+                a.movq(ExitFrameStackSlotOperand(16), imm(2))
+                a.leaq(rdi, ExitFrameStackSlotOperand(0))
+                a.movq(rdx, imm64(MasmCallbacks.api().raw().to_i64()))
+                let return_kind = if by_count { ApiCallReturn.ArgcAndSlots(ExitFrameStackSlotOperand(16), 1) } else { ApiCallReturn.Slots(3) }
+                // The thunk of a profiled call is the callback itself here.
+                a.CallApiFunctionAndReturn(profiling, rdx, v8.codegen.ExternalReference.at(MasmCallbacks.api().raw()), rdx, return_kind, ExitFrameStackSlotOperand(8), false)
+                let fp = install(r, mut a)?
+                for mode in 0i32..4 {
+                    f.set(0x158, if mode == 3 { 1 } else { 0 })
+                    f.set(0x160, 0)
+                    f.set(0x168, 0x1000)
+                    f.set(0x170, 0x2000)
+                    f.set(0x178, 3)
+                    f.set(0x118, f.root(4))
+                    f.set(LOG, 0)
+                    f.set(LOG + 8, if mode == 1 { 1 } else { 0 })
+                    f.set(LOG + 16, if mode == 2 { 1 } else { 0 })
+                    f.set(LOG + 24, 0)
+                    // A pending exception goes to the runtime with the arguments still on the stack; V8's never returns.
+                    assert Generated.call0(fp) == if mode == 2 { 0x5555 } else { 0x7700_0000_0000 }
+                    assert f.get(0x500) - f.get(0x508) == if mode == 2 { 24 } else { 0 }
+                    assert f.get(LOG) == if mode == 2 { 2 } else { 1 }
+                    // The handle scope is as before; extensions were deleted down to the old limit.
+                    assert f.get(0x168) == 0x1000 && f.get(0x170) == 0x2000
+                    assert f.get(0x178) & 0xffff_ffff == 3
+                    assert f.get(LOG + 24) == if mode == 1 { 0x2000 } else { 0 }
+                    assert f.get(0x160) == if mode == 3 && profiling { MasmCallbacks.api().raw() } else { 0 }
+                    assert f.get(0x108) == 0
+                }
+            }
+        }
+        f.release()
+    } }
+}
+
+/// Runs `emit`-ed code that ends in rax between the entry and exit code of the model.
+fn FakeIsolate.run(f: FakeIsolate, r: v8.codegen.CodeRange, mut a: Assembler, x: u64, y: u64) -> u64 needs { v8.codegen.CodeVm, std.Unsafe, Generated } fails { v8.codegen.CodeSpaceExhausted } {
+    exit_code(mut a)
+    let fp = install(r, mut a)?
+    let result = Generated.call2(fp, x, y)
+    r.free(fp)
+    result
+}
+
+test "macro assembler x64: calls through the dispatch table" {
+    if false { let _ = masm_eight(0, 0, 0, 0, 0, 0, 0, 0); let _ = masm_runtime(0, 0, 0); let _ = masm_api(0); let _ = masm_delete_extensions(0) }
+    provide { std.Unsafe } { provide { v8.codegen.CodeVm, Generated, MasmCallbacks } {
+        let r = v8.codegen.CodeRange.reserve(0x1_0000, 0)?
+        defer r.release()
+        let f = FakeIsolate.new()
+        f.install_c_entry(r)?
+        // The target adds up its registers.
+        let c = f.masm()
+        c.leaq(rax, mem_indexed(rdi, rax, times_1, 0))
+        c.addq(rax, rdx)
+        c.ret(0)
+        let target = install(r, mut c)?
+        let function = f.object(f.old() + 0x4000, 0x40a)
+        f.put(function - 1 + 24, 7 << 8)
+        let table = f.old() + 0x8000
+        f.set(0x130, table)
+        f.put(table + 7 * 32, target)
+        f.put(table + 7 * 32 + 16, 3)
+        for kind in 0i32..3 {
+            let a = f.masm()
+            a.base.options.builtin_call_jump_mode = .Indirect
+            entry_code(mut a)
+            a.masm.has_frame = true
+            a.movl(rax, imm(100))
+            a.movl(rdx, imm(20))
+            match kind {
+                0 => a.CallJSFunction(rdi, 3)
+                1 => a.CallJSDispatchEntry(7 << 8)
+                _ => {
+                    // The runtime function runs in between and the call's registers come back.
+                    let start = a.new_label()
+                    let after = a.new_label()
+                    a.call_label(start)
+                    a.jmp(after)
+                    a.bind(start)
+                    a.masm.has_frame = false
+                    a.GenerateTailCallToReturnedCode(RuntimeFunction { entry: v8.codegen.ExternalReference.at(MasmCallbacks.runtime().raw()), nargs: 1 })
+                    a.bind(after)
+                }
+            }
+            assert f.run(r, mut a, function, 0)? == function + 120
+        }
+        assert f.get(LOG) == 1 && f.get(LOG + 64) == function
+        // A wrong number of parameters stops the program.
+        let b = f.masm(true)
+        b.masm.trap_on_abort = false
+        b.masm.hard_abort = true
+        b.masm.runtime.abort_with_reason = install_abort_stub(r, f.base + 0x500)?
+        b.pushq(kRootRegister)
+        b.InitializeRootRegister()
+        b.movq(r8, rdi)
+        save_stack_for_abort(mut b, f.base + 0x500)
+        let inner = b.new_label()
+        b.movq(rcx, imm64((f.base + 0x500).to_i64()))
+        b.call_label(inner)
+        b.popq(kRootRegister)
+        b.ret(0)
+        b.bind(inner)
+        b.movq(mem(rcx, 0), rsp)
+        b.movq(rdi, r8)
+        b.CallJSFunction(rdi, 4)
+        b.ret(0)
+        assert Generated.call1(install(r, mut b)?, function) == 1000 + v8.codegen.AbortReason.JSSignatureMismatch.id().to_u64()
+        f.release()
+    } }
+}
+
+test "macro assembler x64: jumps, ranges and counters" {
+    provide { std.Unsafe } { provide { v8.codegen.CodeVm, Generated } {
+        let r = v8.codegen.CodeRange.reserve(0x1_0000, 0)?
+        defer r.release()
+        let f = FakeIsolate.new()
+        // JumpIf and its relatives against the comparison itself.
+        for kind in 0i32..7 {
+            let a = f.masm()
+            entry_code(mut a)
+            let yes = a.new_label()
+            let done = a.new_label()
+            match kind {
+                0 => a.JumpIfEqual(rdi, 5, yes)
+                1 => a.JumpIfLessThan(rdi, 5, yes)
+                2 => a.JumpIfUnsignedLessThan(rdi, 5, yes)
+                3 => a.JumpIfIsInRange(rdi, 3, 5, yes)
+                4 => a.JumpIfIsInRange(rdi, 0, 5, yes)
+                5 => { a.Cmp(rdi, 0); a.j(equal, yes) }
+                _ => { a.Cmpb(rdi, 5); a.j(equal, yes) }
+            }
+            a.xorl(rax, rax)
+            a.jmp(done)
+            a.bind(yes)
+            a.movl(rax, imm(1))
+            a.bind(done)
+            exit_code(mut a)
+            let fp = install(r, mut a)?
+            for x in [0i32, 1, 2, 3, 4, 5, 6, -1, 0x105] {
+                let u = x.to_u32()
+                let expected = match kind { 0 => x == 5, 1 => x < 5, 2 => u < 5, 3 => u >= 3 && u <= 5, 4 => u <= 5, 5 => x == 0, _ => x & 0xff == 5 }
+                assert Generated.call1(fp, u.to_u64()) == if expected { 1 } else { 0 }
+            }
+        }
+        // Indirect jumps and calls, taken and not taken.
+        let t = f.masm()
+        t.leaq(rax, mem(rdi, 7))
+        t.ret(0)
+        let target = install(r, mut t)?
+        f.set(0x600, target)
+        let mode = v8.codegen.RelocMode.OFF_HEAP_TARGET
+        for kind in 0i32..8 {
+            let a = f.masm()
+            entry_code(mut a)
+            let start = a.new_label()
+            let after = a.new_label()
+            let slot = a.IsolateFieldAsOperand(0x600, "slot")
+            a.movl(rax, imm(1))
+            a.call_label(start)
+            a.jmp(after)
+            a.bind(start)
+            a.cmpq(rdi, imm(10))
+            match kind {
+                0 => a.Jump(slot)
+                1 => a.Jump_if(slot, equal)
+                2 => a.Jump_address(target, mode)
+                3 => a.Jump_address_if(target, mode, equal)
+                4 => a.Call_address(target, mode)
+                5 => a.Call_ref(v8.codegen.ExternalReference.at(target))
+                6 => { a.base.enabled_cpu_features.add(INTEL_ATOM); a.Call(slot) }
+                _ => { a.masm.external_reference_slots.insert(target, 0x600); a.Jump_ref(v8.codegen.ExternalReference.at(target)) }
+            }
+            a.ret(0)
+            a.bind(after)
+            exit_code(mut a)
+            let fp = install(r, mut a)?
+            assert Generated.call1(fp, 10) == 17
+            assert Generated.call1(fp, 11) == if kind == 1 || kind == 3 { 1 } else { 18 }
+        }
+        // Code objects know their first instruction.
+        let code = f.old() + 0x1001
+        f.put(code - 1 + 8, target)
+        for kind in 0i32..3 {
+            let a = f.masm()
+            let after = a.new_label()
+            let start = a.new_label()
+            entry_code(mut a)
+            a.movl(rdi, imm(1))
+            if kind == 0 { a.CallCodeObject(rsi) } else {
+                a.call_label(start)
+                a.jmp(after)
+                a.bind(start)
+                a.JumpCodeObject(rsi, if kind == 1 { .Jump } else { .PushAndReturn })
+            }
+            a.bind(after)
+            assert f.run(r, mut a, 0, code)? == 8
+        }
+        // Counters.
+        let counter = v8.codegen.ExternalReference.at(f.base + 0x700)
+        let quiet = f.masm()
+        quiet.IncrementCounter(counter, 1)
+        assert quiet.pc_offset() == 0
+        let b = f.masm(true)
+        b.masm.native_code_counters = true
+        entry_code(mut b)
+        b.movq(rbp, rsp)
+        b.IncrementCounter(counter, 1)
+        b.IncrementCounter(counter, 9)
+        b.DecrementCounter(counter, 1)
+        b.DecrementCounter(counter, 2)
+        b.AssertFPCRState()
+        b.AlignStackPointer()
+        b.CheckStackAlignment()
+        b.movq(rsp, rbp)
+        b.movl(rax, imm(0x5678))
+        b.DecodeField(rax, 4, 0xff0)
+        assert f.run(r, mut b, 0, 0)? == 0x67
+        assert f.get(0x700) == 7
+        f.release()
+    } }
+}
+
+test "macro assembler x64: prologues, instance types and embedded objects" {
+    provide { std.Unsafe } { provide { v8.codegen.CodeVm, Generated } {
+        let r = v8.codegen.CodeRange.reserve(0x1_0000, 0)?
+        defer r.release()
+        let f = FakeIsolate.new()
+        // A JavaScript frame has the context, the function and the argument count below the frame pointer.
+        let a = f.masm(true)
+        entry_code(mut a)
+        a.movl(rsi, imm(1))
+        a.movl(rdi, imm(2))
+        a.movl(rax, imm(3))
+        a.Prologue()
+        a.movq(rcx, mem(rbp, -8))
+        a.imulq3(rcx, rcx, imm(10))
+        a.addq(rcx, mem(rbp, -16))
+        a.imulq3(rcx, rcx, imm(10))
+        a.addq(rcx, mem(rbp, -24))
+        a.LeaveFrame(v8.codegen.FRAME_INTERPRETED)
+        a.StubPrologue(v8.codegen.FRAME_STUB)
+        a.imulq3(rcx, rcx, imm(1000))
+        a.addq(rcx, mem(rbp, -8))
+        a.LeaveFrame(v8.codegen.FRAME_STUB)
+        a.movq(rax, rcx)
+        assert f.run(r, mut a, 0, 0)? == 123000 + v8.codegen.FRAME_STUB.marker().to_u64()
+        // Instance types.
+        for kind in 0i32..4 {
+            let b = f.masm()
+            entry_code(mut b)
+            let yes = b.new_label()
+            let done = b.new_label()
+            match kind {
+                0 => { b.IsObjectType(rdi, 0x90, rcx); b.j(equal, yes) }
+                1 => { b.IsObjectTypeInRange(rdi, 0x80, 0x90, rcx); b.j(below_equal, yes) }
+                2 => b.JumpIfJSAnyIsNotPrimitive(rdi, rcx, yes)
+                _ => b.JumpIfJSAnyIsPrimitive(rdi, rcx, yes)
+            }
+            b.xorl(rax, rax)
+            b.jmp(done)
+            b.bind(yes)
+            b.movl(rax, imm(1))
+            b.bind(done)
+            exit_code(mut b)
+            let fp = install(r, mut b)?
+            for t in [0x7fi32, 0x80, 0x8f, 0x90, 0x91, 0x3ff, 0x400, 0x41f] {
+                let object = f.object(f.old() + 0x2000, t)
+                let expected = match kind { 0 => t == 0x90, 1 => t >= 0x80 && t <= 0x90, 2 => t >= 0x400, _ => t < 0x400 }
+                assert Generated.call1(fp, object) == if expected { 1 } else { 0 }
+            }
+        }
+        // Handles become pointers when the code is put in place; the start of the code is known to it.
+        let c = f.masm()
+        c.ComputeCodeStartAddress(rdx)
+        c.Move_object(rax, 71)
+        c.Push_object(72)
+        c.popq(rcx)
+        c.addq(rax, rcx)
+        c.Cmp_object(rcx, 72)
+        c.Check(equal, .NoReason)
+        c.MoveNumber(rcx, 3.0)
+        c.sarq(rcx, imm(32))
+        c.addq(rax, rcx)
+        c.MoveNumber(rcx, 0.5)
+        c.addq(rax, rcx)
+        c.subq(rdx, rdi)
+        c.addq(rax, rdx)
+        c.ret(0)
+        let desc = c.get_code(.None, .None)
+        assert desc.embedded_objects == [71u64, 72]
+        assert desc.heap_number_requests.len() == 1
+        let code = desc.buffer.clone()
+        let start = r.install(desc.buffer)?
+        relocate(mut code, desc, start, RelocValues { objects: [0x10_0001, 0x20_0001], heap_numbers: [0x1000_0001] })
+        r.free(start)
+        assert r.install(code)? == start
+        assert Generated.call1(start, start) == 0x1030_0006
+        f.release()
+    } }
+}

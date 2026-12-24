@@ -1,0 +1,732 @@
+/// Port of V8 src/codegen/x64/macro-assembler-x64.cc (checks and aborts, calls and jumps, frames, C calls,
+/// invocation of JavaScript functions and API callbacks)
+namespace v8.codegen.x64
+
+/// Alignment of the stack at a C call (`OS::ActivationFrameAlignment`).
+pub const ACTIVATION_FRAME_ALIGNMENT: i32 = 16
+/// C arguments passed in registers.
+pub const REGISTER_PASSED_ARGUMENTS: i32 = 6
+/// All registers the compilers allocate for doubles, xmm0 to xmm14.
+pub const kAllocatableDoubleRegisters: DoubleRegList = DoubleRegList { bits: 0x7fff }
+pub const no_yreg: YMMRegister = YMMRegister { code: NO_REG_CODE }
+
+/// Index register and scale that reach an array element from a Smi.
+@derive(Copy, Eq) pub struct SmiIndex { pub reg: Register, pub scale: ScaleFactor }
+
+/// Stops the process when `cc` does not hold.
+pub fn Assembler.Check(mut a: Assembler, cc: Condition, reason: v8.codegen.AbortReason) {
+    let ok = a.new_label()
+    a.j_near(cc, ok)
+    a.Abort(reason)
+    a.bind(ok)
+}
+/// A check that also guards the sandbox; here it is `Check`.
+pub fn Assembler.SbxCheck(mut a: Assembler, cc: Condition, reason: v8.codegen.AbortReason) { a.Check(cc, reason) }
+/// `Check` under `--debug-code`.
+pub fn Assembler.Assert(mut a: Assembler, cc: Condition, reason: v8.codegen.AbortReason) { if a.debug_code() { a.Check(cc, reason) } }
+pub fn Assembler.AssertUnreachable(mut a: Assembler, reason: v8.codegen.AbortReason) { if a.debug_code() { a.Abort(reason) } }
+pub fn Assembler.AssertNotSmi(mut a: Assembler, object: Register) {
+    if !a.debug_code() { return }
+    let is_smi = a.CheckSmi(object)
+    a.Check(negate_condition(is_smi), .OperandIsASmi)
+}
+pub fn Assembler.AssertSmi<D: RegMem>(mut a: Assembler, object: D) {
+    if !a.debug_code() { return }
+    let is_smi = a.CheckSmi(object.loc())
+    a.Check(is_smi, .OperandIsNotASmi)
+}
+/// Checks that MXCSR has neither denormals-are-zero nor flush-to-zero, and rounds to nearest.
+pub fn Assembler.AssertFPCRState(mut a: Assembler) {
+    if !a.debug_code() { return }
+    a.subq(rsp, imm(8))
+    a.stmxcsr(mem(rsp, 0))
+    a.testl(mem(rsp, 0), imm(0xe040))
+    a.leaq(rsp, mem(rsp, 8))
+    a.Check(zero, .UnexpectedFPCRMode)
+}
+/// Only builds that align the JavaScript stack to 16 bytes check it at calls.
+pub fn Assembler.AssertSpAlignedForCall(_a: Assembler) {}
+pub fn Assembler.AssertFpAligned(_a: Assembler) {}
+pub fn Assembler.CheckStackAlignment(mut a: Assembler) {
+    let alignment_as_expected = a.new_label()
+    a.testq(rsp, imm(ACTIVATION_FRAME_ALIGNMENT - 1))
+    a.j_near(zero, alignment_as_expected)
+    a.int3()
+    a.bind(alignment_as_expected)
+}
+pub fn Assembler.AlignStackPointer(mut a: Assembler) { a.andq(rsp, imm(-ACTIVATION_FRAME_ALIGNMENT)) }
+
+/// Ends the process with a message: a breakpoint without `--debug-code`, otherwise a call of the abort builtin.
+pub fn Assembler.Abort(mut a: Assembler, reason: v8.codegen.AbortReason) {
+    a.base.record_comment("Abort message: ${reason.message()}")
+    if !a.debug_code() || a.masm.trap_on_abort { a.int3(); return }
+    if a.masm.hard_abort {
+        let had_frame = a.masm.has_frame
+        a.masm.has_frame = true
+        a.Move_int(rdi, reason.id().to_i64())
+        a.PrepareCallCFunction(1)
+        a.LoadAddress(rax, a.masm.runtime.abort_with_reason)
+        a.call_indirect(rax)
+        a.masm.has_frame = had_frame
+        return
+    }
+    a.Move_smi(rdx, v8.codegen.Smi.of(reason.id().to_i32()))
+    let had_frame = a.masm.has_frame
+    a.masm.has_frame = true
+    if a.masm.root_array_available { a.Call(a.EntryFromBuiltinAsOperand(a.masm.builtins.abort)) } else { a.CallBuiltin(a.masm.builtins.abort) }
+    a.masm.has_frame = had_frame
+    a.int3()
+}
+
+/// Emits what a `FrameScope` constructor emits and returns what `leave_frame_scope` needs.
+pub fn Assembler.enter_frame_scope(mut a: Assembler, frame: v8.codegen.FrameType) -> bool {
+    let had_frame = a.masm.has_frame
+    a.masm.has_frame = true
+    if frame != v8.codegen.FRAME_MANUAL && frame != v8.codegen.FRAME_NO_FRAME_TYPE { a.EnterFrame(frame) }
+    had_frame
+}
+pub fn Assembler.leave_frame_scope(mut a: Assembler, frame: v8.codegen.FrameType, had_frame: bool) {
+    if frame != v8.codegen.FRAME_MANUAL && frame != v8.codegen.FRAME_NO_FRAME_TYPE { a.LeaveFrame(frame) }
+    a.masm.has_frame = had_frame
+}
+pub fn Assembler.StubPrologue(mut a: Assembler, frame: v8.codegen.FrameType) {
+    a.pushq(rbp)
+    a.movq(rbp, rsp)
+    a.Push(imm(frame.marker()))
+}
+/// Prologue of a JavaScript function's code.
+pub fn Assembler.Prologue(mut a: Assembler) {
+    a.pushq(rbp)
+    a.movq(rbp, rsp)
+    a.Push(kContextRegister)
+    a.Push(kJSFunctionRegister)
+    a.Push(kJavaScriptCallArgCountRegister)
+}
+pub fn Assembler.EnterFrame(mut a: Assembler, frame: v8.codegen.FrameType) {
+    a.pushq(rbp)
+    a.movq(rbp, rsp)
+    if !frame.is_javascript() { a.Push(imm(frame.marker())) }
+    if frame == v8.codegen.FRAME_WASM { a.Push(kWasmImplicitArgRegister) }
+}
+pub fn Assembler.LeaveFrame(mut a: Assembler, frame: v8.codegen.FrameType) {
+    if a.debug_code() && !frame.is_javascript() {
+        let ok = a.new_label()
+        a.cmpq(mem(rbp, -8), imm(frame.marker()))
+        a.j_near(equal, ok)
+        a.Abort(.StackFrameTypesMustMatch)
+        a.bind(ok)
+    }
+    a.movq(rsp, rbp)
+    a.popq(rbp)
+}
+/// Enters the frame of a call from JavaScript to C and publishes it, so that the stack walker finds it.
+pub fn Assembler.EnterExitFrame(mut a: Assembler, extra_slots: i32, frame: v8.codegen.FrameType) {
+    v8.codegen.check(frame == v8.codegen.FRAME_EXIT || frame == v8.codegen.FRAME_BUILTIN_EXIT || frame == v8.codegen.FRAME_API_NAMED_ACCESSOR_EXIT || frame == v8.codegen.FRAME_API_CALLBACK_EXIT, "not an exit frame")
+    let layout = a.masm.isolate
+    a.pushq(rbp)
+    a.movq(rbp, rsp)
+    a.Push(imm(frame.marker()))
+    a.Push(imm(0))
+    a.movq(a.IsolateFieldAsOperand(layout.c_entry_fp, "C entry frame pointer"), rbp)
+    a.movq(a.IsolateFieldAsOperand(layout.context, "context"), kContextRegister)
+    a.AllocateStackSpace(extra_slots * 8)
+    a.AlignStackPointer()
+    a.movq(mem(rbp, -16), rsp)
+}
+pub fn Assembler.LeaveExitFrame(mut a: Assembler) {
+    let layout = a.masm.isolate
+    a.leave()
+    a.movq(rsi, a.IsolateFieldAsOperand(layout.context, "context"))
+    a.Move_int_to_mem(a.IsolateFieldAsOperand(layout.c_entry_fp, "C entry frame pointer"), 0)
+}
+pub fn Assembler.PushStackHandler(mut a: Assembler) {
+    let handler = a.IsolateFieldAsOperand(a.masm.isolate.handler, "stack handler")
+    a.Push(imm(0))
+    a.Push(handler)
+    a.movq(handler, rsp)
+}
+pub fn Assembler.PopStackHandler(mut a: Assembler) {
+    a.Pop(a.IsolateFieldAsOperand(a.masm.isolate.handler, "stack handler"))
+    a.addq(rsp, imm(8))
+}
+
+/// Pushes the registers in ascending order of their codes; returns the bytes pushed.
+pub fn Assembler.PushAll(mut a: Assembler, registers: RegList) -> i32 {
+    for reg in registers.registers() { a.pushq(reg) }
+    registers.count().to_i32() * 8
+}
+pub fn Assembler.PopAll(mut a: Assembler, registers: RegList) -> i32 {
+    let regs = registers.registers()
+    let i = regs.len()
+    while i > 0 {
+        i -= 1
+        a.popq(regs[i])
+    }
+    registers.count().to_i32() * 8
+}
+/// Stores the registers to `stack_slot_size` bytes each: 8, 16 or 32.
+pub fn Assembler.PushAll_double(mut a: Assembler, registers: DoubleRegList, stack_slot_size: i32 = 16) -> i32 {
+    if registers.is_empty() { return 0 }
+    let delta = stack_slot_size * registers.count().to_i32()
+    a.AllocateStackSpace(delta)
+    let slot = 0i32
+    for reg in registers.registers() {
+        match stack_slot_size {
+            8 => a.Movsd(mem(rsp, slot), reg)
+            16 => a.Movdqu(mem(rsp, slot), reg)
+            32 => a.vmovdqu(mem(rsp, slot), YMMRegister.from_xmm(reg))
+            _ => v8.codegen.fatal<()>("a stack slot holds 8, 16 or 32 bytes")
+        }
+        slot += stack_slot_size
+    }
+    delta
+}
+pub fn Assembler.PopAll_double(mut a: Assembler, registers: DoubleRegList, stack_slot_size: i32 = 16) -> i32 {
+    if registers.is_empty() { return 0 }
+    let slot = 0i32
+    for reg in registers.registers() {
+        match stack_slot_size {
+            8 => a.Movsd(reg, mem(rsp, slot))
+            16 => a.Movdqu(reg, mem(rsp, slot))
+            32 => a.vmovdqu(YMMRegister.from_xmm(reg), mem(rsp, slot))
+            _ => v8.codegen.fatal<()>("a stack slot holds 8, 16 or 32 bytes")
+        }
+        slot += stack_slot_size
+    }
+    a.addq(rsp, imm(slot))
+    slot
+}
+
+/// Turns a Smi into an index that is already multiplied by `1 << shift`.
+pub fn Assembler.SmiToIndex(mut a: Assembler, dst: Register, src: Register, shift: i32) -> SmiIndex {
+    v8.codegen.check(shift >= 0 && shift < 64, "shift out of range")
+    if dst != src { a.movq(dst, src) }
+    if shift < 32 { a.sarq(dst, imm(32 - shift)) } else { a.shlq(dst, imm(shift - 32)) }
+    SmiIndex { reg: dst, scale: times_1 }
+}
+/// Pushes a Smi, in the shortest way that does not need a register.
+pub fn Assembler.Push_smi(mut a: Assembler, source: v8.codegen.Smi) {
+    let word = source.word()
+    if v8.codegen.is_int32(word) { a.Push(imm(word.to_i32())); return }
+    let bits = word.to_u64()
+    let first_byte_set = bits.trailing_zeros() / 8
+    let last_byte_set = (63 - bits.leading_zeros()) / 8
+    if first_byte_set == last_byte_set {
+        a.Push(imm(0))
+        a.movb(mem(rsp, first_byte_set.to_i32()), imm((bits >> (first_byte_set * 8)).to_i8().to_i32()))
+        return
+    }
+    a.Push(a.GetSmiConstant(source))
+}
+pub fn Assembler.Move_imm(mut a: Assembler, dst: Register, src: Immediate) {
+    if src.mode == v8.codegen.RelocMode.NO_INFO { a.Move_int(dst, src.value.to_i64()) } else { a.movl(dst, src) }
+}
+/// Loads a number as a Smi, or as a heap number that is allocated with the code.
+pub fn Assembler.MoveNumber(mut a: Assembler, dst: Register, value: f64) {
+    if v8.codegen.double_to_smi_integer(value) is .Some(smi) { a.Move_smi(dst, v8.codegen.Smi.of(smi)); return }
+    a.movq_heap_number(dst, value)
+}
+/// Loads `value`'s bits.
+pub fn Assembler.Move_f32(mut a: Assembler, dst: XMMRegister, value: f32) { a.Move_f32_bits(dst, value.to_bits()) }
+pub fn Assembler.Move_f64(mut a: Assembler, dst: XMMRegister, value: f64) { a.Move_f64_bits(dst, value.to_bits()) }
+
+/// Objects are handles, numbers the owner of the code resolves; the code holds a relocation entry for each.
+pub fn Assembler.Move_object(mut a: Assembler, result: Register, object: u64) {
+    v8.codegen.check(!a.base.options.isolate_independent_code, "unimplemented: the constants table of embedded builtins")
+    a.movq_object(result, object)
+}
+pub fn Assembler.Move_object_to_mem(mut a: Assembler, dst: Operand, object: u64) {
+    a.Move_object(kScratchRegister, object)
+    a.movq(dst, kScratchRegister)
+}
+pub fn Assembler.Push_object(mut a: Assembler, object: u64) {
+    a.Move_object(kScratchRegister, object)
+    a.Push(kScratchRegister)
+}
+pub fn Assembler.Cmp_object<D: RegMem>(mut a: Assembler, dst: D, object: u64) {
+    a.Move_object(kScratchRegister, object)
+    a.cmpq(dst.loc(), kScratchRegister)
+}
+
+/// Jumps to `labels[reg - case_value_base]`, or falls through when there is no such label.
+pub fn Assembler.Switch(mut a: Assembler, scratch: Register, reg: Register, case_value_base: i32, labels: [v8.codegen.Label]) {
+    let fallthrough = a.new_label()
+    let jump_table = a.new_label()
+    if case_value_base != 0 { a.subq(reg, imm(case_value_base)) }
+    a.cmpq(reg, imm(labels.len().to_i32()))
+    a.j(above_equal, fallthrough)
+    a.leaq(scratch, mem_label(jump_table, 0))
+    a.jmp_indirect(mem_indexed(scratch, reg, times_8, 0))
+    a.align(8)
+    a.bind(jump_table)
+    for l in labels { a.dq_label(l) }
+    a.bind(fallthrough)
+}
+
+pub fn Assembler.PushArgument<S: RegMem>(mut a: Assembler, arg: S) { a.Push(arg.loc()) }
+
+/// Jumps to an address through the table of external references in the isolate.
+pub fn Assembler.Jump_ref(mut a: Assembler, reference: v8.codegen.ExternalReference) {
+    v8.codegen.check(a.masm.root_array_available, "the root register is not available")
+    a.jmp_indirect(mem(kRootRegister, a.reference_slot(reference)))
+}
+pub fn Assembler.Jump(mut a: Assembler, op: Operand) { a.jmp_indirect(op) }
+pub fn Assembler.Jump_if(mut a: Assembler, op: Operand, cc: Condition) {
+    let skip = a.new_label()
+    a.j_near(negate_condition(cc), skip)
+    a.Jump(op)
+    a.bind(skip)
+}
+pub fn Assembler.Jump_address(mut a: Assembler, destination: u64, mode: v8.codegen.RelocMode) {
+    a.movq(kScratchRegister, imm64_reloc(destination.to_i64(), mode))
+    a.jmp_indirect(kScratchRegister)
+}
+pub fn Assembler.Jump_address_if(mut a: Assembler, destination: u64, mode: v8.codegen.RelocMode, cc: Condition) {
+    let skip = a.new_label()
+    a.j_near(negate_condition(cc), skip)
+    a.Jump_address(destination, mode)
+    a.bind(skip)
+}
+pub fn Assembler.Call<S: RegMem>(mut a: Assembler, op: S) {
+    let op = op.loc()
+    if op.is_memory() && a.supports(INTEL_ATOM) {
+        a.movq(kScratchRegister, op)
+        a.call_indirect(kScratchRegister)
+        return
+    }
+    a.call_indirect(op)
+}
+pub fn Assembler.Call_ref(mut a: Assembler, ext: v8.codegen.ExternalReference) {
+    a.LoadAddress(kScratchRegister, ext)
+    a.call_indirect(kScratchRegister)
+}
+pub fn Assembler.Call_address(mut a: Assembler, destination: u64, mode: v8.codegen.RelocMode) {
+    a.movq(kScratchRegister, imm64_reloc(destination.to_i64(), mode))
+    a.call_indirect(kScratchRegister)
+}
+
+/// The builtin's slot in the isolate's entry table.
+pub fn Assembler.EntryFromBuiltinAsOperand(a: Assembler, builtin: Builtin) -> Operand {
+    v8.codegen.check(a.masm.root_array_available, "the root register is not available")
+    let id = required(builtin.id, "such builtin")
+    mem(kRootRegister, required(a.masm.isolate.builtin_entry_table, "builtin entry table") + id * 8 - ROOT_REGISTER_BIAS)
+}
+/// The entry of the builtin whose number `builtin_index` holds as a Smi.
+pub fn Assembler.EntryFromBuiltinIndexAsOperand(mut a: Assembler, builtin_index: Register) -> Operand {
+    a.Move(kScratchRegister, builtin_index)
+    a.SmiUntagUnsigned(kScratchRegister)
+    mem_indexed(kRootRegister, kScratchRegister, times_system_pointer_size, required(a.masm.isolate.builtin_entry_table, "builtin entry table") - ROOT_REGISTER_BIAS)
+}
+pub fn Assembler.CallBuiltinByIndex(mut a: Assembler, builtin_index: Register) { a.Call(a.EntryFromBuiltinIndexAsOperand(builtin_index)) }
+/// Address of the builtin's first instruction.
+pub fn Assembler.BuiltinEntry(a: Assembler, builtin: Builtin) -> u64 {
+    let id = required(builtin.id, "such builtin")
+    let entry = if id.to_i64() < a.masm.builtin_entries.len().to_i64() { a.masm.builtin_entries[id.to_u64()] } else { 0 }
+    v8.codegen.check(entry != 0, "unimplemented: builtin without an entry address")
+    entry
+}
+pub fn Assembler.CallBuiltin(mut a: Assembler, builtin: Builtin) {
+    match a.base.options.builtin_call_jump_mode {
+        .Absolute => a.Call_address(a.BuiltinEntry(builtin), v8.codegen.RelocMode.OFF_HEAP_TARGET)
+        .PcRelative => a.near_call(required(builtin.id, "such builtin"), v8.codegen.RelocMode.NEAR_BUILTIN_ENTRY)
+        .Indirect => a.Call(a.EntryFromBuiltinAsOperand(builtin))
+        .ForMksnapshot => v8.codegen.fatal<()>("unimplemented: calls of builtin code objects for a snapshot")
+    }
+}
+pub fn Assembler.TailCallBuiltin(mut a: Assembler, builtin: Builtin) {
+    match a.base.options.builtin_call_jump_mode {
+        .Absolute => a.Jump_address(a.BuiltinEntry(builtin), v8.codegen.RelocMode.OFF_HEAP_TARGET)
+        .PcRelative => a.near_jmp(required(builtin.id, "such builtin"), v8.codegen.RelocMode.NEAR_BUILTIN_ENTRY)
+        .Indirect => a.Jump(a.EntryFromBuiltinAsOperand(builtin))
+        .ForMksnapshot => v8.codegen.fatal<()>("unimplemented: calls of builtin code objects for a snapshot")
+    }
+}
+pub fn Assembler.TailCallBuiltin_if(mut a: Assembler, builtin: Builtin, cc: Condition) {
+    match a.base.options.builtin_call_jump_mode {
+        .Absolute => a.Jump_address_if(a.BuiltinEntry(builtin), v8.codegen.RelocMode.OFF_HEAP_TARGET, cc)
+        .PcRelative => a.near_j(cc, required(builtin.id, "such builtin"), v8.codegen.RelocMode.NEAR_BUILTIN_ENTRY)
+        .Indirect => a.Jump_if(a.EntryFromBuiltinAsOperand(builtin), cc)
+        .ForMksnapshot => v8.codegen.fatal<()>("unimplemented: calls of builtin code objects for a snapshot")
+    }
+}
+pub fn Assembler.LoadCodeInstructionStart(mut a: Assembler, destination: Register, code_object: Register) {
+    a.movq(destination, FieldOperand(code_object, a.masm.heap.code_instruction_start))
+}
+pub fn Assembler.CallCodeObject(mut a: Assembler, code_object: Register) {
+    a.LoadCodeInstructionStart(code_object, code_object)
+    a.call_indirect(code_object)
+}
+pub fn Assembler.JumpCodeObject(mut a: Assembler, code_object: Register, jump_mode: v8.codegen.JumpMode = .Jump) {
+    a.LoadCodeInstructionStart(code_object, code_object)
+    if jump_mode == .Jump { a.jmp_indirect(code_object); return }
+    a.pushq(code_object)
+    a.ret(0)
+}
+
+/// Calls a function of the runtime through a C entry stub; its arguments are on the stack.
+pub fn Assembler.CallRuntime(mut a: Assembler, f: RuntimeFunction, num_arguments: i32) {
+    v8.codegen.check(f.nargs < 0 || f.nargs == num_arguments, "wrong number of arguments for a runtime function")
+    v8.codegen.check(f.result_size == 1 || f.result_size == 2, "a runtime function returns one or two words")
+    a.Move_int(rax, num_arguments.to_i64())
+    a.LoadAddress(rbx, f.entry)
+    let b = a.masm.builtins
+    let stub = if a.base.options.is_wasm {
+        if f.result_size == 1 { b.wasm_c_entry_return1 } else { b.wasm_c_entry_return2 }
+    } else if f.result_size == 1 { b.c_entry_return1 } else { b.c_entry_return2 }
+    a.CallBuiltin(stub)
+}
+pub fn Assembler.TailCallRuntime(mut a: Assembler, f: RuntimeFunction) {
+    v8.codegen.check(f.result_size == 1, "a tail call of the runtime returns one word")
+    if f.nargs >= 0 { a.Move_int(rax, f.nargs.to_i64()) }
+    a.JumpToExternalReference(f.entry)
+}
+pub fn Assembler.JumpToExternalReference(mut a: Assembler, ext: v8.codegen.ExternalReference, builtin_exit_frame: bool = false) {
+    a.LoadAddress(rbx, ext)
+    let b = a.masm.builtins
+    a.TailCallBuiltin(if builtin_exit_frame { b.c_entry_return1_builtin_exit } else { b.c_entry_return1 })
+}
+/// Calls a runtime function that returns code for the function in rdi, then jumps to that code. The code lands in
+/// the dispatch table; the call keeps the registers of the JavaScript calling convention.
+pub fn Assembler.GenerateTailCallToReturnedCode(mut a: Assembler, f: RuntimeFunction) {
+    let had_frame = a.enter_frame_scope(v8.codegen.FRAME_INTERNAL)
+    a.Push(kJavaScriptCallTargetRegister)
+    a.Push(kJavaScriptCallNewTargetRegister)
+    a.SmiTag(kJavaScriptCallArgCountRegister)
+    a.Push(kJavaScriptCallArgCountRegister)
+    a.PushArgument(kJavaScriptCallTargetRegister)
+    a.CallRuntime(f, 1)
+    a.Pop(kJavaScriptCallArgCountRegister)
+    a.SmiUntagUnsigned(kJavaScriptCallArgCountRegister)
+    a.Pop(kJavaScriptCallNewTargetRegister)
+    a.Pop(kJavaScriptCallTargetRegister)
+    a.leave_frame_scope(v8.codegen.FRAME_INTERNAL, had_frame)
+    a.movl(kJavaScriptCallDispatchHandleRegister, FieldOperand(kJavaScriptCallTargetRegister, a.masm.heap.js_function_dispatch_handle))
+    a.LoadEntrypointFromJSDispatchTable(rcx, kJavaScriptCallDispatchHandleRegister)
+    a.jmp_indirect(rcx)
+}
+
+/// Calls a function whose number of parameters is known.
+pub fn Assembler.CallJSFunction(mut a: Assembler, function_object: Register, expected_parameter_count: u16) {
+    a.movl(r15, FieldOperand(function_object, a.masm.heap.js_function_dispatch_handle))
+    a.LoadEntrypointAndParameterCountFromJSDispatchTable(rcx, rbx, r15)
+    if expected_parameter_count <= 1 {
+        a.cmpl(rbx, imm(1))
+        a.SbxCheck(below_equal, .JSSignatureMismatch)
+    } else {
+        a.cmpl(rbx, imm(expected_parameter_count.to_i32()))
+        a.SbxCheck(equal, .JSSignatureMismatch)
+    }
+    a.call_indirect(rcx)
+}
+pub fn Assembler.CallJSDispatchEntry(mut a: Assembler, dispatch_handle: u32) {
+    a.movl(kJavaScriptCallDispatchHandleRegister, imm_reloc(dispatch_handle.to_i32(), v8.codegen.RelocMode.JS_DISPATCH_HANDLE))
+    a.LoadEntrypointFromJSDispatchTable(rcx, kJavaScriptCallDispatchHandleRegister)
+    a.call_indirect(rcx)
+}
+pub fn Assembler.CallWasmCodePointer(mut a: Assembler, target: Register, call_jump_mode: v8.codegen.CallJumpMode = .Call) {
+    a.Move_ref(kScratchRegister, a.masm.runtime.wasm_code_pointer_table)
+    let entry = mem_indexed(kScratchRegister, target, times_8, 0)
+    if call_jump_mode == .TailCall { a.jmp_indirect(entry) } else { a.call_indirect(entry) }
+}
+pub fn Assembler.CallWasmCodePointerNoSignatureCheck(mut a: Assembler, target: Register) { a.CallWasmCodePointer(target) }
+pub fn Assembler.LoadWasmCodePointer(mut a: Assembler, dst: Register, src: Operand) { a.movl(dst, src) }
+
+/// Moves the shadow stack pointer up when the processor has one.
+pub fn Assembler.IncsspqIfSupported(mut a: Assembler, number_of_words: Register, scratch: Register) {
+    v8.codegen.check(number_of_words != scratch, "registers must be different")
+    let not_supported = a.new_label()
+    a.cmpb(a.ExternalReferenceAsOperand(a.masm.runtime.supports_cetss, scratch), imm(0))
+    a.j_near(equal, not_supported)
+    a.incsspq(number_of_words)
+    a.bind(not_supported)
+}
+
+pub fn Assembler.StackLimitAsOperand(a: Assembler, kind: v8.codegen.StackLimitKind) -> Operand {
+    a.IsolateFieldAsOperand(if kind == .RealStackLimit { a.masm.isolate.real_jslimit } else { a.masm.isolate.jslimit }, "stack limit")
+}
+/// Jumps when the stack has no room for `num_args` more words.
+pub fn Assembler.StackOverflowCheck(mut a: Assembler, num_args: Register, stack_overflow: v8.codegen.Label, distance: v8.codegen.Distance = .Far) {
+    v8.codegen.check(num_args != kScratchRegister, "StackOverflowCheck needs the scratch register")
+    a.movq(kScratchRegister, rsp)
+    a.subq(kScratchRegister, a.StackLimitAsOperand(.RealStackLimit))
+    a.sarq(kScratchRegister, imm(3))
+    a.cmpq(kScratchRegister, num_args)
+    a.j_d(less_equal, stack_overflow, distance)
+}
+/// Calls the function in rdi, with its context.
+pub fn Assembler.InvokeFunction(mut a: Assembler, function: Register, new_target: Register, actual_parameter_count: Register, kind: v8.codegen.InvokeType, argument_adaption_mode: v8.codegen.ArgumentAdaptionMode = .Adapt) {
+    v8.codegen.check(function == rdi, "InvokeFunction takes the function in rdi")
+    a.LoadTaggedField(rsi, FieldOperand(function, a.masm.heap.js_function_context))
+    a.InvokeFunctionCode(rdi, new_target, actual_parameter_count, kind, argument_adaption_mode)
+}
+pub fn Assembler.InvokeFunctionCode(mut a: Assembler, function: Register, new_target: Register, actual_parameter_count: Register, kind: v8.codegen.InvokeType, argument_adaption_mode: v8.codegen.ArgumentAdaptionMode = .Adapt) {
+    v8.codegen.check(kind == .Jump || a.has_frame(), "a call needs a frame")
+    v8.codegen.check(function == rdi, "InvokeFunctionCode takes the function in rdi")
+    v8.codegen.check(!new_target.is_valid() || new_target == rdx, "InvokeFunctionCode takes the new target in rdx")
+    let dispatch_handle = kJavaScriptCallDispatchHandleRegister
+    a.movl(dispatch_handle, FieldOperand(function, a.masm.heap.js_function_dispatch_handle))
+    a.AssertFunction(function)
+    let debug_hook = a.new_label()
+    let continue_after_hook = a.new_label()
+    a.cmpb(a.IsolateFieldAsOperand(a.masm.isolate.debug_hook_on_function_call, "debug hook"), imm(0))
+    a.j(not_equal, debug_hook)
+    a.bind(continue_after_hook)
+    if !new_target.is_valid() { a.LoadRoot(rdx, root(a.masm.roots.undefined_value)) }
+    if argument_adaption_mode == .Adapt {
+        a.LoadEntrypointAndParameterCountFromJSDispatchTable(rcx, rbx, dispatch_handle)
+        a.InvokePrologue(rbx, actual_parameter_count, kind)
+        if a.debug_code() {
+            a.LoadEntrypointFromJSDispatchTable(rbx, dispatch_handle)
+            a.cmpq(rcx, rbx)
+            a.Check(equal, .WrongFunctionCodeStart)
+        }
+    } else {
+        a.LoadEntrypointFromJSDispatchTable(rcx, dispatch_handle)
+    }
+    let done = a.new_label()
+    if kind == .Call {
+        a.call_indirect(rcx)
+        a.jmp_near(done)
+    } else {
+        a.jmp_indirect(rcx)
+    }
+    a.bind(debug_hook)
+    a.CallDebugOnFunctionCall(function, new_target, dispatch_handle, actual_parameter_count)
+    a.jmp(continue_after_hook)
+    a.bind(done)
+}
+/// Pushes undefined for the parameters the caller left out, below the arguments it passed.
+pub fn Assembler.InvokePrologue(mut a: Assembler, expected_parameter_count: Register, actual_parameter_count: Register, kind: v8.codegen.InvokeType) {
+    if expected_parameter_count == actual_parameter_count { a.Move(rax, actual_parameter_count); return }
+    v8.codegen.check(actual_parameter_count == rax, "InvokePrologue takes the argument count in rax")
+    let regular_invoke = a.new_label()
+    a.subq(expected_parameter_count, actual_parameter_count)
+    a.j(less_equal, regular_invoke)
+    let stack_overflow = a.new_label()
+    a.StackOverflowCheck(expected_parameter_count, stack_overflow)
+    let src = r8
+    let num = r9
+    let current = r11
+    not_aliased([expected_parameter_count, rax, src, num, current, kScratchRegister])
+    let copy = a.new_label()
+    a.movq(src, rsp)
+    a.leaq(kScratchRegister, mem_scaled_base(expected_parameter_count))
+    a.AllocateStackSpace_reg(kScratchRegister)
+    // A jump also moves the return address.
+    a.leaq(num, mem(rax, if kind == .Call { 0 } else { 1 }))
+    a.Move_int(current, 0)
+    a.bind(copy)
+    a.movq(kScratchRegister, mem_indexed(src, current, times_system_pointer_size, 0))
+    a.movq(mem_indexed(rsp, current, times_system_pointer_size, 0), kScratchRegister)
+    a.incq(current)
+    a.cmpq(current, num)
+    a.j(less, copy)
+    a.leaq(r8, mem_indexed(rsp, num, times_system_pointer_size, 0))
+    a.LoadRoot(kScratchRegister, root(a.masm.roots.undefined_value))
+    let fill = a.new_label()
+    a.bind(fill)
+    a.decq(expected_parameter_count)
+    a.movq(mem_indexed(r8, expected_parameter_count, times_system_pointer_size, 0), kScratchRegister)
+    a.j_near(greater, fill)
+    a.jmp(regular_invoke)
+    a.bind(stack_overflow)
+    let frame = if a.has_frame() { v8.codegen.FRAME_NO_FRAME_TYPE } else { v8.codegen.FRAME_INTERNAL }
+    let had_frame = a.enter_frame_scope(frame)
+    a.CallRuntime(a.masm.runtime.throw_stack_overflow, 0)
+    a.int3()
+    a.leave_frame_scope(frame, had_frame)
+    a.bind(regular_invoke)
+}
+/// `[index * 8]`.
+fn mem_scaled_base(index: Register) -> Operand { mem_scaled(index, times_system_pointer_size, 0) }
+pub fn Assembler.CallDebugOnFunctionCall(mut a: Assembler, fun: Register, new_target: Register, dispatch_handle: Register, actual_parameter_count: Register) {
+    // The receiver, before the frame moves it.
+    a.movq(kScratchRegister, mem(rsp, if a.has_frame() { 0 } else { 8 }))
+    let frame = if a.has_frame() { v8.codegen.FRAME_NO_FRAME_TYPE } else { v8.codegen.FRAME_INTERNAL }
+    let had_frame = a.enter_frame_scope(frame)
+    a.Push(dispatch_handle)
+    a.SmiTag(actual_parameter_count)
+    a.Push(actual_parameter_count)
+    a.SmiUntag(actual_parameter_count)
+    if new_target.is_valid() { a.Push(new_target) }
+    a.Push(fun)
+    a.Push(fun)
+    a.Push(kScratchRegister)
+    a.CallRuntime(a.masm.runtime.debug_on_function_call, 2)
+    a.Pop(fun)
+    if new_target.is_valid() { a.Pop(new_target) }
+    a.Pop(actual_parameter_count)
+    a.SmiUntag(actual_parameter_count)
+    a.Pop(dispatch_handle)
+    a.leave_frame_scope(frame, had_frame)
+}
+
+/// Stack words a C function's arguments need beyond the registers.
+pub fn argument_stack_slots_for_c_function_call(num_arguments: i32) -> i32 {
+    v8.codegen.check(num_arguments >= 0, "negative number of arguments")
+    if num_arguments > REGISTER_PASSED_ARGUMENTS { num_arguments - REGISTER_PASSED_ARGUMENTS } else { 0 }
+}
+/// Aligns the stack for a C call with `num_arguments` arguments and saves the old stack pointer above them.
+pub fn Assembler.PrepareCallCFunction(mut a: Assembler, num_arguments: i32) {
+    a.movq(kScratchRegister, rsp)
+    let slots = argument_stack_slots_for_c_function_call(num_arguments)
+    a.AllocateStackSpace((slots + 1) * 8)
+    a.andq(rsp, imm(-ACTIVATION_FRAME_ALIGNMENT))
+    a.movq(mem(rsp, slots * 8), kScratchRegister)
+}
+/// Calls a C function after `PrepareCallCFunction`, and restores the stack. Returns the position after the call.
+pub fn Assembler.CallCFunction(mut a: Assembler, function: v8.codegen.ExternalReference, num_arguments: i32, set_isolate_data_slots: v8.codegen.SetIsolateDataSlots = .No, return_location: Option<v8.codegen.Label> = .None) -> i32 {
+    a.LoadAddress(rax, function)
+    a.CallCFunction_reg(rax, num_arguments, set_isolate_data_slots, return_location)
+}
+pub fn Assembler.CallCFunction_reg(mut a: Assembler, function: Register, num_arguments: i32, set_isolate_data_slots: v8.codegen.SetIsolateDataSlots = .No, return_location: Option<v8.codegen.Label> = .None) -> i32 {
+    v8.codegen.check(num_arguments <= v8.codegen.MAX_C_PARAMETERS, "too many arguments for a C function")
+    v8.codegen.check(a.has_frame(), "a C call needs a frame")
+    if a.debug_code() { a.CheckStackAlignment() }
+    let layout = a.masm.isolate
+    let get_pc = a.new_label()
+    if set_isolate_data_slots == .Yes {
+        v8.codegen.check(function != kScratchRegister, "CallCFunction needs the scratch register")
+        a.leaq(kScratchRegister, mem_label(get_pc, 0))
+        a.movq(a.IsolateFieldAsOperand(layout.fast_c_call_caller_pc, "fast C call pc"), kScratchRegister)
+        a.movq(a.IsolateFieldAsOperand(layout.fast_c_call_caller_fp, "fast C call fp"), rbp)
+    }
+    a.call_indirect(function)
+    let call_pc_offset = a.pc_offset()
+    a.bind(get_pc)
+    if return_location is .Some(l) { a.bind(l) }
+    a.movq(rsp, mem(rsp, argument_stack_slots_for_c_function_call(num_arguments) * 8))
+    if set_isolate_data_slots == .Yes { a.movq(a.IsolateFieldAsOperand(layout.fast_c_call_caller_fp, "fast C call fp"), imm(0)) }
+    call_pc_offset
+}
+/// Emits one deoptimization exit, a call through the isolate's builtin table.
+pub fn Assembler.CallForDeoptimization(mut a: Assembler, target: Builtin) { a.call_indirect(a.EntryFromBuiltinAsOperand(target)) }
+
+/// How a call of an API callback returns: it drops a fixed number of slots, or the arguments counted at `argc`
+/// and `slots` more.
+@derive(Copy) pub enum ApiCallReturn { Slots(i32), ArgcAndSlots(Operand, i32) }
+
+/// Calls an API function from its exit frame, restores the handle scope and leaves the frame.
+pub fn Assembler.CallApiFunctionAndReturn(mut a: Assembler, with_profiling: bool, function_address: Register, thunk_ref: v8.codegen.ExternalReference, thunk_arg: Register, return_kind: ApiCallReturn, return_value_operand: Operand, handle_interceptor_result: bool) {
+    let layout = a.masm.isolate
+    let propagate_exception = a.new_label()
+    let delete_allocated_handles = a.new_label()
+    let leave_exit_frame = a.new_label()
+    let next = a.IsolateFieldAsOperand(layout.handle_scope_next, "handle scope")
+    let limit = a.IsolateFieldAsOperand(layout.handle_scope_limit, "handle scope")
+    let level = a.IsolateFieldAsOperand(layout.handle_scope_level, "handle scope")
+    let return_value = rax
+    let scratch = rcx
+    let prev_next_address_reg = r12
+    let prev_limit_reg = r15
+    not_aliased([function_address, scratch, kScratchRegister, prev_next_address_reg, prev_limit_reg])
+    not_aliased([thunk_arg, scratch, kScratchRegister, prev_next_address_reg, prev_limit_reg])
+    a.movq(prev_next_address_reg, next)
+    a.movq(prev_limit_reg, limit)
+    a.addl(level, imm(1))
+    let checks_enabled = a.new_label()
+    let done_api_call = a.new_label()
+    let done_reading_result = a.new_label()
+    if with_profiling {
+        a.cmpb(a.IsolateFieldAsOperand(layout.execution_mode, "execution mode"), imm(0))
+        a.j(not_zero, checks_enabled)
+    }
+    a.call_indirect(function_address)
+    a.bind(done_api_call)
+    if handle_interceptor_result {
+        // 1 is Intercepted::kNo: the interceptor left the value alone.
+        a.testb(return_value, return_value)
+        a.j(not_zero, done_reading_result)
+    }
+    a.movq(return_value, return_value_operand)
+    a.bind(done_reading_result)
+    a.subl(level, imm(1))
+    a.Assert(above_equal, .InvalidHandleScopeLevel)
+    a.movq(next, prev_next_address_reg)
+    a.cmpq(prev_limit_reg, limit)
+    a.j(not_equal, delete_allocated_handles)
+    a.bind(leave_exit_frame)
+    let argc_reg = prev_limit_reg
+    if return_kind is .ArgcAndSlots(argc, _) { a.movq(argc_reg, argc) }
+    a.LeaveExitFrame()
+    a.CompareRoot(a.IsolateFieldAsOperand(layout.exception, "pending exception"), root(a.masm.roots.the_hole_value))
+    a.j(not_equal, propagate_exception)
+    if a.debug_code() {
+        let ok = a.new_label()
+        if handle_interceptor_result {
+            a.Cmp(return_value, 1)
+            a.j(equal, ok)
+        }
+        a.AssertJSAny(return_value, scratch, .APICallReturnedInvalidObject)
+        a.bind(ok)
+    }
+    match return_kind {
+        .Slots(slots) => {
+            v8.codegen.check(slots != 0, "an API call drops at least one slot")
+            a.Ret_dropping(slots * 8, scratch)
+        }
+        .ArgcAndSlots(_, slots) => {
+            a.PopReturnAddressTo(scratch)
+            a.leaq(rsp, mem_indexed(rsp, argc_reg, times_system_pointer_size, slots * 8))
+            a.PushReturnAddressFrom(scratch)
+            a.ret(0)
+        }
+    }
+    if with_profiling {
+        a.bind(checks_enabled)
+        if thunk_arg.is_valid() { a.movq(a.IsolateFieldAsOperand(layout.api_callback_thunk_argument, "thunk argument"), thunk_arg) }
+        a.Call_ref(thunk_ref)
+        a.jmp(done_api_call)
+    }
+    a.bind(propagate_exception)
+    a.TailCallRuntime(a.masm.runtime.propagate_exception)
+    a.bind(delete_allocated_handles)
+    a.movq(limit, prev_limit_reg)
+    a.movq(prev_limit_reg, return_value)
+    a.leaq(rdi, mem(kRootRegister, -ROOT_REGISTER_BIAS))
+    a.Call_ref(a.masm.runtime.delete_handle_scope_extensions)
+    a.movq(return_value, prev_limit_reg)
+    a.jmp(leave_exit_frame)
+}
+
+/// Stack slots of the arguments of a JavaScript function, before its prologue; slot 0 is the receiver.
+@derive(Copy) pub struct StackArgumentsAccessor { pub argc: Register }
+pub fn StackArgumentsAccessor.GetArgumentOperand(_s: StackArgumentsAccessor, index: i32) -> Operand {
+    v8.codegen.check(index >= 0, "negative argument index")
+    mem(rsp, 8 + index * 8)
+}
+pub fn StackArgumentsAccessor.GetReceiverOperand(s: StackArgumentsAccessor) -> Operand { s.GetArgumentOperand(0) }
+/// Slot for an argument of the C function an exit frame calls.
+pub fn ExitFrameStackSlotOperand(offset: i32) -> Operand { mem(rsp, offset) }
+/// Slot of the caller, above the return address of a builtin exit frame.
+pub fn ExitFrameCallerStackSlotOperand(index: i32) -> Operand { mem(rbp, (2 + index) * 8) }
+
+/// Points the root register at the isolate.
+pub fn Assembler.InitializeRootRegister(mut a: Assembler) {
+    v8.codegen.check(a.masm.isolate.address != 0, "the isolate's address is not known")
+    a.movq(kRootRegister, imm64_reloc((a.masm.isolate.address + ROOT_REGISTER_BIAS.to_u64()).to_i64(), v8.codegen.RelocMode.EXTERNAL_REFERENCE))
+}
+/// Marks a target of indirect jumps; only builds with control-flow integrity emit something here.
+pub fn Assembler.CodeEntry(_a: Assembler) {}
+pub fn Assembler.ExceptionHandler(_a: Assembler) {}
+pub fn Assembler.BindJumpTarget(mut a: Assembler, label: v8.codegen.Label) {
+    a.bind(label)
+    a.CodeEntry()
+}
+pub fn Assembler.BindExceptionHandler(mut a: Assembler, label: v8.codegen.Label) { a.BindJumpTarget(label) }
+pub fn Assembler.LoadGlobalProxy(mut a: Assembler, dst: Register) {
+    a.LoadNativeContextSlot(dst, required(a.masm.heap.global_proxy_slot, "global proxy slot"))
+}
+/// Counts events in generated code with `--native-code-counters`; `counter` points at an i32.
+pub fn Assembler.IncrementCounter(mut a: Assembler, counter: v8.codegen.ExternalReference, value: i32) {
+    v8.codegen.check(value > 0, "a counter goes up by a positive number")
+    if !a.masm.native_code_counters { return }
+    let operand = a.ExternalReferenceAsOperand(counter)
+    if value == 1 { a.incl(operand) } else { a.addl(operand, imm(value)) }
+}
+pub fn Assembler.DecrementCounter(mut a: Assembler, counter: v8.codegen.ExternalReference, value: i32) {
+    v8.codegen.check(value > 0, "a counter goes down by a positive number")
+    if !a.masm.native_code_counters { return }
+    let operand = a.ExternalReferenceAsOperand(counter)
+    if value == 1 { a.decl(operand) } else { a.subl(operand, imm(value)) }
+}
