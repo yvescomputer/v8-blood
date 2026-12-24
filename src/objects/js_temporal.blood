@@ -1,0 +1,170 @@
+/// The objects of Temporal: what they hold, and how they are made.
+/// Port of V8 src/objects/js-temporal-objects.h and the general part of js-temporal-objects.cc
+///
+/// Where V8 has a pointer to an object of the Rust library temporal_rs, these have a ByteArray with the words of the value. The only calendar
+/// that is ported is that of ISO 8601, so there is no field for it.
+namespace v8
+
+/// A box with the [[TemporalZones]], 0 until they are needed
+pub const ISO_TEMPORAL_ZONES: u64 = 976
+
+/// The time zone database as far as it has been read
+struct TemporalZones { names: v8.temporal.ZoneNames, loaded: Vec<v8.temporal.Zone> }
+
+// ---- errors
+
+/// NEW_TYPE_ERROR and NEW_RANGE_ERROR
+pub fn temporal_type_error<T>(iso: Iso, message: str) -> T needs { Rt } fails { JsThrow } { type_error<T>(iso, .Temporal, [new_string(iso, message)])? }
+pub fn temporal_range_error<T>(iso: Iso, message: str) -> T needs { Rt } fails { JsThrow } { range_error<T>(iso, .Temporal, [new_string(iso, message)])? }
+/// ExtractRustResult
+pub fn temporal_result<T>(iso: Iso, move r: Result<T, v8.temporal.TemporalError>) -> T needs { Rt } fails { JsThrow } {
+    match r {
+        .Ok(v) => v,
+        .Err(e) => {
+            if e.kind is .Unported { let _ = fatal<u64>("unimplemented: ${e.message}") }
+            if e.kind is .Type { temporal_type_error<T>(iso, e.message)? } else { temporal_range_error<T>(iso, e.message)? }
+        }
+    }
+}
+
+// ---- objects
+
+fn temporal_word(o: Val, i: u64) -> u64 needs { Rt } { ld(byte_array_data(o.f(JS_TEMPORAL_RECORD)) + i * 8) }
+fn temporal_int(o: Val, i: u64) -> i64 needs { Rt } { temporal_word(o, i).to_i64() }
+
+/// ConstructRustWrappingType
+fn new_temporal(iso: Iso, constructor: Val, new_target: Val, words: [u64]) -> Val needs { Rt } fails { JsThrow } {
+    let record = new_byte_array(iso, words.len() * 8)
+    for i in 0..words.len() { st(byte_array_data(record) + i * 8, words[i]) }
+    let o = new_object_for(iso, constructor, new_target)?
+    store_field(iso, o, JS_TEMPORAL_RECORD, record)
+    o
+}
+
+/// The values of the objects
+pub fn duration_of(o: Val) -> v8.temporal.Duration needs { Rt } {
+    let d = v8.temporal.Duration.zero()
+    for i in 0..10u64 { d.values[i] = std.f64.from_bits(temporal_word(o, i)) }
+    d
+}
+pub fn date_of(o: Val) -> v8.temporal.IsoDate needs { Rt } { v8.temporal.IsoDate { year: temporal_int(o, 0), month: temporal_int(o, 1), day: temporal_int(o, 2) } }
+pub fn time_of(o: Val) -> v8.temporal.IsoTime needs { Rt } { v8.temporal.time_of_nanoseconds(temporal_int(o, 0)) }
+pub fn date_time_of(o: Val) -> v8.temporal.IsoDateTime needs { Rt } { v8.temporal.IsoDateTime { date: date_of(o), time: v8.temporal.time_of_nanoseconds(temporal_int(o, 3)) } }
+/// Of an Instant or a ZonedDateTime
+pub fn instant_of(o: Val) -> v8.temporal.Wide needs { Rt } { v8.temporal.Wide { hi: temporal_int(o, 0), lo: temporal_word(o, 1) } }
+pub fn zone_of(iso: Iso, o: Val) -> v8.temporal.Zone needs { Rt } {
+    let text = string_text(iso, o.f(JS_TEMPORAL_ZONED_DATE_TIME_TIME_ZONE))
+    match try v8.temporal.parse_zone_identifier(text) {
+        .Ok(z) => find_time_zone(iso, z) ?? v8.temporal.Zone.of_minutes(0),
+        .Err(_) => fatal<v8.temporal.Zone>("an object with a time zone that doesn't exist"),
+    }
+}
+
+/// What makes an object: a constructor that was called with a new.target, or the one of the current realm
+@derive(Copy)
+pub struct Maker { constructor: Val, new_target: Val }
+fn maker(iso: Iso, slot: u64) -> Maker needs { Rt } {
+    let f = nc(iso, slot)
+    Maker { constructor: f, new_target: f }
+}
+fn date_words(d: v8.temporal.IsoDate, time: i64) -> [u64; 4] { [d.year.to_u64(), d.month.to_u64(), d.day.to_u64(), time.to_u64()] }
+
+pub fn make_duration(iso: Iso, m: Maker, d: v8.temporal.Duration) -> Val needs { Rt } fails { JsThrow } {
+    let words: [u64; 10] = [0; 10]
+    for i in 0..10u64 { words[i] = d.values[i].to_bits() }
+    new_temporal(iso, m.constructor, m.new_target, words)?
+}
+pub fn new_duration(iso: Iso, d: v8.temporal.Duration) -> Val needs { Rt } fails { JsThrow } { make_duration(iso, maker(iso, NC_JS_TEMPORAL_DURATION_FUNCTION), d)? }
+pub fn make_instant(iso: Iso, m: Maker, ns: v8.temporal.Wide) -> Val needs { Rt } fails { JsThrow } {
+    let valid = temporal_result<v8.temporal.Wide>(iso, try v8.temporal.check_instant(ns))?
+    new_temporal(iso, m.constructor, m.new_target, [valid.hi.to_u64(), valid.lo])?
+}
+/// CreateTemporalInstant
+pub fn new_instant(iso: Iso, ns: v8.temporal.Wide) -> Val needs { Rt } fails { JsThrow } { make_instant(iso, maker(iso, NC_JS_TEMPORAL_INSTANT_FUNCTION), ns)? }
+pub fn make_date(iso: Iso, m: Maker, d: v8.temporal.IsoDate) -> Val needs { Rt } fails { JsThrow } {
+    if !d.is_in_limits() { temporal_range_error<u64>(iso, v8.temporal.NOT_IN_DATE_LIMITS)? }
+    new_temporal(iso, m.constructor, m.new_target, date_words(d, 0))?
+}
+/// CreateTemporalDate
+pub fn new_plain_date(iso: Iso, d: v8.temporal.IsoDate) -> Val needs { Rt } fails { JsThrow } { make_date(iso, maker(iso, NC_JS_TEMPORAL_PLAIN_DATE_FUNCTION), d)? }
+pub fn make_year_month(iso: Iso, m: Maker, d: v8.temporal.IsoDate) -> Val needs { Rt } fails { JsThrow } {
+    if !v8.temporal.is_year_month_in_limits(d.year, d.month) { temporal_range_error<u64>(iso, "Exceeded valid range.")? }
+    new_temporal(iso, m.constructor, m.new_target, date_words(d, 0))?
+}
+/// CreateTemporalYearMonth
+pub fn new_year_month(iso: Iso, d: v8.temporal.IsoDate) -> Val needs { Rt } fails { JsThrow } { make_year_month(iso, maker(iso, NC_JS_TEMPORAL_PLAIN_YEAR_MONTH_FUNCTION), d)? }
+pub fn make_month_day(iso: Iso, m: Maker, d: v8.temporal.IsoDate) -> Val needs { Rt } fails { JsThrow } {
+    if !d.is_in_limits() { temporal_range_error<u64>(iso, v8.temporal.NOT_IN_DATE_LIMITS)? }
+    new_temporal(iso, m.constructor, m.new_target, date_words(d, 0))?
+}
+/// CreateTemporalMonthDay
+pub fn new_month_day(iso: Iso, d: v8.temporal.IsoDate) -> Val needs { Rt } fails { JsThrow } { make_month_day(iso, maker(iso, NC_JS_TEMPORAL_PLAIN_MONTH_DAY_FUNCTION), d)? }
+pub fn make_time(iso: Iso, m: Maker, t: v8.temporal.IsoTime) -> Val needs { Rt } fails { JsThrow } { new_temporal(iso, m.constructor, m.new_target, [t.nanoseconds().to_u64()])? }
+/// CreateTemporalTime
+pub fn new_plain_time(iso: Iso, t: v8.temporal.IsoTime) -> Val needs { Rt } fails { JsThrow } { make_time(iso, maker(iso, NC_JS_TEMPORAL_PLAIN_TIME_FUNCTION), t)? }
+pub fn make_date_time(iso: Iso, m: Maker, d: v8.temporal.IsoDateTime) -> Val needs { Rt } fails { JsThrow } {
+    if !d.is_in_limits() { temporal_range_error<u64>(iso, v8.temporal.NOT_IN_DATE_TIME_LIMITS)? }
+    new_temporal(iso, m.constructor, m.new_target, date_words(d.date, d.time.nanoseconds()))?
+}
+/// CreateTemporalDateTime
+pub fn new_plain_date_time(iso: Iso, d: v8.temporal.IsoDateTime) -> Val needs { Rt } fails { JsThrow } { make_date_time(iso, maker(iso, NC_JS_TEMPORAL_PLAIN_DATE_TIME_FUNCTION), d)? }
+pub fn make_zoned(iso: Iso, m: Maker, ns: v8.temporal.Wide, zone: v8.temporal.Zone) -> Val needs { Rt } fails { JsThrow } {
+    let o = make_instant(iso, m, ns)?
+    let id = new_string(iso, zone.id)
+    store_field(iso, o, JS_TEMPORAL_ZONED_DATE_TIME_TIME_ZONE, id)
+    o
+}
+/// CreateTemporalZonedDateTime
+pub fn new_zoned(iso: Iso, ns: v8.temporal.Wide, zone: v8.temporal.Zone) -> Val needs { Rt } fails { JsThrow } { make_zoned(iso, maker(iso, NC_JS_TEMPORAL_ZONED_DATE_TIME_FUNCTION), ns, zone)? }
+
+// ---- time zones
+
+fn read_zone_file(name: str) -> str needs { Rt } {
+    match read_file("${v8.date.TIME_ZONE_DIRECTORY}/$name") {
+        .Some(data) => std.text.from_utf8_lossy(data),
+        .None => "",
+    }
+}
+/// Runs `body` with the time zone database, which must not run JavaScript.
+fn with_temporal_zones<R>(iso: Iso, body: |mut TemporalZones| -> R from {}) -> R needs { Rt } {
+    if ld(iso.addr + ISO_TEMPORAL_ZONES) == 0 {
+        let names = v8.temporal.ZoneNames.parse(read_zone_file(v8.temporal.ZONE_DATA_FILE), read_zone_file(v8.temporal.ZONE_TAB_FILE))
+        st(iso.addr + ISO_TEMPORAL_ZONES, std.hot.box_new(move TemporalZones { names, loaded: [] }))
+    }
+    std.hot.with_box_mut<TemporalZones, R>(ld(iso.addr + ISO_TEMPORAL_ZONES), body)
+}
+/// The zone with an identifier as the user wrote it. None if there is no such zone.
+pub fn find_time_zone(iso: Iso, id: v8.temporal.ZoneText) -> Option<v8.temporal.Zone> needs { Rt } {
+    let given = match id {
+        .Minutes(m) => return .Some(v8.temporal.Zone.of_minutes(m)),
+        .Name(n) => n,
+    }
+    let .Some(name) = with_temporal_zones<Option<str>>(iso, |z| z.names.find(given)) else { return .None }
+    let known = with_temporal_zones<Option<v8.temporal.Zone>>(iso, |z| {
+        for l in z.loaded { if l.id == name { return .Some(l.clone()) } }
+        .None
+    })
+    if known is .Some(_) { return known }
+    let .Some(rules) = load_time_zone(name) else { return .None }
+    let primary = with_temporal_zones<str>(iso, |z| z.names.primary(name))
+    let zone = v8.temporal.Zone.named(name, primary, rules)
+    with_temporal_zones<()>(iso, |z| z.loaded.push(zone.clone()))
+    .Some(zone)
+}
+/// The zone for an identifier from the grammar
+pub fn existing_time_zone(iso: Iso, move id: Result<v8.temporal.ZoneText, v8.temporal.TemporalError>, message: str) -> v8.temporal.Zone needs { Rt } fails { JsThrow } {
+    match find_time_zone(iso, temporal_result<v8.temporal.ZoneText>(iso, move id)?) {
+        .Some(z) => z,
+        .None => temporal_range_error<v8.temporal.Zone>(iso, message)?,
+    }
+}
+/// SystemTimeZoneIdentifier
+pub fn system_time_zone(iso: Iso) -> v8.temporal.Zone needs { Rt } {
+    let name = with_date_cache<str>(iso, |c| c.time_zone_name())
+    match find_time_zone(iso, .Name(name)) {
+        .Some(z) => z,
+        .None => find_time_zone(iso, .Name("UTC")) ?? v8.temporal.Zone.of_minutes(0),
+    }
+}
+/// SystemUTCEpochNanoseconds
+pub fn system_nanoseconds() -> v8.temporal.Wide needs { Rt } { v8.temporal.wide_product(current_time_value(), 1_000_000) }
