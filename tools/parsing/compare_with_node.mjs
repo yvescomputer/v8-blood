@@ -91,7 +91,32 @@ function locate(text, start, end) {
 }
 // Which runtime functions exist differs between versions.
 const isNative = (r, i) => r[0] === 'error' && /^\w+ is not defined$|^Runtime function given wrong/.test(r[i]);
-let natives = 0, same = 0, sameErrors = 0, verdict = 0, message = 0, position = 0, regexp = 0, missing = 0, shown = 0;
+// Where V8 16.2, the version that is ported, is known to differ from the V8 14.6 in Node 26 (each checked in V8's source).
+const isVersion = (a, b, text) =>
+  // An error in the head of `for await` ends the statement now, and does not become this one without a position.
+  (/for-await-of/.test(a[1]) && a[2] === -1) ||
+  // The position of a private name without a class around it.
+  // It is not reported for a class with another error.
+  /^Private field/.test(a[1]) ||
+  // The rest of an object pattern has its own message.
+  /^`\.\.\.` must be followed/.test(b[3]) ||
+  // `...` starts parameters only where an arrow function can be.
+  (b[3] === "Unexpected token '...'" && /Rest|Unexpected token|Missing|Invalid/.test(a[1])) ||
+  // `new import(x).y`
+  /^Cannot use new with import/.test(b[3]) ||
+  // Strict code cannot assign to calls.
+  (a[0] === 'ok' && /^Invalid left-hand side/.test(b[3])) ||
+  // `for await ({x = 1}[0] of y)`
+  (/^Invalid shorthand property/.test(b[3]) && /for\s+await/.test(text)) ||
+  // `await` in static fields.
+  (a[1] === 'Unexpected reserved word' && /static[^]*await/.test(text)) ||
+  // Escaped `using`, and `let` and `static` with escapes at the start of a statement.
+  /\\u0075sing/.test(text) ||
+  // Source phase imports are behind a flag.
+  /import\s*\.?\s*source/.test(text) ||
+  // `get`, `set`, `static` and others with escapes are names where a modifier cannot stand.
+  (/^Keyword must not contain/.test(a[1] ?? '') && /\\u/.test(text));
+let version = 0, natives = 0, same = 0, sameErrors = 0, verdict = 0, message = 0, position = 0, regexp = 0, missing = 0, shown = 0;
 const say = (kind, file, a, b) => { if (shown++ < show) console.log(`${kind} ${file}\n    v8:    ${JSON.stringify(a)}\n    blood: ${JSON.stringify(b)}`); };
 for (const [module, file] of cases) {
   const text = fs.readFileSync(file, 'utf8');
@@ -101,6 +126,7 @@ for (const [module, file] of cases) {
   if (a[0] === 'other') { say('OTHER', file, a, b); continue; }
   if (a[0] === 'error' && /^Invalid regular expression: \//.test(a[1]) && a[1] !== b[3]) { regexp++; continue; }
   if (isNative(a, 1) !== isNative(b, 3)) { natives++; continue; }
+  if ((a[0] !== b[0] || a[1] !== b.slice(3).join('\t') || /^Private/.test(a[1])) && isVersion(a, b, text)) { version++; continue; }
   if (a[0] !== b[0]) { verdict++; say('VERDICT', file, a, b); continue; }
   if (a[0] === 'ok') { same++; continue; }
   if (a[1] !== b.slice(3).join('\t')) { message++; say('MESSAGE', file, a, b); continue; }
@@ -108,4 +134,4 @@ for (const [module, file] of cases) {
   if (a[2] !== -1 && (a[2] !== line || a[3] !== column || (a[4] !== length && a[4] !== 1))) { position++; say('POSITION', file, a, [...b, line, column, length]); continue; }
   sameErrors++;
 }
-console.log(`cases ${cases.length}: both accept ${same}, same error ${sameErrors}; differ in accepting ${verdict}, in text ${message}, in position ${position}; regexp errors ${regexp}; other runtime functions ${natives}; no answer ${missing}`);
+console.log(`cases ${cases.length}: both accept ${same}, same error ${sameErrors}; differ in accepting ${verdict}, in text ${message}, in position ${position}; regexp errors ${regexp}; other runtime functions ${natives}; known differences of versions ${version}; no answer ${missing}`);
