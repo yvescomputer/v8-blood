@@ -1,0 +1,192 @@
+/// Raw memory, system calls and small bit helpers of the runtime core.
+/// Port of V8 src/base/bits.h, src/base/platform/platform-linux.cc (the parts a heap needs)
+namespace v8
+
+pub shareable extern service Sys {
+    fn mmap(addr: u64, len: u64, prot: i32, flags: i32, fd: i32, off: i64) -> u64 = "mmap";
+    fn munmap(addr: u64, len: u64) -> i32 = "munmap";
+    fn mprotect(addr: u64, len: u64, prot: i32) -> i32 = "mprotect";
+    fn madvise(addr: u64, len: u64, advice: i32) -> i32 = "madvise";
+    fn install(dst: u64, bytes: [u8]) -> u64 = "memmove";
+    fn fill(dst: u64, byte: i32, len: u64) -> u64 = "memset";
+    fn compare(a: u64, b: u64, len: u64) -> i32 = "memcmp";
+    fn write(fd: i32, buf: [u8]) -> i64 = "write";
+    fn pthread_self() -> u64 = "pthread_self";
+    fn pthread_getattr_np(t: u64, attr: u64) -> i32 = "pthread_getattr_np";
+    fn pthread_attr_getstack(attr: u64, base: u64, size: u64) -> i32 = "pthread_attr_getstack";
+    fn pthread_attr_destroy(attr: u64) -> i32 = "pthread_attr_destroy";
+    @indirect fn call2(fp: u64, a: u64, b: u64) -> u64;
+    @c_symbol("v8b_gc_entry") fn gc_entry_address() -> std.ffi.CFn<u64>;
+}
+
+/// The effects of everything that touches the JS heap.
+pub bundle Rt = { std.Unsafe, Sys }
+
+@inline(always)
+pub fn ld(a: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(a).read() }
+@inline(always)
+pub fn st(a: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(a).write(v) }
+@inline(always)
+pub fn ld8(a: u64) -> u8 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u8>(a).read() }
+@inline(always)
+pub fn st8(a: u64, v: u8) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u8>(a).write(v) }
+@inline(always)
+pub fn ld16(a: u64) -> u16 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u16>(a).read() }
+@inline(always)
+pub fn st16(a: u64, v: u16) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u16>(a).write(v) }
+@inline(always)
+pub fn ld32(a: u64) -> u32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u32>(a).read() }
+@inline(always)
+pub fn st32(a: u64, v: u32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(a).write(v) }
+@inline(always)
+pub fn ldf(a: u64) -> f64 needs { std.Unsafe } { std.f64.from_bits(ld(a)) }
+@inline(always)
+pub fn stf(a: u64, v: f64) needs { std.Unsafe } { st(a, v.to_bits()) }
+
+/// Copies `words` 8-byte words between ranges that may overlap.
+@overflow(wrap)
+pub fn move_words(dst: u64, src: u64, words: u64) needs { std.Unsafe } {
+    if dst <= src {
+        let i: u64 = 0
+        while i < words {
+            st(dst + i * 8, ld(src + i * 8))
+            i += 1
+        }
+    } else {
+        let i = words
+        while i > 0 {
+            i -= 1
+            st(dst + i * 8, ld(src + i * 8))
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn fill_words(dst: u64, v: u64, words: u64) needs { std.Unsafe } {
+    let i: u64 = 0
+    while i < words {
+        st(dst + i * 8, v)
+        i += 1
+    }
+}
+
+/// Copies bytes forward; the ranges must not overlap with `dst` above `src`.
+@overflow(wrap)
+pub fn copy_bytes(dst: u64, src: u64, n: u64) needs { std.Unsafe } {
+    let i: u64 = 0
+    while i + 8 <= n {
+        st(dst + i, ld(src + i))
+        i += 8
+    }
+    while i < n {
+        st8(dst + i, ld8(src + i))
+        i += 1
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn align8(n: u64) -> u64 { (n + 7) & 0xffff_ffff_ffff_fff8 }
+
+@overflow(wrap)
+pub fn popcount(x: u64) -> u64 {
+    let a = x - ((x >> 1) & 0x5555_5555_5555_5555)
+    let b = (a & 0x3333_3333_3333_3333) + ((a >> 2) & 0x3333_3333_3333_3333)
+    let c = (b + (b >> 4)) & 0x0f0f_0f0f_0f0f_0f0f
+    (c * 0x0101_0101_0101_0101) >> 56
+}
+
+/// Number of leading zero bits; 64 for 0.
+@overflow(wrap)
+pub fn leading_zeros(x: u64) -> u64 {
+    let y = x
+    y = y | (y >> 1)
+    y = y | (y >> 2)
+    y = y | (y >> 4)
+    y = y | (y >> 8)
+    y = y | (y >> 16)
+    y = y | (y >> 32)
+    64 - popcount(y)
+}
+
+/// Number of trailing zero bits; 64 for 0.
+@overflow(wrap)
+pub fn trailing_zeros(x: u64) -> u64 { if x == 0 { 64 } else { popcount((x & (0 - x)) - 1) } }
+
+/// base::bits::RoundUpToPowerOfTwo
+pub fn round_up_pow2(x: u64) -> u64 { if x <= 1 { 1 } else { 1 << (64 - leading_zeros(x - 1)) } }
+
+pub fn page_map(len: u64) -> u64 needs { Rt } {
+    // PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE
+    let p = Sys.mmap(0, len, 3, 0x4022, -1, 0)
+    if p == std.u64.MAX { return fatal<u64>("out of memory: mmap failed") }
+    p
+}
+
+/// Stops the process with a message. Never returns.
+@cold
+pub fn fatal<T>(what: str) -> T needs { Rt } {
+    let _ = Sys.write(2, std.bytes.of_str("$what\n"))
+    assert false
+    fatal<T>(what)
+}
+
+/// The path is not ported yet. Never returns.
+@cold
+pub fn unimplemented<T>(what: str) -> T needs { Rt } { fatal<T>("unimplemented: $what") }
+
+/// CHECK(): an internal invariant that holds in every build.
+@inline(always)
+pub fn check(cond: bool, what: str) needs { Rt } { if !cond { let _ = fatal<u64>("Check failed: $what") } }
+
+// Growable array of words outside the heap. A vector is three words (address, length, capacity) at a fixed address.
+pub const RAW_VEC_SIZE: u64 = 24
+
+@inline(always)
+pub fn rv_len(v: u64) -> u64 needs { std.Unsafe } { ld(v + 8) }
+@inline(always)
+@overflow(wrap)
+pub fn rv_get(v: u64, i: u64) -> u64 needs { std.Unsafe } { ld(ld(v) + i * 8) }
+@inline(always)
+@overflow(wrap)
+pub fn rv_set(v: u64, i: u64, x: u64) needs { std.Unsafe } { st(ld(v) + i * 8, x) }
+
+@inline(always)
+@overflow(wrap)
+pub fn rv_push(v: u64, x: u64) needs { Rt } {
+    let n = ld(v + 8)
+    if n == ld(v + 16) { rv_grow(v) }
+    st(ld(v) + n * 8, x)
+    st(v + 8, n + 1)
+}
+
+/// The caller checks that the vector is not empty.
+@inline(always)
+@overflow(wrap)
+pub fn rv_pop(v: u64) -> u64 needs { std.Unsafe } {
+    let n = ld(v + 8) - 1
+    st(v + 8, n)
+    ld(ld(v) + n * 8)
+}
+
+@inline(always)
+pub fn rv_clear(v: u64) needs { std.Unsafe } { st(v + 8, 0) }
+
+@cold
+fn rv_grow(v: u64) needs { Rt } {
+    let old = ld(v)
+    let cap = ld(v + 16)
+    let new_cap = if cap == 0 { 512 } else { cap * 2 }
+    let p = page_map(new_cap * 8)
+    if old != 0 {
+        copy_bytes(p, old, ld(v + 8) * 8)
+        let _ = Sys.munmap(old, cap * 8)
+    }
+    st(v, p)
+    st(v + 16, new_cap)
+}
+
+pub fn rv_free(v: u64) needs { Rt } {
+    if ld(v) != 0 { let _ = Sys.munmap(ld(v), ld(v + 16) * 8) }
+    fill_words(v, 0, 3)
+}

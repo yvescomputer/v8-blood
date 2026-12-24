@@ -19,7 +19,7 @@ Every ported file starts with `/// Port of V8 src/<path>[, src/<path>...]`. No C
 ## Values (no pointer compression, 64-bit)
 - `v8.Val` = `@repr(transparent) @derive(Copy, Eq)` over u64. Smi: low 32 bits zero, signed 32-bit payload in the
   high half. Heap object: address | 1. A `Val` never has bit 1 set.
-- `v8.MaybeVal` is a slot that may be weak: Smi, strong (`01`), weak (`11`), or cleared (low 32 bits == 3). It only comes from
+- `v8.MaybeVal` is a slot that may be weak: Smi, strong (`01`), weak (`11`), or cleared (exactly 3). It only comes from
   maybe-weak accessors, and turns into a `Val` through `get_heap_object` / `is_cleared`.
 - Heap objects are 8-byte aligned, word 0 is the tagged Map. Doubles outside Smi range, and -0, are HeapNumbers.
 - `Undefined, Null, True, False, TheHole, Exception, ...` are Oddball/Hole objects in the read-only root table.
