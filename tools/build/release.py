@@ -4,16 +4,20 @@
 Blood 0.0.22 compiles functions in shards and copies only 40 unmarked small functions of other shards into each one, the
 cheapest first. std.ffi.Ptr.read is among the last, so without marks nearly every load from the JS heap is a call (6 times
 slower). Marked functions do not take one of the 40 places. This script therefore builds a copy of the sources in which every
-small function that has no mark of its own gets one: @inline(always) if it is one line of up to 120 characters, @inline(never) up to 25 lines. The copy is
-in DIR (default: PROGRAM.build), never in the repository. Functions that take or pass closures stay as they are.
+small function that has no mark of its own gets one: @inline(always) if it is one line of up to 120 characters,
+@inline(never) up to 25 lines, and @cold for the functions that
+install builtins or are in files of COLD_FILES. The copy is in DIR (default:
+PROGRAM.build), never in the repository. Other functions that take or pass closures stay as they are.
 """
 import argparse, os, re, shutil, subprocess, sys
 
 ALWAYS, NEVER, LENGTH = 1, 25, 120
 FN = re.compile(r'(pub |priv )?fn ([\w.]+)[<(]')
+INSTALLS = re.compile(r'(\w+\.)*(install_|d8_install_)')
 LOOP = re.compile(r'\b(for|while|loop)\b')
 TAKES_CLOSURE = re.compile(r': (move )?\|')
-PASSES_CLOSURE = re.compile(r'\|[^|\n]*\| ?(\{|\w)')
+# Not `a || b` and not `a | b | c`: a closure stands where an expression starts.
+PASSES_CLOSURE = re.compile(r'(?:[(,=\[{:]|\bmove|\breturn|=>)\s*\|[^|\n]*\|')
 
 def is_marked(lines, i):
     """Whether an attribute stands before line i, possibly with blank lines and comments between."""
@@ -21,10 +25,17 @@ def is_marked(lines, i):
     while i >= 0 and (not lines[i].strip() or lines[i].startswith('//')): i -= 1
     return i >= 0 and lines[i].startswith('@')
 
-def mark_of(lines, i):
+# What runs once, or rarely: the compiler puts cold functions in shards of their own.
+COLD_FILES = re.compile(r'src/(d8|init|temporal|flags|codegen|diagnostics|extensions|test262)/|temporal|/(synthetic_|source_text_|js_)?module|verifier|runtime_test|printer|shadow_realm|console|disposable|error|callsite|call_site|weak_refs|finalization')
+
+def mark_of(lines, i, cold_file):
     line = lines[i]
     m = FN.match(line)
-    if not m or m.group(2) == 'main' or is_marked(lines, i) or TAKES_CLOSURE.search(line): return None
+    if not m or m.group(2) == 'main' or is_marked(lines, i): return None
+    # They run once and are full of closures, each of which would take a place in the shard of whatever hot function is there too.
+    if INSTALLS.match(m.group(2)) and line.rstrip().endswith('{'): return '@cold'
+    if cold_file and line.rstrip().endswith('{'): return '@cold'
+    if TAKES_CLOSURE.search(line): return None
     if line.rstrip().endswith('}'):
         size, body = 1 if len(line) <= LENGTH else ALWAYS + 1, line
     elif line.rstrip().endswith('{'):
@@ -36,11 +47,11 @@ def mark_of(lines, i):
     if size <= ALWAYS and not LOOP.search(body) and 'fatal(' not in body: return '@inline(always)'
     return '@inline(never)' if size <= NEVER else None
 
-def annotate(text):
+def annotate(text, cold_file):
     lines = text.split('\n')
     out = []
     for i, line in enumerate(lines):
-        mark = mark_of(lines, i)
+        mark = mark_of(lines, i, cold_file)
         if mark: out.append(mark)
         out.append(line)
     return '\n'.join(out)
@@ -64,7 +75,7 @@ def main():
             path = os.path.join(folder, name)
             to = os.path.join(work, os.path.relpath(path, root))
             wanted.add(to)
-            text = annotate(open(path).read())
+            text = annotate(open(path).read(), bool(COLD_FILES.search(os.path.relpath(path, root))))
             # Files that stay the same keep their time, for incremental builds.
             if os.path.exists(to) and open(to).read() == text: continue
             os.makedirs(os.path.dirname(to), exist_ok=True)
