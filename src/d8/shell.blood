@@ -1,0 +1,458 @@
+/// The d8 shell: its options, running files, the task queue, and what it prints about exceptions.
+/// Port of V8 src/d8/d8.cc. Workers, bundles, the interactive shell, code caches, the profiler and tracing are left out.
+namespace v8
+
+// What the shell keeps: slots of its RootList, whose address is in ISO_EMBEDDER
+pub const ISO_EMBEDDER: u64 = 1008
+/// FixedArray of native contexts; undefined for a disposed realm
+const D8_REALMS: u64 = 0
+const D8_REALM_CURRENT: u64 = 1
+const D8_REALM_SWITCH: u64 = 2
+/// ArrayList of the realms that Realm.eval left
+const D8_REALM_STACK: u64 = 3
+const D8_REALM_SHARED: u64 = 4
+/// ArrayList of tasks with TASK_FIELDS slots; those before D8_TASK_START have run
+const D8_TASKS: u64 = 5
+const D8_TASK_START: u64 = 6
+const D8_LAST_TIMER: u64 = 7
+/// The interval that runs now, or 0 once clearInterval stopped it
+const D8_RUNNING_INTERVAL: u64 = 8
+/// ArrayList of promise, message, value
+const D8_UNHANDLED: u64 = 9
+/// Whether rejections are not recorded, because they are being reported
+const D8_IGNORE_UNHANDLED: u64 = 10
+const D8_OPTIONS: u64 = 11
+/// An object without a prototype
+const D8_PERFORMANCE_MARKS: u64 = 12
+const D8_CONSOLE_TIMERS: u64 = 13
+const D8_START_TIME: u64 = 14
+/// Whether a message was reported since `d8_reported` was asked last
+const D8_REPORTED: u64 = 15
+const D8_SCRIPT_ARGUMENTS: u64 = 16
+const D8_SLOTS: u64 = 17
+
+const TASK_KIND: u64 = 0
+/// The timer's id; 0 if it was cleared
+const TASK_ID: u64 = 1
+const TASK_CONTEXT: u64 = 2
+const TASK_CALLBACK: u64 = 3
+const TASK_FIELDS: u64 = 4
+const TASK_TIMEOUT: u64 = 0
+const TASK_INTERVAL: u64 = 1
+const TASK_ANIMATION_FRAME: u64 = 2
+/// gc({execution: "async"}): the callback is the promise, the id the kind of collection
+const TASK_GC: u64 = 3
+
+// ShellOptions, as bits of D8_OPTIONS
+const OPTION_THROWS: u64 = 1
+const OPTION_NO_FAIL: u64 = 2
+const OPTION_IGNORE_UNHANDLED_PROMISES: u64 = 4
+const OPTION_OMIT_QUIT: u64 = 8
+const OPTION_COMPILE_ONLY: u64 = 16
+const OPTION_NO_ARGUMENTS: u64 = 32
+
+fn d8_get(iso: Iso, slot: u64) -> Val needs { Rt } { root_list_at(iso.g(ISO_EMBEDDER)).get(slot) }
+fn d8_set(iso: Iso, slot: u64, v: Val) needs { Rt } { root_list_at(iso.g(ISO_EMBEDDER)).set(slot, v) }
+fn d8_option(iso: Iso, bit: u64) -> bool needs { Rt } { d8_get(iso, D8_OPTIONS).usmi() & bit != 0 }
+
+// ---- the system
+
+/// The bytes of a file
+fn read_file(path: str) -> Option<Vec<u8>> needs { Rt } {
+    let name: Vec<u8> = byte_vec(path)
+    name.push(0)
+    let fd = Sys.open(name, 0, 0)
+    if fd < 0 { return .None }
+    let out: Vec<u8> = []
+    let chunk: Vec<u8> = Vec.filled(65536, 0u8)
+    let ok = true
+    while true {
+        let n = Sys.read(fd, mut chunk)
+        if n < 0 { ok = false }
+        if n <= 0 { break }
+        push_bytes(mut out, chunk[0..n.to_u64()])
+    }
+    let _ = Sys.close(fd)
+    if ok { .Some(out) } else { .None }
+}
+/// A monotonic clock, in milliseconds
+fn monotonic_ms() -> f64 needs { Rt } {
+    let t: Vec<u64> = [0, 0]
+    let _ = Sys.clock_gettime(1, mut t)
+    t[0].to_f64() * 1000.0 + t[1].to_f64() / 1000000.0
+}
+/// String::NewFromUtf8
+fn string_from_utf8(iso: Iso, b: [u8]) -> Val needs { Rt } {
+    let ascii = true
+    for c in b { if c >= 128 { ascii = false; break } }
+    if ascii { return new_string_latin1(iso, b) }
+    let units = utf8_to_utf16(b)
+    let wide = false
+    for u in units { if u > 255 { wide = true; break } }
+    if wide { return new_string_utf16(iso, units) }
+    let narrow: Vec<u8> = Vec.with_capacity<u8>(units.len())
+    for u in units { narrow.push(u.to_u8()) }
+    new_string_latin1(iso, narrow)
+}
+/// printf
+fn d8_print(text: str) needs { Rt } { write_text(1, text) }
+
+// ---- exceptions
+
+/// Shell::ThrowError
+fn d8_throw<T>(iso: Iso, text: str) -> T needs { Rt } fails { JsThrow } {
+    throw(iso, new_error(iso, NC_ERROR_FUNCTION, .PlaceholderOnly, [new_string(iso, text)]))?
+    fail JsThrow {}
+}
+/// Shell::ReportException. Nothing that goes wrong here is reported again.
+fn d8_report(iso: Iso, message: Val, exception: Val) needs { Rt } {
+    let r = try d8_report_steps(iso, message, exception)
+    if r is .Err(_) && iso.root(R_PENDING_EXCEPTION) != iso.root(R_TERMINATION_EXCEPTION) { clear_exception(iso) }
+}
+fn d8_report_steps(iso: Iso, message: Val, exception: Val) needs { Rt } fails { JsThrow } {
+    let native = native_context(iso)
+    if proxy_is_detached(iso, ctx_get(native, NC_GLOBAL_PROXY)) { return }
+    let text: Option<MessageText> = if has_type(message, FIXED_ARRAY_TYPE) { .Some(message_text(iso, message)) } else { .None }
+    let global = ctx_get(native, NC_GLOBAL_PROXY)
+    let handler = try get_named(iso, global, intern(iso, "onerror"))
+    let handled = match handler {
+        .Ok(f) => if is_js_function(f) {
+            let args: Vec<Val> = [iso.undefined(), iso.undefined(), iso.undefined(), iso.undefined(), exception]
+            if text is .Some(t) {
+                args[0] = string_concat(iso, new_string(iso, "Uncaught "), no_side_effects_to_string(iso, exception))?
+                args[1] = t.resource
+                args[2] = smi(std.num.max(t.line, 0).to_i32())
+                args[3] = smi_u(t.start_column + 1)
+            }
+            match try call(iso, f, global, args) {
+                .Ok(v) => v == iso.boolean(true)
+                .Err(_) => false
+            }
+        } else { false }
+        .Err(_) => false
+    }
+    if handled { return }
+    if iso.root(R_PENDING_EXCEPTION) != iso.the_hole() { let _ = take_exception(iso)? }
+    let shown = string_text(iso, to_string(iso, exception)?)
+    match text {
+        .None => d8_print("$shown\n")
+        .Some(t) => {
+            let name = to_string(iso, t.resource)?
+            let out = "${string_text(iso, name)}:${t.line}: $shown\n"
+            if t.line >= 0 {
+                out.push("${string_text(iso, t.source_line)}\n")
+                for _ in 0..t.start_column { out.push(" ") }
+                for _ in t.start_column..t.end_column { out.push("^") }
+                out.push("\n")
+            }
+            d8_print(out)
+        }
+    }
+    // TryCatch::StackTrace
+    if is_js_object(exception) {
+        let k = key_of_name(iso, iso.root(R_STACK_STRING))
+        if has_property(iso, exception, k)? {
+            let s = get_property(iso, exception, k)?
+            if is_string(s) { d8_print("${string_text(iso, s)}\n") }
+        }
+    }
+    d8_print("\n")
+}
+/// JSGlobalProxy::IsDetached
+fn proxy_is_detached(iso: Iso, proxy: Val) -> bool needs { std.Unsafe } { proxy.map().f(MAP_PROTOTYPE) == iso.null() }
+/// Reports the pending exception, as a verbose TryCatch does. False if it is termination, which stays pending.
+fn d8_report_pending(iso: Iso) -> bool needs { Rt } {
+    let message = iso.root(R_PENDING_MESSAGE)
+    match try take_exception(iso) {
+        .Ok(e) => {
+            d8_set(iso, D8_REPORTED, smi(1))
+            d8_report(iso, message, e)
+            true
+        }
+        .Err(_) => false
+    }
+}
+/// The message listener: an exception of a microtask that nobody caught
+fn d8_message_hook(iso: Iso, a: RuntimeArgs) -> Val needs { Rt } {
+    d8_set(iso, D8_REPORTED, smi(1))
+    d8_report(iso, a.arg(1), a.arg(0))
+    iso.undefined()
+}
+/// Shell::PromiseRejectCallback
+fn d8_promise_reject_hook(iso: Iso, a: RuntimeArgs) -> Val needs { Rt } {
+    if d8_option(iso, OPTION_IGNORE_UNHANDLED_PROMISES) || d8_get(iso, D8_IGNORE_UNHANDLED) == smi(1) { return iso.undefined() }
+    let promise = a.arg(0)
+    let event = a.smi(1)
+    let list = d8_get(iso, D8_UNHANDLED)
+    if event == PROMISE_HANDLER_ADDED_AFTER_REJECT {
+        // RemoveUnhandledPromise
+        let kept = iso.empty_fixed_array()
+        let i: u64 = 0
+        while i < al_len(list) {
+            if al_get(list, i) != promise { for j in 0..3u64 { kept = array_list_add(iso, kept, al_get(list, i + j)) } }
+            i += 3
+        }
+        d8_set(iso, D8_UNHANDLED, kept)
+        return iso.undefined()
+    }
+    let exception = a.arg(2)
+    if !has_type(exception, JS_ERROR_TYPE) && !is_js_receiver(exception) { exception = new_error(iso, NC_ERROR_FUNCTION, .PlaceholderOnly, [new_string(iso, "Unhandled Promise.")]) }
+    let message = new_message(iso, exception)
+    list = array_list_add(iso, list, promise)
+    list = array_list_add(iso, list, message)
+    d8_set(iso, D8_UNHANDLED, array_list_add(iso, list, exception))
+    iso.undefined()
+}
+/// Shell::HandleUnhandledPromiseRejections: how many there were
+fn d8_report_unhandled(iso: Iso) -> u64 needs { Rt } {
+    if d8_option(iso, OPTION_IGNORE_UNHANDLED_PROMISES) || is_terminating(iso) { return 0 }
+    d8_set(iso, D8_IGNORE_UNHANDLED, smi(1))
+    let list = d8_get(iso, D8_UNHANDLED)
+    let i: u64 = 0
+    while i < al_len(list) {
+        d8_report(iso, al_get(list, i + 1), al_get(list, i + 2))
+        i += 3
+    }
+    let n = i / 3
+    d8_set(iso, D8_UNHANDLED, iso.empty_fixed_array())
+    d8_set(iso, D8_IGNORE_UNHANDLED, SMI_ZERO)
+    n
+}
+fn is_terminating(iso: Iso) -> bool needs { std.Unsafe } { iso.root(R_PENDING_EXCEPTION) == iso.root(R_TERMINATION_EXCEPTION) }
+
+// ---- running
+
+fn d8_realm(iso: Iso, index: u64) -> Val needs { Rt } { fa_get(d8_get(iso, D8_REALMS), index) }
+/// Runs `body` in a context, as Context::Scope does.
+fn in_context<T>(iso: Iso, context: Val, body: () -> T) -> T needs { Rt } {
+    let saved = iso.root(R_CURRENT_CONTEXT)
+    let roots = new_fixed_array(iso, 1)
+    fa_set(iso, roots, 0, saved)
+    iso.set_root(R_CURRENT_CONTEXT, context)
+    let r = body()
+    iso.set_root(R_CURRENT_CONTEXT, fa_get(roots, 0))
+    r
+}
+/// Shell::ReadFile
+fn d8_read_source(iso: Iso, path: str) -> Val needs { Rt } fails { JsThrow } {
+    match read_file(path) {
+        .Some(b) => string_from_utf8(iso, b)
+        .None => d8_throw<Val>(iso, "Error loading file: $path")?
+    }
+}
+/// Shell::ExecuteSource without the reporting
+fn d8_execute(iso: Iso, source: Val, name: Val) -> Val needs { Rt } fails { JsThrow } {
+    stack_check(iso)?
+    let saved = iso.root(R_CURRENT_CONTEXT)
+    let realm = d8_realm(iso, d8_get(iso, D8_REALM_CURRENT).usmi())
+    iso.set_root(R_CURRENT_CONTEXT, realm)
+    let r = try d8_execute_steps(iso, source, name, realm)
+    iso.set_root(R_CURRENT_CONTEXT, saved)
+    r?
+}
+fn d8_execute_steps(iso: Iso, source: Val, name: Val, realm: Val) -> Val needs { Rt } fails { JsThrow } {
+    let shared = compile_script(iso, source, new_script_details(name), false)?
+    if d8_option(iso, OPTION_COMPILE_ONLY) { return iso.undefined() }
+    let r = try run_script(iso, shared, realm)
+    d8_set(iso, D8_REALM_CURRENT, d8_get(iso, D8_REALM_SWITCH))
+    r?
+}
+fn d8_execute_file(iso: Iso, path: str) -> Val needs { Rt } fails { JsThrow } { d8_execute(iso, d8_read_source(iso, path)?, string_from_utf8(iso, std.bytes.of_str(path)))? }
+/// ExecuteSource with kReportExceptions. The microtasks run when the outermost call is done.
+fn d8_execute_reporting(iso: Iso, run: () -> Result<Val, JsThrow>) -> bool needs { Rt } {
+    let r = run()
+    let ok = r is .Ok(_)
+    if !ok && !d8_report_pending(iso) { return true }
+    d8_checkpoint(iso)
+    ok
+}
+/// MicrotasksScope::PerformCheckpoint. An exception stays pending if it is termination.
+fn d8_checkpoint(iso: Iso) needs { Rt } {
+    if is_terminating(iso) { return }
+    if (try perform_microtask_checkpoint(iso)) is .Err(_) { let _ = d8_report_pending(iso) }
+}
+/// ProcessMessages: runs the tasks in the order in which they were posted. d8 ignores the delays of timers. False if one threw.
+fn d8_run_tasks(iso: Iso) -> bool needs { Rt } {
+    let ok = true
+    while !is_terminating(iso) {
+        let tasks = d8_get(iso, D8_TASKS)
+        let at = d8_get(iso, D8_TASK_START).usmi()
+        if at >= al_len(tasks) {
+            // The task that cleans up finalization registries comes after those that are there when it is posted; nothing can tell.
+            match try run_finalization_registry_task(iso) {
+                .Ok(more) => { if !more { break } }
+                .Err(_) => {
+                    if !d8_report_pending(iso) { break }
+                    ok = false
+                }
+            }
+            d8_checkpoint(iso)
+            continue
+        }
+        let kind = al_get(tasks, at + TASK_KIND).usmi()
+        let id = al_get(tasks, at + TASK_ID)
+        let context = al_get(tasks, at + TASK_CONTEXT)
+        let callback = al_get(tasks, at + TASK_CALLBACK)
+        d8_set(iso, D8_TASK_START, smi_u(at + TASK_FIELDS))
+        if at > 4096 { d8_compact_tasks(iso) }
+        d8_set(iso, D8_REPORTED, SMI_ZERO)
+        if id != SMI_ZERO {
+            let saved = iso.root(R_CURRENT_CONTEXT)
+            iso.set_root(R_CURRENT_CONTEXT, context)
+            if kind == TASK_INTERVAL { d8_set(iso, D8_RUNNING_INTERVAL, id) }
+            let r = try d8_run_task(iso, kind, id, context, callback)
+            let failed_task = r is .Err(_)
+            if failed_task { let _ = d8_report_pending(iso) }
+            if kind == TASK_INTERVAL {
+                if !failed_task && d8_get(iso, D8_RUNNING_INTERVAL) == id { d8_post(iso, kind, id, context, callback) }
+                d8_set(iso, D8_RUNNING_INTERVAL, SMI_ZERO)
+            }
+            d8_checkpoint(iso)
+            iso.set_root(R_CURRENT_CONTEXT, saved)
+        }
+        if d8_get(iso, D8_REPORTED) == smi(1) { ok = false }
+        d8_checkpoint(iso)
+    }
+    ok
+}
+fn d8_run_task(iso: Iso, kind: u64, id: Val, context: Val, callback: Val) needs { Rt } fails { JsThrow } {
+    if kind == TASK_GC {
+        collect_garbage(iso, id.usmi() - 1)
+        resolve_promise(iso, callback, iso.undefined())?
+        return
+    }
+    let global = ctx_get(context, NC_GLOBAL_PROXY)
+    if kind == TASK_ANIMATION_FRAME { let _ = call(iso, callback, global, [new_heap_number(iso, d8_now(iso))])? } else { let _ = call(iso, callback, global, [])? }
+}
+fn d8_post(iso: Iso, kind: u64, id: Val, context: Val, callback: Val) needs { Rt } {
+    let l = array_list_add(iso, d8_get(iso, D8_TASKS), smi_u(kind))
+    l = array_list_add(iso, l, id)
+    l = array_list_add(iso, l, context)
+    d8_set(iso, D8_TASKS, array_list_add(iso, l, callback))
+}
+/// Forgets the tasks that have run.
+fn d8_compact_tasks(iso: Iso) needs { Rt } {
+    let old = d8_get(iso, D8_TASKS)
+    let l = iso.empty_fixed_array()
+    for i in d8_get(iso, D8_TASK_START).usmi()..al_len(old) { l = array_list_add(iso, l, al_get(old, i)) }
+    d8_set(iso, D8_TASKS, l)
+    d8_set(iso, D8_TASK_START, SMI_ZERO)
+}
+/// Milliseconds since the shell started
+fn d8_now(iso: Iso) -> f64 needs { Rt } { monotonic_ms() - number_value(d8_get(iso, D8_START_TIME)) }
+
+// ---- main
+
+/// What d8 itself understands of the command line. The rest is for V8, or files.
+fn d8_parse_options(args: [str], mut rest: Vec<str>, mut script_arguments: Vec<str>) -> u64 {
+    let options: u64 = 0
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        i += 1
+        if a == "--" {
+            while i < args.len() {
+                script_arguments.push(args[i].clone())
+                i += 1
+            }
+            break
+        }
+        let plain = a.replace("_", "-")
+        match plain {
+            "--no-arguments" => { options |= OPTION_NO_ARGUMENTS }
+            "--throws" => { options |= OPTION_THROWS }
+            "--no-fail" | "--nofail" => { options |= OPTION_NO_FAIL }
+            "--ignore-unhandled-promises" => { options |= OPTION_IGNORE_UNHANDLED_PROMISES }
+            "--omit-quit" => { options |= OPTION_OMIT_QUIT }
+            "--compile-only" => { options |= OPTION_COMPILE_ONLY }
+            "--test" | "--no-test" | "--shell" | "--invoke-weak-callbacks" | "--no-invoke-weak-callbacks" | "--stress-delay-tasks" | "--no-wait-for-background-tasks"
+                | "--enable-os-system" | "--no-apply-priority" | "--no-can-block" | "--cpu-profiler" | "--expose-fast-api" | "--no-fuzzy-module-file-extensions"
+                | "--no-streaming-compile" | "--streaming-compile" | "--enable-tracing" | "--wasm-trap-handler" | "--no-wasm-trap-handler" | "--disable-in-process-stack-traces" => {}
+            _ => { if !plain.starts_with("--cache") { rest.push(a.clone()) } }
+        }
+    }
+    options
+}
+fn install_shell(iso: Iso, options: u64) needs { Rt } {
+    let roots = RootList.new(iso)
+    iso.s(ISO_EMBEDDER, roots.address())
+    for i in 0..D8_SLOTS { let _ = roots.push(SMI_ZERO) }
+    for slot in [D8_REALMS, D8_REALM_STACK, D8_TASKS, D8_UNHANDLED] { d8_set(iso, slot, iso.empty_fixed_array()) }
+    d8_set(iso, D8_REALM_SHARED, iso.undefined())
+    d8_set(iso, D8_OPTIONS, smi_u(options))
+    d8_set(iso, D8_START_TIME, new_heap_number(iso, monotonic_ms()))
+    let e = entry_id()
+    set_message_callback(iso, Sys.runtime_entry(e, |i, move a| d8_message_hook(i, a)))
+    set_promise_reject_callback(iso, Sys.runtime_entry(e, |i, move a| d8_promise_reject_hook(i, a)))
+    set_console_delegate(iso, Sys.runtime_entry(e, |i, move a| js(i, try d8_console_hook(i, a))))
+}
+/// SourceGroup::Execute
+fn d8_run_files(iso: Iso, args: [str]) -> bool needs { Rt } {
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        i += 1
+        let is_module = a.ends_with(".mjs")
+        if a == "--module" && i < args.len() {
+            is_module = true
+            a = args[i]
+            i += 1
+        }
+        let ok = true
+        if a == "-e" && i < args.len() {
+            let text = args[i]
+            i += 1
+            ok = d8_execute_reporting(iso, || try d8_execute(iso, string_from_utf8(iso, std.bytes.of_str(text)), new_string(iso, "unnamed")))
+        } else if is_module {
+            ok = d8_execute_reporting(iso, || try d8_execute_module(iso, a))
+        } else if a.starts_with("-") { continue } else { ok = d8_execute_reporting(iso, || try d8_execute_file(iso, a)) }
+        if !ok { return false }
+        if is_terminating(iso) { return true }
+    }
+    true
+}
+fn d8_execute_module(iso: Iso, path: str) -> Val needs { Rt } fails { JsThrow } { d8_throw<Val>(iso, "unimplemented: modules ($path)")? }
+
+/// Shell::Main and Shell::RunMain
+pub fn d8_main(args: [str]) -> u8 needs { Rt } {
+    let rest: Vec<str> = []
+    let script_arguments: Vec<str> = []
+    let options = d8_parse_options(args, mut rest, mut script_arguments)
+    match new_isolate_with_flags(rest) {
+        .Err(e) => {
+            write_text(2, "$e\n")
+            1
+        }
+        .Ok((iso, files)) => {
+            for f in files {
+                if f.starts_with("--") && f != "--module" { write_text(2, "Warning: unknown flag $f.\nTry --help for options\n") }
+            }
+            install_shell(iso, options)
+                    let kept = new_fixed_array(iso, script_arguments.len())
+            for i in 0..script_arguments.len() { fa_set(iso, kept, i, string_from_utf8(iso, std.bytes.of_str(script_arguments[i]))) }
+            d8_set(iso, D8_SCRIPT_ARGUMENTS, kept)
+            let realm = d8_new_realm(iso)
+            iso.set_root(R_CURRENT_CONTEXT, realm)
+            d8_exit_code(iso, d8_run_files(iso, files))
+        }
+    }
+}
+/// The end of RunMainIsolate and RunMain
+fn d8_exit_code(iso: Iso, ran: bool) -> u8 needs { Rt } {
+    let success = ran
+    if d8_run_tasks(iso) {
+        let n = d8_report_unhandled(iso)
+        if n > 0 {
+            success = false
+            d8_print("$n pending unhandled Promise rejection(s) detected.\n")
+        }
+    } else { success = false }
+    if d8_option(iso, OPTION_NO_FAIL) { return 0 }
+    if success == d8_option(iso, OPTION_THROWS) { 1 } else { 0 }
+}
+fn byte_vec(text: str) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity<u8>(text.len() + 1)
+    for b in std.bytes.of_str(text) { v.push(b) }
+    v
+}
+fn push_bytes(mut out: Vec<u8>, b: [u8]) { for x in b { out.push(x) } }

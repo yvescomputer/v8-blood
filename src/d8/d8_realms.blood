@@ -1,0 +1,187 @@
+/// Realm: d8's way to work with more than one native context.
+/// Port of the Realm functions of V8 src/d8/d8.cc
+namespace v8
+
+/// PerIsolateData::RealmFind; -1 if there is none
+fn d8_find_realm(iso: Iso, native: Val) -> i32 needs { Rt } {
+    let realms = d8_get(iso, D8_REALMS)
+    for i in 0..fa_len(realms) { if fa_get(realms, i) == native { return i.to_i32() } }
+    -1
+}
+/// PerIsolateData::RealmIndexOrThrow
+fn realm_argument(iso: Iso, a: Args) -> u64 needs { Rt } fails { JsThrow } {
+    let v = a.arg(iso, 0)
+    if a.count() < 1 || !is_number(v) { return d8_throw<u64>(iso, "Invalid argument")? }
+    let i = to_int32(iso, v)?
+    valid_realm(iso, i)?
+    i.to_u64()
+}
+fn valid_realm(iso: Iso, i: i32) needs { Rt } fails { JsThrow } {
+    let realms = d8_get(iso, D8_REALMS)
+    if i < 0 || i.to_u64() >= fa_len(realms) || fa_get(realms, i.to_u64()) == iso.undefined() { d8_throw<()>(iso, "Invalid realm index")? }
+}
+/// ValidateRestrictedRealmIndex: not one that is in use
+fn restricted_realm(iso: Iso, a: Args) -> u64 needs { Rt } fails { JsThrow } {
+    let i = realm_argument(iso, a)?
+    let used = i == 0 || i == d8_get(iso, D8_REALM_CURRENT).usmi() || i == d8_get(iso, D8_REALM_SWITCH).usmi()
+    let stack = d8_get(iso, D8_REALM_STACK)
+    for j in 0..al_len(stack) { if al_get(stack, j) == smi_u(i) { used = true } }
+    if used { return d8_throw<u64>(iso, "Invalid realm index")? }
+    i
+}
+/// CreateEvaluationContext: a native context with the shell's globals, which is not in the list yet
+fn d8_new_context(iso: Iso) -> Val needs { Rt } {
+    let saved = iso.root(R_CURRENT_CONTEXT)
+    let native = create_environment(iso)
+    d8_install_globals(iso, native)
+    if saved.is_heap() && is_context(saved) { iso.set_root(R_CURRENT_CONTEXT, saved) }
+    native
+}
+fn d8_add_realm(iso: Iso, native: Val) -> u64 needs { Rt } {
+    let old = d8_get(iso, D8_REALMS)
+    let n = fa_len(old)
+    let realms = new_fixed_array(iso, n + 1)
+    for i in 0..n { fa_set(iso, realms, i, fa_get(old, i)) }
+    fa_set(iso, realms, n, native)
+    d8_set(iso, D8_REALMS, realms)
+    n
+}
+/// The realm of the main program, with `arguments` and the shell's console
+fn d8_new_realm(iso: Iso) -> Val needs { Rt } {
+    let native = d8_new_context(iso)
+    iso.set_root(R_CURRENT_CONTEXT, native)
+    let global = ctx_get(native, EXTENSION_INDEX)
+    if !d8_option(iso, OPTION_NO_ARGUMENTS) {
+        let l = d8_get(iso, D8_SCRIPT_ARGUMENTS)
+        let a = new_js_array_with_elements(iso, l, PACKED_ELEMENTS, fa_len(l))
+        let _ = try set_property(iso, global, key_of_name(iso, intern(iso, "arguments")), a, .Throw)
+    }
+    let _ = d8_add_realm(iso, native)
+    native
+}
+fn realm_create(iso: Iso, a: Args, same_token: bool) -> Val needs { Rt } fails { JsThrow } {
+    stack_check(iso)?
+    // {create_own_microtask_queue}: there is one queue.
+    if !same_token && is_js_receiver(a.arg(iso, 0)) { let _ = get_named(iso, a.arg(iso, 0), intern(iso, "create_own_microtask_queue"))? }
+    let token = nc(iso, NC_SECURITY_TOKEN)
+    let native = d8_new_context(iso)
+    if same_token { ctx_set(iso, native, NC_SECURITY_TOKEN, token) }
+    smi_u(d8_add_realm(iso, native))
+}
+/// Bootstrapper::DetachGlobal
+fn detach_global(iso: Iso, native: Val) needs { Rt } {
+    let proxy = ctx_get(native, NC_GLOBAL_PROXY)
+    set_map(iso, proxy, map_transition_to_prototype(iso, proxy.map(), iso.null()))
+}
+/// Realm.navigate, Realm.navigateSameOrigin: the global proxy of realm i gets a new realm behind it.
+fn realm_navigate(iso: Iso, a: Args, same_origin: bool) -> Val needs { Rt } fails { JsThrow } {
+    let i = restricted_realm(iso, a)?
+    let old = d8_realm(iso, i)
+    let proxy = ctx_get(old, NC_GLOBAL_PROXY)
+    let token = ctx_get(old, NC_SECURITY_TOKEN)
+    detach_global(iso, old)
+    let native = d8_new_context(iso)
+    if same_origin { ctx_set(iso, native, NC_SECURITY_TOKEN, token) }
+    // Factory::ReinitializeJSGlobalProxy
+    let fresh = ctx_get(native, NC_GLOBAL_PROXY)
+    set_map(iso, proxy, fresh.map())
+    let global = ctx_get(native, EXTENSION_INDEX)
+    store_field(iso, global, JS_GLOBAL_OBJECT_GLOBAL_PROXY, proxy)
+    store_field(iso, global, JS_GLOBAL_OBJECT_GLOBAL_PROXY_FOR_API, proxy)
+    ctx_set(iso, native, NC_GLOBAL_PROXY, proxy)
+    let _ = set_property(iso, global, key_of_name(iso, intern(iso, "globalThis")), proxy, .ReturnFalse)?
+    fa_set(iso, d8_get(iso, D8_REALMS), i, native)
+    smi_u(i)
+}
+fn realm_dispose(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let i = restricted_realm(iso, a)?
+    detach_global(iso, d8_realm(iso, i))
+    fa_set(iso, d8_get(iso, D8_REALMS), i, iso.undefined())
+    iso.undefined()
+}
+fn realm_owner(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let o = a.arg(iso, 0)
+    if !is_js_receiver(o) { return d8_throw<Val>(iso, "Invalid argument")? }
+    if is_js_global_proxy(o) && proxy_is_detached(iso, o) { return iso.undefined() }
+    let native = map_native_context(o.map())
+    if native == NO_VAL { return d8_throw<Val>(iso, "object doesn't have creation context")? }
+    let i = d8_find_realm(iso, native)
+    if i < 0 { iso.undefined() } else { smi(i) }
+}
+/// Realm.eval(i, s)
+fn realm_eval(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let i = realm_argument(iso, a)?
+    if a.count() < 2 { return d8_throw<Val>(iso, "Invalid argument")? }
+    // ReadSource
+    let source = a.arg(iso, 1)
+    let kind = "string"
+    let arguments = iso.undefined()
+    let o = a.arg(iso, 2)
+    if is_js_receiver(o) {
+        let k = key_of_name(iso, intern(iso, "type"))
+        if has_property(iso, o, k)? {
+            let t = get_property(iso, o, k)?
+            kind = if is_string(t) { string_text(iso, t) } else { "" }
+            arguments = get_named(iso, o, iso.root(R_ARGUMENTS_STRING))?
+        }
+    }
+    if kind == "function" && is_js_function(source) { source = function_call_text(iso, source, arguments)? } else if kind == "classic" && is_string(source) { source = d8_read_source(iso, string_text(iso, source))? } else if kind != "string" || !is_string(source) { return d8_throw<Val>(iso, "Invalid argument")? }
+    valid_realm(iso, i.to_i32())?
+    let previous = d8_get(iso, D8_REALM_CURRENT)
+    // The script is compiled in the caller's context and run in the other.
+    let shared = compile_script(iso, source, new_script_details(new_string(iso, "(d8)")), false)?
+    d8_set(iso, D8_REALM_STACK, array_list_add(iso, d8_get(iso, D8_REALM_STACK), previous))
+    d8_set(iso, D8_REALM_CURRENT, smi_u(i))
+    let saved = iso.root(R_CURRENT_CONTEXT)
+    iso.set_root(R_CURRENT_CONTEXT, d8_realm(iso, i))
+    let r = try run_script(iso, shared, d8_realm(iso, i))
+    iso.set_root(R_CURRENT_CONTEXT, saved)
+    d8_set(iso, D8_REALM_CURRENT, previous)
+    let stack = d8_get(iso, D8_REALM_STACK)
+    al_set_len(stack, al_len(stack) - 1)
+    r?
+}
+/// FunctionAndArgumentsToString
+fn function_call_text(iso: Iso, f: Val, arguments: Val) -> Val needs { Rt } fails { JsThrow } {
+    let s = string_concat(iso, new_string(iso, "("), function_to_string(iso, f))?
+    s = string_concat(iso, s, new_string(iso, ")("))?
+    if arguments != iso.undefined() {
+        if !is_js_array(arguments) { return d8_throw<Val>(iso, "'arguments' must be an array")? }
+        let n = js_array_len(arguments)
+        for i in 0..n {
+            if i > 0 { s = string_concat(iso, s, new_string(iso, ","))? }
+            let v = json_stringify(iso, get_property(iso, arguments, key_of_index(i))?, iso.undefined(), iso.undefined())?
+            if !is_string(v) { return d8_throw<Val>(iso, "Failed to convert argument to string")? }
+            s = string_concat(iso, s, v)?
+        }
+    }
+    string_concat(iso, s, new_string(iso, ")"))?
+}
+fn d8_install_realm(iso: Iso, g: Val) needs { Rt } {
+    let r = d8_object(iso, g, "Realm")
+    let e = entry_id()
+    d8_function(iso, r, "current", Sys.entry(e, |i, _a| smi(d8_find_realm(i, native_context(i)))))
+    d8_function(iso, r, "owner", Sys.entry(e, |i, a| js(i, try realm_owner(i, a))))
+    d8_function(iso, r, "global", Sys.entry(e, |i, a| js(i, try realm_global(i, a))))
+    d8_function(iso, r, "create", Sys.entry(e, |i, a| js(i, try realm_create(i, a, false))))
+    d8_function(iso, r, "createAllowCrossRealmAccess", Sys.entry(e, |i, a| js(i, try realm_create(i, a, true))))
+    d8_function(iso, r, "navigate", Sys.entry(e, |i, a| js(i, try realm_navigate(i, a, false))))
+    d8_function(iso, r, "navigateSameOrigin", Sys.entry(e, |i, a| js(i, try realm_navigate(i, a, true))))
+    d8_function(iso, r, "detachGlobal", Sys.entry(e, |i, a| js(i, try realm_detach(i, a))))
+    d8_function(iso, r, "dispose", Sys.entry(e, |i, a| js(i, try realm_dispose(i, a))))
+    d8_function(iso, r, "switch", Sys.entry(e, |i, a| js(i, try realm_switch(i, a))))
+    d8_function(iso, r, "eval", Sys.entry(e, |i, a| js(i, try realm_eval(i, a))))
+    install_accessor(iso, r, intern(iso, "shared"), "shared", Sys.entry(e, |i, _a| d8_get(i, D8_REALM_SHARED)), Sys.entry(e, |i, a| {
+        d8_set(i, D8_REALM_SHARED, a.arg(i, 0))
+        i.undefined()
+    }))
+}
+fn realm_global(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } { ctx_get(d8_realm(iso, realm_argument(iso, a)?), NC_GLOBAL_PROXY) }
+fn realm_detach(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    detach_global(iso, d8_realm(iso, restricted_realm(iso, a)?))
+    iso.undefined()
+}
+fn realm_switch(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    d8_set(iso, D8_REALM_SWITCH, smi_u(realm_argument(iso, a)?))
+    iso.undefined()
+}
