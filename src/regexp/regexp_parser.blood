@@ -1,0 +1,900 @@
+/// Port of V8 src/regexp/regexp-parser.h, src/regexp/regexp-parser.cc
+///
+/// V8 instantiates the parser for one- and two-byte patterns and for syntax-only mode. Here the pattern is always
+/// UTF-16 code units (Latin-1 is widened; it holds no surrogates, so parsing is the same), and a syntax check builds
+/// the AST and drops it. An error unwinds as a Blood failure instead of V8's sticky `failed_` flag.
+namespace v8.regexp
+
+pub const K_END_MARKER: u32 = 0x200000
+
+/// `RegExpMacroAssembler::kMaxCaptures`
+pub const K_MAX_CAPTURES: i32 = 32767
+
+/// Nesting of character classes with /v at which parsing reports a stack overflow. V8 compares the native stack
+/// pointer with the isolate's limit.
+const MAX_CLASS_NESTING: u32 = 2000
+
+/// What the parser found out about a pattern (the parser's part of V8's `CompileData`).
+pub struct ParseResult {
+    zone: Zone
+    tree: u32
+    /// The pattern is a literal string without captures, equal to its source.
+    simple: bool
+    contains_anchor: bool
+    capture_count: i32
+    /// Named captures by name, then index: `(id in zone.names, capture index)`
+    named_captures: Vec<NamedCapture>
+}
+
+@derive(Copy)
+pub struct NamedCapture { name: u32, index: i32 }
+
+struct NameEntry { name: Vec<u16>, name_id: u32, indices: Vec<i32> }
+
+struct Parser {
+    input: Vec<u16>
+    zone: Zone
+    config: Config
+    states: Vec<ParserState>
+    /// Capture trees by index - 1
+    captures: Vec<u32>
+    /// Sorted by name
+    named_captures: Vec<NameEntry>
+    named_back_references: Vec<u32>
+    current: u32
+    flags: Flags
+    force_unicode: bool
+    next_pos: i32
+    captures_started: i32
+    capture_count: i32
+    quantifier_count: i32
+    lookaround_count: i32
+    class_nesting: u32
+    has_more: bool
+    contains_anchor: bool
+    is_scanned_for_captures: bool
+    has_named_captures: bool
+    id_start: Vec<CharacterRange>
+    id_continue: Vec<CharacterRange>
+}
+
+/// Parses a pattern of UTF-16 code units.
+pub fn parse(pattern: [u16], flags: Flags, config: Config) -> ParseResult fails { Error } {
+    let p = Parser {
+        input: pattern.to_vec(), zone: Zone.new(), config, states: [], captures: [], named_captures: []
+        named_back_references: [], current: K_END_MARKER, flags, force_unicode: false, next_pos: 0
+        captures_started: 0, capture_count: 0, quantifier_count: 0, lookaround_count: 0, class_nesting: 0
+        has_more: true, contains_anchor: false, is_scanned_for_captures: false, has_named_captures: false
+        id_start: [], id_continue: []
+    }
+    p.advance()
+    let tree = p.parse_disjunction()?
+    p.patch_named_back_references()?
+    let t = p.zone.tree(tree)
+    let simple = t.kind is .Atom && t.data_len.to_u64() == p.input.len() && p.captures_started == 0
+    let named_captures: Vec<NamedCapture> = []
+    for e in p.named_captures {
+        for index in e.indices { named_captures.push(NamedCapture { name: e.name_id, index }) }
+    }
+    ParseResult {
+        tree, simple, contains_anchor: p.contains_anchor, capture_count: p.captures_started
+        named_captures: move named_captures, zone: std.mem.replace(mut p.zone, Zone.new())
+    }
+}
+
+/// `RegExp::VerifySyntax`: the error, or `Error.None`.
+pub fn verify_syntax(pattern: [u16], flags: Flags, config: Config) -> Error {
+    let r = try parse(pattern, flags, config)
+    match r {
+        .Ok(_) => .None
+        .Err(e) => e
+    }
+}
+
+fn is_decimal_digit(c: u32) -> bool { c >= '0' && c <= '9' }
+
+/// `base::HexValue`; -1 if `c` is not a hex digit.
+fn hex_value(c: u32) -> i32 {
+    if c >= '0' && c <= '9' { return (c - '0').to_i32() }
+    let l = c | 0x20
+    if l >= 'a' && l <= 'f' { return (l - 'a').to_i32() + 10 }
+    -1
+}
+
+fn is_syntax_character_or_slash(c: u32) -> bool {
+    match c {
+        '^' | '$' | '\\' | '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '/' => true
+        _ => false
+    }
+}
+
+fn Parser.input_length(p: Parser) -> i32 { p.input.len().to_i32() }
+fn Parser.has_next(p: Parser) -> bool { p.next_pos < p.input_length() }
+fn Parser.is_unicode_mode(p: Parser) -> bool { p.flags.is_either_unicode() || p.force_unicode }
+fn Parser.unicode_sets(p: Parser) -> bool { p.flags.is_unicode_sets() }
+fn Parser.ignore_case(p: Parser) -> bool { p.flags.is_ignore_case() }
+fn Parser.add_unicode_case_equivalents(p: Parser) -> bool { p.is_unicode_mode() && p.ignore_case() }
+fn Parser.position(p: Parser) -> i32 {
+    p.next_pos - if p.current != K_END_MARKER && p.current > 0xffff { 2 } else { 1 }
+}
+
+/// The code point at `next_pos`: a whole surrogate pair in unicode mode.
+fn Parser.read_next(p: Parser) -> u32 {
+    let at = p.next_pos.to_u64()
+    let c0 = p.input[at].to_u32()
+    if is_lead_surrogate(c0) && p.is_unicode_mode() && at + 1 < p.input.len() {
+        let c1 = p.input[at + 1].to_u32()
+        if is_trail_surrogate(c1) { return combine_surrogate_pair(c0, c1) }
+    }
+    c0
+}
+
+fn Parser.peek(p: Parser) -> u32 { if p.has_next() { p.read_next() } else { K_END_MARKER } }
+
+fn Parser.advance(mut p: Parser) {
+    if p.has_next() {
+        p.current = p.read_next()
+        p.next_pos += if p.current > 0xffff { 2 } else { 1 }
+    } else {
+        p.current = K_END_MARKER
+        // position() then points to 1-after-the-last-character, so that reset() to it works.
+        p.next_pos = p.input_length() + 1
+        p.has_more = false
+    }
+}
+
+fn Parser.advance_by(mut p: Parser, dist: i32) {
+    p.next_pos += dist - 1
+    p.advance()
+}
+
+/// Rewinds to before the previous `advance()`.
+fn Parser.rewind_by_one_codepoint(mut p: Parser) {
+    if !p.has_more { return }
+    p.advance_by(if p.current > 0xffff { -2 } else { -1 })
+}
+
+fn Parser.reset(mut p: Parser, pos: i32) {
+    p.next_pos = pos
+    p.has_more = pos < p.input_length()
+    p.advance()
+}
+
+/// The builder of the innermost open group.
+fn Parser.top(p: Parser) -> u64 { p.states.len() - 1 }
+
+fn Parser.push_state(mut p: Parser, group_type: SubexpressionType, lookaround_type: LookaroundType, capture_name: u32, flags: Flags) {
+    let inherited: Vec<Interval> = if p.states.len() == 0 { [] } else { p.states[p.top()].non_participating.clone() }
+    p.states.push(ParserState {
+        builder: Builder.new(flags), group_type, lookaround_type, capture_index: p.captures_started, capture_name
+        non_participating: move inherited
+    })
+}
+
+fn Parser.add_unicode_character(mut p: Parser, c: u32) {
+    let s = p.top()
+    p.states[s].builder.add_unicode_character(mut p.zone, c)
+}
+fn Parser.add_character(mut p: Parser, c: u32) {
+    let s = p.top()
+    p.states[s].builder.add_character(mut p.zone, c)
+}
+fn Parser.add_atom(mut p: Parser, tree: u32) {
+    let s = p.top()
+    p.states[s].builder.add_atom(mut p.zone, tree)
+}
+fn Parser.add_term(mut p: Parser, tree: u32) {
+    let s = p.top()
+    p.states[s].builder.add_term(mut p.zone, tree)
+}
+fn Parser.add_class_ranges(mut p: Parser, tree: u32) {
+    let s = p.top()
+    p.states[s].builder.add_class_ranges(mut p.zone, tree)
+}
+fn Parser.add_assertion(mut p: Parser, t: AssertionType) {
+    let s = p.top()
+    let tree = p.zone.new_assertion(t)
+    p.states[s].builder.add_assertion(mut p.zone, tree)
+}
+
+/// `ParserImpl::ParseDisjunction`: parses the whole pattern; groups are on the `states` stack.
+fn Parser.parse_disjunction(mut p: Parser) -> u32 fails { Error } {
+    let flags = p.flags
+    p.push_state(.Initial, .Lookahead, NONE, flags)
+    loop {
+        let c = p.current
+        let quantifiable = true
+        match c {
+            K_END_MARKER => {
+                if p.states.len() > 1 { fail .UnterminatedGroup }
+                return p.states[0].builder.to_regexp(mut p.zone)
+            }
+            ')' => p.parse_close_parenthesis()?
+            '|' => {
+                p.advance()
+                let s = p.top()
+                p.states[s].new_alternative(p.captures_started)
+                p.states[s].builder.new_alternative(mut p.zone)
+                quantifiable = false
+            }
+            '*' | '+' | '?' => fail .NothingToRepeat
+            '^' => {
+                p.advance()
+                p.add_assertion(if p.flags.is_multiline() { .StartOfLine } else { .StartOfInput })
+                p.contains_anchor = true
+                quantifiable = false
+            }
+            '$' => {
+                p.advance()
+                p.add_assertion(if p.flags.is_multiline() { .EndOfLine } else { .EndOfInput })
+                quantifiable = false
+            }
+            '.' => {
+                p.advance()
+                // Everything, or everything except \x0A, \x0D, \u2028 and \u2029.
+                let list: Vec<CharacterRange> = []
+                add_class_escape(if p.flags.is_dot_all() { .Everything } else { .NotLineTerminator }, mut list, false)
+                let ranges = p.zone.add_ranges(move list)
+                let class = p.zone.new_class_ranges(ranges, 0)
+                p.add_class_ranges(class)
+            }
+            '(' => {
+                p.parse_open_parenthesis()?
+                quantifiable = false
+            }
+            '[' => {
+                let cc = p.parse_character_class()?
+                if p.zone.tree(cc.tree).kind is .ClassRanges { p.add_class_ranges(cc.tree) } else { p.add_term(cc.tree) }
+            }
+            '\\' => quantifiable = p.parse_atom_escape()?
+            _ => {
+                if c == '{' && p.parse_interval_quantifier() is .Some(_) { fail .NothingToRepeat }
+                if (c == '{' || c == '}' || c == ']') && p.is_unicode_mode() { fail .LoneQuantifierBrackets }
+                p.add_unicode_character(p.current)
+                p.advance()
+            }
+        }
+        if quantifiable { p.parse_quantifier()? }
+    }
+}
+
+/// `)`: ends the innermost group and adds it to the enclosing one.
+fn Parser.parse_close_parenthesis(mut p: Parser) fails { Error } {
+    if p.states.len() == 1 { fail .UnmatchedParen }
+    p.advance()
+    let s = p.top()
+    let body = p.states[s].builder.to_regexp(mut p.zone)
+    let capture_index = p.states[s].capture_index
+    let group_type = p.states[s].group_type
+    match group_type {
+        .Capture => {
+            if p.states[s].capture_name != NONE { p.create_named_capture_at_index(capture_index)? }
+            let capture = p.get_capture(capture_index)
+            p.zone.set_capture_body(capture, body)
+            body = capture
+        }
+        .Grouping => body = p.zone.new_group(body, p.states[s].builder.flags())
+        _ => {
+            body = p.zone.new_lookaround(
+                body, group_type is .PositiveLookaround, p.captures_started - capture_index, capture_index
+                p.states[s].lookaround_type, p.lookaround_count
+            )
+            p.lookaround_count += 1
+        }
+    }
+    // Restore the previous state. For compatibility with JSC and ES3, quantifiers are allowed after lookaheads.
+    p.states.truncate(s)
+    p.flags = p.states[s - 1].builder.flags()
+    p.add_atom(body)
+}
+
+/// Whether the parser is inside a capture group with the given index.
+fn Parser.is_inside_capture_group(p: Parser, index: i32) -> bool {
+    let i = p.states.len()
+    while i > 0 {
+        i -= 1
+        if !(p.states[i].group_type is .Capture) { continue }
+        if index == p.states[i].capture_index { return true }
+        // Abort if index is larger than what has been parsed up till this state.
+        if index > p.states[i].capture_index { return false }
+    }
+    false
+}
+
+/// Whether one of the innermost `count` states' enclosing groups has the given name.
+fn Parser.is_inside_named_group(p: Parser, count: u64, name: [u16]) -> bool {
+    for i in 0..count {
+        let n = p.states[i].capture_name
+        if n != NONE && u16_compare(p.zone.names[n.to_u64()], name) is .Equal { return true }
+    }
+    false
+}
+
+/// Everything after a backslash outside a class. False for assertions, which take no quantifier.
+fn Parser.parse_atom_escape(mut p: Parser) -> bool fails { Error } {
+    let escaped = p.peek()
+    if p.config.buffer_boundaries && p.is_unicode_mode() && (escaped == 'A' || escaped == 'z' || escaped == 'Z') {
+        if escaped == 'A' { p.contains_anchor = true }
+        p.advance_by(2)
+        p.add_assertion(if escaped == 'A' { .StartOfInput } else if escaped == 'z' { .EndOfInput } else { .EndOfBuffer })
+        return false
+    }
+    match escaped {
+        K_END_MARKER => fail .EscapeAtEndOfPattern
+        '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9' => {
+            let index = p.parse_back_reference_index()
+            if index != 0 {
+                if p.is_inside_capture_group(index) {
+                    // Nothing can possibly have been captured yet, so we use empty instead. This ensures that the
+                    // capture registers of the referenced capture are either both set or both cleared.
+                    let s = p.top()
+                    p.states[s].builder.add_empty()
+                } else {
+                    let capture = p.get_capture(index)
+                    p.zone.trees[capture.to_u64()].is_backreferenced = true
+                    let atom = p.zone.new_back_reference([capture], NONE)
+                    p.add_atom(atom)
+                }
+                return true
+            }
+            // With /u and /v, no identity escapes except for syntax characters are allowed.
+            if p.is_unicode_mode() { fail .InvalidEscape }
+            let first_digit = p.peek()
+            if first_digit == '8' || first_digit == '9' {
+                p.add_character(first_digit)
+                p.advance_by(2)
+                return true
+            }
+            p.advance()
+            p.add_character(p.parse_octal_literal())
+        }
+        '0' => {
+            p.advance()
+            // Decimal escapes with leading 0 are not parsed as octal.
+            if p.is_unicode_mode() && is_decimal_digit(p.peek()) { fail .InvalidDecimalEscape }
+            p.add_character(p.parse_octal_literal())
+        }
+        'b' | 'B' => {
+            p.advance_by(2)
+            p.add_assertion(if escaped == 'b' { .Boundary } else { .NonBoundary })
+            return false
+        }
+        'd' | 'D' | 's' | 'S' | 'w' | 'W' => {
+            let ranges = p.zone.add_ranges([])
+            p.try_parse_character_class_escape(escaped, false, ranges, NONE)?
+            let class = p.zone.new_class_ranges(ranges, 0)
+            p.add_class_ranges(class)
+        }
+        'p' | 'P' => {
+            let ranges = p.zone.add_ranges([])
+            let strings = if p.unicode_sets() { p.zone.add_strings([]) } else { NONE }
+            if p.try_parse_character_class_escape(escaped, false, ranges, strings)? is .Failure {
+                p.advance_by(2)
+                p.add_character(escaped)
+            } else {
+                let term = if p.unicode_sets() {
+                    p.zone.new_class_set_operand(ranges, strings)
+                } else {
+                    p.zone.new_class_ranges(ranges, 0)
+                }
+                p.add_term(term)
+            }
+        }
+        'k' => {
+            // '\k' is an identity escape for non-unicode patterns without named capture groups, and the beginning of a
+            // named back-reference in all other cases.
+            let has_named = p.has_named_captures_in(false)
+            if p.is_unicode_mode() || has_named {
+                p.advance_by(2)
+                p.parse_named_back_reference()?
+            } else {
+                p.add_unicode_character(p.parse_character_escape(false)?)
+            }
+        }
+        _ => p.add_unicode_character(p.parse_character_escape(false)?)
+    }
+    true
+}
+
+fn Parser.parse_quantifier(mut p: Parser) fails { Error } {
+    let min: i32 = 0
+    let max: i32 = K_INFINITY
+    match p.current {
+        '*' => p.advance()
+        '+' => { min = 1; p.advance() }
+        '?' => { max = 1; p.advance() }
+        '{' => {
+            let .Some(q) = p.parse_interval_quantifier() else {
+                // Incomplete quantifiers are not allowed.
+                if p.is_unicode_mode() { fail .IncompleteQuantifier }
+                return
+            }
+            if q.1 < q.0 { fail .RangeOutOfOrder }
+            min = q.0
+            max = q.1
+        }
+        _ => return
+    }
+    let quantifier: QuantifierType = .Greedy
+    if p.current == '?' {
+        quantifier = .NonGreedy
+        p.advance()
+    } else if p.config.possessive_quantifier && p.current == '+' {
+        quantifier = .Possessive
+        p.advance()
+    }
+    let s = p.top()
+    if !p.states[s].builder.add_quantifier_to_atom(mut p.zone, min, max, p.quantifier_count, quantifier) {
+        fail .InvalidQuantifier
+    }
+    p.quantifier_count += 1
+}
+
+fn Parser.parse_open_parenthesis(mut p: Parser) fails { Error } {
+    let lookaround_type = p.states[p.top()].lookaround_type
+    let is_named_capture = false
+    let capture_name = NONE
+    let subexpr_type: SubexpressionType = .Capture
+    let flags = p.states[p.top()].builder.flags()
+    let parsing_modifiers = false
+    let modifiers_polarity = true
+    let modifiers: u32 = 0
+    p.advance()
+    if p.current == '?' {
+        loop {
+            let next = p.peek()
+            match next {
+                '-' => {
+                    p.advance()
+                    parsing_modifiers = true
+                    if !modifiers_polarity { fail .MultipleFlagDashes }
+                    modifiers_polarity = false
+                }
+                'm' | 'i' | 's' => {
+                    p.advance()
+                    parsing_modifiers = true
+                    let flag = flag_from_char(next)
+                    if (modifiers & flag) != 0 { fail .RepeatedFlag }
+                    modifiers |= flag
+                    flags = if modifiers_polarity { flags.with(flag) } else { flags.without(flag) }
+                }
+                ':' => {
+                    p.advance_by(2)
+                    parsing_modifiers = false
+                    subexpr_type = .Grouping
+                }
+                '=' | '!' => {
+                    p.advance_by(2)
+                    if parsing_modifiers { fail .InvalidGroup }
+                    lookaround_type = .Lookahead
+                    subexpr_type = if next == '=' { .PositiveLookaround } else { .NegativeLookaround }
+                }
+                '<' => {
+                    p.advance()
+                    if parsing_modifiers { fail .InvalidGroup }
+                    let after = p.peek()
+                    if after == '=' || after == '!' {
+                        p.advance_by(2)
+                        lookaround_type = .Lookbehind
+                        subexpr_type = if after == '=' { .PositiveLookaround } else { .NegativeLookaround }
+                    } else {
+                        is_named_capture = true
+                        p.has_named_captures = true
+                        p.advance()
+                    }
+                }
+                _ => fail .InvalidGroup
+            }
+            if !parsing_modifiers { break }
+        }
+    }
+    // We encountered a dash without any flag.
+    if !modifiers_polarity && modifiers == 0 { fail .InvalidFlagGroup }
+    if subexpr_type is .Capture {
+        if p.captures_started >= K_MAX_CAPTURES { fail .TooManyCaptures }
+        p.captures_started += 1
+        if is_named_capture { capture_name = p.parse_capture_group_name()? }
+    }
+    p.push_state(subexpr_type, lookaround_type, capture_name, flags)
+    p.flags = flags
+}
+
+/// Skips to the end of the class the parser is in.
+fn Parser.skip_class(mut p: Parser, nested_classes: bool) {
+    let level: u32 = 0
+    while p.current != K_END_MARKER {
+        let c = p.current
+        p.advance()
+        if c == '\\' {
+            p.advance()
+        } else if c == '[' {
+            // With /v, '[' inside a class is treated as a nested class. Without /v, '[' is a normal character.
+            if nested_classes { level += 1 }
+        } else if c == ']' {
+            if level == 0 { break }
+            level -= 1
+        }
+    }
+}
+
+/// Counts the capturing groups of the rest of the pattern and looks for named ones, without parsing it.
+fn Parser.scan_for_captures(mut p: Parser, in_class: bool) {
+    let saved_position = p.position()
+    let capture_count = p.captures_started
+    if in_class { p.skip_class(false) }
+    while p.current != K_END_MARKER {
+        let n = p.current
+        p.advance()
+        match n {
+            '\\' => p.advance()
+            '[' => p.skip_class(p.unicode_sets())
+            '(' => {
+                if p.current == '?' {
+                    // A non-capturing group, a lookaround, or a named capture '(?<'. Only the last one captures.
+                    p.advance()
+                    if p.current != '<' { continue }
+                    p.advance()
+                    if p.current == '=' || p.current == '!' { continue }
+                    // It could turn out to be a syntax error, but that does not matter for our purposes.
+                    p.has_named_captures = true
+                }
+                capture_count += 1
+            }
+            _ => {}
+        }
+    }
+    p.capture_count = capture_count
+    p.is_scanned_for_captures = true
+    p.reset(saved_position)
+}
+
+/// Tries to parse a back reference; 0 if the number is larger than the number of captures.
+fn Parser.parse_back_reference_index(mut p: Parser) -> i32 {
+    let start = p.position()
+    let value = (p.peek() - '0').to_i32()
+    p.advance_by(2)
+    while is_decimal_digit(p.current) {
+        value = 10 * value + (p.current - '0').to_i32()
+        if value > K_MAX_CAPTURES {
+            p.reset(start)
+            return 0
+        }
+        p.advance()
+    }
+    if value > p.captures_started {
+        if !p.is_scanned_for_captures { p.scan_for_captures(false) }
+        if value > p.capture_count {
+            p.reset(start)
+            return 0
+        }
+    }
+    value
+}
+
+/// Three-way comparison of code units.
+pub fn u16_compare(a: [u16], b: [u16]) -> Ordering {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        if a[i] != b[i] { return a[i].cmp(b[i]) }
+    }
+    a.len().cmp(b.len())
+}
+
+fn Parser.is_identifier_start(mut p: Parser, c: u32) -> bool {
+    if c < 0x80 { return ((c | 0x20) >= 'a' && (c | 0x20) <= 'z') || c == '$' || c == '_' }
+    if p.id_start.len() == 0 { decode_ranges(binary_property_table(PROPERTY_ID_START), mut p.id_start) }
+    ranges_contain(p.id_start, c)
+}
+
+fn Parser.is_identifier_part(mut p: Parser, c: u32) -> bool {
+    if c < 0x80 { return p.is_identifier_start(c) || is_decimal_digit(c) }
+    // <ZWNJ> and <ZWJ>
+    if c == 0x200c || c == 0x200d { return true }
+    if p.id_continue.len() == 0 { decode_ranges(binary_property_table(PROPERTY_ID_CONTINUE), mut p.id_continue) }
+    ranges_contain(p.id_continue, c)
+}
+
+/// Parses the name of a capture group (?<name>pattern), an IdentifierName. Returns its id in `Zone.names`.
+fn Parser.parse_capture_group_name(mut p: Parser) -> u32 fails { Error } {
+    // RegExpIdentifierName enables unicode for the name only, so rewind to read its first character again.
+    p.rewind_by_one_codepoint()
+    let name: Vec<u16> = []
+    p.force_unicode = true
+    let at_start = true
+    loop {
+        p.advance()
+        let c = p.current
+        // Convert unicode escapes.
+        if c == '\\' && p.peek() == 'u' {
+            p.advance_by(2)
+            let .Some(e) = p.parse_unicode_escape() else { fail .InvalidUnicodeEscape }
+            c = e
+            p.rewind_by_one_codepoint()
+        }
+        // The backslash char is misclassified as both ID_Start and ID_Continue.
+        if c == '\\' { fail .InvalidCaptureGroupName }
+        if at_start {
+            if !p.is_identifier_start(c) { fail .InvalidCaptureGroupName }
+            at_start = false
+        } else if c == '>' {
+            break
+        } else if !p.is_identifier_part(c) {
+            fail .InvalidCaptureGroupName
+        }
+        if c <= 0xffff { name.push(c.to_u16()) } else {
+            name.push(lead_surrogate(c))
+            name.push(trail_surrogate(c))
+        }
+    }
+    p.force_unicode = false
+    p.advance()
+    p.zone.add_name(move name)
+}
+
+/// Position of `name` in the sorted `named_captures`, and whether it is there.
+fn Parser.find_name(p: Parser, name: [u16]) -> (u64, bool) {
+    let lo: u64 = 0
+    let hi = p.named_captures.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        match u16_compare(p.named_captures[mid].name, name) {
+            .Less => lo = mid + 1
+            .Greater => hi = mid
+            .Equal => return (mid, true)
+        }
+    }
+    (lo, false)
+}
+
+/// Names the capture of the innermost group. Fails if a capture with the same name can participate here.
+fn Parser.create_named_capture_at_index(mut p: Parser, index: i32) fails { Error } {
+    let s = p.top()
+    let name_id = p.states[s].capture_name
+    let name = p.zone.names[name_id.to_u64()].clone()
+    let capture = p.get_capture(index)
+    p.zone.trees[capture.to_u64()].name = name_id
+    let at = p.find_name(name)
+    if at.1 {
+        for named_index in p.named_captures[at.0].indices {
+            let is_duplicate = true
+            for interval in p.states[s].non_participating {
+                // One non-participating interval is enough. Intervals are ordered strictly increasing.
+                if interval.contains(named_index) {
+                    is_duplicate = false
+                    break
+                }
+                if named_index <= interval.from { break }
+            }
+            if is_duplicate { fail .DuplicateCaptureGroupName }
+        }
+    }
+    // Nested named captures: duplicates within the same disjunct.
+    if p.is_inside_named_group(s, name) { fail .DuplicateCaptureGroupName }
+    if at.1 {
+        p.named_captures[at.0].indices.push(index)
+    } else {
+        p.named_captures.insert(at.0, NameEntry { name: move name, name_id, indices: [index] }) ?? trap<()>("unreachable: insert position")
+    }
+}
+
+fn Parser.parse_named_back_reference(mut p: Parser) fails { Error } {
+    // The parser is on the '<' in \k<name>.
+    if p.current != '<' { fail .InvalidNamedReference }
+    p.advance()
+    let name = p.parse_capture_group_name()?
+    if p.is_inside_named_group(p.states.len(), p.zone.names[name.to_u64()]) {
+        let s = p.top()
+        p.states[s].builder.add_empty()
+    } else {
+        let atom = p.zone.new_back_reference([], name)
+        p.add_atom(atom)
+        p.named_back_references.push(atom)
+    }
+}
+
+/// Fills in the captures of named back references, which may come before the captures.
+fn Parser.patch_named_back_references(mut p: Parser) fails { Error } {
+    let refs = std.mem.take(mut p.named_back_references)
+    for r in refs {
+        let t = p.zone.tree(r)
+        let at = p.find_name(p.zone.names[t.name.to_u64()])
+        if !at.1 { fail .InvalidNamedCaptureReference }
+        let indices = p.named_captures[at.0].indices.clone()
+        for index in indices {
+            let capture = p.get_capture(index)
+            p.zone.lists[t.list.to_u64()].push(capture)
+        }
+    }
+}
+
+/// The capture with a 1-based index, allocated if necessary.
+fn Parser.get_capture(mut p: Parser, index: i32) -> u32 {
+    let known = if p.is_scanned_for_captures { p.capture_count } else { p.captures_started }
+    while p.captures.len() < known.to_u64() {
+        let i = p.captures.len().to_i32() + 1
+        p.captures.push(p.zone.new_capture(i))
+    }
+    p.captures[(index - 1).to_u64()]
+}
+
+fn Parser.has_named_captures_in(mut p: Parser, in_class: bool) -> bool {
+    if !p.has_named_captures && !p.is_scanned_for_captures { p.scan_for_captures(in_class) }
+    p.has_named_captures
+}
+
+/// Decimal digits, saturating at `K_INFINITY`.
+fn Parser.parse_decimal(mut p: Parser) -> i32 {
+    let v: i32 = 0
+    while is_decimal_digit(p.current) {
+        let next = (p.current - '0').to_i32()
+        if v > (K_INFINITY - next) / 10 {
+            while is_decimal_digit(p.current) { p.advance() }
+            return K_INFINITY
+        }
+        v = 10 * v + next
+        p.advance()
+    }
+    v
+}
+
+/// `{n}`, `{n,}` or `{n,m}`; rewinds and returns `None` for anything else.
+fn Parser.parse_interval_quantifier(mut p: Parser) -> Option<(i32, i32)> {
+    let start = p.position()
+    p.advance()
+    if !is_decimal_digit(p.current) {
+        p.reset(start)
+        return .None
+    }
+    let min = p.parse_decimal()
+    let max = min
+    if p.current == ',' {
+        p.advance()
+        max = if p.current == '}' { K_INFINITY } else { p.parse_decimal() }
+    }
+    if p.current != '}' {
+        p.reset(start)
+        return .None
+    }
+    p.advance()
+    .Some((min, max))
+}
+
+/// Up to three octal digits with a value below 256 (Annex B LegacyOctalEscapeSequence).
+fn Parser.parse_octal_literal(mut p: Parser) -> u32 {
+    let value = p.current - '0'
+    p.advance()
+    if p.current >= '0' && p.current <= '7' {
+        value = value * 8 + p.current - '0'
+        p.advance()
+        if value < 32 && p.current >= '0' && p.current <= '7' {
+            value = value * 8 + p.current - '0'
+            p.advance()
+        }
+    }
+    value
+}
+
+/// Exactly `length` hex digits, or rewinds.
+fn Parser.parse_hex_escape(mut p: Parser, length: u32) -> Option<u32> {
+    let start = p.position()
+    let val: u32 = 0
+    for _ in 0..length {
+        let d = hex_value(p.current)
+        if d < 0 {
+            p.reset(start)
+            return .None
+        }
+        val = val * 16 + d.to_u32()
+        p.advance()
+    }
+    .Some(val)
+}
+
+/// RegExpUnicodeEscapeSequence after `\u`: `xxxx`, a surrogate pair of two escapes, or `{x..}` in unicode mode.
+fn Parser.parse_unicode_escape(mut p: Parser) -> Option<u32> {
+    if p.current == '{' && p.is_unicode_mode() {
+        let start = p.position()
+        p.advance()
+        if p.parse_unlimited_length_hex_number(0x10ffff) is .Some(v) {
+            if p.current == '}' {
+                p.advance()
+                return .Some(v)
+            }
+        }
+        p.reset(start)
+        return .None
+    }
+    let .Some(value) = p.parse_hex_escape(4) else { return .None }
+    if p.is_unicode_mode() && is_lead_surrogate(value) && p.current == '\\' {
+        // Attempt to read a trail surrogate.
+        let start = p.position()
+        if p.peek() == 'u' {
+            p.advance_by(2)
+            if p.parse_hex_escape(4) is .Some(trail) {
+                if is_trail_surrogate(trail) { return .Some(combine_surrogate_pair(value, trail)) }
+            }
+        }
+        p.reset(start)
+    }
+    .Some(value)
+}
+
+fn Parser.parse_unlimited_length_hex_number(mut p: Parser, max_value: u32) -> Option<u32> {
+    let x: u32 = 0
+    if hex_value(p.current) < 0 { return .None }
+    loop {
+        let d = hex_value(p.current)
+        if d < 0 { break }
+        x = x * 16 + d.to_u32()
+        if x > max_value { return .None }
+        p.advance()
+    }
+    .Some(x)
+}
+
+/// CharacterEscape; the parser is on the backslash.
+fn Parser.parse_character_escape(mut p: Parser, in_class: bool) -> u32 fails { Error } {
+    p.advance()
+    let c = p.current
+    match c {
+        'f' => { p.advance(); return 0xc }
+        'n' => { p.advance(); return 0xa }
+        'r' => { p.advance(); return 0xd }
+        't' => { p.advance(); return 0x9 }
+        'v' => { p.advance(); return 0xb }
+        'c' => {
+            let control = p.peek()
+            let letter = control & ~0x20
+            if letter >= 'A' && letter <= 'Z' {
+                p.advance_by(2)
+                return control & 0x1f
+            }
+            // With /u and /v, invalid escapes are not treated as identity escapes.
+            if p.is_unicode_mode() { fail .InvalidUnicodeEscape }
+            // Inside a class, digits and underscore are control characters too (Annex B ClassControlLetter).
+            if in_class && (is_decimal_digit(control) || control == '_') {
+                p.advance_by(2)
+                return control & 0x1f
+            }
+            // We match JSC in reading the backslash as a literal character instead of as starting an escape.
+            return '\\'
+        }
+        '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' => {
+            // \0 is interpreted as NUL if not followed by another digit.
+            if c == '0' && !is_decimal_digit(p.peek()) {
+                p.advance()
+                return 0
+            }
+            // A decimal escape that isn't a back reference is a 1..3 digit octal character code.
+            if p.is_unicode_mode() { fail .InvalidDecimalEscape }
+            return p.parse_octal_literal()
+        }
+        'x' => {
+            p.advance()
+            if p.parse_hex_escape(2) is .Some(v) { return v }
+            if p.is_unicode_mode() { fail .InvalidEscape }
+            return 'x'
+        }
+        'u' => {
+            p.advance()
+            if p.parse_unicode_escape() is .Some(v) { return v }
+            if p.is_unicode_mode() { fail .InvalidUnicodeEscape }
+            return 'u'
+        }
+        _ => {}
+    }
+    // IdentityEscape. With /u only syntax characters; with /v also ClassSetReservedPunctuators within a class.
+    if p.unicode_sets() && in_class && is_class_set_reserved_punctuator(c) {
+        p.advance()
+        return c
+    }
+    if p.is_unicode_mode() {
+        if !is_syntax_character_or_slash(c) { fail .InvalidEscape }
+        p.advance()
+        return c
+    }
+    p.advance()
+    // It is important to advance before looking for named captures, so as not to scan from the middle of an escape.
+    if c == 'k' && p.has_named_captures_in(in_class) { fail .InvalidEscape }
+    c
+}

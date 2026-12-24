@@ -1,0 +1,419 @@
+/// Port of V8 src/regexp/regexp-parser.cc (character classes, class escapes and /v set notation)
+namespace v8.regexp
+
+/// The production used to derive ClassSetOperand.
+@derive(Copy, Eq)
+enum ClassSetOperandType {
+    ClassSetCharacter
+    ClassStringDisjunction
+    NestedClass
+    CharacterClassEscape
+    ClassSetRange
+}
+
+/// `tree` is `NONE` if the operand went into the range and string lists instead.
+@derive(Copy)
+struct ClassSetResult { tree: u32, may_contain_strings: bool }
+
+@derive(Copy)
+struct ClassSetOperandResult { tree: u32, may_contain_strings: bool, kind: ClassSetOperandType, character: u32 }
+
+fn is_class_set_syntax_character(c: u32) -> bool {
+    match c {
+        '(' | ')' | '[' | ']' | '{' | '}' | '/' | '-' | '\\' | '|' => true
+        _ => false
+    }
+}
+
+fn is_class_set_reserved_punctuator(c: u32) -> bool {
+    match c {
+        '&' | '-' | '!' | '#' | '%' | ',' | ':' | ';' | '<' | '=' | '>' | '@' | '`' | '~' => true
+        _ => false
+    }
+}
+
+fn Parser.is_class_set_reserved_double_punctuator(p: Parser, c: u32) -> bool {
+    match c {
+        '&' | '!' | '#' | '$' | '%' | '*' | '+' | ',' | '.' | ':' | ';' | '<' | '=' | '>' | '?' | '@' | '^' | '`' | '~' => {
+            p.peek() == c
+        }
+        _ => false
+    }
+}
+
+fn Parser.add_range(mut p: Parser, ranges: u32, r: CharacterRange) { p.zone.ranges[ranges.to_u64()].push(r) }
+
+/// ClassRanges without /v. Stops at `]` or at the end.
+fn Parser.parse_class_ranges(mut p: Parser, ranges: u32) fails { Error } {
+    while p.has_more && p.current != ']' {
+        let a = p.parse_class_escape(ranges)?
+        if p.current != '-' {
+            if a is .Some(c) { p.add_range(ranges, CharacterRange.singleton(c)) }
+            continue
+        }
+        p.advance()
+        // At the end, let the caller report the error.
+        if !p.has_more { break }
+        if p.current == ']' {
+            if a is .Some(c) { p.add_range(ranges, CharacterRange.singleton(c)) }
+            p.add_range(ranges, CharacterRange.singleton('-'))
+            break
+        }
+        let b = p.parse_class_escape(ranges)?
+        if a is .Some(from) {
+            if b is .Some(to) {
+                if from > to { fail .OutOfOrderCharacterClass }
+                p.add_range(ranges, CharacterRange.range(from, to))
+                continue
+            }
+        }
+        // Either end is an escaped character class. Treat the '-' verbatim.
+        if p.is_unicode_mode() { fail .InvalidCharacterClass }
+        if a is .Some(c) { p.add_range(ranges, CharacterRange.singleton(c)) }
+        p.add_range(ranges, CharacterRange.singleton('-'))
+        if b is .Some(c) { p.add_range(ranges, CharacterRange.singleton(c)) }
+    }
+}
+
+/// ClassEscape or a plain character. `None` if an escaped class was added to the ranges.
+fn Parser.parse_class_escape(mut p: Parser, ranges: u32) -> Option<u32> fails { Error } {
+    if p.current != '\\' {
+        let c = p.current
+        p.advance()
+        return .Some(c)
+    }
+    let next = p.peek()
+    if next == 'b' {
+        p.advance_by(2)
+        return .Some(8)
+    }
+    if next == '-' && p.is_unicode_mode() {
+        p.advance_by(2)
+        return .Some(next)
+    }
+    if next == K_END_MARKER { fail .EscapeAtEndOfPattern }
+    if !(p.try_parse_character_class_escape(next, true, ranges, NONE)? is .Failure) { return .None }
+    .Some(p.parse_character_escape(true)?)
+}
+
+/// CharacterClassEscape: `\d \D \s \S \w \W`, and `\p{..} \P{..}` in unicode mode. `Failure`, without moving, if the
+/// escape is not one of them.
+fn Parser.try_parse_character_class_escape(
+    mut p: Parser, next: u32, in_class: bool, ranges: u32, strings: u32
+) -> PropertyResult fails { Error } {
+    match next {
+        'd' | 'D' | 's' | 'S' | 'w' | 'W' => {
+            let set = StandardCharacterSet.from_char(next)
+            add_class_escape(set, mut p.zone.ranges[ranges.to_u64()], p.add_unicode_case_equivalents())
+            p.advance_by(2)
+            .Ranges
+        }
+        'p' | 'P' => {
+            if !p.is_unicode_mode() { return .Failure }
+            p.advance_by(2)
+            let result: PropertyResult = .Failure
+            if p.parse_property_class_name() is .Some(names) {
+                result = p.zone.add_property_class_range(
+                    ranges, strings, next == 'P', names.name, names.value, names.has_value, p.flags
+                )
+            }
+            if result is .Failure { fail (if in_class { Error.InvalidClassPropertyName } else { Error.InvalidPropertyName }) }
+            result
+        }
+        _ => .Failure
+    }
+}
+
+struct PropertyNames { name: str, value: str, has_value: bool }
+
+/// `{name}` or `{name=value}` after `\p`.
+fn Parser.parse_property_class_name(mut p: Parser) -> Option<PropertyNames> {
+    if p.current != '{' { return .None }
+    let names = PropertyNames { name: "", value: "", has_value: false }
+    p.advance()
+    while p.current != '}' && p.current != '=' {
+        if !p.push_property_character(mut names.name) { return .None }
+    }
+    if p.current == '=' {
+        names.has_value = true
+        p.advance()
+        while p.current != '}' {
+            if !p.push_property_character(mut names.value) { return .None }
+        }
+    }
+    p.advance()
+    .Some(move names)
+}
+
+fn Parser.push_property_character(mut p: Parser, mut name: str) -> bool {
+    let c = p.current
+    let l = c | 0x20
+    if !((c < 0x80 && l >= 'a' && l <= 'z') || is_decimal_digit(c) || c == '_') || !p.has_next() { return false }
+    name.push(std.text.from_utf8([c.to_u8()]) ?? "")
+    p.advance()
+    true
+}
+
+/// Adds a string of length 1 to the ranges and any other to the strings. True if it went to the strings.
+fn Parser.add_class_string(mut p: Parser, move chars: Vec<u32>, tree: u32, ranges: u32, strings: u32) -> bool {
+    if chars.len() == 1 {
+        p.add_maybe_simple_case_folded_range(ranges, CharacterRange.singleton(chars[0]))
+        return false
+    }
+    class_strings_insert(mut p.zone.strings[strings.to_u64()], move chars, tree)
+    true
+}
+
+/// ClassStringDisjunction: `\q{abc|d}`
+fn Parser.parse_class_string_disjunction(mut p: Parser, ranges: u32, strings: u32) -> bool fails { Error } {
+    p.advance_by(2)
+    // Identity escape of 'q' is not allowed in unicode mode.
+    if p.current != '{' { fail .InvalidEscape }
+    p.advance()
+    let string: Vec<u32> = []
+    let builder = TextBuilder.new(p.flags)
+    let contains_strings = false
+    while p.has_more && p.current != '}' {
+        if p.current == '|' {
+            let tree = builder.to_regexp(mut p.zone)
+            if p.add_class_string(std.mem.take(mut string), tree, ranges, strings) { contains_strings = true }
+            p.advance()
+        } else {
+            let c = p.parse_class_set_character()?
+            if p.ignore_case() { c = fold_case(c) }
+            string.push(c)
+            builder.add_unicode_character(mut p.zone, c)
+        }
+    }
+    let tree = builder.to_regexp(mut p.zone)
+    if p.add_class_string(move string, tree, ranges, strings) { contains_strings = true }
+    // A missing closing '}' is not handled here: then the class is unterminated too.
+    p.advance()
+    contains_strings
+}
+
+/// ClassSetOperand as a tree: a ClassSetExpression for a nested class, a ClassSetOperand otherwise.
+fn Parser.parse_class_set_operand_tree(mut p: Parser) -> ClassSetResult fails { Error } {
+    let ranges = p.zone.add_ranges([])
+    let strings = p.zone.add_strings([])
+    let operand = p.parse_class_set_operand(ranges, strings)?
+    p.operand_to_tree(operand, ranges, strings)
+}
+
+fn Parser.operand_to_tree(mut p: Parser, operand: ClassSetOperandResult, ranges: u32, strings: u32) -> ClassSetResult {
+    let tree = operand.tree
+    if tree == NONE {
+        if operand.kind is .ClassSetCharacter {
+            p.add_maybe_simple_case_folded_range(ranges, CharacterRange.singleton(operand.character))
+        }
+        tree = p.zone.new_class_set_operand(ranges, strings)
+    }
+    ClassSetResult { tree, may_contain_strings: operand.may_contain_strings }
+}
+
+/// ClassSetOperand. A nested class comes back as a tree; a single character as `character`; everything else is added
+/// to the ranges and strings.
+fn Parser.parse_class_set_operand(mut p: Parser, ranges: u32, strings: u32) -> ClassSetOperandResult fails { Error } {
+    let c = p.current
+    if c == '\\' {
+        let next = p.peek()
+        if next == 'q' {
+            let may_contain_strings = p.parse_class_string_disjunction(ranges, strings)?
+            return ClassSetOperandResult { tree: NONE, may_contain_strings, kind: .ClassStringDisjunction, character: 0 }
+        }
+        let r = p.try_parse_character_class_escape(next, true, ranges, strings)?
+        if !(r is .Failure) {
+            return ClassSetOperandResult {
+                tree: NONE, may_contain_strings: r is .MayContainStrings, kind: .CharacterClassEscape, character: 0
+            }
+        }
+    }
+    if c == '[' {
+        let r = p.parse_character_class()?
+        return ClassSetOperandResult {
+            tree: r.tree, may_contain_strings: r.may_contain_strings, kind: .NestedClass, character: 0
+        }
+    }
+    let character = p.parse_class_set_character()?
+    ClassSetOperandResult { tree: NONE, may_contain_strings: false, kind: .ClassSetCharacter, character }
+}
+
+fn Parser.parse_class_set_character(mut p: Parser) -> u32 fails { Error } {
+    let c = p.current
+    if c == '\\' {
+        let next = p.peek()
+        if next == 'b' {
+            p.advance_by(2)
+            return 8
+        }
+        if next == K_END_MARKER { fail .EscapeAtEndOfPattern }
+        return p.parse_character_escape(true)?
+    }
+    if is_class_set_syntax_character(c) { fail .InvalidCharacterInClass }
+    if p.is_class_set_reserved_double_punctuator(c) { fail .InvalidClassSetOperation }
+    p.advance()
+    c
+}
+
+fn Parser.add_maybe_simple_case_folded_range(mut p: Parser, ranges: u32, r: CharacterRange) {
+    if p.ignore_case() {
+        let new_ranges: Vec<CharacterRange> = [r]
+        add_unicode_case_equivalents_to(mut new_ranges)
+        for n in new_ranges { p.add_range(ranges, n) }
+    } else {
+        p.add_range(ranges, r)
+    }
+    ranges_canonicalize(mut p.zone.ranges[ranges.to_u64()])
+}
+
+fn Parser.has_operand_content(p: Parser, ranges: u32, strings: u32) -> bool {
+    p.zone.ranges[ranges.to_u64()].len() != 0 || p.zone.strings[strings.to_u64()].len() != 0
+}
+
+/// ClassUnion. The first operand is either a tree or already in `ranges` and `strings`.
+fn Parser.parse_class_union(
+    mut p: Parser, is_negated: bool, first: ClassSetOperandResult, first_ranges: u32, first_strings: u32
+) -> ClassSetResult fails { Error } {
+    let ranges = first_ranges
+    let strings = first_strings
+    let character = first.character
+    let operands: Vec<u32> = []
+    let may_contain_strings = first.may_contain_strings
+    if first.tree != NONE { operands.push(first.tree) }
+    let last_type = first.kind
+    while p.has_more && p.current != ']' {
+        if p.current == '-' {
+            // Mix of ClassSetRange and ClassSubtraction is not allowed.
+            if p.peek() == '-' { fail .InvalidClassSetOperation }
+            p.advance()
+            if !p.has_more { break }
+            // '-' can not be used unescaped within a class with /v, except between two characters.
+            if !(last_type is .ClassSetCharacter) { fail .InvalidCharacterClass }
+            let from = character
+            let operand = p.parse_class_set_operand(ranges, strings)?
+            if !(operand.kind is .ClassSetCharacter) { fail .InvalidCharacterClass }
+            character = operand.character
+            if from > character { fail .OutOfOrderCharacterClass }
+            p.add_maybe_simple_case_folded_range(ranges, CharacterRange.range(from, character))
+            last_type = .ClassSetRange
+        } else {
+            if last_type is .ClassSetCharacter {
+                p.add_maybe_simple_case_folded_range(ranges, CharacterRange.singleton(character))
+            }
+            let operand = p.parse_class_set_operand(ranges, strings)?
+            last_type = operand.kind
+            character = operand.character
+            if operand.may_contain_strings { may_contain_strings = true }
+            if operand.tree != NONE {
+                // Add the range we started building as operand and start a new one.
+                if p.has_operand_content(ranges, strings) {
+                    if p.zone.strings[strings.to_u64()].len() != 0 { may_contain_strings = true }
+                    operands.push(p.zone.new_class_set_operand(ranges, strings))
+                    ranges = p.zone.add_ranges([])
+                    strings = p.zone.add_strings([])
+                }
+                operands.push(operand.tree)
+            }
+        }
+    }
+    if !p.has_more { fail .UnterminatedCharacterClass }
+    if last_type is .ClassSetCharacter {
+        p.add_maybe_simple_case_folded_range(ranges, CharacterRange.singleton(character))
+    }
+    if p.has_operand_content(ranges, strings) {
+        if p.zone.strings[strings.to_u64()].len() != 0 { may_contain_strings = true }
+        operands.push(p.zone.new_class_set_operand(ranges, strings))
+    }
+    p.advance()
+    if is_negated && may_contain_strings { fail .NegatedCharacterClassWithStrings }
+    // Empty if no operands were added (e.g. [\P{Any}] produces an empty range).
+    let tree = if operands.len() == 0 {
+        p.zone.new_empty_class_set(is_negated)
+    } else {
+        p.zone.new_class_set_expression(.Union, is_negated, may_contain_strings, move operands)
+    }
+    ClassSetResult { tree, may_contain_strings }
+}
+
+/// ClassIntersection: the parser is on the first `&&`.
+fn Parser.parse_class_intersection(mut p: Parser, is_negated: bool, first: ClassSetResult) -> ClassSetResult fails { Error } {
+    let may_contain_strings = first.may_contain_strings
+    let operands: Vec<u32> = [first.tree]
+    while p.has_more && p.current != ']' {
+        if p.current != '&' || p.peek() != '&' { fail .InvalidClassSetOperation }
+        p.advance_by(2)
+        // [lookahead != &]
+        if p.current == '&' { fail .InvalidCharacterInClass }
+        let operand = p.parse_class_set_operand_tree()?
+        may_contain_strings = may_contain_strings && operand.may_contain_strings
+        operands.push(operand.tree)
+    }
+    if !p.has_more { fail .UnterminatedCharacterClass }
+    if is_negated && may_contain_strings { fail .NegatedCharacterClassWithStrings }
+    p.advance()
+    let tree = p.zone.new_class_set_expression(.Intersection, is_negated, may_contain_strings, move operands)
+    ClassSetResult { tree, may_contain_strings }
+}
+
+/// ClassSubtraction: the parser is on the first `--`.
+fn Parser.parse_class_subtraction(mut p: Parser, is_negated: bool, first: ClassSetResult) -> ClassSetResult fails { Error } {
+    let may_contain_strings = first.may_contain_strings
+    if is_negated && may_contain_strings { fail .NegatedCharacterClassWithStrings }
+    let operands: Vec<u32> = [first.tree]
+    while p.has_more && p.current != ']' {
+        if p.current != '-' || p.peek() != '-' { fail .InvalidClassSetOperation }
+        p.advance_by(2)
+        let operand = p.parse_class_set_operand_tree()?
+        operands.push(operand.tree)
+    }
+    if !p.has_more { fail .UnterminatedCharacterClass }
+    p.advance()
+    let tree = p.zone.new_class_set_expression(.Subtraction, is_negated, may_contain_strings, move operands)
+    ClassSetResult { tree, may_contain_strings }
+}
+
+/// CharacterClass: the parser is on `[`.
+fn Parser.parse_character_class(mut p: Parser) -> ClassSetResult fails { Error } {
+    p.advance()
+    let is_negated = false
+    if p.current == '^' {
+        is_negated = true
+        p.advance()
+    }
+    let ranges = p.zone.add_ranges([])
+    if p.current == ']' {
+        p.advance()
+        let tree = if p.unicode_sets() {
+            p.zone.new_empty_class_set(is_negated)
+        } else {
+            p.zone.new_class_ranges(ranges, if is_negated { CR_NEGATED } else { 0 })
+        }
+        return ClassSetResult { tree, may_contain_strings: false }
+    }
+    if !p.unicode_sets() {
+        p.parse_class_ranges(ranges)?
+        if !p.has_more { fail .UnterminatedCharacterClass }
+        p.advance()
+        let class_flags: u32 = if is_negated { CR_NEGATED } else { 0 }
+        if !p.ignore_case() { class_flags |= CR_NO_CASE_FOLDING_NEEDED }
+        // Outside of unicode mode, a class always matches exactly one code unit.
+        if !p.is_unicode_mode() { class_flags |= CR_IS_CERTAINLY_ONE_CODE_POINT }
+        return ClassSetResult { tree: p.zone.new_class_ranges(ranges, class_flags), may_contain_strings: false }
+    }
+    if p.class_nesting >= MAX_CLASS_NESTING { fail .StackOverflow }
+    p.class_nesting += 1
+    let strings = p.zone.add_strings([])
+    let operand = p.parse_class_set_operand(ranges, strings)?
+    let c = p.current
+    let result = if c == '-' && p.peek() == '-' {
+        let first = p.operand_to_tree(operand, ranges, strings)
+        p.parse_class_subtraction(is_negated, first)?
+    } else if c == '&' && p.peek() == '&' {
+        let first = p.operand_to_tree(operand, ranges, strings)
+        p.parse_class_intersection(is_negated, first)?
+    } else {
+        p.parse_class_union(is_negated, operand, ranges, strings)?
+    }
+    p.class_nesting -= 1
+    result
+}
