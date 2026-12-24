@@ -1,0 +1,72 @@
+/// What every builtin is made of: its arguments, its result, and the functions that install it.
+/// Port of V8 src/builtins/builtins-utils.h, src/builtins/builtins-utils-inl.h, and ToThisValue of src/codegen/code-stub-assembler.cc
+///
+/// A builtin is `fn name(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow }`. It is installed with the address of a C function
+/// around it: `install_function(iso, target, "name", Sys.entry(e, |i, a| js(i, try name(i, a))), 1, true)`, where `e` is `entry_id()`.
+namespace v8
+
+/// BuiltinArguments: the address of the receiver, in the builtin's frame on the register stack. The collector sees everything there,
+/// for as long as the builtin runs. src/execution/frame_constants.blood has the layout.
+@repr(transparent) @derive(Copy)
+pub struct Args { pub at: u64 }
+
+/// The number of arguments the caller gave, without the receiver.
+@inline(always)
+@overflow(wrap)
+pub fn Args.count(a: Args) -> u64 needs { std.Unsafe } { Val { bits: ld(a.at - FRAME_ARGUMENTS - FRAME_ARGC) }.usmi() }
+/// `this`, as it was given: builtins are strict. The hole in a construct call.
+@inline(always)
+pub fn Args.receiver(a: Args) -> Val needs { std.Unsafe } { Val { bits: ld(a.at) } }
+/// BuiltinArguments::atOrUndefined, counting from 0 after the receiver.
+@inline(always)
+@overflow(wrap)
+pub fn Args.arg(a: Args, iso: Iso, i: u64) -> Val needs { std.Unsafe } { if i < a.count() { Val { bits: ld(a.at + 8 + i * 8) } } else { iso.undefined() } }
+/// The function that was called.
+@inline(always)
+@overflow(wrap)
+pub fn Args.target(a: Args) -> Val needs { std.Unsafe } { Val { bits: ld(a.at - FRAME_ARGUMENTS - FRAME_FUNCTION) } }
+/// new.target, or undefined in a call.
+@inline(always)
+@overflow(wrap)
+pub fn Args.new_target(a: Args) -> Val needs { std.Unsafe } { Val { bits: ld(a.at - FRAME_ARGUMENTS - FRAME_NEW_TARGET) } }
+/// Whether the builtin was called with `new`, Reflect.construct or super().
+@inline(always)
+pub fn Args.is_construct(a: Args, iso: Iso) -> bool needs { std.Unsafe } { a.new_target() != iso.undefined() }
+/// The arguments from `from` on, to pass them on: `call` and `construct` put them where the collector sees them. The builtin's own
+/// frame keeps them alive while it runs.
+pub fn Args.rest(a: Args, from: u64) -> Vec<Val> needs { std.Unsafe } {
+    let r: Vec<Val> = []
+    for i in from..std.num.max(from, a.count()) { r.push(Val { bits: ld(a.at + 8 + i * 8) }) }
+    r
+}
+
+/// The end of every builtin and runtime function: a throw becomes the exception sentinel.
+@inline(always)
+pub fn js(iso: Iso, r: Result<Val, JsThrow>) -> Val needs { std.Unsafe } { match r { .Ok(v) => v, .Err(_) => iso.root(R_EXCEPTION) } }
+
+/// Gives a function made by the bootstrapper its code: constructors, mostly, which exist before the builtins are installed.
+pub fn set_builtin_code(iso: Iso, f: Val, entry: u64) needs { Rt } { sfi_set_data(iso, function_shared(f), smi_u(builtin_id(iso, entry))) }
+/// The code of a builtin function, or 0 for functions of any other kind.
+pub fn builtin_entry_of(iso: Iso, f: Val) -> u64 needs { std.Unsafe } {
+    if !is_js_function(f) || !sfi_has_builtin_id(function_shared(f)) { return 0 }
+    builtin_entry(iso, sfi_data(function_shared(f)).usmi())
+}
+
+/// PrimitiveType
+@derive(Copy, Eq)
+pub enum PrimitiveType { Boolean, Number, String, Symbol }
+/// CodeStubAssembler::ToThisValue: the primitive in `v`, which may be wrapped, or a TypeError that names the method.
+pub fn to_this_value(iso: Iso, v0: Val, t: PrimitiveType, method: str) -> Val needs { Rt } fails { JsThrow } {
+    let v = v0
+    while has_type(v, JS_PRIMITIVE_WRAPPER_TYPE) { v = v.f(JS_PRIMITIVE_WRAPPER_VALUE) }
+    let (found, name) = match t {
+        .Boolean => (is_boolean(iso, v), "Boolean"),
+        .Number => (is_number(v), "Number"),
+        .String => (is_string(v), "String"),
+        .Symbol => (is_symbol(v), "Symbol"),
+    }
+    if found { return v }
+    type_error<Val>(iso, .NotGeneric, [intern(iso, method), intern(iso, name)])?
+}
+/// RequireObjectCoercible
+pub fn require_object_coercible(iso: Iso, v: Val, method: str) needs { Rt } fails { JsThrow } { if is_null_or_undefined(iso, v) { type_error<()>(iso, .CalledOnNullOrUndefined, [intern(iso, method)])? } }

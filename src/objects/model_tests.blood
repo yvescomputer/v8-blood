@@ -209,36 +209,22 @@ fn ObjectModel.for_in(m: ObjectModel, o: u64) -> Vec<u64> {
 @derive(Copy)
 struct Bench { iso: Iso, objects: RootList, values: RootList, keys: RootList, getters: RootList, setters: RootList, proxies: RootList }
 
-extern service TestNatives {
-    @c_symbol("v8b_TestGetter") fn getter() -> std.ffi.CFn<u64>
-    @c_symbol("v8b_TestSetter") fn setter() -> std.ffi.CFn<u64>
-}
-/// Returns the property "result" of the function that is called.
-@c_fn("v8b_TestGetter")
-pub fn test_getter(iso: u64, argc: u64, args: u64) -> u64 {
-    provide { std.Unsafe } { provide { Sys } {
-        let i = Iso { addr: iso }
-        look(i, Val { bits: i.g(ISO_CALL_TARGET) }, "result").bits
-    } }
-}
 /// Leaves the value in the property "result" of the function that is called.
-@c_fn("v8b_TestSetter")
-pub fn test_setter(iso: u64, argc: u64, args: u64) -> u64 {
-    provide { std.Unsafe } { provide { Sys } {
-        let i = Iso { addr: iso }
-        check(argc == 1, "a setter has one argument")
-        put(i, Val { bits: i.g(ISO_CALL_TARGET) }, "result", Val { bits: ld(args + 8) })
-        i.undefined().bits
-    } }
+fn test_setter(i: Iso, a: Args) -> Val needs { Rt } {
+    check(a.count() == 1, "a setter has one argument")
+    put(i, a.target(), "result", a.arg(i, 0))
+    i.undefined()
 }
 
 fn Bench.val(b: Bench, v: u64) -> Val needs { Rt } { if v >= NUMBER { number_from_u64(b.iso, v - NUMBER) } else { b.values.get(v) } }
 fn Bench.key(b: Bench, k: u64) -> Key needs { Rt } { key_of_value(b.iso, b.keys.get(k)) }
-fn native_function(iso: Iso, builtin: u64) -> Val needs { Rt } { new_js_function(iso, new_shared_function_info(iso, iso.root(R_EMPTY_STRING), smi_u(builtin), 0, false, FK_NORMAL), native_context(iso)) }
+/// A function with the builtin whose code is at `entry`.
+fn native_function(iso: Iso, entry: u64) -> Val needs { Rt } { new_js_function(iso, new_shared_function_info(iso, iso.root(R_EMPTY_STRING), smi_u(builtin_id(iso, entry)), 0, false, FK_NORMAL), native_context(iso)) }
 
-fn new_bench(iso: Iso, m: ObjectModel, getter: u64, setter: u64) -> Bench needs { Rt } {
-    set_builtin_entry(iso, 1001, getter)
-    set_builtin_entry(iso, 1002, setter)
+fn new_bench(iso: Iso, m: ObjectModel) -> Bench needs { Rt } {
+    // The getter returns the property "result" of its function.
+    let getter = Sys.entry(entry_id(), |i, a| look(i, a.target(), "result"))
+    let setter = Sys.entry(entry_id(), |i, a| test_setter(i, a))
     let b = Bench { iso: iso, objects: RootList.new(iso), values: RootList.new(iso), keys: RootList.new(iso), getters: RootList.new(iso), setters: RootList.new(iso), proxies: RootList.new(iso) }
     for name in MODEL_KEYS { let _ = b.keys.push(intern(iso, name)) }
     for _ in 0..2 { let _ = b.keys.push(new_symbol(iso)) }
@@ -251,10 +237,10 @@ fn new_bench(iso: Iso, m: ObjectModel, getter: u64, setter: u64) -> Bench needs 
     let _ = b.values.push(new_js_array(iso, PACKED_SMI_ELEMENTS, 0, 0))
     check(b.values.len() == POOL_SIZE, "the pool of values")
     for i in 0..POOL_SIZE {
-        let g = native_function(iso, 1001)
+        let g = native_function(iso, getter)
         put(iso, g, "result", b.values.get(i))
         let _ = b.getters.push(g)
-        let s = native_function(iso, 1002)
+        let s = native_function(iso, setter)
         put(iso, s, "result", iso.undefined())
         let _ = b.setters.push(s)
     }
@@ -413,10 +399,10 @@ fn Bench.step(b: Bench, mut m: ObjectModel, mut r: std.rand.Rng) needs { Rt } {
 /// Compares everything after every step, to find the step that broke an object.
 const MODEL_DEBUG: bool = false
 
-fn run_model(iso: Iso, seed: u64, steps: u64, getter: u64, setter: u64) needs { Rt } {
+fn run_model(iso: Iso, seed: u64, steps: u64) needs { Rt } {
     let r = std.rand.seeded(seed)
     let m = ObjectModel { objects: [], last_set: NONE_YET, log: [] }
-    let b = new_bench(iso, m, getter, setter)
+    let b = new_bench(iso, m)
     for way in 0..6u64 { b.add_object(mut m, way) }
     for i in 0..steps {
         b.step(mut m, mut r)
@@ -427,13 +413,9 @@ fn run_model(iso: Iso, seed: u64, steps: u64, getter: u64, setter: u64) needs { 
     for l in [b.objects, b.values, b.keys, b.getters, b.setters, b.proxies] { l.release(iso) }
 }
 
-test "model: random operations on objects" (seed: u64) { provide { std.Unsafe } { provide { Sys } { provide { TestNatives } {
-    let getter = TestNatives.getter().raw()
-    let setter = TestNatives.setter().raw()
-    assert with_realm(0) { iso => for i in 0..5u64 { run_model(iso, seed * 1000 + i, 400, getter, setter) } }
-} } } }
-test "model: random operations under stress with the verifier" (seed: u64) { provide { std.Unsafe } { provide { Sys } { provide { TestNatives } {
-    let getter = TestNatives.getter().raw()
-    let setter = TestNatives.setter().raw()
-    assert with_realm(3 + seed % 40) { iso => run_model(iso, seed + 77, 250, getter, setter) }
-} } } }
+test "model: random operations on objects" (seed: u64) { provide { std.Unsafe } { provide { Sys } {
+    assert with_realm(0) { iso => for i in 0..5u64 { run_model(iso, seed * 1000 + i, 400) } }
+} } }
+test "model: random operations under stress with the verifier" (seed: u64) { provide { std.Unsafe } { provide { Sys } {
+    assert with_realm(3 + seed % 40) { iso => run_model(iso, seed + 77, 250) }
+} } }

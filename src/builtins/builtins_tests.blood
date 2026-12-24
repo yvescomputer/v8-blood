@@ -1,0 +1,213 @@
+/// Tests of the builtin convention: arguments, frames, exceptions, calls back into JavaScript, and what the first builtins do.
+/// The expected values are those of Node 26.
+namespace v8
+
+/// Calls the method `name` of `o`.
+fn invoke(iso: Iso, o: Val, name: str, args: [Val]) -> Val needs { Rt } fails { JsThrow } { call(iso, get_property(iso, o, key_of_name(iso, intern(iso, name)))?, o, args)? }
+fn global_constructor(iso: Iso, slot: u64) -> Val needs { std.Unsafe } { ctx_get(native_context(iso), slot) }
+
+test "builtins: arguments and the frame" { provide { std.Unsafe } { provide { Sys } {
+    assert with_realm(3) { iso =>
+        let e = entry_id()
+        // Returns [this, count, first, second, third, target, new.target].
+        let entry = Sys.entry(e, |i, a| js_array_from(i, [a.receiver(), smi_u(a.count()), a.arg(i, 0), a.arg(i, 1), a.arg(i, 2), a.target(), a.new_target()]))
+        for adapt in [true, false] {
+            let f = create_builtin_function(iso, str(iso, "f"), entry, 2, adapt)
+            let top = iso.g(ISO_REGISTERS_TOP)
+            let r = no_throw(iso, try call(iso, f, smi(7), [str(iso, "x")]))
+            assert element(iso, r, 0) == smi(7) && element(iso, r, 1) == smi(1) && element(iso, r, 2) == str(iso, "x") && element(iso, r, 3) == iso.undefined() && element(iso, r, 4) == iso.undefined()
+            assert element(iso, r, 5) == f && element(iso, r, 6) == iso.undefined()
+            r = no_throw(iso, try call(iso, f, iso.null(), [smi(1), smi(2), smi(3)]))
+            assert element(iso, r, 0) == iso.null() && element(iso, r, 1) == smi(3) && element(iso, r, 4) == smi(3)
+            assert iso.g(ISO_REGISTERS_TOP) == top && iso.g(ISO_FRAME) == 0
+        }
+        // The same code gets the same number; other code gets another.
+        let other = Sys.entry(e, |i, a| i.null())
+        assert builtin_id(iso, entry) == builtin_id(iso, entry) && builtin_id(iso, entry) != builtin_id(iso, other) && builtin_id(iso, 0) == BUILTIN_ILLEGAL
+        assert builtin_entry(iso, builtin_id(iso, other)) == other
+    }
+} } }
+fn element(iso: Iso, a: Val, i: u64) -> Val needs { Rt } { no_throw(iso, try get_property(iso, a, key_of_index(i))) }
+
+test "builtins: missing arguments are undefined on the stack" { provide { std.Unsafe } { provide { Sys } {
+    assert with_realm(0) { iso =>
+        // The words behind the arguments: only a function that adapts has all it declares. The others see what was there before.
+        let top = hold_arguments(iso, [smi(9), smi(9)])
+        let entry = Sys.entry(entry_id(), |i, a| i.boolean(ld(a.at + 16) == i.undefined().bits && ld(a.at + 24) == i.undefined().bits))
+        let f = create_builtin_function(iso, str(iso, "f"), entry, 3, true)
+        assert no_throw(iso, try call(iso, f, smi(7), [smi(1)])) == iso.boolean(true)
+        let g = create_builtin_function(iso, str(iso, "g"), entry, 3, false)
+        assert no_throw(iso, try call(iso, g, smi(7), [smi(1)])) == iso.boolean(false)
+        iso.s(ISO_REGISTERS_TOP, top)
+    }
+} } }
+
+test "builtins: frames are linked" { provide { std.Unsafe } { provide { Sys } {
+    assert with_realm(3) { iso =>
+        let e = entry_id()
+        // Returns the functions of all frames, innermost first.
+        let walk = create_builtin_function(iso, str(iso, "walk"), Sys.entry(e, |i, a| frame_functions(i)), 0, true)
+        let outer = create_builtin_function(iso, str(iso, "outer"), Sys.entry(e, |i, a| js(i, try call(i, a.arg(i, 0), a.receiver(), a.rest(1)))), 1, false)
+        let r = no_throw(iso, try call(iso, outer, smi(1), [outer, outer, walk]))
+        assert js_array_len(r) == 4 && element(iso, r, 0) == walk && element(iso, r, 1) == outer && element(iso, r, 3) == outer
+    }
+} } }
+fn frame_functions(iso: Iso) -> Val needs { Rt } {
+    let r = new_js_array(iso, PACKED_ELEMENTS, 0, 0)
+    let fp = iso.g(ISO_FRAME)
+    while fp != 0 {
+        let _ = no_throw(iso, try array_push(iso, r, [Val { bits: ld(fp - FRAME_FUNCTION) }]))
+        fp = ld(fp)
+    }
+    r
+}
+
+test "builtins: a throw gets to the caller and the stack is put back" { provide { std.Unsafe } { provide { Sys } {
+    assert with_realm(3) { iso =>
+        let e = entry_id()
+        let thrower = create_builtin_function(iso, str(iso, "thrower"), Sys.entry(e, |i, a| js(i, try fail_with(i, a.arg(i, 0)))), 1, true)
+        let relay = create_builtin_function(iso, str(iso, "relay"), Sys.entry(e, |i, a| js(i, try call(i, a.arg(i, 0), i.undefined(), a.rest(1)))), 1, false)
+        let top = iso.g(ISO_REGISTERS_TOP)
+        let context = iso.root(R_CURRENT_CONTEXT)
+        assert thrown(iso, try call(iso, relay, iso.undefined(), [thrower, str(iso, "boom")])) == "boom"
+        assert iso.g(ISO_REGISTERS_TOP) == top && iso.g(ISO_FRAME) == 0 && iso.root(R_CURRENT_CONTEXT) == context
+    }
+} } }
+fn fail_with(iso: Iso, v: Val) -> Val needs { Rt } fails { JsThrow } {
+    throw(iso, v)?
+    v
+}
+test "builtins: endless recursion throws a RangeError" { provide { std.Unsafe } { provide { Sys } {
+    assert with_realm(0) { iso =>
+        let f = create_builtin_function(iso, str(iso, "f"), Sys.entry(entry_id(), |i, a| js(i, try call(i, a.target(), i.undefined(), []))), 0, true)
+        assert thrown(iso, try call(iso, f, iso.undefined(), [])) == "RangeError: Maximum call stack size exceeded"
+        assert iso.g(ISO_FRAME) == 0
+    }
+} } }
+
+test "builtins: Object.prototype.hasOwnProperty" { provide { std.Unsafe } { provide { Sys } {
+    assert with_realm(3) { iso =>
+        let o = new_object(iso)
+        put(iso, o, "a", smi(1))
+        let yes = iso.boolean(true)
+        let no = iso.boolean(false)
+        assert no_throw(iso, try invoke(iso, o, "hasOwnProperty", [str(iso, "a")])) == yes
+        assert no_throw(iso, try invoke(iso, o, "hasOwnProperty", [str(iso, "hasOwnProperty")])) == no
+        assert no_throw(iso, try invoke(iso, o, "hasOwnProperty", [])) == no
+        put(iso, o, "undefined", smi(1))
+        assert no_throw(iso, try invoke(iso, o, "hasOwnProperty", [])) == yes
+        let a = array(iso, [5, 6])
+        assert no_throw(iso, try invoke(iso, a, "hasOwnProperty", [smi(1)])) == yes && no_throw(iso, try invoke(iso, a, "hasOwnProperty", [new_string(iso, "1")])) == yes
+        assert no_throw(iso, try invoke(iso, a, "hasOwnProperty", [smi(2)])) == no
+        let s = new_string(iso, "abc")
+        assert no_throw(iso, try invoke(iso, s, "hasOwnProperty", [smi(2)])) == yes && no_throw(iso, try invoke(iso, s, "hasOwnProperty", [smi(3)])) == no && no_throw(iso, try invoke(iso, s, "hasOwnProperty", [new_string(iso, "length")])) == yes
+        let has = look(iso, o, "hasOwnProperty")
+        // The key is converted before the receiver is looked at.
+        let key = new_object(iso)
+        put(iso, key, "toString", create_builtin_function(iso, str(iso, "t"), Sys.entry(entry_id(), |i, a| js(i, try fail_with(i, new_string(i, "key first")))), 0, true))
+        assert thrown(iso, try call(iso, has, iso.null(), [key])) == "key first"
+        assert thrown(iso, try call(iso, has, iso.null(), [smi(1)])) == "TypeError: Cannot convert undefined or null to object"
+        assert text_of(iso, look(iso, has, "name")) == "hasOwnProperty" && look(iso, has, "length") == smi(1)
+    }
+} } }
+
+fn object_text(iso: Iso, f: Val, v: Val) -> str needs { Rt } { text_of(iso, no_throw(iso, try call(iso, f, v, []))) }
+test "builtins: Object.prototype.toString" { provide { std.Unsafe } { provide { Sys } {
+    assert with_realm(3) { iso =>
+        let f = look(iso, new_object(iso), "toString")
+        for (v, expected) in [(iso.undefined(), "Undefined"), (iso.null(), "Null"), (smi(1), "Number"), (iso.boolean(true), "Boolean"), (str(iso, "x"), "String"), (new_object(iso), "Object"), (array(iso, [1]), "Array"), (f, "Function"), (new_symbol(iso), "Object")] { assert object_text(iso, f, v) == "[object $expected]" }
+        assert object_text(iso, f, no_throw(iso, try to_object(iso, smi(1), NO_VAL))) == "[object Number]"
+        let o = new_object(iso)
+        no_throw(iso, try set_own_property(iso, o, key_of_name(iso, iso.root(R_TO_STRING_TAG_SYMBOL)), str(iso, "Tag"), NONE))
+        assert object_text(iso, f, o) == "[object Tag]"
+        assert object_text(iso, f, no_throw(iso, try new_proxy(iso, array(iso, []), o, false))) == "[object Array]"
+        // A tag on the prototype of numbers, which is a getter with the primitive as its receiver.
+        let getter = create_builtin_function(iso, str(iso, "g"), Sys.entry(entry_id(), |i, a| if a.receiver() == smi(4) { new_string(i, "four") } else { smi(1) }), 0, true)
+        define_own_accessor(iso, instance_prototype(global_constructor(iso, NC_NUMBER_FUNCTION)), key_of_name(iso, iso.root(R_TO_STRING_TAG_SYMBOL)), getter, iso.undefined(), DONT_ENUM)
+        assert object_text(iso, f, smi(4)) == "[object four]" && object_text(iso, f, smi(5)) == "[object Number]"
+    }
+} } }
+
+test "builtins: Boolean" { provide { std.Unsafe } { provide { Sys } {
+    assert with_realm(3) { iso =>
+        let f = global_constructor(iso, NC_BOOLEAN_FUNCTION)
+        assert no_throw(iso, try call(iso, f, iso.undefined(), [])) == iso.boolean(false) && no_throw(iso, try call(iso, f, iso.undefined(), [str(iso, "x")])) == iso.boolean(true)
+        let o = no_throw(iso, try construct(iso, f, [smi(1)], f))
+        assert has_type(o, JS_PRIMITIVE_WRAPPER_TYPE) && map_prototype(o.map()) == instance_prototype(f)
+        assert no_throw(iso, try invoke(iso, o, "valueOf", [])) == iso.boolean(true) && text_of(iso, no_throw(iso, try invoke(iso, o, "toString", []))) == "true"
+        assert text_of(iso, no_throw(iso, try invoke(iso, iso.boolean(false), "toString", []))) == "false"
+        // new.target gives the prototype.
+        let sub = global_constructor(iso, NC_ARRAY_FUNCTION)
+        assert map_prototype(no_throw(iso, try construct(iso, f, [], sub)).map()) == instance_prototype(sub)
+        assert thrown(iso, try call(iso, look(iso, o, "valueOf"), smi(1), [])) == "TypeError: Boolean.prototype.valueOf requires that 'this' be a Boolean"
+        assert thrown(iso, try call(iso, look(iso, o, "toString"), str(iso, "x"), [])) == "TypeError: Boolean.prototype.toString requires that 'this' be a Boolean"
+    }
+} } }
+
+test "builtins: a getter, Symbol.prototype.description" { provide { std.Unsafe } { provide { Sys } {
+    assert with_realm(3) { iso =>
+        let s = new_symbol(iso)
+        assert look(iso, s, "description") == iso.undefined()
+        store_field(iso, s, SYMBOL_DESCRIPTION, str(iso, "d"))
+        assert text_of(iso, look(iso, s, "description")) == "d" && text_of(iso, look(iso, no_throw(iso, try to_object(iso, s, NO_VAL)), "description")) == "d"
+        let prototype = instance_prototype(global_constructor(iso, NC_SYMBOL_FUNCTION))
+        assert thrown(iso, try get_named(iso, prototype, str(iso, "description"))) == "TypeError: Symbol.prototype.description requires that 'this' be a Symbol"
+        let pair = lookup_own(iso, prototype, key(iso, "description")).value()
+        assert text_of(iso, look(iso, pair.f(ACCESSOR_PAIR_GETTER), "name")) == "get description" && pair.f(ACCESSOR_PAIR_SETTER) == iso.undefined()
+    }
+} } }
+
+/// A callback that appends "value@index " to the property "log" of its receiver, and then pops an element of the array if "pop" is set.
+fn log_callback(iso: Iso) -> Val needs { Rt } {
+    create_builtin_function(iso, intern(iso, "callback"), Sys.entry(entry_id(), |i, a| log_call(i, a)), 3, true)
+}
+fn log_call(i: Iso, a: Args) -> Val needs { Rt } {
+    let this = a.receiver()
+    let line = "${text_of(i, look(i, this, "log"))}${text_of(i, a.arg(i, 0))}@${text_of(i, a.arg(i, 1))} "
+    put(i, this, "log", new_string(i, line))
+    let change = look(i, this, "change")
+    if change == smi(1) { put(i, a.arg(i, 2), "length", smi(2)) }
+    if change == smi(2) && a.arg(i, 1) == smi(0) { put(i, a.arg(i, 2), "3", new_number(i, 1.5)) }
+    i.undefined()
+}
+fn for_each_text(iso: Iso, f: Val, o: Val, change: i32) -> str needs { Rt } {
+    let this = new_object(iso)
+    put(iso, this, "log", str(iso, ""))
+    put(iso, this, "change", smi(change))
+    assert no_throw(iso, try call(iso, look(iso, array(iso, []), "forEach"), o, [f, this])) == iso.undefined()
+    text_of(iso, look(iso, this, "log"))
+}
+test "builtins: Array.prototype.forEach calls back" { provide { std.Unsafe } { provide { Sys } {
+    assert with_realm(3) { iso =>
+        let f = log_callback(iso)
+        assert for_each_text(iso, f, array(iso, [5, 6, 7]), 0) == "5@0 6@1 7@2 "
+        // The callback shortens the array, or changes the kind of its elements and its length.
+        assert for_each_text(iso, f, array(iso, [5, 6, 7]), 1) == "5@0 6@1 "
+        assert for_each_text(iso, f, array(iso, [5, 6, 7]), 2) == "5@0 6@1 7@2 "
+        // Holes are skipped, unless a prototype has something there.
+        let holey = array(iso, [5, 6, 7])
+        assert no_throw(iso, try delete_property(iso, holey, key_of_index(1), .Throw))
+        assert for_each_text(iso, f, holey, 0) == "5@0 7@2 "
+        let doubles = array(iso, [5])
+        put(iso, doubles, "1", new_number(iso, 0.5))
+        assert for_each_text(iso, f, doubles, 0) == "5@0 0.5@1 "
+        let like = new_object(iso)
+        put(iso, like, "length", smi(3))
+        put(iso, like, "0", str(iso, "a"))
+        put(iso, like, "2", str(iso, "c"))
+        assert for_each_text(iso, f, like, 0) == "a@0 c@2 " && for_each_text(iso, f, new_string(iso, "xy"), 0) == "x@0 y@1 "
+        put(iso, nc(iso, NC_INITIAL_ARRAY_PROTOTYPE), "1", str(iso, "proto"))
+        assert for_each_text(iso, f, holey, 0) == "5@0 proto@1 7@2 "
+        let each = look(iso, holey, "forEach")
+        assert thrown(iso, try call(iso, each, iso.null(), [])) == "TypeError: Array.prototype.forEach called on null or undefined"
+        assert thrown(iso, try call(iso, each, holey, [])) == "TypeError: undefined is not a function"
+        assert thrown(iso, try call(iso, each, holey, [str(iso, "s")])) == "TypeError: string \"s\" is not a function"
+        assert thrown(iso, try call(iso, each, holey, [smi(1)])) == "TypeError: number 1 is not a function"
+        assert thrown(iso, try call(iso, each, holey, [iso.null()])) == "TypeError: object null is not a function"
+        assert thrown(iso, try call(iso, each, holey, [iso.boolean(true)])) == "TypeError: boolean true is not a function"
+        assert thrown(iso, try call(iso, each, holey, [holey])) == "TypeError: object is not a function"
+        // A throw ends the loop.
+        let stop = create_builtin_function(iso, str(iso, "stop"), Sys.entry(entry_id(), |i, a| js(i, try fail_with(i, a.arg(i, 1)))), 3, true)
+        assert thrown(iso, try call(iso, each, holey, [stop])) == "0"
+    }
+} } }

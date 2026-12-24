@@ -20,11 +20,12 @@ pub const ISO_STUBS: u64 = 56
 pub const ISO_GC_ENTRY: u64 = 64
 pub const ISO_STACK_START: u64 = 72
 pub const ISO_STACK_LIMIT: u64 = 80
-/// The register stack: base, first unused word (everything below is scanned as tagged), end.
+/// The register stack grows down from its base. Everything from the top (the lowest word in use) up to the base is scanned as tagged.
+/// The top stays above the limit. src/execution/frame_constants.blood has what is in it.
 pub const ISO_REGISTERS_BASE: u64 = 88
 pub const ISO_REGISTERS_TOP: u64 = 96
-pub const ISO_REGISTERS_END: u64 = 104
-/// new.target and target of a builtin call.
+pub const ISO_REGISTERS_LIMIT: u64 = 104
+/// new.target and the function, while a function with bytecode is entered. ISO_CALL_HOOK gets them here.
 pub const ISO_NEW_TARGET: u64 = 112
 pub const ISO_CALL_TARGET: u64 = 120
 pub const ISO_WORKLIST: u64 = 128
@@ -78,13 +79,21 @@ pub const ISO_SCRATCH_SIZE: u64 = 704
 pub const ISO_BOOTSTRAPPING: u64 = 712
 /// Deletions of elements since the last look at whether a backing store is sparse: Isolate::elements_deletion_counter
 pub const ISO_ELEMENTS_DELETION_COUNTER: u64 = 720
+/// Frame pointer of the innermost frame on the register stack, 0 for none.
+pub const ISO_FRAME: u64 = 728
+/// The second result of a runtime function that returns two.
+pub const ISO_SECOND_RESULT: u64 = 736
+/// The number of the builtin Object.prototype.toString, which messages look for.
+pub const ISO_OBJECT_TO_STRING_BUILTIN: u64 = 744
 pub const ISO_FREE_LIST: u64 = 1024
+/// Entries of the runtime functions, by their RT_* number.
+pub const ISO_RUNTIME: u64 = 0x600
 pub const ISO_ROOTS: u64 = 0x2000
 pub const ISO_BUILTINS: u64 = 0x8000
-/// Builtin numbers that the runtime itself looks for; the table of builtins gives them these places.
-pub const BUILTIN_OBJECT_PROTOTYPE_TO_STRING: u64 = 1
 pub const MAX_BUILTINS: u64 = 4096
-pub const ISO_SIZE: u64 = 0x10000
+/// Values of the flags, by their FLAG_* number.
+pub const ISO_FLAGS: u64 = 0x10000
+pub const ISO_SIZE: u64 = 0x12000
 
 const REGISTER_STACK_BYTES: u64 = 0x100_0000
 
@@ -116,9 +125,24 @@ pub fn Iso.boolean(iso: Iso, b: bool) -> Val needs { std.Unsafe } {
 @inline(always)
 pub fn Iso.empty_fixed_array(iso: Iso) -> Val needs { std.Unsafe } { iso.root(R_EMPTY_FIXED_ARRAY) }
 
-pub fn set_builtin_entry(iso: Iso, index: u64, code: u64) needs { Rt } {
-    check(index < MAX_BUILTINS, "builtin index")
-    iso.s(ISO_BUILTINS + index * 8, code)
+/// The number of the builtin whose code is at `entry` (see `Sys.entry`), which gets one if it is new. The table is a hash table, so
+/// the files with builtins don't have to share a list of numbers. 0 is Builtin::kIllegal.
+@overflow(wrap)
+pub fn builtin_id(iso: Iso, entry: u64) -> u64 needs { Rt } {
+    if entry == 0 { return 0 }
+    let i = (entry * 0x9e37_79b9_7f4a_7c15) >> 52
+    for _ in 0..MAX_BUILTINS {
+        if i != 0 {
+            let e = builtin_entry(iso, i)
+            if e == entry { return i }
+            if e == 0 {
+                iso.s(ISO_BUILTINS + i * 8, entry)
+                return i
+            }
+        }
+        i = (i + 1) & (MAX_BUILTINS - 1)
+    }
+    fatal<u64>("too many builtins")
 }
 @inline(always)
 @overflow(wrap)
@@ -137,9 +161,9 @@ pub fn allocate_isolate_block() -> Iso needs { Rt } {
     iso.s(ISO_STUBS, stubs)
     iso.s(ISO_GC_ENTRY, Sys.gc_entry_address().raw())
     let regs = page_map(REGISTER_STACK_BYTES)
-    iso.s(ISO_REGISTERS_BASE, regs)
-    iso.s(ISO_REGISTERS_TOP, regs)
-    iso.s(ISO_REGISTERS_END, regs + REGISTER_STACK_BYTES)
+    iso.s(ISO_REGISTERS_BASE, regs + REGISTER_STACK_BYTES)
+    iso.s(ISO_REGISTERS_TOP, regs + REGISTER_STACK_BYTES)
+    iso.s(ISO_REGISTERS_LIMIT, regs)
     enter_thread(iso)
     iso
 }
@@ -162,7 +186,7 @@ pub fn enter_thread(iso: Iso) needs { Rt } {
 
 pub fn free_isolate_block(iso: Iso) needs { Rt } {
     let _ = Sys.munmap(iso.g(ISO_STUBS), 4096)
-    let _ = Sys.munmap(iso.g(ISO_REGISTERS_BASE), REGISTER_STACK_BYTES)
+    let _ = Sys.munmap(iso.g(ISO_REGISTERS_LIMIT), REGISTER_STACK_BYTES)
     let _ = Sys.munmap(iso.addr, ISO_SIZE)
 }
 

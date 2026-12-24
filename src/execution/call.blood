@@ -2,7 +2,13 @@
 /// Port of the parts of V8 src/execution/execution.cc and src/builtins/builtins-call-gen.cc that find out what to call.
 namespace v8
 
-/// ISO_CALL_HOOK runs functions that have bytecode: the interpreter's entry, with the same calling convention.
+/// ISO_CALL_HOOK runs functions that have bytecode. It is a C function `(iso, args, argc) -> Val`:
+/// - `args` is the address of the receiver; argument i is at `args + 8 + i * 8`. The caller has filled in undefined for arguments that
+///   the function declares and that are missing; `argc` is how many there really are.
+/// - The function is in ISO_CALL_TARGET, new.target (undefined for a call) in ISO_NEW_TARGET, the function's context in
+///   R_CURRENT_CONTEXT. The top of the register stack is `args`: the hook pushes the rest of the frame below it, with `args - 16` as the
+///   frame pointer, ISO_FRAME as the caller's, and FRAME_CONSTRUCT in FRAME_RETURN if new.target is not undefined.
+/// - It returns the result, or R_EXCEPTION after a throw. The caller puts the stack, ISO_FRAME and the context back.
 pub fn set_call_hook(iso: Iso, address: u64) needs { std.Unsafe } { iso.s(ISO_CALL_HOOK, address) }
 
 /// Execution::Call
@@ -38,35 +44,57 @@ pub fn call(iso: Iso, f: Val, receiver: Val, args: [Val]) -> Val needs { Rt } fa
 /// may have them in a Vec, which the collector does not see. Returns the old top.
 fn hold_arguments(iso: Iso, args: [Val]) -> u64 needs { std.Unsafe } {
     let top = iso.g(ISO_REGISTERS_TOP)
-    if top + args.len() * 8 > iso.g(ISO_REGISTERS_END) { return top }
-    for i in 0..args.len() { st(top + i * 8, args[i].bits) }
-    iso.s(ISO_REGISTERS_TOP, top + args.len() * 8)
+    if iso.g(ISO_REGISTERS_LIMIT) + args.len() * 8 > top { return top }
+    let base = top - args.len() * 8
+    for i in 0..args.len() { st(base + i * 8, args[i].bits) }
+    iso.s(ISO_REGISTERS_TOP, base)
     top
 }
 /// Calls or constructs: `new_target` is undefined for a call.
 fn enter_function(iso: Iso, f: Val, s: Val, new_target: Val, receiver: Val, args: [Val]) -> Val needs { Rt } fails { JsThrow } {
-    let entry = if sfi_has_builtin_id(s) { ld(iso.addr + ISO_BUILTINS + sfi_data(s).usmi() * 8) } else { iso.g(ISO_CALL_HOOK) }
-    if entry == 0 { return unimplemented<Val>(if sfi_has_builtin_id(s) { "builtin ${sfi_data(s).usmi()}" } else { "calling functions that have bytecode" }) }
-    // The arguments go on the register stack, where the collector sees them.
-    let base = iso.g(ISO_REGISTERS_TOP)
-    let end = base + (args.len() + 1) * 8
-    if end > iso.g(ISO_REGISTERS_END) { return stack_overflow_value(iso)? }
+    let builtin = sfi_has_builtin_id(s)
+    let entry = if builtin { builtin_entry(iso, sfi_data(s).usmi()) } else { iso.g(ISO_CALL_HOOK) }
+    if entry == 0 { return unimplemented<Val>(if builtin { "the builtin ${string_text(iso, sfi_name(iso, s))}" } else { "calling functions that have bytecode" }) }
+    // The arguments go on the register stack, where the collector sees them, with undefined for those that are missing (InvokePrologue).
+    let n = args.len()
+    let formal = sfi_formal_parameter_count(s)
+    let slots = if formal == DONT_ADAPT_ARGUMENTS { n + 1 } else { std.num.max(n + 1, formal.to_u64()) }
+    let top = iso.g(ISO_REGISTERS_TOP)
+    if iso.g(ISO_REGISTERS_LIMIT) + slots * 8 + INTERPRETER_FRAME_BYTES > top { return stack_overflow_value(iso)? }
+    let base = top - slots * 8
     st(base, receiver.bits)
-    for i in 0..args.len() { st(base + 8 + i * 8, args[i].bits) }
-    iso.s(ISO_REGISTERS_TOP, end)
+    for i in 0..n { st(base + 8 + i * 8, args[i].bits) }
+    for i in n + 1..slots { st(base + i * 8, iso.undefined().bits) }
+    let caller = iso.g(ISO_FRAME)
     let context = iso.root(R_CURRENT_CONTEXT)
-    let old_target = iso.g(ISO_CALL_TARGET)
-    let old_new_target = iso.g(ISO_NEW_TARGET)
     iso.set_root(R_CURRENT_CONTEXT, f.f(JS_FUNCTION_CONTEXT))
-    iso.s(ISO_CALL_TARGET, f.bits)
-    iso.s(ISO_NEW_TARGET, new_target.bits)
-    let r = Val { bits: Sys.call3(entry, iso.addr, args.len(), base) }
-    iso.s(ISO_NEW_TARGET, old_new_target)
-    iso.s(ISO_CALL_TARGET, old_target)
+    if builtin {
+        push_builtin_frame(iso, base, caller, FRAME_BUILTIN | (if new_target == iso.undefined() { 0 } else { FRAME_CONSTRUCT }), f, n, new_target)
+    } else {
+        iso.s(ISO_REGISTERS_TOP, base)
+        iso.s(ISO_CALL_TARGET, f.bits)
+        iso.s(ISO_NEW_TARGET, new_target.bits)
+    }
+    let r = Val { bits: Sys.call3(entry, iso.addr, base, n) }
+    iso.s(ISO_FRAME, caller)
     iso.set_root(R_CURRENT_CONTEXT, context)
-    iso.s(ISO_REGISTERS_TOP, base)
+    iso.s(ISO_REGISTERS_TOP, top)
     if r == iso.root(R_EXCEPTION) { fail JsThrow {} }
     r
+}
+/// The frame of a builtin under its arguments, whose receiver is at `args`. The builtin's context is R_CURRENT_CONTEXT.
+@inline(always)
+@overflow(wrap)
+pub fn push_builtin_frame(iso: Iso, args: u64, caller: u64, flags: u32, f: Val, argc: u64, new_target: Val) needs { std.Unsafe } {
+    let fp = args - FRAME_ARGUMENTS
+    st(fp + FRAME_RETURN, smi_u(flags.to_u64()).bits)
+    st(fp, caller)
+    st(fp - FRAME_CONTEXT, iso.root(R_CURRENT_CONTEXT).bits)
+    st(fp - FRAME_FUNCTION, f.bits)
+    st(fp - FRAME_ARGC, smi_u(argc).bits)
+    st(fp - FRAME_NEW_TARGET, new_target.bits)
+    iso.s(ISO_REGISTERS_TOP, args - BUILTIN_FRAME_BYTES)
+    iso.s(ISO_FRAME, fp)
 }
 fn stack_overflow_value(iso: Iso) -> Val needs { Rt } fails { JsThrow } {
     throw_stack_overflow(iso)?
