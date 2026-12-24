@@ -206,7 +206,7 @@ fn ObjectModel.for_in(m: ObjectModel, o: u64) -> Vec<u64> {
 // ---- the real objects
 
 /// Everything the test holds on to: `values` starts with undefined; getter i returns values[i], setter i leaves i * 100 + the index of its value.
-struct Bench { iso: Iso, objects: RootList, values: RootList, keys: RootList, getters: RootList, setters: RootList }
+struct Bench { iso: Iso, objects: RootList, values: RootList, keys: RootList, getters: RootList, setters: RootList, proxies: RootList }
 
 extern service TestNatives {
     @c_symbol("v8b_TestGetter") fn getter() -> std.ffi.CFn<u64>
@@ -238,7 +238,7 @@ fn native_function(iso: Iso, builtin: u64) -> Val needs { Rt } { new_js_function
 fn new_bench(iso: Iso, m: ObjectModel, getter: u64, setter: u64) -> Bench needs { Rt } {
     set_builtin_entry(iso, 1001, getter)
     set_builtin_entry(iso, 1002, setter)
-    let b = Bench { iso: iso, objects: RootList.new(iso), values: RootList.new(iso), keys: RootList.new(iso), getters: RootList.new(iso), setters: RootList.new(iso) }
+    let b = Bench { iso: iso, objects: RootList.new(iso), values: RootList.new(iso), keys: RootList.new(iso), getters: RootList.new(iso), setters: RootList.new(iso), proxies: RootList.new(iso) }
     for name in MODEL_KEYS { let _ = b.keys.push(intern(iso, name)) }
     for _ in 0..2 { let _ = b.keys.push(new_symbol(iso)) }
     let _ = b.values.push(iso.undefined())
@@ -276,6 +276,7 @@ fn Bench.add_object(b: Bench, mut m: ObjectModel, way: u64) needs { Rt } {
     if array { model.properties.push(ModelProperty { key: LENGTH_KEY, accessor: false, value: NUMBER + (if way == 5 { 3 } else { 0 }), getter: NONE_YET, setter: NONE_YET, writable: true, enumerable: false, configurable: false }) }
     m.objects.push(model)
     let _ = b.objects.push(o)
+    let _ = b.proxies.push(no_throw(iso, try new_proxy(iso, o, object_create(iso, iso.null()), false)))
 }
 fn Bench.descriptor(b: Bench, d: ModelDescriptor) -> PropertyDescriptor needs { Rt } {
     let r = PropertyDescriptor.new()
@@ -288,9 +289,9 @@ fn Bench.descriptor(b: Bench, d: ModelDescriptor) -> PropertyDescriptor needs { 
     r
 }
 /// The own properties and their order, and what gets, `in` and for-in see.
-fn Bench.compare(b: Bench, m: ObjectModel, o: u64) needs { Rt } {
+fn Bench.compare(b: Bench, m: ObjectModel, o: u64, objects: RootList) needs { Rt } {
     let iso = b.iso
-    let real = b.objects.get(o)
+    let real = objects.get(o)
     let expected = m.keys(o)
     let keys = no_throw(iso, try own_property_keys(iso, real))
     if !(fa_len(keys) == expected.len()) { let _ = fatal<bool>("own keys: ${joined(iso, keys)}") }
@@ -315,13 +316,15 @@ fn Bench.compare(b: Bench, m: ObjectModel, o: u64) needs { Rt } {
         assert no_throw(iso, try has_property(iso, real, b.key(k))) == (v != NONE_YET)
         assert same_value(no_throw(iso, try get_property(iso, real, b.key(k))), if v == NONE_YET { iso.undefined() } else { b.val(v) })
     }
+    assert no_throw(iso, try is_extensible(iso, real)) == m.objects[o].extensible
+    assert no_throw(iso, try test_integrity_level(iso, real, SEALED)) == m.test_integrity(o, false)
+    assert no_throw(iso, try test_integrity_level(iso, real, FROZEN)) == m.test_integrity(o, true)
+    // for-in gets all keys of a proxy; its loop asks which are enumerable.
+    if is_js_proxy(real) { return }
     let looped = no_throw(iso, try for_in_keys(iso, real))
     let wanted = m.for_in(o)
     if !(fa_len(looped) == wanted.len()) { let _ = fatal<bool>("for-in: ${joined(iso, looped)}") }
     for i in 0..wanted.len() { if !(same_value(fa_get(looped, i), b.keys.get(wanted[i]))) { let _ = fatal<bool>("for-in $i: ${joined(iso, looped)}") } }
-    assert no_throw(iso, try is_extensible(iso, real)) == m.objects[o].extensible
-    assert no_throw(iso, try test_integrity_level(iso, real, SEALED)) == m.test_integrity(o, false)
-    assert no_throw(iso, try test_integrity_level(iso, real, FROZEN)) == m.test_integrity(o, true)
 }
 /// The model's object and its prototypes, for failures.
 fn ObjectModel.describe(m: ObjectModel, o: u64) -> str {
@@ -360,17 +363,19 @@ fn Bench.step(b: Bench, mut m: ObjectModel, mut r: std.rand.Rng) needs { Rt } {
     let v = if is_length { NUMBER + [0u64, 1, 2, 4, 10, 41, 1500, 70000, 4294967295][pick(mut r, 9)] } else { pick(mut r, POOL_SIZE) }
     let what = pick(mut r, 100)
     m.log.push("$o: $what key ${text_of(iso, b.keys.get(k))} value $v ${elements_kind_name(js_elements_kind(real))} dictionary ${map_is_dictionary(real.map())}")
+    // A proxy without traps does what its target does.
+    let via = if pick(mut r, 4) == 0 { b.proxies.get(o) } else { real }
     match what {
         x if x <= 44 => {
             // A setter leaves a mark. `length` of a prototype that is an array is not a number here.
             m.last_set = NONE_YET
             let expected = m.set(o, k, v)
-            if !(no_throw(iso, try set_property(iso, real, b.key(k), b.val(v), .ReturnFalse)) == expected) { let _ = fatal<bool>("set ${text_of(iso, b.keys.get(k))} to $v should be $expected: ${instance_type_name(map_type(real.map()))} ${elements_kind_name(js_elements_kind(real))} ${m.describe(o)}") }
+            if !(no_throw(iso, try set_property(iso, via, b.key(k), b.val(v), .ReturnFalse)) == expected) { let _ = fatal<bool>("set ${text_of(iso, b.keys.get(k))} to $v should be $expected: ${instance_type_name(map_type(real.map()))} ${elements_kind_name(js_elements_kind(real))} ${m.describe(o)}") }
             if m.last_set != NONE_YET && !is_length { if !(same_value(look(iso, b.setters.get(m.last_set / 100), "result"), b.val(v))) { let _ = fatal<bool>("the setter's argument") } }
         }
         x if x <= 62 => {
             let expected = m.delete(o, k)
-            if !(no_throw(iso, try delete_property(iso, real, b.key(k), .ReturnFalse)) == expected) { let _ = fatal<bool>("delete ${text_of(iso, b.keys.get(k))} should be $expected ${elements_kind_name(js_elements_kind(real))} ${m.describe(o)}") }
+            if !(no_throw(iso, try delete_property(iso, via, b.key(k), .ReturnFalse)) == expected) { let _ = fatal<bool>("delete ${text_of(iso, b.keys.get(k))} should be $expected ${elements_kind_name(js_elements_kind(real))} ${m.describe(o)}") }
         }
         x if x <= 90 => {
             let d = ModelDescriptor { value: NONE_YET, getter: NONE_YET, setter: NONE_YET, writable: 2, enumerable: pick(mut r, 3).to_u8(), configurable: if pick(mut r, 3) == 0 { 0 } else { 1 } }
@@ -387,20 +392,20 @@ fn Bench.step(b: Bench, mut m: ObjectModel, mut r: std.rand.Rng) needs { Rt } {
                 }
             }
             let expected = m.define(o, k, d)
-            if !(no_throw(iso, try define_own_property(iso, real, b.key(k), b.descriptor(d), .ReturnFalse)) == expected) { let _ = fatal<bool>("define ${text_of(iso, b.keys.get(k))} should be $expected: value ${d.value} get ${d.getter} set ${d.setter} ${d.writable}${d.enumerable}${d.configurable} ${elements_kind_name(js_elements_kind(real))} ${m.describe(o)}") }
+            if !(no_throw(iso, try define_own_property(iso, via, b.key(k), b.descriptor(d), .ReturnFalse)) == expected) { let _ = fatal<bool>("define ${text_of(iso, b.keys.get(k))} should be $expected: value ${d.value} get ${d.getter} set ${d.setter} ${d.writable}${d.enumerable}${d.configurable} ${elements_kind_name(js_elements_kind(real))} ${m.describe(o)}") }
         }
         x if x <= 95 => {
             let p = if pick(mut r, 3) == 0 { NONE_YET } else { pick(mut r, m.objects.len()) }
             m.log.push("$o: prototype $p")
             let expected = m.set_prototype(o, p)
-            if !(no_throw(iso, try set_prototype(iso, real, if p == NONE_YET { iso.null() } else { b.objects.get(p) }, true, .ReturnFalse)) == expected) { let _ = fatal<bool>("set the prototype") }
+            if !(no_throw(iso, try set_prototype(iso, via, if p == NONE_YET { iso.null() } else { b.objects.get(p) }, true, .ReturnFalse)) == expected) { let _ = fatal<bool>("set the prototype") }
         }
         96 => {
             m.objects[o].extensible = false
-            assert no_throw(iso, try prevent_extensions(iso, real, .ReturnFalse))
+            assert no_throw(iso, try prevent_extensions(iso, via, .ReturnFalse))
         }
-        97 => assert no_throw(iso, try set_integrity_level(iso, real, SEALED, .ReturnFalse)) == m.set_integrity(o, false),
-        98 => assert no_throw(iso, try set_integrity_level(iso, real, FROZEN, .ReturnFalse)) == m.set_integrity(o, true),
+        97 => assert no_throw(iso, try set_integrity_level(iso, via, SEALED, .ReturnFalse)) == m.set_integrity(o, false),
+        98 => assert no_throw(iso, try set_integrity_level(iso, via, FROZEN, .ReturnFalse)) == m.set_integrity(o, true),
         _ => if m.objects.len() < 40 { b.add_object(mut m, pick(mut r, 6)) },
     }
 }
@@ -415,10 +420,10 @@ fn run_model(iso: Iso, seed: u64, steps: u64, getter: u64, setter: u64) needs { 
     for i in 0..steps {
         b.step(mut m, mut r)
         if MODEL_DEBUG || i % 32 == 0 { verify_heap(iso, false) }
-        if MODEL_DEBUG { for o in 0..m.objects.len() { b.compare(m, o) } } else if i % 8 == 0 { b.compare(m, pick(mut r, m.objects.len())) }
+        if MODEL_DEBUG { for o in 0..m.objects.len() { b.compare(m, o, b.objects) } } else if i % 8 == 0 { b.compare(m, pick(mut r, m.objects.len()), if pick(mut r, 3) == 0 { b.proxies } else { b.objects }) }
     }
-    for o in 0..m.objects.len() { b.compare(m, o) }
-    for l in [b.objects, b.values, b.keys, b.getters, b.setters] { l.release(iso) }
+    for o in 0..m.objects.len() { b.compare(m, o, b.objects) }
+    for l in [b.objects, b.values, b.keys, b.getters, b.setters, b.proxies] { l.release(iso) }
 }
 
 test "model: random operations on objects" (seed: u64) { provide { std.Unsafe } { provide { Sys } { provide { TestNatives } {
