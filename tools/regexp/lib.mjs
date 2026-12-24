@@ -14,7 +14,14 @@ export function runBlood(bin, mode, cases, tmp, extra = []) {
 }
 
 // Like runBlood, but survives crashes and hangs of the binary: the case that caused it gets the answer CRASH.
-export function runBloodSafe(bin, mode, cases, tmp, timeout = 20000, crashes = { left: 40 }) {
+export function runBloodSafe(bin, mode, cases, tmp, timeout = 20000, crashes = { left: 40, slow: new Set() }) {
+  // One case without an answer is enough for a pattern.
+  const skip = cases.map(c => crashes.slow.has(c.pattern));
+  if (skip.includes(true)) {
+    const rest = runBloodSafe(bin, mode, cases.filter((_, i) => !skip[i]), tmp, timeout, crashes);
+    let k = 0;
+    return skip.map(x => x ? 'CRASH timeout' : rest[k++]);
+  }
   if (!cases.length) return [];
   if (cases.length > 20000) {
     let all = [];
@@ -27,7 +34,7 @@ export function runBloodSafe(bin, mode, cases, tmp, timeout = 20000, crashes = {
     return out.split('\n').slice(0, -1);
   } catch (e) {
     if (cases.length === 1) {
-      if (e.signal !== 'SIGTERM') crashes.left--;
+      if (e.signal === 'SIGTERM') crashes.slow.add(cases[0].pattern); else crashes.left--;
       return ['CRASH ' + (e.signal === 'SIGTERM' ? 'timeout' : String(e.stderr).split('\n').slice(0, 2).join(' | '))];
     }
     if (crashes.left <= 0) return cases.map(() => 'CRASH (not run)');
