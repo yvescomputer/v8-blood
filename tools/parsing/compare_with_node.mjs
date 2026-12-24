@@ -4,7 +4,6 @@
 //
 // RUNNER is a build of v8.parsing.parse_runner.main. With --mutate, N changed copies are made of the files given (a token
 // removed, doubled, swapped, or replaced), so that nearly all of them have a syntax error somewhere.
-// Regular expressions are checked by another part of the port: differences by an error in one are counted apart.
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
@@ -116,7 +115,7 @@ const isVersion = (a, b, text) =>
   /import\s*\.?\s*source/.test(text) ||
   // `get`, `set`, `static` and others with escapes are names where a modifier cannot stand.
   (/^Keyword must not contain/.test(a[1] ?? '') && /\\u/.test(text));
-let version = 0, natives = 0, same = 0, sameErrors = 0, verdict = 0, message = 0, position = 0, regexp = 0, missing = 0, shown = 0;
+let version = 0, natives = 0, same = 0, sameErrors = 0, verdict = 0, message = 0, position = 0, missing = 0, shown = 0;
 const say = (kind, file, a, b) => { if (shown++ < show) console.log(`${kind} ${file}\n    v8:    ${JSON.stringify(a)}\n    blood: ${JSON.stringify(b)}`); };
 for (const [module, file] of cases) {
   const text = fs.readFileSync(file, 'utf8');
@@ -124,7 +123,6 @@ for (const [module, file] of cases) {
   const b = ours.get((module ? 'module:' : '') + file);
   if (!b) { missing++; continue; }
   if (a[0] === 'other') { say('OTHER', file, a, b); continue; }
-  if (a[0] === 'error' && /^Invalid regular expression: \//.test(a[1]) && a[1] !== b[3]) { regexp++; continue; }
   if (isNative(a, 1) !== isNative(b, 3)) { natives++; continue; }
   if ((a[0] !== b[0] || a[1] !== b.slice(3).join('\t') || /^Private/.test(a[1])) && isVersion(a, b, text)) { version++; continue; }
   if (a[0] !== b[0]) { verdict++; say('VERDICT', file, a, b); continue; }
@@ -134,4 +132,4 @@ for (const [module, file] of cases) {
   if (a[2] !== -1 && (a[2] !== line || a[3] !== column || (a[4] !== length && a[4] !== 1))) { position++; say('POSITION', file, a, [...b, line, column, length]); continue; }
   sameErrors++;
 }
-console.log(`cases ${cases.length}: both accept ${same}, same error ${sameErrors}; differ in accepting ${verdict}, in text ${message}, in position ${position}; regexp errors ${regexp}; other runtime functions ${natives}; known differences of versions ${version}; no answer ${missing}`);
+console.log(`cases ${cases.length}: both accept ${same}, same error ${sameErrors}; differ in accepting ${verdict}, in text ${message}, in position ${position}; other runtime functions ${natives}; known differences of versions ${version}; no answer ${missing}`);
