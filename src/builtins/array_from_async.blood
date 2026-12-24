@@ -1,5 +1,176 @@
-/// Array.fromAsync.
+/// Array.fromAsync: two state machines, one for iterables and one for array-like objects, that go on when a promise settles.
 /// Port of V8 src/builtins/array-from-async.tq
 namespace v8
 
-fn array_from_async(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } { unimplemented<Val>("Array.fromAsync") }
+/// ArrayFromAsyncLabels
+const FA_GET_ITERATOR_STEP: i32 = 0
+const FA_CHECK_ITERATOR_VALUE: i32 = 1
+const FA_ADD_MAPPED_ITERATOR_VALUE: i32 = 3
+const FA_GET_ARRAY_LIKE_VALUE: i32 = 5
+const FA_CHECK_ARRAY_LIKE_VALUE: i32 = 6
+const FA_ADD_ARRAY_LIKE_VALUE: i32 = 8
+const FA_CLOSE_ASYNC_ITERATOR: i32 = 10
+const FA_REJECT_PROMISE: i32 = 11
+
+// The slots of the context of the closures: ArrayFromAsyncIterableResolveContextSlots and ArrayFromAsyncArrayLikeResolveContextSlots in one
+const FA_STEP: u64 = MIN_CONTEXT_SLOTS
+const FA_AWAITED: u64 = MIN_CONTEXT_SLOTS + 1
+const FA_INDEX: u64 = MIN_CONTEXT_SLOTS + 2
+const FA_PROMISE: u64 = MIN_CONTEXT_SLOTS + 3
+const FA_ON_FULFILLED: u64 = MIN_CONTEXT_SLOTS + 4
+const FA_ON_REJECTED: u64 = MIN_CONTEXT_SLOTS + 5
+const FA_ARRAY: u64 = MIN_CONTEXT_SLOTS + 6
+/// The iterator, or the array-like object
+const FA_SOURCE: u64 = MIN_CONTEXT_SLOTS + 7
+/// The next method, or the length
+const FA_NEXT: u64 = MIN_CONTEXT_SLOTS + 8
+const FA_ERROR: u64 = MIN_CONTEXT_SLOTS + 9
+const FA_MAP_FUNCTION: u64 = MIN_CONTEXT_SLOTS + 10
+const FA_THIS: u64 = MIN_CONTEXT_SLOTS + 11
+
+pub fn define_array_from_async_closures(iso: Iso) needs { Rt } {
+    let e = entry_id()
+    define_internal_closure(iso, CL_ARRAY_FROM_ASYNC_ITERABLE_ON_FULFILLED, Sys.entry(e, |i, a| js(i, try from_async_settled(i, a.arg(i, 0), true, true))), 1)
+    define_internal_closure(iso, CL_ARRAY_FROM_ASYNC_ITERABLE_ON_REJECTED, Sys.entry(e, |i, a| js(i, try from_async_settled(i, a.arg(i, 0), true, false))), 1)
+    define_internal_closure(iso, CL_ARRAY_FROM_ASYNC_ARRAY_LIKE_ON_FULFILLED, Sys.entry(e, |i, a| js(i, try from_async_settled(i, a.arg(i, 0), false, true))), 1)
+    define_internal_closure(iso, CL_ARRAY_FROM_ASYNC_ARRAY_LIKE_ON_REJECTED, Sys.entry(e, |i, a| js(i, try from_async_settled(i, a.arg(i, 0), false, false))), 1)
+}
+/// ArrayFromAsyncIterableOnFulfilled and the three like it
+fn from_async_settled(iso: Iso, v: Val, iterable: bool, fulfilled: bool) -> Val needs { Rt } fails { JsThrow } {
+    let c = iso.root(R_CURRENT_CONTEXT)
+    if fulfilled { ctx_set(iso, c, FA_AWAITED, v) } else if !iterable || ctx_get(c, FA_STEP) != smi(FA_REJECT_PROMISE) {
+        ctx_set(iso, c, FA_STEP, smi(if iterable { FA_CLOSE_ASYNC_ITERATOR } else { FA_REJECT_PROMISE }))
+        ctx_set(iso, c, FA_ERROR, v)
+    }
+    if iterable { from_async_iterable(iso, c)? } else { from_async_array_like(iso, c)? }
+    iso.undefined()
+}
+fn new_from_async_context(iso: Iso, step: i32, promise: Val, array: Val, source: Val, next: Val, f: Val, this: Val, on_fulfilled: u64, on_rejected: u64) -> Val needs { Rt } {
+    let u = iso.undefined()
+    let c = new_closure_context(iso, [smi(step), u, SMI_ZERO, promise, u, u, array, source, next, u, f, this])
+    ctx_set(iso, c, FA_ON_FULFILLED, new_internal_closure(iso, on_fulfilled, c))
+    ctx_set(iso, c, FA_ON_REJECTED, new_internal_closure(iso, on_rejected, c))
+    c
+}
+/// ArrayFromAsyncAwaitPoint: goes on at `step` when the value has settled.
+fn from_async_await(iso: Iso, c: Val, step: i32, v: Val) needs { Rt } fails { JsThrow } {
+    ctx_set(iso, c, FA_STEP, smi(step))
+    let p = promise_resolve(iso, nc(iso, NC_PROMISE_FUNCTION), v)?
+    perform_promise_then(iso, p, ctx_get(c, FA_ON_FULFILLED), ctx_get(c, FA_ON_REJECTED), iso.undefined())?
+}
+/// Adds the value to the array, and gives the index after it.
+fn from_async_add(iso: Iso, c: Val, v: Val) needs { Rt } fails { JsThrow } {
+    let i = ctx_get(c, FA_INDEX).usmi()
+    create_at(iso, ctx_get(c, FA_ARRAY), i, v)?
+    ctx_set(iso, c, FA_INDEX, smi_u(i + 1))
+}
+fn from_async_done(iso: Iso, c: Val) needs { Rt } fails { JsThrow } {
+    let array = ctx_get(c, FA_ARRAY)
+    set_length_property(iso, array, ctx_get(c, FA_INDEX).usmi())?
+    resolve_promise(iso, ctx_get(c, FA_PROMISE), array)?
+}
+fn from_async_reject(iso: Iso, c: Val) needs { Rt } fails { JsThrow } { reject_promise(iso, ctx_get(c, FA_PROMISE), ctx_get(c, FA_ERROR))? }
+
+/// CreateArrayFromIterableAsynchronously
+fn from_async_iterable(iso: Iso, c: Val) needs { Rt } fails { JsThrow } {
+    let r = try run_from_async_iterable(iso, c)
+    if r is .Ok(_) { return }
+    ctx_set(iso, c, FA_ERROR, take_exception(iso)?)
+    if !from_async_close(iso, c)? { from_async_reject(iso, c)? }
+}
+fn run_from_async_iterable(iso: Iso, c: Val) needs { Rt } fails { JsThrow } {
+    let step = ctx_get(c, FA_STEP).smi()
+    let f = ctx_get(c, FA_MAP_FUNCTION)
+    if step == FA_CLOSE_ASYNC_ITERATOR || step == FA_REJECT_PROMISE {
+        if step == FA_REJECT_PROMISE || !from_async_close(iso, c)? { from_async_reject(iso, c)? }
+        return
+    }
+    if step == FA_CHECK_ITERATOR_VALUE {
+        let r = ctx_get(c, FA_AWAITED)
+        if !is_js_receiver(r) { return type_error<()>(iso, .IteratorResultNotAnObject, [new_string(iso, "Array.fromAsync")])? }
+        if iterator_complete(iso, r)? { return from_async_done(iso, c)? }
+        let v = iterator_value(iso, r)?
+        if f != iso.undefined() {
+            let mapped = call(iso, f, ctx_get(c, FA_THIS), [v, ctx_get(c, FA_INDEX)])?
+            return from_async_await(iso, c, FA_ADD_MAPPED_ITERATOR_VALUE, mapped)?
+        }
+        from_async_add(iso, c, v)?
+    }
+    if step == FA_ADD_MAPPED_ITERATOR_VALUE { from_async_add(iso, c, ctx_get(c, FA_AWAITED))? }
+    let next = call(iso, ctx_get(c, FA_NEXT), ctx_get(c, FA_SOURCE), [])?
+    from_async_await(iso, c, FA_CHECK_ITERATOR_VALUE, next)?
+}
+/// ArrayFromAsyncAsyncIteratorCloseOnException: whether the promise will be rejected after the iterator has closed. If not, there is
+/// nothing to wait for.
+fn from_async_close(iso: Iso, c: Val) -> bool needs { Rt } fails { JsThrow } {
+    let r = try from_async_call_return(iso, c)
+    if r is .Ok(waits) { return waits }
+    let _ = take_exception(iso)?
+    false
+}
+fn from_async_call_return(iso: Iso, c: Val) -> bool needs { Rt } fails { JsThrow } {
+    let it = ctx_get(c, FA_SOURCE)
+    let method = get_named(iso, it, iso.root(R_RETURN_STRING))?
+    if is_null_or_undefined(iso, method) { return false }
+    from_async_await(iso, c, FA_REJECT_PROMISE, call(iso, method, it, [])?)?
+    true
+}
+
+/// CreateArrayFromArrayLikeAsynchronously
+fn from_async_array_like(iso: Iso, c: Val) needs { Rt } fails { JsThrow } {
+    let r = try run_from_async_array_like(iso, c)
+    if r is .Ok(_) { return }
+    ctx_set(iso, c, FA_ERROR, take_exception(iso)?)
+    from_async_reject(iso, c)?
+}
+fn run_from_async_array_like(iso: Iso, c: Val) needs { Rt } fails { JsThrow } {
+    let step = ctx_get(c, FA_STEP).smi()
+    let f = ctx_get(c, FA_MAP_FUNCTION)
+    if step == FA_REJECT_PROMISE { return from_async_reject(iso, c)? }
+    if step == FA_CHECK_ARRAY_LIKE_VALUE && f != iso.undefined() {
+        let mapped = call(iso, f, ctx_get(c, FA_THIS), [ctx_get(c, FA_AWAITED), ctx_get(c, FA_INDEX)])?
+        return from_async_await(iso, c, FA_ADD_ARRAY_LIKE_VALUE, mapped)?
+    }
+    if step != FA_GET_ARRAY_LIKE_VALUE { from_async_add(iso, c, ctx_get(c, FA_AWAITED))? }
+    let i = ctx_get(c, FA_INDEX).usmi()
+    if i.to_f64() >= number_value(ctx_get(c, FA_NEXT)) { return from_async_done(iso, c)? }
+    from_async_await(iso, c, FA_CHECK_ARRAY_LIKE_VALUE, get_at(iso, ctx_get(c, FA_SOURCE), i)?)?
+}
+
+/// https://tc39.es/ecma262/#sec-array.fromasync
+fn array_from_async(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let promise = new_promise(iso)?
+    let r = try start_from_async(iso, a, promise)
+    if r is .Err(_) { reject_promise(iso, promise, take_exception(iso)?)? }
+    promise
+}
+/// GetMethod, with the error for a method that isn't callable
+fn iterator_method_of(iso: Iso, items: Val, symbol: Val, asynchronous: bool) -> Val needs { Rt } fails { JsThrow } {
+    let m = get_named(iso, items, symbol)?
+    if is_null_or_undefined(iso, m) { return iso.undefined() }
+    if is_callable(m) { return m }
+    let name = new_string(iso, "Array.fromAsync")
+    if asynchronous { type_error<Val>(iso, .FirstArgumentAsyncIteratorSymbolNonCallable, [name])? } else { type_error<Val>(iso, .FirstArgumentIteratorSymbolNonCallable, [name])? }
+}
+fn start_from_async(iso: Iso, a: Args, promise: Val) needs { Rt } fails { JsThrow } {
+    let constructor = a.receiver()
+    let items = a.arg(iso, 0)
+    let f = a.arg(iso, 1)
+    let this = a.arg(iso, 2)
+    if f != iso.undefined() && !is_callable(f) { return type_error<()>(iso, .CalledNonCallable, [f])? }
+    let asynchronous = iterator_method_of(iso, items, iso.root(R_ASYNC_ITERATOR_SYMBOL), true)?
+    let synchronous = if asynchronous == iso.undefined() { iterator_method_of(iso, items, iso.root(R_ITERATOR_SYMBOL), false)? } else { asynchronous }
+    if synchronous == iso.undefined() {
+        let source = to_object(iso, items, NO_VAL)?
+        let n = array_like_length(iso, source)?
+        let len = new_number(iso, n.to_f64())
+        let array = if is_constructor(constructor) { construct(iso, constructor, [len], constructor)? } else { array_create(iso, n)? }
+        let c = new_from_async_context(iso, FA_GET_ARRAY_LIKE_VALUE, promise, array, source, len, f, this, CL_ARRAY_FROM_ASYNC_ARRAY_LIKE_ON_FULFILLED, CL_ARRAY_FROM_ASYNC_ARRAY_LIKE_ON_REJECTED)
+        return from_async_array_like(iso, c)?
+    }
+    let it = get_iterator_with(iso, items, synchronous)?
+    if asynchronous == iso.undefined() { it = get_iterator_direct(iso, new_async_from_sync_iterator(iso, it.object)?)? }
+    let array = if is_constructor(constructor) { construct(iso, constructor, [], constructor)? } else { array_create(iso, 0)? }
+    let c = new_from_async_context(iso, FA_GET_ITERATOR_STEP, promise, array, it.object, it.next, f, this, CL_ARRAY_FROM_ASYNC_ITERABLE_ON_FULFILLED, CL_ARRAY_FROM_ASYNC_ITERABLE_ON_REJECTED)
+    from_async_iterable(iso, c)?
+}
