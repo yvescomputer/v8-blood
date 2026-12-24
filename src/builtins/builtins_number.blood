@@ -1,4 +1,169 @@
-/// The builtins of Number. Nothing of them is ported yet; V8 has them in builtins-number.cc, builtins-number-gen.cc, number.tq of src/builtins.
+/// The builtins of Number.
+/// Port of V8 src/builtins/builtins-number.cc, builtins-number-gen.cc, number.tq (the JavaScript functions), NumberConstructor of
+/// constructor.tq, and src/runtime/runtime-numbers.cc
+///
+/// V8 without Intl prints toLocaleString like toString. Here it prints the default format of en-US, which is what an embedder with Intl shows.
 namespace v8
 
-pub fn install_number_builtins(iso: Iso, native: Val, global: Val) needs { Rt } {}
+pub fn install_number_builtins(iso: Iso, native: Val, global: Val) needs { Rt } {
+    let e = entry_id()
+    let f = ctx_get(native, NC_NUMBER_FUNCTION)
+    set_builtin_code(iso, f, Sys.entry(e, |i, a| js(i, try number_constructor(i, a))))
+    let p = function_prototype(f)
+    let _ = install_function(iso, p, "toExponential", Sys.entry(e, |i, a| js(i, try number_to_exponential(i, a))), 1, false)
+    let _ = install_function(iso, p, "toFixed", Sys.entry(e, |i, a| js(i, try number_to_fixed(i, a))), 1, false)
+    let _ = install_function(iso, p, "toPrecision", Sys.entry(e, |i, a| js(i, try number_to_precision(i, a))), 1, false)
+    let _ = install_function(iso, p, "toString", Sys.entry(e, |i, a| js(i, try number_prototype_to_string(i, a))), 1, false)
+    let _ = install_function(iso, p, "valueOf", Sys.entry(e, |i, a| js(i, try to_this_value(i, a.receiver(), .Number, "Number.prototype.valueOf"))), 0, true)
+    let _ = install_function(iso, p, "toLocaleString", Sys.entry(e, |i, a| js(i, try number_to_locale_string(i, a))), 0, false)
+    let _ = install_function(iso, f, "isFinite", Sys.entry(e, |i, a| i.boolean(is_finite_number(a.arg(i, 0)))), 1, true)
+    let _ = install_function(iso, f, "isInteger", Sys.entry(e, |i, a| i.boolean(is_integer_value(a.arg(i, 0)))), 1, true)
+    let _ = install_function(iso, f, "isNaN", Sys.entry(e, |i, a| i.boolean(is_nan_value(a.arg(i, 0)))), 1, true)
+    let _ = install_function(iso, f, "isSafeInteger", Sys.entry(e, |i, a| i.boolean(is_safe_integer_value(a.arg(i, 0)))), 1, true)
+    let parse_float = install_function(iso, f, "parseFloat", Sys.entry(e, |i, a| js(i, try number_parse_float(i, a.arg(i, 0)))), 1, true)
+    add_property(iso, global, intern(iso, "parseFloat"), parse_float, DONT_ENUM)
+    ctx_set(iso, native, NC_GLOBAL_PARSE_FLOAT_FUN, parse_float)
+    let parse_int = install_function(iso, f, "parseInt", Sys.entry(e, |i, a| js(i, try number_parse_int(i, a.arg(i, 0), a.arg(i, 1)))), 2, true)
+    add_property(iso, global, intern(iso, "parseInt"), parse_int, DONT_ENUM)
+    ctx_set(iso, native, NC_GLOBAL_PARSE_INT_FUN, parse_int)
+    install_constant(iso, f, "MAX_VALUE", new_number(iso, 1.7976931348623157e308))
+    install_constant(iso, f, "MIN_VALUE", new_number(iso, 5e-324))
+    install_constant(iso, f, "NaN", iso.root(R_NAN_VALUE))
+    install_constant(iso, f, "NEGATIVE_INFINITY", new_number(iso, -std.f64.INFINITY))
+    install_constant(iso, f, "POSITIVE_INFINITY", iso.root(R_INFINITY_VALUE))
+    install_constant(iso, f, "MAX_SAFE_INTEGER", new_number(iso, v8.numbers.MAX_SAFE_INTEGER))
+    install_constant(iso, f, "MIN_SAFE_INTEGER", new_number(iso, v8.numbers.MIN_SAFE_INTEGER))
+    install_constant(iso, f, "EPSILON", new_number(iso, 2.220446049250313e-16))
+    install_constant(iso, global, "Infinity", iso.root(R_INFINITY_VALUE))
+    install_constant(iso, global, "NaN", iso.root(R_NAN_VALUE))
+    install_constant(iso, global, "undefined", iso.undefined())
+}
+
+fn number_constructor(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let n = if a.count() == 0 { SMI_ZERO } else { to_numeric(iso, a.arg(iso, 0))? }
+    if is_bigint(n) { n = bigint_to_number(iso, n) }
+    if !a.is_construct(iso) { return n }
+    let o = new_js_object_from_map(iso, derived_map(iso, a.target(), a.new_target())?)
+    store_field(iso, o, JS_PRIMITIVE_WRAPPER_VALUE, n)
+    o
+}
+
+pub fn is_finite_number(v: Val) -> bool needs { std.Unsafe } { is_number(v) && (v.is_smi() || is_finite_double(number_value(v))) }
+pub fn is_finite_double(x: f64) -> bool { x - x == 0.0 }
+pub fn is_nan_value(v: Val) -> bool needs { std.Unsafe } { is_number(v) && number_value(v) != number_value(v) }
+/// IsInteger of builtins-number.tq
+pub fn is_integer_value(v: Val) -> bool needs { std.Unsafe } {
+    if v.is_smi() { return true }
+    if !is_number(v) { return false }
+    let x = number_value(v)
+    is_finite_double(x) && v8.numbers.double_to_integer(x) == x
+}
+pub fn is_safe_integer_value(v: Val) -> bool needs { std.Unsafe } { is_integer_value(v) && std.f64.abs(number_value(v)) <= v8.numbers.MAX_SAFE_INTEGER }
+
+/// The number that a method of the prototype is called on: it, or the value of a wrapper.
+fn this_number(iso: Iso, a: Args, method: str) -> Val needs { Rt } fails { JsThrow } {
+    let v = a.receiver()
+    if has_type(v, JS_PRIMITIVE_WRAPPER_TYPE) { v = v.f(JS_PRIMITIVE_WRAPPER_VALUE) }
+    if !is_number(v) { return type_error<Val>(iso, .NotGeneric, [new_string(iso, method), intern(iso, "Number")])? }
+    v
+}
+/// The text of a number that is not finite, or NO_VAL
+fn non_finite_text(iso: Iso, x: f64) -> Val needs { Rt } {
+    if x != x { return iso.root(R_CAP_NAN_STRING) }
+    if x == std.f64.INFINITY { return iso.root(R_CAP_INFINITY_STRING) }
+    if x == -std.f64.INFINITY { return iso.root(R_MINUS_INFINITY_STRING) }
+    NO_VAL
+}
+fn digits_argument(iso: Iso, a: Args) -> f64 needs { Rt } fails { JsThrow } { number_value(to_integer(iso, a.arg(iso, 0))?) }
+
+fn number_to_exponential(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let x = number_value(this_number(iso, a, "Number.prototype.toExponential")?)
+    let digits = digits_argument(iso, a)?
+    let special = non_finite_text(iso, x)
+    if special != NO_VAL { return special }
+    if digits < 0.0 || digits > v8.numbers.MAX_FRACTION_DIGITS.to_f64() { throw_range_error(iso, .NumberFormatRange, [new_string(iso, "toExponential()")])? }
+    let out = std.bytes.Bytes.new()
+    v8.numbers.double_to_exponential(x, if a.arg(iso, 0) == iso.undefined() { .None } else { .Some(digits.to_u64()) }, mut out)
+    new_string_latin1(iso, out)
+}
+fn number_to_fixed(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let x = number_value(this_number(iso, a, "Number.prototype.toFixed")?)
+    let digits = digits_argument(iso, a)?
+    if digits < 0.0 || digits > v8.numbers.MAX_FRACTION_DIGITS.to_f64() { throw_range_error(iso, .NumberFormatRange, [new_string(iso, "toFixed() digits")])? }
+    let special = non_finite_text(iso, x)
+    if special != NO_VAL { return special }
+    let out = std.bytes.Bytes.new()
+    v8.numbers.double_to_fixed(x, digits.to_u64(), mut out)
+    new_string_latin1(iso, out)
+}
+fn number_to_precision(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let v = this_number(iso, a, "Number.prototype.toPrecision")?
+    if a.arg(iso, 0) == iso.undefined() { return number_to_string(iso, v) }
+    let precision = digits_argument(iso, a)?
+    let special = non_finite_text(iso, number_value(v))
+    if special != NO_VAL { return special }
+    if precision < 1.0 || precision > v8.numbers.MAX_FRACTION_DIGITS.to_f64() { throw_range_error(iso, .ToPrecisionFormatRange, [])? }
+    let out = std.bytes.Bytes.new()
+    v8.numbers.double_to_precision(number_value(v), precision.to_u64(), mut out)
+    new_string_latin1(iso, out)
+}
+/// NumberPrototypeToString
+fn number_prototype_to_string(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let x = to_this_value(iso, a.receiver(), .Number, "Number.prototype.toString")?
+    let radix = if a.arg(iso, 0) == iso.undefined() { 10.0 } else { digits_argument(iso, a)? }
+    if !(radix >= 2.0 && radix <= 36.0) { throw_range_error(iso, .ToRadixFormatRange, [])? }
+    if radix == 10.0 { return number_to_string(iso, x) }
+    number_to_radix_string(iso, number_value(x), radix.to_u32())
+}
+/// Runtime_DoubleToStringWithRadix, with the cases that its callers handle
+pub fn number_to_radix_string(iso: Iso, x: f64, radix: u32) -> Val needs { Rt } {
+    if x == 0.0 { return single_character_string(iso, 48) }
+    let special = non_finite_text(iso, x)
+    if special != NO_VAL { return special }
+    let out = std.bytes.Bytes.new()
+    v8.numbers.double_to_radix(x, radix, mut out)
+    new_string_latin1(iso, out)
+}
+fn number_to_locale_string(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let x = number_value(this_number(iso, a, "Number.prototype.toLocaleString")?)
+    if x != x { return iso.root(R_CAP_NAN_STRING) }
+    if !is_finite_double(x) { return if x > 0.0 { new_string_utf16(iso, [0x221e]) } else { new_string_utf16(iso, ['-', 0x221e]) } }
+    let out = std.bytes.Bytes.new()
+    v8.numbers.double_to_locale(x, mut out)
+    new_string_latin1(iso, out)
+}
+
+/// NumberParseFloat with Runtime_StringParseFloat
+pub fn number_parse_float(iso: Iso, v: Val) -> Val needs { Rt } fails { JsThrow } {
+    if v.is_smi() { return v }
+    if is_number(v) { return if number_value(v) == 0.0 { SMI_ZERO } else { v } }
+    let s = if is_string(v) { v } else { to_string(iso, v)? }
+    let index = string_as_array_index(iso, s)
+    if index != NOT_FOUND { return number_from_u64(iso, index) }
+    let flat = flatten(iso, s)
+    let x = flat_chars(flat).with(|c| v8.numbers.string_to_double(c, .AllowTrailingJunk, std.f64.NAN), |c| v8.numbers.string_to_double(c, .AllowTrailingJunk, std.f64.NAN))
+    keep_alive(flat)
+    new_number(iso, x)
+}
+/// ParseInt with Runtime_StringParseInt
+pub fn number_parse_int(iso: Iso, input: Val, radix: Val) -> Val needs { Rt } fails { JsThrow } {
+    if radix == iso.undefined() || radix == smi(10) || radix == SMI_ZERO {
+        if input.is_smi() { return input }
+        if is_number(input) {
+            // Numbers from 1 to 2^31 print as digits without an exponent, so that truncating is the same as printing and parsing.
+            let x = number_value(input)
+            let i = v8.numbers.double_to_int32(x)
+            if x == i.to_f64() || (std.f64.abs(x) < 2147483648.0 && std.f64.abs(x) >= 1.0) { return smi(i) }
+        }
+        if is_string(input) {
+            let index = string_as_array_index(iso, input)
+            if index != NOT_FOUND { return number_from_u64(iso, index) }
+        }
+    }
+    let s = flatten(iso, to_string(iso, input)?)
+    let r = v8.numbers.double_to_int32(to_number_f64(iso, radix)?)
+    if r != 0 && (r < 2 || r > 36) { return iso.root(R_NAN_VALUE) }
+    let x = flat_chars(s).with(|c| v8.numbers.string_to_int(c, r.to_u32()), |c| v8.numbers.string_to_int(c, r.to_u32()))
+    keep_alive(s)
+    new_number(iso, x)
+}

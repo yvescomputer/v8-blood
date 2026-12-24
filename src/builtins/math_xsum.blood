@@ -1,0 +1,203 @@
+/// The exact sum of doubles, rounded once: the small superaccumulator of Radford Neal.
+/// Port of V8 src/builtins/builtins-math-xsum.cc, builtins-math-xsum.h
+///
+/// A sum is 67 chunks of 64 bits, each counting for 32 bits more than the one before, so that a chunk takes 2^11 terms before its carry must move on.
+namespace v8
+
+const XSUM_MANTISSA_BITS: u32 = 52
+const XSUM_MANTISSA_MASK: i64 = 0xf_ffff_ffff_ffff
+const XSUM_EXP_MASK: i64 = 0x7ff
+const XSUM_EXP_BIAS: i64 = 1023
+const XSUM_SIGN: i64 = -0x7fff_ffff_ffff_ffff - 1
+const XSUM_CHUNKS: u64 = 67
+const XSUM_LOW_BITS: i64 = 32
+const XSUM_LOW_MASK: i64 = 0xffff_ffff
+const XSUM_CARRY_TERMS: u64 = 2047
+
+struct Xsum { chunk: [i64; 67], inf: i64 = 0, nan: i64 = 0, left: u64 = 2047, minus_zero: bool = true, inf_sign_change: bool = false }
+
+@overflow(wrap)
+fn double_bits(x: f64) -> i64 { x.to_bits().to_i64() }
+@overflow(wrap)
+fn bits_double(x: i64) -> f64 { std.f64.from_bits(x.to_u64()) }
+
+fn Xsum.new() -> Xsum { Xsum { chunk: [0i64; 67] } }
+/// AddForSumPrecise
+fn Xsum.add(mut s: Xsum, x: f64) {
+    if s.nan != 0 { return }
+    if x.to_bits() != 0x8000_0000_0000_0000 { s.minus_zero = false }
+    if s.left == 0 { let _ = s.carry_propagate() }
+    s.add_no_carry(x)
+    s.left -= 1
+}
+@overflow(wrap)
+fn Xsum.add_no_carry(mut s: Xsum, x: f64) {
+    let v = double_bits(x)
+    let exp = (v >> 52) & XSUM_EXP_MASK
+    let mantissa = v & XSUM_MANTISSA_MASK
+    let high = (exp >> 5).to_u64()
+    let low = exp & 31
+    if exp == 0 {
+        if mantissa == 0 { return }
+        low = 1
+    } else if exp == XSUM_EXP_MASK {
+        s.add_inf_nan(v)
+        return
+    } else {
+        mantissa = mantissa | 0x10_0000_0000_0000
+    }
+    let first = (mantissa.to_u64() << low.to_u64()).to_i64() & XSUM_LOW_MASK
+    let second = mantissa >> (XSUM_LOW_BITS - low)
+    if v < 0 {
+        s.chunk[high] -= first
+        s.chunk[high + 1] -= second
+    } else {
+        s.chunk[high] += first
+        s.chunk[high + 1] += second
+    }
+}
+@overflow(wrap)
+fn Xsum.add_inf_nan(mut s: Xsum, v: i64) {
+    let mantissa = v & XSUM_MANTISSA_MASK
+    if mantissa == 0 {
+        if s.inf == 0 {
+            s.inf = v
+        } else if s.inf != v {
+            let x = bits_double(v)
+            s.inf = double_bits(x - x)
+            s.inf_sign_change = true
+        }
+    } else if (s.nan & XSUM_MANTISSA_MASK) <= mantissa {
+        s.nan = v & ~XSUM_SIGN
+    }
+}
+/// Moves the carries on and returns the index of the uppermost chunk that isn't 0, or 0. The chunks under it are then not negative.
+@overflow(wrap)
+fn Xsum.carry_propagate(mut s: Xsum) -> u64 {
+    s.left = XSUM_CARRY_TERMS - 1
+    let u = XSUM_CHUNKS
+    while u > 0 && s.chunk[u - 1] == 0 { u -= 1 }
+    if u == 0 { return 0 }
+    u -= 1
+    let i: u64 = 0
+    let top = XSUM_CHUNKS
+    while i <= u {
+        let c = s.chunk[i]
+        if c == 0 {
+            i += 1
+            continue
+        }
+        let high = c >> 32
+        if high == 0 {
+            top = i
+            i += 1
+            continue
+        }
+        if u == i {
+            if high == -1 {
+                top = i
+                break
+            }
+            u = i + 1
+        }
+        let low = c & XSUM_LOW_MASK
+        if low != 0 { top = i }
+        s.chunk[i] = low
+        if i + 1 >= XSUM_CHUNKS {
+            s.add_inf_nan((XSUM_EXP_MASK << 52) | XSUM_MANTISSA_MASK)
+            u = i
+        } else {
+            s.chunk[i + 1] += high
+        }
+        i += 1
+    }
+    if top == XSUM_CHUNKS { return 0 }
+    // A negative number whose uppermost chunk is -1 is shorter without it.
+    while s.chunk[top] == -1 && top > 0 {
+        s.chunk[top - 1] -= 0x1_0000_0000
+        s.chunk[top] = 0
+        top -= 1
+    }
+    top
+}
+/// Whether a chunk below `from` isn't 0
+fn Xsum.any_below(s: Xsum, from: i64) -> bool {
+    let j = from
+    while j > 0 {
+        j -= 1
+        if s.chunk[j.to_u64()] != 0 { return true }
+    }
+    false
+}
+/// The sum, rounded to the nearest double, ties to even
+@overflow(wrap)
+fn Xsum.round(mut s: Xsum) -> f64 {
+    if s.nan != 0 { return bits_double(s.nan) }
+    if s.inf != 0 { return bits_double(s.inf) }
+    let i = s.carry_propagate()
+    let v = s.chunk[i]
+    if i <= 1 {
+        if v == 0 { return 0.0 }
+        // Denormalized numbers and those near them, which are exact
+        if i == 0 {
+            let r = (if v >= 0 { v } else { -v }) >> 1
+            return bits_double(if v < 0 { r | XSUM_SIGN } else { r })
+        }
+        let r = v * 0x8000_0000 + (s.chunk[0] >> 1)
+        if r < 0 {
+            if r > -0x10_0000_0000_0000 { return bits_double((-r) | XSUM_SIGN) }
+        } else if r < 0x10_0000_0000_0000 {
+            return bits_double(r)
+        }
+    }
+    // The bits of the uppermost chunk, moved to the left until there are three more than a mantissa has.
+    let e = (double_bits(v.to_f64()) >> 52) & XSUM_EXP_MASK
+    let more = 2 + 52 + XSUM_EXP_BIAS - e
+    v = v * (1i64 << more)
+    let j = i.to_i64() - 1
+    let lower = s.chunk[j.to_u64()]
+    if more >= XSUM_LOW_BITS {
+        more -= XSUM_LOW_BITS
+        v += lower << more
+        j -= 1
+        lower = if j < 0 { 0 } else { s.chunk[j.to_u64()] }
+    }
+    v += lower >> (XSUM_LOW_BITS - more)
+    lower = lower & ((1i64 << (XSUM_LOW_BITS - more)) - 1)
+    let away = false
+    let sign: i64 = 0
+    if v >= 0 {
+        if v & 2 != 0 { away = v & 1 != 0 || v & 4 != 0 || lower != 0 || s.any_below(j) }
+    } else {
+        if (-v) & 0x40_0000_0000_0000 == 0 {
+            let half = 1i64 << (XSUM_LOW_BITS - 1 - more)
+            v = v * 2
+            if lower & half != 0 {
+                v += 1
+                lower = lower & ~half
+            }
+            e -= 1
+        }
+        sign = XSUM_SIGN
+        v = -v
+        if v & 3 == 3 { away = true } else if v & 3 > 1 && v & 4 != 0 { away = lower == 0 && !s.any_below(j) }
+        // The magnitude is less than v if there are bits below: away from zero only if it is a tie with an odd last bit.
+    }
+    if away {
+        v += 4
+        if v & 0x80_0000_0000_0000 != 0 {
+            v = v >> 1
+            e += 1
+        }
+    }
+    v = v >> 2
+    e += i.to_i64() * 32 - XSUM_EXP_BIAS - 52
+    if e >= XSUM_EXP_MASK { return bits_double(sign | (XSUM_EXP_MASK << 52)) }
+    bits_double(sign + (e << 52) + (v & XSUM_MANTISSA_MASK))
+}
+/// GetSumPrecise
+fn Xsum.result(mut s: Xsum) -> f64 {
+    if s.minus_zero { return -0.0 }
+    if s.nan != 0 || s.inf_sign_change { return std.f64.NAN }
+    s.round()
+}
