@@ -1,0 +1,342 @@
+/// Makes a native context: the objects every realm starts with. This is the frame of it (function maps, Object, Function, Array, the
+/// errors, the primitive wrappers, proxies and iterator results); the methods of the library go in with the builtins.
+/// Port of V8 src/init/bootstrapper.cc (Genesis up to InitializeGlobal, and the Install helpers)
+namespace v8
+
+/// A builtin is known by its number in the isolate's table of entries. 0 is Builtin::kIllegal: calling it is a fatal error.
+pub const BUILTIN_ILLEGAL: u64 = 0
+
+/// CreateSharedFunctionInfoForBuiltin. `len` is the "length" property; `adapt` whether missing arguments are filled in.
+pub fn new_builtin_info(iso: Iso, name: Val, builtin: u64, len: u64, adapt: bool) -> Val needs { Rt } {
+    let s = new_shared_function_info(iso, name, smi_u(builtin), len, adapt, FK_NORMAL)
+    sfi_set_flags(s, SFI_STRICT, SFI_STRICT)
+    s
+}
+/// CreateFunctionForBuiltinWithPrototype. `prototype` is the_hole to make one.
+fn builtin_constructor(iso: Iso, name: Val, builtin: u64, prototype0: Val, t: u16, size: u64, inobject: u64, mutable_prototype: bool, len: u64) -> Val needs { Rt } {
+    let native = native_context(iso)
+    let s = new_builtin_info(iso, name, builtin, len, false)
+    s.set_u8(SHARED_FUNCTION_INFO_EXPECTED_NOF_PROPERTIES, inobject.to_u8())
+    let f = new_js_function_with_map(iso, s, native, ctx_get(native, if mutable_prototype { NC_FUNCTION_MAP } else { NC_FUNCTION_WITH_READONLY_PROTOTYPE_MAP }), NO_VAL)
+    let kind = match t {
+        JS_ARRAY_TYPE => PACKED_SMI_ELEMENTS,
+        JS_ARGUMENTS_OBJECT_TYPE => PACKED_ELEMENTS,
+        _ => TERMINAL_FAST_ELEMENTS_KIND,
+    }
+    let m = new_js_map(iso, t, size, kind, inobject)
+    map_set_constructor(iso, m, f)
+    let prototype = if prototype0 == iso.the_hole() { new_function_prototype(iso, f) } else { prototype0 }
+    set_initial_map(iso, f, m, prototype)
+    f
+}
+/// CreateFunction: a constructor function whose "prototype" can't be changed.
+pub fn create_constructor(iso: Iso, name: Val, t: u16, size: u64, inobject: u64, prototype: Val, builtin: u64, len: u64) -> Val needs { Rt } {
+    let f = builtin_constructor(iso, name, builtin, prototype, t, size, inobject, false, len)
+    make_prototypes_fast(iso, function_prototype(f), true)
+    make_prototypes_fast(iso, f, true)
+    sfi_set_flags(function_shared(f), SFI_NATIVE, SFI_NATIVE)
+    f
+}
+/// InstallFunction: a constructor as a property of `target`.
+pub fn install_constructor(iso: Iso, target: Val, name: Val, t: u16, size: u64, inobject: u64, prototype: Val, builtin: u64, len: u64) -> Val needs { Rt } {
+    let f = create_constructor(iso, name, t, size, inobject, prototype, builtin, len)
+    add_property(iso, target, name, f, DONT_ENUM)
+    f
+}
+/// SimpleCreateFunction: a builtin that can't be constructed.
+pub fn create_builtin_function(iso: Iso, name: Val, builtin: u64, len: u64, adapt: bool) -> Val needs { Rt } {
+    let native = native_context(iso)
+    let s = new_builtin_info(iso, name, builtin, len, adapt)
+    let f = new_js_function_with_map(iso, s, native, ctx_get(native, NC_FUNCTION_WITHOUT_PROTOTYPE_MAP), NO_VAL)
+    make_prototypes_fast(iso, f, true)
+    sfi_set_flags(s, SFI_NATIVE, SFI_NATIVE)
+    f
+}
+/// SimpleInstallFunction
+pub fn install_function(iso: Iso, target: Val, name: str, builtin: u64, len: u64, adapt: bool) -> Val needs { Rt } { install_function_as(iso, target, intern(iso, name), name, builtin, len, adapt, DONT_ENUM) }
+/// InstallFunctionAtSymbol: `key` is where the function goes, `name` its name.
+pub fn install_function_as(iso: Iso, target: Val, key: Val, name: str, builtin: u64, len: u64, adapt: bool, attributes: u32) -> Val needs { Rt } {
+    let f = create_builtin_function(iso, intern(iso, name), builtin, len, adapt)
+    add_property(iso, target, key, f, attributes)
+    f
+}
+/// SimpleInstallGetter and SimpleInstallGetterSetter. `setter` is BUILTIN_ILLEGAL for a property that can't be set.
+pub fn install_accessor(iso: Iso, target: Val, key: Val, name: str, getter: u64, setter: u64) needs { Rt } {
+    let get = create_builtin_function(iso, intern(iso, "get $name"), getter, 0, true)
+    let set = if setter == BUILTIN_ILLEGAL { iso.undefined() } else { create_builtin_function(iso, intern(iso, "set $name"), setter, 1, true) }
+    define_own_accessor(iso, target, key_of_name(iso, key), get, set, DONT_ENUM)
+}
+/// InstallToStringTag
+pub fn install_to_string_tag(iso: Iso, target: Val, tag: str) needs { Rt } { add_property(iso, target, iso.root(R_TO_STRING_TAG_SYMBOL), intern(iso, tag), DONT_ENUM | READ_ONLY) }
+/// InstallConstant
+pub fn install_constant(iso: Iso, target: Val, name: str, v: Val) needs { Rt } { add_property(iso, target, intern(iso, name), v, DONT_DELETE | DONT_ENUM | READ_ONLY) }
+/// InstallWithIntrinsicDefaultProto: the native context slot, which is also how to find this constructor of another realm.
+pub fn install_intrinsic(iso: Iso, f: Val, slot: u64) needs { Rt } {
+    add_property(iso, f, iso.root(R_NATIVE_CONTEXT_INDEX_SYMBOL), smi_u(slot), NONE)
+    ctx_set(iso, native_context(iso), slot, f)
+}
+
+// ---- Genesis
+
+/// Genesis::CreateEmptyFunction: %Function.prototype%, "() {}"
+fn create_empty_function(iso: Iso, native: Val) -> Val needs { Rt } {
+    let m = create_function_map(iso, native, 0, NO_VAL)
+    map_set_bits3(m, MAP3_IS_PROTOTYPE_MAP, true)
+    let s = new_builtin_info(iso, iso.root(R_EMPTY_STRING), BUILTIN_ILLEGAL, 0, false)
+    let f = new_js_function_with_map(iso, s, native, m, NO_VAL)
+    map_set_constructor(iso, m, f)
+    ctx_set(iso, native, NC_EMPTY_FUNCTION, f)
+    let script = new_script(iso, intern(iso, "() {}"))
+    store_field(iso, script, SCRIPT_SCRIPT_TYPE, SMI_ZERO)
+    store_field(iso, script, SCRIPT_INFOS, new_weak_fixed_array(iso, 2))
+    store_field(iso, s, SHARED_FUNCTION_INFO_NAME_OR_SCOPE_INFO, iso.root(R_EMPTY_FUNCTION_SCOPE_INFO))
+    sfi_set_script(iso, s, script, 1)
+    sfi_update_map_slot(s)
+    f
+}
+/// Genesis::CreateFunctionMaps
+fn create_function_maps(iso: Iso, native: Val, empty: Val) needs { Rt } {
+    ctx_set(iso, native, NC_FUNCTION_WITHOUT_PROTOTYPE_MAP, create_function_map(iso, native, 0, empty))
+    ctx_set(iso, native, NC_METHOD_WITH_NAME_MAP, create_function_map(iso, native, FUNCTION_WITH_NAME, empty))
+    ctx_set(iso, native, NC_FUNCTION_MAP, create_function_map(iso, native, FUNCTION_WITH_WRITABLE_PROTOTYPE, empty))
+    ctx_set(iso, native, NC_FUNCTION_WITH_NAME_MAP, create_function_map(iso, native, FUNCTION_WITH_WRITABLE_PROTOTYPE | FUNCTION_WITH_NAME, empty))
+    ctx_set(iso, native, NC_FUNCTION_WITH_READONLY_PROTOTYPE_MAP, create_function_map(iso, native, FUNCTION_WITH_READ_ONLY_PROTOTYPE, empty))
+    ctx_set(iso, native, NC_CLASS_FUNCTION_MAP, create_class_function_map(iso, native, empty))
+}
+/// Genesis::CreateObjectFunction
+fn create_object_function(iso: Iso, native: Val, empty: Val) needs { Rt } {
+    let object = create_constructor(iso, iso.root(R_CAP_OBJECT_STRING), JS_OBJECT_TYPE, JS_OBJECT_SIZE + 4 * 8, 4, iso.null(), BUILTIN_ILLEGAL, 1)
+    ctx_set(iso, native, NC_OBJECT_FUNCTION, object)
+    map_set_elements_kind(function_initial_map(object), HOLEY_ELEMENTS)
+    let prototype = new_function_prototype(iso, object)
+    let m = map_copy(iso, prototype.map(), SPECIAL_TRANSITION)
+    map_set_bits3(m, MAP3_IS_PROTOTYPE_MAP, true)
+    // Ban re-setting Object.prototype.__proto__ to prevent Proxy security bug.
+    map_set_bits2(m, MAP_IS_IMMUTABLE_PROTOTYPE, true)
+    set_map(iso, prototype, m)
+    // Complete setting up empty function.
+    map_set_prototype(iso, empty.map(), prototype, true)
+    ctx_set(iso, native, NC_INITIAL_OBJECT_PROTOTYPE, prototype)
+    function_set_prototype(iso, object, prototype)
+    prototype.map().set_u16(MAP_INSTANCE_TYPE, JS_OBJECT_PROTOTYPE_TYPE)
+    // Slow objects: one map without a prototype and one with Object.prototype.
+    let slow = map_copy_normalized(iso, function_initial_map(object), CLEAR_INOBJECT_PROPERTIES)
+    map_set_prototype(iso, slow, iso.null(), true)
+    ctx_set(iso, native, NC_SLOW_OBJECT_WITH_NULL_PROTOTYPE_MAP, slow)
+    let ordinary = map_copy(iso, slow, SPECIAL_TRANSITION)
+    map_set_prototype(iso, ordinary, prototype, true)
+    ctx_set(iso, native, NC_SLOW_OBJECT_WITH_OBJECT_PROTOTYPE_MAP, ordinary)
+}
+/// Genesis::CreateNewGlobals without API templates: the global object and its proxy.
+fn create_globals(iso: Iso, native: Val) -> Val needs { Rt } {
+    let object_prototype = new_function_prototype(iso, ctx_get(native, NC_OBJECT_FUNCTION))
+    let global_function = builtin_constructor(iso, iso.root(R_EMPTY_STRING), BUILTIN_ILLEGAL, object_prototype, JS_GLOBAL_OBJECT_TYPE, JS_GLOBAL_OBJECT_SIZE, 0, true, 0)
+    map_set_bits3(function_initial_map(global_function), MAP3_IS_PROTOTYPE_MAP | MAP3_IS_DICTIONARY_MAP | MAP3_MAY_HAVE_INTERESTING_PROPERTIES, true)
+    let global = new_global_object(iso, global_function)
+    let proxy_function = builtin_constructor(iso, iso.root(R_EMPTY_STRING), BUILTIN_ILLEGAL, iso.the_hole(), JS_GLOBAL_PROXY_TYPE, JS_GLOBAL_PROXY_SIZE, 0, true, 0)
+    let m = function_initial_map(proxy_function)
+    map_set_bits1(m, MAP_IS_ACCESS_CHECK_NEEDED, true)
+    map_set_bits3(m, MAP3_MAY_HAVE_INTERESTING_PROPERTIES, true)
+    ctx_set(iso, native, NC_GLOBAL_PROXY_FUNCTION, proxy_function)
+    let proxy = new_js_object_from_map(iso, m)
+    let _ = get_or_create_identity_hash(iso, proxy)
+    // JSObject::ForceSetPrototype, in HookUpGlobalProxy
+    set_map(iso, proxy, map_transition_to_prototype(iso, m, global))
+    store_field(iso, global, JS_GLOBAL_OBJECT_GLOBAL_PROXY, proxy)
+    store_field(iso, global, JS_GLOBAL_OBJECT_GLOBAL_PROXY_FOR_API, proxy)
+    ctx_set(iso, native, NC_GLOBAL_PROXY, proxy)
+    ctx_set(iso, native, EXTENSION_INDEX, global)
+    ctx_set(iso, native, NC_SECURITY_TOKEN, global)
+    global
+}
+/// Factory::NewJSGlobalObject
+fn new_global_object(iso: Iso, constructor: Val) -> Val needs { Rt } {
+    let m = function_initial_map(constructor)
+    check(map_own_descriptors(m) == 0, "a global object without API accessors")
+    let dictionary = new_global_dictionary(iso, 64)
+    let g = new_slow_js_object_from_map(iso, m, 0)
+    // Create a new map for the global object.
+    let r = map_copy_drop_descriptors(iso, m)
+    map_set_bits3(r, MAP3_IS_DICTIONARY_MAP | MAP3_MAY_HAVE_INTERESTING_PROPERTIES, true)
+    store_field(iso, g, JS_RECEIVER_PROPERTIES_OR_HASH, dictionary)
+    set_map(iso, g, r)
+    g
+}
+/// Genesis::InstallGlobalThisBinding
+fn install_global_this(iso: Iso, native: Val) needs { Rt } {
+    let info = iso.root(R_GLOBAL_THIS_BINDING_SCOPE_INFO)
+    let c = new_script_context(iso, native, info)
+    ctx_set(iso, c, si_receiver_context_slot(info), ctx_get(native, NC_GLOBAL_PROXY))
+    ctx_set(iso, native, NC_SCRIPT_CONTEXT_TABLE, script_context_table_add(iso, ctx_get(native, NC_SCRIPT_CONTEXT_TABLE), c, false))
+}
+/// Genesis::CreateJSProxyMaps
+fn create_proxy_maps(iso: Iso, native: Val) needs { Rt } {
+    let m = new_js_map(iso, JS_PROXY_TYPE, JS_PROXY_SIZE, TERMINAL_FAST_ELEMENTS_KIND, 0)
+    map_set_bits3(m, MAP3_IS_DICTIONARY_MAP | MAP3_MAY_HAVE_INTERESTING_PROPERTIES, true)
+    ctx_set(iso, native, NC_PROXY_MAP, m)
+    map_set_constructor(iso, m, ctx_get(native, NC_OBJECT_FUNCTION))
+    let callable = map_copy(iso, m, SPECIAL_TRANSITION)
+    map_set_bits1(callable, MAP_IS_CALLABLE, true)
+    ctx_set(iso, native, NC_PROXY_CALLABLE_MAP, callable)
+    map_set_constructor(iso, callable, ctx_get(native, NC_FUNCTION_FUNCTION))
+    let constructor = map_copy(iso, callable, SPECIAL_TRANSITION)
+    map_set_bits1(constructor, MAP_IS_CONSTRUCTOR, true)
+    ctx_set(iso, native, NC_PROXY_CONSTRUCTOR_MAP, constructor)
+    ctx_set(iso, native, NC_PROXY_REVOCABLE_RESULT_MAP, create_result_map(iso, native, [iso.root(R_PROXY_STRING), iso.root(R_REVOKE_STRING)]))
+}
+/// The map of a plain object with the given in-object fields, for results that the runtime makes itself.
+pub fn create_result_map(iso: Iso, native: Val, names: [Val]) -> Val needs { Rt } {
+    let n = names.len()
+    let m = new_js_map(iso, JS_OBJECT_TYPE, JS_OBJECT_SIZE + n * 8, TERMINAL_FAST_ELEMENTS_KIND, n)
+    ensure_descriptor_slack(iso, m, n)
+    for i in 0..n { map_append_descriptor(iso, m, data_field_descriptor(names[i], next_free_field_location(m), NONE)) }
+    map_set_prototype(iso, m, ctx_get(native, NC_INITIAL_OBJECT_PROTOTYPE), true)
+    map_set_constructor(iso, m, ctx_get(native, NC_OBJECT_FUNCTION))
+    m
+}
+/// InitializeJSArrayMaps
+fn initialize_array_maps(iso: Iso, native: Val, initial: Val) needs { Rt } {
+    let current = initial
+    ctx_set(iso, native, js_array_map_slot(map_elements_kind(initial)), initial)
+    // The order of generality: fast_elements_kind_sequence
+    for kind in [HOLEY_SMI_ELEMENTS, PACKED_DOUBLE_ELEMENTS, HOLEY_DOUBLE_ELEMENTS, PACKED_ELEMENTS, HOLEY_ELEMENTS] {
+        let known = elements_transition_map(iso, current)
+        current = if known != NO_MAP { known } else { map_copy_as_elements_kind(iso, current, kind, true) }
+        check(map_elements_kind(current) == kind, "the order of elements transitions")
+        ctx_set(iso, native, js_array_map_slot(kind), current)
+    }
+}
+/// The parts of Genesis::InitializeGlobal that make Function and Array
+fn create_function_and_array(iso: Iso, native: Val, global: Val, empty: Val) needs { Rt } {
+    let function = install_constructor(iso, global, iso.root(R_CAP_FUNCTION_STRING), JS_FUNCTION_TYPE, JS_FUNCTION_WITH_PROTOTYPE_SIZE, 0, empty, BUILTIN_ILLEGAL, 1)
+    store_field(iso, function, JS_FUNCTION_WITH_PROTOTYPE_PROTOTYPE_OR_INITIAL_MAP, ctx_get(native, NC_FUNCTION_MAP))
+    install_intrinsic(iso, function, NC_FUNCTION_FUNCTION)
+    ctx_set(iso, native, NC_FUNCTION_PROTOTYPE, empty)
+    add_property(iso, empty, iso.root(R_CONSTRUCTOR_STRING), function, DONT_ENUM)
+    for slot in [NC_FUNCTION_MAP, NC_FUNCTION_WITH_NAME_MAP, NC_FUNCTION_WITH_READONLY_PROTOTYPE_MAP, NC_FUNCTION_WITHOUT_PROTOTYPE_MAP, NC_CLASS_FUNCTION_MAP] { map_set_constructor(iso, ctx_get(native, slot), function) }
+
+    let array = install_constructor(iso, global, iso.root(R_ARRAY_STRING), JS_ARRAY_TYPE, JS_ARRAY_SIZE, 0, ctx_get(native, NC_INITIAL_OBJECT_PROTOTYPE), BUILTIN_ILLEGAL, 1)
+    let m = function_initial_map(array)
+    // This assert protects an optimization: the length is always the first descriptor.
+    ensure_descriptor_slack(iso, m, 1)
+    map_append_descriptor(iso, m, accessor_descriptor(iso.root(R_LENGTH_STRING), iso.root(R_ARRAY_LENGTH_ACCESSOR), DONT_ENUM | DONT_DELETE))
+    install_intrinsic(iso, array, NC_ARRAY_FUNCTION)
+    // Cache the array maps, needed by ArrayConstructorStub, then set up %ArrayPrototype%: an array itself.
+    initialize_array_maps(iso, native, m)
+    let prototype = new_js_array(iso, TERMINAL_FAST_ELEMENTS_KIND, 0, 0)
+    function_set_prototype(iso, array, prototype)
+    ctx_set(iso, native, NC_INITIAL_ARRAY_PROTOTYPE, prototype)
+    initialize_array_maps(iso, native, function_initial_map(array))
+    array.map().set_u16(MAP_INSTANCE_TYPE, JS_ARRAY_CONSTRUCTOR_TYPE)
+    add_property(iso, prototype, iso.root(R_CONSTRUCTOR_STRING), array, DONT_ENUM)
+}
+/// InstallError without its functions
+fn install_error(iso: Iso, native: Val, global: Val, name: Val, slot: u64, len: u64) needs { Rt } {
+    let f = install_constructor(iso, global, name, JS_ERROR_TYPE, JS_OBJECT_SIZE + 3 * 8, 3, iso.the_hole(), BUILTIN_ILLEGAL, len)
+    install_intrinsic(iso, f, slot)
+    let prototype = instance_prototype(f)
+    add_property(iso, prototype, iso.root(R_NAME_STRING), name, DONT_ENUM)
+    add_property(iso, prototype, iso.root(R_MESSAGE_STRING), iso.root(R_EMPTY_STRING), DONT_ENUM)
+    if slot == NC_ERROR_FUNCTION { ctx_set(iso, native, NC_INITIAL_ERROR_PROTOTYPE, prototype) } else {
+        let error = ctx_get(native, NC_ERROR_FUNCTION)
+        let _ = no_throw(iso, try set_prototype(iso, f, error, false, .Throw))
+        let _ = no_throw(iso, try set_prototype(iso, prototype, function_prototype(error), false, .Throw))
+    }
+    let m = function_initial_map(f)
+    ensure_descriptor_slack(iso, m, 3)
+    map_append_descriptor(iso, m, data_field_descriptor(iso.root(R_ERROR_STACK_SYMBOL), next_free_field_location(m), DONT_ENUM))
+    map_append_descriptor(iso, m, data_field_descriptor(iso.root(R_ERROR_MESSAGE_SYMBOL), next_free_field_location(m), DONT_ENUM))
+}
+/// The constructor of wrappers of a kind of primitive. The prototype of all but symbols and BigInts is a wrapper itself.
+fn install_primitive(iso: Iso, native: Val, global: Val, name: Val, slot: u64, prototype_value: Val, len: u64) needs { Rt } {
+    let f = install_constructor(iso, global, name, JS_PRIMITIVE_WRAPPER_TYPE, JS_PRIMITIVE_WRAPPER_SIZE, 0, if prototype_value == NO_VAL { iso.the_hole() } else { ctx_get(native, NC_INITIAL_OBJECT_PROTOTYPE) }, BUILTIN_ILLEGAL, len)
+    if slot == NC_SYMBOL_FUNCTION { ctx_set(iso, native, slot, f) } else { install_intrinsic(iso, f, slot) }
+    if prototype_value == NO_VAL { return }
+    if slot == NC_STRING_FUNCTION {
+        let m = function_initial_map(f)
+        map_set_elements_kind(m, FAST_STRING_WRAPPER_ELEMENTS)
+        ensure_descriptor_slack(iso, m, 1)
+        map_append_descriptor(iso, m, accessor_descriptor(iso.root(R_LENGTH_STRING), iso.root(R_STRING_LENGTH_ACCESSOR), DONT_ENUM | DONT_DELETE | READ_ONLY))
+    }
+    let prototype = new_js_object_from_map(iso, function_initial_map(f))
+    store_field(iso, prototype, JS_PRIMITIVE_WRAPPER_VALUE, prototype_value)
+    function_set_prototype(iso, f, prototype)
+    add_property(iso, prototype, iso.root(R_CONSTRUCTOR_STRING), f, DONT_ENUM)
+    if slot == NC_STRING_FUNCTION { ctx_set(iso, native, NC_INITIAL_STRING_PROTOTYPE, prototype) }
+}
+
+/// The maps of bound functions
+fn create_bound_function_maps(iso: Iso, native: Val, empty: Val) needs { Rt } {
+    let m = new_js_map(iso, JS_BOUND_FUNCTION_TYPE, JS_BOUND_FUNCTION_SIZE, TERMINAL_FAST_ELEMENTS_KIND, 0)
+    map_set_constructor(iso, m, ctx_get(native, NC_OBJECT_FUNCTION))
+    map_set_bits1(m, MAP_IS_CALLABLE, true)
+    map_set_prototype(iso, m, empty, true)
+    ensure_descriptor_slack(iso, m, 2)
+    map_append_descriptor(iso, m, accessor_descriptor(iso.root(R_LENGTH_STRING), iso.root(R_BOUND_FUNCTION_LENGTH_ACCESSOR), DONT_ENUM | READ_ONLY))
+    map_append_descriptor(iso, m, accessor_descriptor(iso.root(R_NAME_STRING), iso.root(R_BOUND_FUNCTION_NAME_ACCESSOR), DONT_ENUM | READ_ONLY))
+    ctx_set(iso, native, NC_BOUND_FUNCTION_WITHOUT_CONSTRUCTOR_MAP, m)
+    let r = map_copy(iso, m, SPECIAL_TRANSITION)
+    map_set_bits1(r, MAP_IS_CONSTRUCTOR, true)
+    ctx_set(iso, native, NC_BOUND_FUNCTION_WITH_CONSTRUCTOR_MAP, r)
+}
+
+/// JSObject::kMapCacheSize
+const OBJECT_MAP_CACHE_SIZE: u64 = MAX_INOBJECT_PROPERTIES + 1
+
+/// Bootstrapper::CreateEnvironment: makes a native context and enters it.
+pub fn create_environment(iso: Iso) -> Val needs { Rt } {
+    let outer = iso.g(ISO_BOOTSTRAPPING)
+    iso.s(ISO_BOOTSTRAPPING, 1)
+    let native = new_native_context(iso)
+    iso.set_root(R_CURRENT_CONTEXT, native)
+    let empty = create_empty_function(iso, native)
+    create_function_maps(iso, native, empty)
+    create_object_function(iso, native, empty)
+    let global = create_globals(iso, native)
+    // Genesis::InitializeMapCaches
+    ctx_set(iso, native, NC_NORMALIZED_MAP_CACHE, new_weak_fixed_array(iso, 64))
+    let cache = new_weak_fixed_array(iso, OBJECT_MAP_CACHE_SIZE)
+    for i in 0..OBJECT_MAP_CACHE_SIZE { wfa_set(iso, cache, i, CLEARED) }
+    ctx_set(iso, native, NC_MAP_CACHE, cache)
+    let initial = function_initial_map(ctx_get(native, NC_OBJECT_FUNCTION))
+    wfa_set(iso, cache, 0, initial.weak())
+    wfa_set(iso, cache, map_inobject_properties(initial), initial.weak())
+    install_global_this(iso, native)
+    add_property(iso, global, iso.root(R_CAP_OBJECT_STRING), ctx_get(native, NC_OBJECT_FUNCTION), DONT_ENUM)
+    let object_prototype = ctx_get(native, NC_INITIAL_OBJECT_PROTOTYPE)
+    let _ = install_function(iso, object_prototype, "toString", BUILTIN_OBJECT_PROTOTYPE_TO_STRING, 0, true)
+    create_function_and_array(iso, native, global, empty)
+    install_primitive(iso, native, global, iso.root(R_CAP_NUMBER_STRING), NC_NUMBER_FUNCTION, SMI_ZERO, 1)
+    install_primitive(iso, native, global, iso.root(R_CAP_BOOLEAN_STRING), NC_BOOLEAN_FUNCTION, iso.boolean(false), 1)
+    install_primitive(iso, native, global, iso.root(R_CAP_STRING_STRING), NC_STRING_FUNCTION, iso.root(R_EMPTY_STRING), 1)
+    install_primitive(iso, native, global, iso.root(R_CAP_SYMBOL_STRING), NC_SYMBOL_FUNCTION, NO_VAL, 0)
+    install_primitive(iso, native, global, iso.root(R_CAP_BIGINT_STRING), NC_BIGINT_FUNCTION, NO_VAL, 1)
+    // Set up the names of the errors in the order of the global object's properties.
+    install_error(iso, native, global, iso.root(R_CAP_ERROR_STRING), NC_ERROR_FUNCTION, 1)
+    install_error(iso, native, global, intern(iso, "AggregateError"), NC_AGGREGATE_ERROR_FUNCTION, 2)
+    install_error(iso, native, global, intern(iso, "EvalError"), NC_EVAL_ERROR_FUNCTION, 1)
+    install_error(iso, native, global, intern(iso, "RangeError"), NC_RANGE_ERROR_FUNCTION, 1)
+    install_error(iso, native, global, intern(iso, "ReferenceError"), NC_REFERENCE_ERROR_FUNCTION, 1)
+    install_error(iso, native, global, intern(iso, "SyntaxError"), NC_SYNTAX_ERROR_FUNCTION, 1)
+    install_error(iso, native, global, intern(iso, "TypeError"), NC_TYPE_ERROR_FUNCTION, 1)
+    install_error(iso, native, global, intern(iso, "URIError"), NC_URI_ERROR_FUNCTION, 1)
+    create_proxy_maps(iso, native)
+    ctx_set(iso, native, NC_ITERATOR_RESULT_MAP, create_result_map(iso, native, [iso.root(R_VALUE_STRING), iso.root(R_DONE_STRING)]))
+    ctx_set(iso, native, NC_DATA_PROPERTY_DESCRIPTOR_MAP, create_result_map(iso, native, [iso.root(R_VALUE_STRING), iso.root(R_WRITABLE_STRING), iso.root(R_ENUMERABLE_STRING), iso.root(R_CONFIGURABLE_STRING)]))
+    ctx_set(iso, native, NC_ACCESSOR_PROPERTY_DESCRIPTOR_MAP, create_result_map(iso, native, [iso.root(R_GET_STRING), iso.root(R_SET_STRING), iso.root(R_ENUMERABLE_STRING), iso.root(R_CONFIGURABLE_STRING)]))
+    create_bound_function_maps(iso, native, empty)
+    ctx_set(iso, native, NC_OBJECT_FUNCTION_PROTOTYPE, object_prototype)
+    ctx_set(iso, native, NC_OBJECT_FUNCTION_PROTOTYPE_MAP, object_prototype.map())
+    iso.s(ISO_BOOTSTRAPPING, outer)
+    native
+}
+/// Factory::ObjectLiteralMapFromCache: the map of an object literal with `n` properties.
+pub fn object_literal_map(iso: Iso, native: Val, n: u64) -> Val needs { Rt } {
+    if n >= OBJECT_MAP_CACHE_SIZE { return ctx_get(native, NC_SLOW_OBJECT_WITH_OBJECT_PROTOTYPE_MAP) }
+    let cache = ctx_get(native, NC_MAP_CACHE)
+    let x = wfa_get(cache, n)
+    if x.is_weak() { return x.val() }
+    let m = map_create(iso, n)
+    wfa_set(iso, cache, n, m.weak())
+    m
+}
