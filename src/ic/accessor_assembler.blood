@@ -33,6 +33,46 @@ pub fn cached_field(iso: Iso, fv: Val, slot: u64, o: Val) -> Val needs { std.Uns
     let holder = if config & LH_FIELD_IN_OBJECT != 0 { o.bits } else { o.f(JS_RECEIVER_PROPERTIES_OR_HASH).bits }
     Val { bits: ld(holder - 1 + offset) }
 }
+/// The handler for `o` in a slot that saw one map or a few, or in the stub cache. CLEARED_WEAK if there is none.
+@inline(always)
+@overflow(wrap)
+fn quick_handler(iso: Iso, fv: Val, slot: u64, o: Val, name: Val, cache: u64) -> u64 needs { std.Unsafe } {
+    let m = ld(o.bits - 1) | 2
+    let at = fv.bits + FEEDBACK_VECTOR_SIZE - 1 + slot * 8
+    let a = ld(at)
+    if a == m { return ld(at + 8) }
+    if a & 3 != 1 { return CLEARED_WEAK }
+    let array = Val { bits: a }
+    if a == iso.root(R_MEGAMORPHIC_SYMBOL).bits { return stub_cache_get(iso, cache, name, o.map()).bits }
+    if instance_type(array) != WEAK_FIXED_ARRAY_TYPE { return CLEARED_WEAK }
+    handler_in_array(array, o.map()).bits
+}
+/// The loads that are common and never call anything: fields of the object or of a prototype, and constants of a prototype, which most
+/// methods are. NO_VAL for all others.
+@inline(always)
+@overflow(wrap)
+fn quick_load(iso: Iso, fv: Val, slot: u64, o: Val, name: Val) -> Val needs { Rt } {
+    if o.is_smi() || fv == iso.undefined() { return NO_VAL }
+    let h = quick_handler(iso, fv, slot, o, name, ISO_LOAD_STUB_CACHE)
+    let holder = o
+    let config = (h >> 32).to_u32()
+    if h & 1 != 0 {
+        if h & 3 != 1 { return NO_VAL }
+        let handler = Val { bits: h }
+        if !handler_is_valid(handler) { return NO_VAL }
+        config = (handler.f(LOAD_HANDLER_SMI_HANDLER).bits >> 32).to_u32()
+        let data = handler.mf(LOAD_HANDLER_DATA1)
+        if data.is_cleared() { return NO_VAL }
+        if config == LH_CONSTANT_FROM_PROTOTYPE { return data.val() }
+        // The null of LH_NON_EXISTENT is no holder, but it is not of this kind.
+        holder = data.val()
+    }
+    if config & (H_KIND_MASK | H_ACCESS_CHECK | H_LOOKUP_ON_START) != LH_FIELD { return NO_VAL }
+    let offset = ((config >> LH_FIELD_OFFSET_SHIFT) & LH_FIELD_OFFSET_MASK).to_u64() * 8
+    let v = if config & LH_FIELD_IN_OBJECT != 0 { holder.f(offset) } else { holder.f(JS_RECEIVER_PROPERTIES_OR_HASH).f(offset) }
+    if config & LH_FIELD_IS_DOUBLE == 0 { return v }
+    if v.is_smi() || v.map() != iso.root(R_HEAP_NUMBER_MAP) { NO_VAL } else { new_heap_number(iso, v.f64_at(HEAP_NUMBER_VALUE)) }
+}
 /// An element of fast tagged elements that is there, of the one map that was seen
 @inline(always)
 @overflow(wrap)
@@ -266,7 +306,12 @@ pub fn load_with_receiver(iso: Iso, fv: Val, slot: u64, receiver: Val, o: Val, n
     let ic = new_ic(iso, fv, slot, kind)
     ic.load(o, name, receiver)?
 }
-pub fn load_ic(iso: Iso, fv: Val, slot: u64, o: Val, name: Val) -> Val needs { Rt } fails { JsThrow } { load_with_receiver(iso, fv, slot, o, o, name, SLOT_LOAD_PROPERTY)? }
+@inline(never)
+pub fn load_ic(iso: Iso, fv: Val, slot: u64, o: Val, name: Val) -> Val needs { Rt } fails { JsThrow } {
+    let v = quick_load(iso, fv, slot, o, name)
+    if v != NO_VAL { return v }
+    load_with_receiver(iso, fv, slot, o, o, name, SLOT_LOAD_PROPERTY)?
+}
 /// LoadSuperIC
 pub fn load_super_ic(iso: Iso, fv: Val, slot: u64, receiver: Val, o: Val, name: Val) -> Val needs { Rt } fails { JsThrow } { load_with_receiver(iso, fv, slot, receiver, o, name, SLOT_LOAD_PROPERTY)? }
 
@@ -501,9 +546,39 @@ fn store_failure_mode(iso: Iso, fv: Val, slot: u64, sloppy_kind: u32) -> OnFailu
     if fv == iso.undefined() { return .ByLanguageMode }
     if feedback_kind(iso, fv, slot) != sloppy_kind { .Throw } else { .ReturnFalse }
 }
+/// The stores that are common and never call anything: to a field that can change and takes the value. False for all others.
+@inline(always)
+@overflow(wrap)
+fn quick_store(iso: Iso, fv: Val, slot: u64, o: Val, name: Val, v: Val) -> bool needs { Rt } {
+    if o.is_smi() || fv == iso.undefined() { return false }
+    let h = quick_handler(iso, fv, slot, o, name, ISO_STORE_STUB_CACHE)
+    let config = (h >> 32).to_u32()
+    if h & 1 != 0 || config & (H_KIND_MASK | H_ACCESS_CHECK | H_LOOKUP_ON_START) != SH_FIELD { return false }
+    let holder = if config & SH_FIELD_IN_OBJECT != 0 { o } else { o.f(JS_RECEIVER_PROPERTIES_OR_HASH) }
+    let offset = (config >> SH_FIELD_OFFSET_SHIFT).to_u64() * 8
+    match (config >> SH_REPRESENTATION_SHIFT) & 7 {
+        REP_TAGGED => (),
+        REP_SMI => if v.is_heap() { return false },
+        REP_DOUBLE => {
+            if !is_number(v) { return false }
+            let box = holder.f(offset)
+            if box.is_smi() || box.map() != iso.root(R_HEAP_NUMBER_MAP) { return false }
+            box.set_f64(HEAP_NUMBER_VALUE, number_value(v))
+            return true
+        }
+        _ => {
+            if v.is_smi() { return false }
+            let t = da_value(map_descriptors(o.map()), ((config >> 6) & 0x3ff).to_u64())
+            if t.bits != FIELD_TYPE_ANY.bits && t.bits != v.map().bits | 2 { return false }
+        }
+    }
+    store_field(iso, holder, offset, v)
+    true
+}
 /// StoreIC
 @inline(never)
 pub fn store_ic(iso: Iso, fv: Val, slot: u64, o: Val, name: Val, v: Val) needs { Rt } fails { JsThrow } {
+    if quick_store(iso, fv, slot, o, name, v) { return }
     if fv != iso.undefined() {
         let m = map_of(iso, o)
         let h = find_handler_for_map(iso, fv, slot, m)

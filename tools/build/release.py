@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
-"""Builds a fast program: release.py -o PROGRAM [ENTRY] [--symbols] [--work DIR]
+"""Builds a fast program: release.py -o PROGRAM [ENTRY] [--symbols] [--work DIR] [--pgo | --plain]
 
-Blood 0.0.22 compiles functions in shards and copies only 40 unmarked small functions of other shards into each one, the
-cheapest first. std.ffi.Ptr.read is among the last, so without marks nearly every load from the JS heap is a call (6 times
-slower). Marked functions do not take one of the 40 places. This script therefore builds a copy of the sources in which every
-small function that has no mark of its own gets one: @inline(always) if it is one line of up to 120 characters,
-@inline(never) up to 25 lines, and @cold for the functions that
-install builtins or are in files of COLD_FILES. The copy is in DIR (default:
-PROGRAM.build), never in the repository. Other functions that take or pass closures stay as they are.
+1. A copy of the sources gets marks. Blood 0.0.22 compiles functions in shards and copies only 40 unmarked small functions of other
+   shards into each one, the cheapest first, so without marks nearly every load from the JS heap is a call (6 times slower). Every
+   small function without a mark of its own gets one: @inline(always) if it is one line of up to 120 characters, @inline(never) up to
+   25 lines, and @cold for the functions that install builtins or are in files of COLD_FILES. The copy is in DIR (default:
+   PROGRAM.build), never in the repository. Other functions that take or pass closures stay as they are.
+2. native.py compiles the LLVM IR of that copy as one module, without the tests for null before raw loads and stores.
+3. With --pgo it builds with counters first, runs training/*.js, and compiles once more with what they counted.
+--plain replaces 2 and 3 by `blood build --release`, which needs no clang; so does a machine without the LLVM tools.
 """
 import argparse, os, re, shutil, subprocess, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import native
 
 ALWAYS, NEVER, LENGTH = 1, 25, 120
 FN = re.compile(r'(pub |priv )?fn ([\w.]+)[<(]')
@@ -62,6 +65,8 @@ def main():
     p.add_argument('-o', '--output', required=True)
     p.add_argument('--symbols', action='store_true')
     p.add_argument('--work')
+    p.add_argument('--pgo', action='store_true')
+    p.add_argument('--plain', action='store_true')
     a = p.parse_args()
     root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     output = os.path.abspath(a.output)
@@ -83,7 +88,12 @@ def main():
     for folder, _, names in os.walk(os.path.join(work, 'src')):
         for name in names:
             if os.path.join(folder, name) not in wanted: os.remove(os.path.join(folder, name))
-    command = ['blood', 'build'] + ([a.entry] if a.entry else []) + ['--release', '-o', output] + (['--symbols'] if a.symbols else [])
-    return subprocess.run(command, cwd=work).returncode
+    plain = a.plain or not all(shutil.which(tool) for tool in native.TOOLS)
+    if plain and not a.plain: print('release.py: no LLVM tools; the program will be about a third slower', file=sys.stderr)
+    ir = os.path.join(work, 'ir')
+    command = ['blood', 'build'] + ([a.entry] if a.entry else []) + ['--release']
+    if plain: return subprocess.run(command + ['-o', output] + (['--symbols'] if a.symbols else []), cwd=work).returncode
+    code = subprocess.run(command + ['--emit', 'ir', '-o', ir], cwd=work).returncode
+    return code or native.build(ir, output, work, a.pgo, a.symbols)
 
 if __name__ == '__main__': sys.exit(main())
