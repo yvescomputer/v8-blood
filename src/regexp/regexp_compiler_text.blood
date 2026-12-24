@@ -1,0 +1,737 @@
+/// Port of V8 src/regexp/regexp-compiler.cc (character classes, TextNode, AssertionNode)
+namespace v8.regexp
+
+/// The characters of a case equivalence class.
+@derive(Copy)
+pub struct Letters { c: [u32; 4] = [0, 0, 0, 0], len: u64 = 0 }
+
+priv fn Letters.push(mut l: Letters, c: u32) {
+    l.c[l.len] = c
+    l.len += 1
+}
+
+/// `TextNode::GetCaseIndependentLetters`: without the characters that cannot occur because the subject is Latin-1.
+pub fn case_independent_letters(one_byte: bool, flags: Flags, c: u32) -> Letters {
+    let unicode = flags.is_either_unicode()
+    let out = Letters {}
+    if c <= 0x7f && !unicode {
+        let upper = c & ~0x20
+        if upper >= 'A' && upper <= 'Z' {
+            out.push(upper)
+            out.push(upper | 0x20)
+        } else {
+            out.push(c)
+        }
+        return out
+    }
+    let max: u32 = if one_byte { 0xff } else { 0xffff }
+    if !unicode && in_ignore_set(c) {
+        if c <= max { out.push(c) }
+        return out
+    }
+    for l in case_closure(c) {
+        if l > max || (!unicode && in_ignore_set(l)) { continue }
+        out.push(l)
+    }
+    out
+}
+
+/// `ShortCutEmitCharacterPair`: a single masked compare for two characters, if possible.
+priv fn short_cut_emit_character_pair<M: Masm>(mut m: M, one_byte: bool, c1: u32, c2: u32, on_failure: u32) -> bool {
+    let mask = char_mask(one_byte)
+    let exor = c1 ^ c2
+    // The characters differ only by one bit.
+    if (exor & (exor - 1)) == 0 {
+        m.check_not_character_after_and(c1, mask ^ exor, on_failure)
+        return true
+    }
+    let diff = c2 - c1
+    if (diff & (diff - 1)) == 0 && c1 >= diff {
+        // They differ by 2^n but not by one bit: subtract the difference from the character, then do the or trick.
+        m.check_not_character_after_minus_and(c1 - diff, diff, mask ^ diff, on_failure)
+        return true
+    }
+    false
+}
+
+priv fn emit_boundary_test<M: Masm>(mut m: M, border: u32, fall_through: u32, above_or_equal: u32, below: u32) {
+    if below != fall_through {
+        m.check_character_lt(border, below)
+        if above_or_equal != fall_through { m.go_to(above_or_equal) }
+    } else {
+        m.check_character_gt(border - 1, above_or_equal)
+    }
+}
+
+priv fn emit_double_boundary_test<M: Masm>(
+    mut m: M, first: u32, last: u32, fall_through: u32, in_range: u32, out_of_range: u32
+) {
+    if in_range == fall_through {
+        if first == last { m.check_not_character(first, out_of_range) } else { m.check_character_not_in_range(first, last, out_of_range) }
+    } else {
+        if first == last { m.check_character(first, in_range) } else { m.check_character_in_range(first, last, in_range) }
+        if out_of_range != fall_through { m.go_to(out_of_range) }
+    }
+}
+
+/// `EmitUseLookupTable`. `even_label` is for ranges[i] to ranges[i + 1] where i - start_index is even.
+priv fn emit_use_lookup_table<M: Masm>(
+    mut m: M, ranges: [u32], start_index: u64, end_index: u64, fall_through: u32, even_label: u32, odd_label: u32
+) {
+    let on_bit_set = even_label
+    let on_bit_clear = odd_label
+    let bit: u8 = 0
+    if even_label == fall_through {
+        on_bit_set = odd_label
+        on_bit_clear = even_label
+        bit = 1
+    }
+    let table: Vec<u8> = Vec.filled(128, bit)
+    let j = (ranges[start_index] & K_TABLE_MASK).to_u64()
+    bit ^= 1
+    for i in start_index..end_index {
+        j = (ranges[i] & K_TABLE_MASK).to_u64()
+        let end = (ranges[i + 1] & K_TABLE_MASK).to_u64()
+        while j < end {
+            table[j] = bit
+            j += 1
+        }
+        bit ^= 1
+    }
+    while j < 128 {
+        table[j] = bit
+        j += 1
+    }
+    m.check_bit_in_table(table, on_bit_set)
+    if on_bit_clear != fall_through { m.go_to(on_bit_clear) }
+}
+
+priv fn cut_out_range<M: Masm>(
+    mut m: M, mut ranges: Vec<u32>, start_index: u64, end_index: u64, cut_index: u64, even_label: u32, odd_label: u32
+) {
+    let in_range_label = if (cut_index - start_index) % 2 == 1 { odd_label } else { even_label }
+    let dummy = m.new_label()
+    emit_double_boundary_test(mut m, ranges[cut_index], ranges[cut_index + 1] - 1, dummy, in_range_label, dummy)
+    // Cut out the single range by merging the two ranges on either side of it. The oddity of the labels is preserved.
+    let j = cut_index
+    while j > start_index {
+        ranges[j] = ranges[j - 1]
+        j -= 1
+    }
+    for k in cut_index + 1..end_index { ranges[k] = ranges[k + 1] }
+}
+
+/// `SplitSearchSpace`: splits off the first table-sized space, or chops in half. Returns the new start index, the new
+/// end index and the border.
+priv fn split_search_space(ranges: [u32], start_index: u64, end_index: u64) -> (u64, u64, u32) {
+    let first = ranges[start_index]
+    let last = ranges[end_index] - 1
+    let new_start_index = start_index
+    let border = (first & ~K_TABLE_MASK) + K_TABLE_SIZE
+    // The first edge that is beyond the current space.
+    while new_start_index < end_index {
+        if ranges[new_start_index] > border { break }
+        new_start_index += 1
+    }
+    // For very large search spaces we do a binary chop search of the non-Latin1 space instead of just going to the end
+    // of the current space.
+    let binary_chop_index = (end_index + start_index) / 2
+    if border - 1 > 0xff && end_index - start_index > (new_start_index - start_index) * 2
+        && last - first > K_TABLE_SIZE * 2 && binary_chop_index > new_start_index
+        && ranges[binary_chop_index] >= first + 2 * K_TABLE_SIZE {
+        let scan = binary_chop_index
+        let new_border = (ranges[binary_chop_index] | K_TABLE_MASK) + 1
+        while scan < end_index {
+            if ranges[scan] > new_border {
+                new_start_index = scan
+                border = new_border
+                break
+            }
+            scan += 1
+        }
+    }
+    let new_end_index = new_start_index - 1
+    if ranges[new_end_index] == border { new_end_index -= 1 }
+    if border >= ranges[end_index] {
+        border = ranges[end_index]
+        new_start_index = end_index
+        new_end_index = end_index - 1
+    }
+    (new_start_index, new_end_index, border)
+}
+
+/// `GenerateBranches`: `ranges` is a series of segment boundaries of a character class. If the character is between an
+/// even and an odd boundary (counting from `start_index`) goes to `even_label`, otherwise to `odd_label`.
+priv fn generate_branches<M: Masm>(
+    mut m: M, mut ranges: Vec<u32>, start_index: u64, end_index: u64, min_char: u32, max_char: u32, fall_through: u32
+    even_label: u32, odd_label: u32
+) {
+    let first = ranges[start_index]
+    let last = ranges[end_index] - 1
+    // Just need to test if the character is before or on-or-after a particular character.
+    if start_index == end_index {
+        emit_boundary_test(mut m, first, fall_through, even_label, odd_label)
+        return
+    }
+    // One interval in the middle that is different from the end intervals.
+    if start_index + 1 == end_index {
+        emit_double_boundary_test(mut m, first, last, fall_through, even_label, odd_label)
+        return
+    }
+    // It's not worth using table lookup if there are very few intervals in the character class.
+    if end_index - start_index <= 6 {
+        // It is faster to test for individual characters, so we look for those first.
+        let cut = start_index
+        for i in start_index..end_index {
+            if ranges[i] == ranges[i + 1] - 1 {
+                cut = i
+                break
+            }
+        }
+        cut_out_range(mut m, mut ranges, start_index, end_index, cut, even_label, odd_label)
+        generate_branches(
+            mut m, mut ranges, start_index + 1, end_index - 1, min_char, max_char, fall_through, even_label, odd_label
+        )
+        return
+    }
+    if (max_char >> K_TABLE_SIZE_BITS) == (min_char >> K_TABLE_SIZE_BITS) {
+        emit_use_lookup_table(mut m, ranges, start_index, end_index, fall_through, even_label, odd_label)
+        return
+    }
+    if (min_char >> K_TABLE_SIZE_BITS) != (first >> K_TABLE_SIZE_BITS) {
+        m.check_character_lt(first, odd_label)
+        generate_branches(
+            mut m, mut ranges, start_index + 1, end_index, first, max_char, fall_through, odd_label, even_label
+        )
+        return
+    }
+    let split = split_search_space(ranges, start_index, end_index)
+    let new_start_index = split.0
+    let new_end_index = split.1
+    let border = split.2
+    let handle_rest = m.new_label()
+    let above = handle_rest
+    if border == last + 1 {
+        // No section started after the limit, so everything above the border is one of the terminal labels.
+        above = if end_index % 2 != start_index % 2 { odd_label } else { even_label }
+    }
+    m.check_character_gt(border - 1, above)
+    let dummy = m.new_label()
+    generate_branches(mut m, mut ranges, start_index, new_end_index, min_char, border - 1, dummy, even_label, odd_label)
+    if m.is_linked(handle_rest) {
+        m.bind(handle_rest)
+        let flip = new_start_index % 2 != start_index % 2
+        generate_branches(
+            mut m, mut ranges, new_start_index, end_index, border, max_char, dummy
+            if flip { odd_label } else { even_label }, if flip { even_label } else { odd_label }
+        )
+    }
+}
+
+/// Folds a class into a masked compare and a range check if those two are exact: the mask, the value and the bounds.
+/// The canonical example is the four suits of one card rank.
+priv fn masked_class_fold(ranges: [CharacterRange], one_byte: bool) -> Option<(u32, u32, u32, u32)> {
+    let lo = ranges[0].from
+    let hi = ranges[ranges.len() - 1].to
+    if hi > 0xffff { return .None }
+    // The bits that vary across the class members.
+    let diff: u32 = 0
+    let member_count: u32 = 0
+    for r in ranges {
+        for ch in r.from..r.to + 1 {
+            member_count += 1
+            if member_count > 8 { return .None }
+            diff |= ch ^ lo
+        }
+    }
+    if member_count < 3 || diff.popcount() > 4 { return .None }
+    let mask = char_mask(one_byte) & ~diff
+    let c = lo & mask
+    // Another code point in [lo, hi] could satisfy the mask equation: walk every submask of diff, and fold only if all
+    // solutions in the span are class members.
+    let solutions: u32 = 0
+    let sub = diff
+    loop {
+        let x = c | sub
+        if x >= lo && x <= hi { solutions += 1 }
+        if sub == 0 { break }
+        sub = (sub - 1) & diff
+    }
+    if solutions != member_count { return .None }
+    .Some((mask, c, lo, hi))
+}
+
+/// `EmitClassRanges`. `known_mask` and `known_value` are what a passed quick check proved about the character.
+priv fn emit_class_ranges<M: Masm>(
+    mut c: Compiler, mut m: M, class: u32, on_failure: u32, cp_offset: i32, check_offset: bool, preloaded: bool
+    known_mask: u32, known_value: u32
+) {
+    let one_byte = c.one_byte
+    let r = c.zone.class_ranges_ranges(class).to_u64()
+    ranges_canonicalize(mut c.zone.ranges[r])
+    // Clamp the ranges to the set of ranges that may actually occur in the subject string.
+    if one_byte {
+        ranges_clamp_to_one_byte(mut c.zone.ranges[r])
+    } else {
+        // Negated classes that match only non-surrogate BMP code points skip desugaring, so their ranges can include
+        // a trailing non-BMP range. The last remaining range may still end at 0x10ffff.
+        while c.zone.ranges[r].len() != 0 && c.zone.ranges[r][c.zone.ranges[r].len() - 1].from > 0xffff {
+            c.zone.ranges[r].truncate(c.zone.ranges[r].len() - 1)
+        }
+    }
+    let is_negated = (c.zone.tree(class).class_flags & CR_NEGATED) != 0
+    let n = c.zone.ranges[r].len()
+    if n == 0 {
+        if !is_negated { m.go_to(on_failure) }
+        if check_offset { m.check_position(cp_offset, on_failure) }
+        return
+    }
+    let max_char = char_mask(one_byte)
+    if n == 1 && c.zone.ranges[r][0].is_everything(max_char) {
+        if is_negated {
+            m.go_to(on_failure)
+        } else if check_offset {
+            // This is a common case hit by non-anchored expressions.
+            m.check_position(cp_offset, on_failure)
+        }
+        return
+    }
+    if !preloaded { load_char(mut m, cp_offset, on_failure, check_offset) }
+    if c.zone.is_standard(class) {
+        let standard = c.zone.tree(class).standard
+        if can_optimize_special_class_ranges(standard, one_byte) {
+            m.check_special_class_ranges(standard, on_failure)
+            return
+        }
+    }
+    if masked_class_fold(c.zone.ranges[r], one_byte) is .Some(f) {
+        let mask = f.0
+        let value = f.1
+        // A passed quick check may have already established the mask equation; then only the range check remains.
+        let mask_known = (known_mask & mask) == mask && (known_value & mask) == value
+        if !is_negated {
+            if !mask_known { m.check_not_character_after_and(value, mask, on_failure) }
+            m.check_character_not_in_range(f.2, f.3, on_failure)
+        } else if mask_known {
+            m.check_character_in_range(f.2, f.3, on_failure)
+        } else {
+            let ok = m.new_label()
+            m.check_not_character_after_and(value, mask, ok)
+            m.check_character_in_range(f.2, f.3, on_failure)
+            m.bind(ok)
+        }
+        return
+    }
+    // For large range sets, emit a more compact instruction sequence to avoid an increase in code size.
+    if n > 16 {
+        if is_negated {
+            if m.check_character_in_range_array(c.zone.ranges[r], on_failure) { return }
+        } else {
+            if m.check_character_not_in_range_array(c.zone.ranges[r], on_failure) { return }
+        }
+    }
+    // A flat list of range boundaries for generate_branches.
+    let boundaries: Vec<u32> = []
+    let zeroth_entry_is_failure = !is_negated
+    for range in c.zone.ranges[r] {
+        if range.from == 0 { zeroth_entry_is_failure = !zeroth_entry_is_failure } else { boundaries.push(range.from) }
+        boundaries.push(range.to + 1)
+    }
+    let end_index = boundaries.len() - 1
+    if boundaries[end_index] > max_char { end_index -= 1 }
+    let fall_through = m.new_label()
+    generate_branches(
+        mut m, mut boundaries, 0, end_index, 0, max_char, fall_through
+        if zeroth_entry_is_failure { fall_through } else { on_failure }
+        if zeroth_entry_is_failure { on_failure } else { fall_through }
+    )
+    m.bind(fall_through)
+}
+
+/// `TextNode::EmitAtomNonLetter`: only things that don't have case. Returns whether the bounds were checked.
+priv fn emit_atom_non_letter<M: Masm>(
+    c: Compiler, mut m: M, flags: Flags, ch: u32, on_failure: u32, cp_offset: i32, check: bool, preloaded: bool
+) -> bool {
+    let letters = case_independent_letters(c.one_byte, flags, ch)
+    // Length 0 was handled by the one-byte pass; more than 1 is for a later pass.
+    if letters.len != 1 { return false }
+    if !preloaded { load_char(mut m, cp_offset, on_failure, check) }
+    m.check_not_character(letters.c[0], on_failure)
+    !preloaded && check
+}
+
+/// `TextNode::EmitAtomLetter`: only things that have case. Returns whether anything was emitted.
+priv fn emit_atom_letter<M: Masm>(
+    c: Compiler, mut m: M, flags: Flags, ch: u32, on_failure: u32, cp_offset: i32, check: bool, preloaded: bool
+) -> bool {
+    let l = case_independent_letters(c.one_byte, flags, ch)
+    // The 0 and 1 case are handled by earlier passes.
+    if l.len <= 1 { return false }
+    if !preloaded { load_char(mut m, cp_offset, on_failure, check) }
+    if l.len == 2 && short_cut_emit_character_pair(mut m, c.one_byte, l.c[0], l.c[1], on_failure) { return true }
+    let ok = m.new_label()
+    if l.len == 4 { m.check_character(l.c[3], ok) }
+    m.check_character(l.c[0], ok)
+    if l.len > 2 { m.check_character(l.c[1], ok) }
+    m.check_not_character(l.c[if l.len > 2 { 2u64 } else { 1 }], on_failure)
+    m.bind(ok)
+    true
+}
+
+@derive(Copy, Eq)
+priv enum TextEmitPass {
+    /// Check for characters that can never match.
+    NonLatin1Match
+    /// Case-dependent single character check.
+    SimpleCharacterMatch
+    /// Check characters that have no case equivalents.
+    NonLetterCharacterMatch
+    /// Case-independent single character check.
+    CaseCharacterMatch
+    CharacterClassMatch
+}
+
+/// `TextNode::TextEmitPass`: generates the code of one pass over the text node. The passes are in increasing order of
+/// difficulty, and each goes from right to left, which avoids most bounds checks. Returns up to where the bounds are
+/// checked.
+priv fn text_emit_pass<M: Masm>(
+    mut c: Compiler, mut m: M, n: u32, pass: TextEmitPass, preloaded: bool, t: Trace, first_element_checked: bool
+    bound_checked_to: i32
+) -> i32 {
+    let node = c.node(n)
+    let checked_up_to = bound_checked_to
+    let backtrack = t.backtrack
+    let elements = node.elements.to_u64()
+    let backward_offset = if node.read_backward { -c.text_length(n) } else { 0 }
+    let i = if preloaded { 1 } else { c.zone.elements[elements].len() }
+    while i > 0 {
+        i -= 1
+        let elm = c.zone.elements[elements][i]
+        let cp_offset = t.cp_offset + elm.cp_offset + backward_offset
+        if elm.is_atom {
+            let atom = c.zone.tree(elm.tree)
+            let j = if preloaded { 1 } else { atom.data_len.to_u64() }
+            while j > 0 {
+                j -= 1
+                if first_element_checked && i == 0 && j == 0 { continue }
+                let at = j.to_i32()
+                if t.quick_check_performed.determined_already(elm.cp_offset + at) { continue }
+                let quark = c.zone.atom_char(atom, j).to_u32()
+                let needs_bounds_check = checked_up_to < cp_offset + at || node.read_backward
+                let bounds_checked = false
+                match pass {
+                    .NonLatin1Match => {
+                        // Whether any of the case alternatives are in the one-byte range.
+                        let never = if node.flags.is_ignore_case() {
+                            case_independent_letters(true, node.flags, quark).len == 0
+                        } else {
+                            quark > 0xff
+                        }
+                        if never {
+                            m.go_to(backtrack)
+                            return checked_up_to
+                        }
+                    }
+                    .NonLetterCharacterMatch => {
+                        bounds_checked = emit_atom_non_letter(
+                            c, mut m, node.flags, quark, backtrack, cp_offset + at, needs_bounds_check, preloaded
+                        )
+                    }
+                    .SimpleCharacterMatch => {
+                        if !preloaded { load_char(mut m, cp_offset + at, backtrack, needs_bounds_check) }
+                        m.check_not_character(quark, backtrack)
+                        bounds_checked = !preloaded
+                    }
+                    .CaseCharacterMatch => {
+                        bounds_checked = emit_atom_letter(
+                            c, mut m, node.flags, quark, backtrack, cp_offset + at, needs_bounds_check, preloaded
+                        )
+                    }
+                    .CharacterClassMatch => {}
+                }
+                if bounds_checked { checked_up_to = std.num.max(checked_up_to, cp_offset + at) }
+            }
+        } else if pass is .CharacterClassMatch {
+            if first_element_checked && i == 0 { continue }
+            if t.quick_check_performed.determined_already(elm.cp_offset) { continue }
+            let bounds_check = checked_up_to < cp_offset || node.read_backward
+            let known = t.quick_check_performed.known(elm.cp_offset)
+            emit_class_ranges(
+                mut c, mut m, elm.tree, backtrack, cp_offset, bounds_check, preloaded, known.mask, known.value
+            )
+            checked_up_to = std.num.max(checked_up_to, cp_offset)
+        }
+    }
+    checked_up_to
+}
+
+/// `TextNode::Length`; the offsets of the elements must have been calculated.
+pub fn Compiler.text_length(c: Compiler, n: u32) -> i32 {
+    let e = c.nodes[n.to_u64()].elements.to_u64()
+    let elm = c.zone.elements[e][c.zone.elements[e].len() - 1]
+    elm.cp_offset + c.zone.element_length(elm)
+}
+
+/// `TextNode::CreateForCharacterRanges`
+pub fn Compiler.new_text_for_ranges(
+    mut c: Compiler, move ranges: Vec<CharacterRange>, read_backward: bool, on_success: u32, flags: Flags
+) -> u32 {
+    let r = c.zone.add_ranges(move ranges)
+    let class = c.zone.new_class_ranges(r, 0)
+    c.new_class_text_node(class, read_backward, on_success, flags)
+}
+
+/// `TextNode::CreateForSurrogatePair`: a sequence of two code unit ranges. A lead range of one character becomes an
+/// atom if `lead_may_be_atom`.
+pub fn Compiler.new_text_for_surrogate_pair(
+    mut c: Compiler, move lead: Vec<CharacterRange>, move trail: Vec<CharacterRange>, lead_may_be_atom: bool
+    read_backward: bool, on_success: u32, flags: Flags
+) -> u32 {
+    let elements: Vec<TextElement> = []
+    if lead_may_be_atom && lead.len() == 1 && lead[0].is_singleton() {
+        elements.push(TextElement { cp_offset: -1, is_atom: true, tree: c.zone.new_atom([lead[0].from.to_u16()]) })
+    } else {
+        let r = c.zone.add_ranges(move lead)
+        elements.push(TextElement { cp_offset: -1, is_atom: false, tree: c.zone.new_class_ranges(r, 0) })
+    }
+    let r = c.zone.add_ranges(move trail)
+    elements.push(TextElement { cp_offset: -1, is_atom: false, tree: c.zone.new_class_ranges(r, 0) })
+    c.zone.elements.push(move elements)
+    c.new_text_node((c.zone.elements.len() - 1).to_u32(), read_backward, on_success, flags)
+}
+
+/// `TextNode::Emit`: passes over the text several times, emitting code for some character positions every time.
+pub fn emit_text<M: Masm>(mut c: Compiler, mut m: M, n: u32, t: Trace) fails { TooLarge } {
+    if limit_versions(mut c, mut m, n, t)? is .Done { return }
+    let node = c.node(n)
+    let length = c.text_length(n)
+    let max_offset = if node.read_backward { t.cp_offset - length } else { t.cp_offset + length }
+    if max_offset < K_MIN_CP_OFFSET || max_offset > K_MAX_CP_OFFSET {
+        c.too_big = true
+        fail TooLarge {}
+    }
+    if c.one_byte { text_emit_pass(mut c, mut m, n, .NonLatin1Match, false, t, false, 0) }
+    let first_elt_done = false
+    let bound_checked_to = t.cp_offset - 1 + t.bound_checked_up_to
+    // If a character is preloaded into the current character register then check that first to save reloading it.
+    for twice in 0..2u32 {
+        let preloaded = twice == 0
+        if preloaded && t.characters_preloaded != 1 { continue }
+        if node.flags.is_ignore_case() {
+            bound_checked_to = text_emit_pass(
+                mut c, mut m, n, .NonLetterCharacterMatch, preloaded, t, first_elt_done, bound_checked_to
+            )
+            bound_checked_to = text_emit_pass(
+                mut c, mut m, n, .CaseCharacterMatch, preloaded, t, first_elt_done, bound_checked_to
+            )
+        } else {
+            bound_checked_to = text_emit_pass(
+                mut c, mut m, n, .SimpleCharacterMatch, preloaded, t, first_elt_done, bound_checked_to
+            )
+        }
+        bound_checked_to = text_emit_pass(
+            mut c, mut m, n, .CharacterClassMatch, preloaded, t, first_elt_done, bound_checked_to
+        )
+        first_elt_done = true
+    }
+    let successor_trace = t
+    advance_trace(mut c, mut successor_trace, if node.read_backward { -length } else { length })?
+    // If we advance backward, we may end up at the start.
+    successor_trace.at_start = if node.read_backward { .Unknown } else { .False }
+    c.recursion_depth += 1
+    emit(mut c, mut m, node.on_success, successor_trace)?
+    c.recursion_depth -= 1
+}
+
+/// `TextNode::MakeCaseIndependent`: adds the case equivalents of classes for /i. With /iu and /iv this was done when
+/// generating the nodes from the AST, because it may take separate nodes.
+pub fn Compiler.make_case_independent(mut c: Compiler, n: u32) {
+    let node = c.node(n)
+    if !node.flags.is_ignore_case() || needs_unicode_case_equivalents(node.flags) { return }
+    let e = node.elements.to_u64()
+    for i in 0..c.zone.elements[e].len() {
+        let elm = c.zone.elements[e][i]
+        // None of the standard character classes is different in the case independent case.
+        if elm.is_atom || c.zone.is_standard(elm.tree) { continue }
+        let r = c.zone.class_ranges_ranges(elm.tree).to_u64()
+        add_case_equivalents(mut c.zone.ranges[r], c.one_byte)
+    }
+}
+
+/// `TextNode::CalculateOffsets`
+pub fn Compiler.calculate_offsets(mut c: Compiler, n: u32) {
+    let e = c.node(n).elements.to_u64()
+    let cp_offset: i32 = 0
+    for i in 0..c.zone.elements[e].len() {
+        c.zone.elements[e][i].cp_offset = cp_offset
+        cp_offset += c.zone.element_length(c.zone.elements[e][i])
+    }
+}
+
+/// `TextNode::GetSuccessorOfOmnivorousTextNode`: the successor of a text node of length 1 that matches any character.
+pub fn Compiler.successor_of_omnivorous_text(mut c: Compiler, n: u32) -> u32 {
+    let node = c.node(n)
+    if !(node.kind is .Text) || node.read_backward { return NONE }
+    let e = node.elements.to_u64()
+    if c.zone.elements[e].len() != 1 || c.zone.elements[e][0].is_atom { return NONE }
+    let class = c.zone.elements[e][0].tree
+    let r = c.zone.class_ranges_ranges(class).to_u64()
+    ranges_canonicalize(mut c.zone.ranges[r])
+    let count = c.zone.ranges[r].len()
+    if (c.zone.tree(class).class_flags & CR_NEGATED) != 0 { return if count == 0 { node.on_success } else { NONE } }
+    if count != 1 || !c.zone.ranges[r][0].is_everything(char_mask(c.one_byte)) { return NONE }
+    node.on_success
+}
+
+/// `TextNode::CanMatchLatin1`
+pub fn Compiler.can_match_latin1(mut c: Compiler, n: u32) -> bool {
+    let node = c.node(n)
+    let flags = node.flags
+    let e = node.elements.to_u64()
+    for i in 0..c.zone.elements[e].len() {
+        let elm = c.zone.elements[e][i]
+        if elm.is_atom {
+            let atom = c.zone.tree(elm.tree)
+            for j in 0..atom.data_len.to_u64() {
+                let ch = c.zone.atom_char(atom, j).to_u32()
+                if !flags.is_ignore_case() {
+                    if ch > 0xff { return false }
+                } else {
+                    let l = case_independent_letters(c.one_byte, flags, ch)
+                    if l.len == 0 || l.c[0] > 0xff { return false }
+                }
+            }
+            continue
+        }
+        // A character class can also be impossible to match in one-byte mode. Without unicode the classes have not
+        // been case-desugared yet, but there are characters that can become Latin-1 when case is considered.
+        let r = c.zone.class_ranges_ranges(elm.tree).to_u64()
+        ranges_canonicalize(mut c.zone.ranges[r])
+        let count = c.zone.ranges[r].len()
+        let impossible = if (c.zone.tree(elm.tree).class_flags & CR_NEGATED) != 0 {
+            count != 0 && c.zone.ranges[r][0].from == 0 && c.zone.ranges[r][0].to >= 0xff
+        } else {
+            count == 0 || c.zone.ranges[r][0].from > 0xff
+        }
+        if impossible {
+            let case_complications = false
+            if !flags.is_either_unicode() && flags.is_ignore_case() {
+                for x in c.zone.ranges[r] { if range_contains_latin1_equivalents(x) { case_complications = true } }
+            }
+            if !case_complications { return false }
+        }
+    }
+    true
+}
+
+/// `EmitWordCheck`: [0-9A-Z_a-z]
+priv fn emit_word_check<M: Masm>(mut m: M, word: u32, non_word: u32, fall_through_on_word: bool) {
+    if fall_through_on_word {
+        m.check_special_class_ranges(.Word, non_word)
+    } else {
+        m.check_special_class_ranges(.NotWord, word)
+    }
+}
+
+/// `EmitHat`: ^ in multiline mode.
+priv fn emit_hat<M: Masm>(mut c: Compiler, mut m: M, on_success: u32, t: Trace) fails { TooLarge } {
+    // We will load the previous character into the current character register.
+    let new_trace = t
+    new_trace.invalidate_current_character()
+    let ok = m.new_label()
+    // A positive cp_offset means we've already matched a non-empty part of the pattern, so we cannot be at the start.
+    let may_be_at_start = new_trace.cp_offset <= 0
+    // The start of input counts as a newline in this context.
+    if may_be_at_start { m.check_at_start(new_trace.cp_offset, ok) }
+    load_char(mut m, new_trace.cp_offset - 1, new_trace.backtrack, !may_be_at_start)
+    m.check_special_class_ranges(.LineTerminator, new_trace.backtrack)
+    m.bind(ok)
+    emit(mut c, mut m, on_success, new_trace)?
+}
+
+/// `AssertionNode::EmitBoundaryCheck`: \b and \B
+priv fn emit_boundary_check<M: Masm>(mut c: Compiler, mut m: M, n: u32, t: Trace) fails { TooLarge } {
+    let not_at_start = t.at_start is .False
+    let bm = c.bm_info(n, not_at_start)
+    let next_is_word: ContainedInLattice = .NotYet
+    if bm == NONE {
+        let eats_at_least = std.num.min(K_MAX_LOOKAHEAD_FOR_BOYER_MOORE, c.eats_at_least(n, not_at_start))
+        if eats_at_least >= 1 {
+            bm = c.new_lookahead(eats_at_least)
+            c.fill_in_bm_info(n, 0, RECURSION_BUDGET, bm, not_at_start)
+            next_is_word = c.lookaheads[bm.to_u64()].positions[0].w
+        }
+    } else {
+        next_is_word = c.lookaheads[bm.to_u64()].positions[0].w
+    }
+    let at_boundary = c.node(n).assertion is .AtBoundary
+    if next_is_word is .In {
+        backtrack_if_previous(mut c, mut m, n, t, at_boundary)?
+    } else if next_is_word is .Out {
+        backtrack_if_previous(mut c, mut m, n, t, !at_boundary)?
+    } else {
+        let before_non_word = m.new_label()
+        let before_word = m.new_label()
+        if t.characters_preloaded != 1 { load_char(mut m, t.cp_offset, before_non_word, true) }
+        // Fall through on non-word.
+        emit_word_check(mut m, before_word, before_non_word, false)
+        m.bind(before_non_word)
+        let ok = m.new_label()
+        backtrack_if_previous(mut c, mut m, n, t, !at_boundary)?
+        m.go_to(ok)
+        m.bind(before_word)
+        backtrack_if_previous(mut c, mut m, n, t, at_boundary)?
+        m.bind(ok)
+    }
+}
+
+/// `AssertionNode::BacktrackIfPrevious`: backtracks if the previous character is (not) a word character.
+priv fn backtrack_if_previous<M: Masm>(mut c: Compiler, mut m: M, n: u32, t: Trace, if_word: bool) fails { TooLarge } {
+    let new_trace = t
+    new_trace.invalidate_current_character()
+    let fall_through = m.new_label()
+    let non_word = if if_word { fall_through } else { new_trace.backtrack }
+    let word = if if_word { new_trace.backtrack } else { fall_through }
+    let may_be_at_start = new_trace.cp_offset <= 0
+    // The start of input counts as a non-word character.
+    if may_be_at_start { m.check_at_start(new_trace.cp_offset, non_word) }
+    load_char(mut m, new_trace.cp_offset - 1, non_word, !may_be_at_start)
+    emit_word_check(mut m, word, non_word, !if_word)
+    m.bind(fall_through)
+    emit(mut c, mut m, c.node(n).on_success, new_trace)?
+}
+
+/// `AssertionNode::Emit`
+pub fn emit_assertion<M: Masm>(mut c: Compiler, mut m: M, n: u32, t: Trace) fails { TooLarge } {
+    let node = c.node(n)
+    match node.assertion {
+        .AtEnd => {
+            let ok = m.new_label()
+            m.check_position(t.cp_offset, ok)
+            m.go_to(t.backtrack)
+            m.bind(ok)
+        }
+        .AtStart => {
+            if t.at_start is .False {
+                m.go_to(t.backtrack)
+                return
+            }
+            if t.at_start is .Unknown {
+                m.check_not_at_start(t.cp_offset, t.backtrack)
+                let at_start_trace = t
+                at_start_trace.at_start = .True
+                emit(mut c, mut m, node.on_success, at_start_trace)?
+                return
+            }
+        }
+        .AfterNewline => {
+            emit_hat(mut c, mut m, node.on_success, t)?
+            return
+        }
+        .AtBoundary | .AtNonBoundary => {
+            emit_boundary_check(mut c, mut m, n, t)?
+            return
+        }
+    }
+    emit(mut c, mut m, node.on_success, t)?
+}

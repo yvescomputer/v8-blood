@@ -1,0 +1,567 @@
+/// Port of V8 src/regexp/regexp-compiler.h, src/regexp/regexp-compiler.cc (Compiler, Assemble, Trace,
+/// FrequencyCollator)
+namespace v8.regexp
+
+/// `kMaxLookaheadForBoyerMoore`: more makes code generation slower, less makes V8's benchmark score lower.
+pub const K_MAX_LOOKAHEAD_FOR_BOYER_MOORE: i32 = 8
+
+/// In a 3-character pattern you can maximally step forwards 3 characters at a time, which is not always enough to pay
+/// for the extra logic.
+pub const K_PATTERN_TOO_SHORT_FOR_BOYER_MOORE: i32 = 2
+
+/// `Compiler::kMaxRecursion`
+pub const K_MAX_RECURSION: i32 = 100
+
+/// `Compiler::kNoRegister`
+pub const K_NO_REGISTER: i32 = -1
+
+/// Depth of `to_node` recursion at which code generation reports a stack overflow; V8 checks the native stack.
+pub const K_MAX_TO_NODE_RECURSION: u32 = 4000
+
+/// Code generation gave up: V8's `EmitResult::Error`, always reported as "Regular expression too large".
+pub struct TooLarge {}
+
+/// `NeedsUnicodeCaseEquivalents`
+pub fn needs_unicode_case_equivalents(flags: Flags) -> bool { flags.is_either_unicode() && flags.is_ignore_case() }
+
+pub fn char_mask(one_byte: bool) -> u32 { if one_byte { 0xff } else { 0xffff } }
+
+/// `FrequencyCollator`: how often each character, modulo the table size, occurs in a sample of the subject.
+pub struct FrequencyCollator { counters: Vec<i32>, total_samples: i32 }
+
+pub fn FrequencyCollator.new() -> FrequencyCollator { FrequencyCollator { counters: Vec.filled(128, 0i32), total_samples: 0 } }
+
+pub fn FrequencyCollator.count_character(mut f: FrequencyCollator, c: u32) {
+    f.counters[(c & K_TABLE_MASK).to_u64()] += 1
+    f.total_samples += 1
+}
+
+/// Frequencies (scaled to sum to 10000) of each character modulo the table size, which V8 harvested from the Octane
+/// regexp benchmark.
+priv const STATIC_FREQUENCIES: [i32; 128] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    308, 0, 46, 25, 11, 43, 27, 0, 41, 44, 0, 9, 54, 43, 379, 277
+    162, 203, 142, 161, 87, 152, 115, 68, 88, 105, 92, 60, 5, 95, 13, 1
+    0, 25, 16, 67, 75, 11, 28, 39, 45, 31, 29, 20, 32, 103, 31, 28
+    48, 19, 25, 66, 58, 77, 58, 52, 5, 9, 47, 9, 0, 8, 0, 82
+    0, 302, 131, 483, 277, 543, 154, 120, 212, 406, 15, 216, 373, 238, 296, 464
+    292, 6, 238, 184, 437, 134, 32, 205, 52, 108, 17, 19, 14, 19, 14, 0
+]
+
+pub fn FrequencyCollator.use_static_frequencies(mut f: FrequencyCollator) {
+    f.total_samples = 0
+    for i in 0..128u64 {
+        f.counters[i] = STATIC_FREQUENCIES[i]
+        f.total_samples += STATIC_FREQUENCIES[i]
+    }
+}
+
+/// Not in percent, but per 128.
+pub fn FrequencyCollator.frequency(f: FrequencyCollator, c: u32) -> i32 {
+    if f.total_samples < 1 { return 1 }
+    f.counters[c.to_u64()] * 128 / f.total_samples
+}
+
+/// What the compiler and the exec path share about a pattern (`CompileData` without the parser's part, and the quick
+/// check fields of `RegExpData`).
+@derive(Copy)
+pub struct QuickCheckFilters {
+    has_quick_check: bool = false
+    mask: u32 = 0
+    value: u32 = 0
+    /// Bit c is set if no match can start with the Latin-1 character c.
+    reject0: u64 = 0
+    reject1: u64 = 0
+    reject2: u64 = 0
+    reject3: u64 = 0
+}
+
+/// A deferred action. V8 chains `Trace` objects instead; a record keeps the offset of the trace before the action.
+@derive(Copy)
+pub struct DeferredAction { action: u32, cp_offset: i32, next: u32 }
+
+pub struct Compiler {
+    zone: Zone
+    config: Config
+    nodes: Vec<Node>
+    alternatives: Vec<Vec<GuardedAlternative>>
+    lookaheads: Vec<BoyerMooreLookahead>
+    deferred: Vec<DeferredAction>
+    special_loops: Vec<SpecialLoopState>
+    work_list: Vec<u32>
+    frequency_collator: FrequencyCollator
+    accept: u32
+    next_register: i32
+    unicode_lookaround_stack_register: i32
+    unicode_lookaround_position_register: i32
+    recursion_depth: i32
+    flags: Flags
+    one_byte: bool
+    too_big: bool
+    limiting_recursion: bool
+    optimize: bool
+    read_backward: bool
+    /// Set when the `.*?` search loop was prepended
+    has_search_prefix: bool
+    current_expansion_factor: i32
+    to_node_depth: u32
+}
+
+/// Takes the parser's zone; `capture_count` is without the implicit capture 0.
+pub fn Compiler.new(move zone: Zone, capture_count: i32, flags: Flags, one_byte: bool, config: Config) -> Compiler {
+    let c = Compiler {
+        zone: move zone, config, nodes: [], alternatives: [], lookaheads: [], deferred: [], special_loops: []
+        work_list: [], frequency_collator: FrequencyCollator.new(), accept: NONE
+        next_register: (capture_count + 1) * 2, unicode_lookaround_stack_register: K_NO_REGISTER
+        unicode_lookaround_position_register: K_NO_REGISTER, recursion_depth: 0, flags, one_byte, too_big: false
+        limiting_recursion: false, optimize: config.optimization, read_backward: false, has_search_prefix: false
+        current_expansion_factor: 1, to_node_depth: 0
+    }
+    c.accept = c.new_end(.Accept, flags)
+    c
+}
+
+pub fn Compiler.allocate_register(mut c: Compiler) -> i32 {
+    if c.next_register >= K_MAX_REGISTER {
+        c.too_big = true
+        return c.next_register
+    }
+    c.next_register += 1
+    c.next_register - 1
+}
+
+/// Lookarounds to match lone surrogates for unicode character class matches are never nested, so their registers can
+/// be reused.
+pub fn Compiler.unicode_lookaround_stack_reg(mut c: Compiler) -> i32 {
+    if c.unicode_lookaround_stack_register == K_NO_REGISTER {
+        c.unicode_lookaround_stack_register = c.allocate_register()
+    }
+    c.unicode_lookaround_stack_register
+}
+
+pub fn Compiler.unicode_lookaround_position_reg(mut c: Compiler) -> i32 {
+    if c.unicode_lookaround_position_register == K_NO_REGISTER {
+        c.unicode_lookaround_position_register = c.allocate_register()
+    }
+    c.unicode_lookaround_position_register
+}
+
+/// The label of a node's generic code.
+pub fn node_label<M: Masm>(mut c: Compiler, mut m: M, n: u32) -> u32 {
+    let i = n.to_u64()
+    if c.nodes[i].label == NO_LABEL { c.nodes[i].label = m.new_label() }
+    c.nodes[i].label
+}
+
+pub fn node_is_bound<M: Masm>(c: Compiler, m: M, n: u32) -> bool {
+    let l = c.nodes[n.to_u64()].label
+    l != NO_LABEL && m.is_bound(l)
+}
+
+pub fn bind_node<M: Masm>(mut c: Compiler, mut m: M, n: u32) {
+    let l = node_label(mut c, mut m, n)
+    m.bind(l)
+}
+
+/// `Compiler::AddWork`
+pub fn add_work<M: Masm>(mut c: Compiler, m: M, n: u32) {
+    if !c.nodes[n.to_u64()].on_work_list && !node_is_bound(c, m, n) {
+        c.nodes[n.to_u64()].on_work_list = true
+        c.work_list.push(n)
+    }
+}
+
+/// `Node::KeepRecursing`
+pub fn Compiler.keep_recursing(c: Compiler) -> bool { !c.limiting_recursion && c.recursion_depth <= K_MAX_RECURSION }
+
+/// `Compiler::Assemble`, up to and without `GetCode`, which is the backend's own.
+pub fn assemble<M: Masm>(mut c: Compiler, mut m: M, start: u32) -> QuickCheckFilters fails { TooLarge } {
+    let fail_label = m.new_label()
+    let base = m.base()
+    base.fail_label = fail_label
+    m.set_base(base)
+    // The fail label sits at the bottom of the backtrack stack: exhausting all real backtracks pops it.
+    if !m.prologue_pushes_fail_label() { m.push_backtrack(fail_label) }
+    let may_step_back = !c.one_byte && c.flags.should_step_back_to_lead_surrogate()
+    let check_lead_surrogate = NO_LABEL
+    let not_in_surrogate_pair = NO_LABEL
+    if may_step_back {
+        // Normalize the starting position before matching.
+        check_lead_surrogate = m.new_label()
+        not_in_surrogate_pair = m.new_label()
+        load_char(mut m, 0, not_in_surrogate_pair, true)
+        m.check_character_in_range(TRAIL_SURROGATE_START, TRAIL_SURROGATE_END, check_lead_surrogate)
+        m.bind(not_in_surrogate_pair)
+    }
+    emit(mut c, mut m, start, Trace {})?
+    m.bind_jump_target(fail_label)
+    m.fail_match()
+    if may_step_back {
+        m.bind(check_lead_surrogate)
+        load_char(mut m, -1, not_in_surrogate_pair, true)
+        m.check_character_not_in_range(LEAD_SURROGATE_START, LEAD_SURROGATE_END, not_in_surrogate_pair)
+        m.advance_current_position(-1)
+        m.go_to(not_in_surrogate_pair)
+    }
+    loop {
+        if c.work_list.len() == 0 { break }
+        let n = c.work_list.pop() ?? NONE
+        c.nodes[n.to_u64()].on_work_list = false
+        if !node_is_bound(c, m, n) { emit(mut c, mut m, n, Trace {})? }
+    }
+    // Emit must report every code generation error.
+    assert !c.too_big
+    c.compute_quick_check_filters(start)
+}
+
+@derive(Copy, Eq)
+pub enum TriBool { False, True, Unknown }
+
+/// The current way code is being generated for a path through the graph. Traces are immutable after creation: a changed
+/// trace is a copy.
+@derive(Copy)
+pub struct Trace {
+    cp_offset: i32 = 0
+    flush_budget: i32 = 100
+    at_start: TriBool = .Unknown
+    /// What the loop-exit backtrack target tolerates; tied to `backtrack`
+    parked_grant: ParkedGrant = .None
+    /// Newest deferred action: index in `Compiler.deferred`, or `NONE`
+    actions: u32 = 0xffffffff
+    backtrack: u32 = 0xffffffff
+    /// Index in `Compiler.special_loops`, or `NONE`
+    special_loop_state: u32 = 0xffffffff
+    characters_preloaded: i32 = 0
+    bound_checked_up_to: i32 = 0
+    quick_check_performed: QuickCheckDetails = QuickCheckDetails {}
+}
+
+/// `Trace::is_trivial`: no deferred actions or other state that affects the assumptions used when generating code.
+pub fn Trace.is_trivial(t: Trace) -> bool {
+    t.backtrack == NO_LABEL && t.actions == NONE && t.cp_offset == 0 && t.characters_preloaded == 0
+        && t.bound_checked_up_to == 0 && t.quick_check_performed.characters == 0 && t.at_start is .Unknown
+}
+
+/// A parked-position grant is tied to the specific target it was issued for, so a new target drops it.
+pub fn Trace.set_backtrack(mut t: Trace, label: u32) {
+    t.backtrack = label
+    t.parked_grant = .None
+}
+
+pub fn Trace.set_parked_grant(mut t: Trace, grant: ParkedGrant) {
+    assert t.backtrack != NO_LABEL
+    t.parked_grant = grant
+}
+
+/// `Trace::add_action`. Call it on a fresh copy whose offset is still that of the trace it was copied from.
+pub fn Compiler.add_action(mut c: Compiler, mut t: Trace, action: u32) {
+    c.deferred.push(DeferredAction { action, cp_offset: t.cp_offset, next: t.actions })
+    t.actions = (c.deferred.len() - 1).to_u32()
+    // A later search start can change this capture and let a backreference succeed even when the loop reaches the same
+    // greedy extent, as in /(A+)9\1/ on "AA9A".
+    if c.stores_backreferenced_capture(c.node(action)) { t.parked_grant = .None }
+}
+
+/// `Trace::GetStoredPosition`: the offset a deferred action stores to a register.
+pub fn Compiler.stored_position(c: Compiler, t: Trace, reg: i32) -> Option<i32> {
+    let i = t.actions
+    while i != NONE {
+        let d = c.deferred[i.to_u64()]
+        let a = c.node(d.action)
+        if a.mentions(reg) { return if a.action is .StorePosition | .RestorePosition { .Some(d.cp_offset) } else { .None } }
+        i = d.next
+    }
+    .None
+}
+
+/// `Trace::mentions_reg`
+pub fn Compiler.mentions_reg(c: Compiler, t: Trace, reg: i32) -> bool {
+    let i = t.actions
+    while i != NONE {
+        let d = c.deferred[i.to_u64()]
+        if c.node(d.action).mentions(reg) { return true }
+        i = d.next
+    }
+    false
+}
+
+pub fn Trace.invalidate_current_character(mut t: Trace) { t.characters_preloaded = 0 }
+
+/// `Trace::AdvanceCurrentPositionInTrace`
+pub fn advance_trace(mut c: Compiler, mut t: Trace, by: i32) fails { TooLarge } {
+    // There is no instruction for shifting the current character register, so forget about preloaded characters.
+    t.characters_preloaded = 0
+    t.quick_check_performed.advance(by)
+    t.cp_offset += by
+    t.bound_checked_up_to = std.num.max(0, t.bound_checked_up_to - by)
+    // Some callers add or subtract 1 from cp_offset and assume that the result is valid (`kCPOffsetSlack`).
+    if t.cp_offset + 1 > K_MAX_CP_OFFSET || 1 - t.cp_offset > K_MAX_CP_OFFSET {
+        c.too_big = true
+        fail TooLarge {}
+    }
+}
+
+@derive(Copy, Eq)
+priv enum UndoType { Ignore, Restore, Clear }
+
+/// For a given register, the combined effect of the deferred actions.
+@derive(Copy)
+priv struct RegisterFlushInfo {
+    undo_action: UndoType = .Ignore
+    value: i32 = 0
+    /// Set register to value
+    absolute: bool = false
+    clear: bool = false
+    stores_position: bool = false
+    store_position: i32 = 0
+}
+
+/// `Trace::ScanDeferredActions`: scans the actions in reverse historical order (newest first).
+priv fn Compiler.scan_deferred_actions(c: Compiler, t: Trace) -> Vec<RegisterFlushInfo> {
+    let infos: Vec<RegisterFlushInfo> = []
+    let i = t.actions
+    while i != NONE {
+        let d = c.deferred[i.to_u64()]
+        i = d.next
+        let a = c.node(d.action)
+        while infos.len() <= a.register_to.to_u64() { infos.push(RegisterFlushInfo {}) }
+        for reg in a.register_from.to_u64()..a.register_to.to_u64() + 1 {
+            let info = infos[reg]
+            match a.action {
+                .SetRegisterForLoop => {
+                    if !info.absolute {
+                        info.value += a.value
+                        info.absolute = true
+                    }
+                    // Loop counters can have a significant previous value if they occur in a loop.
+                    info.undo_action = .Restore
+                }
+                .IncrementRegister => {
+                    if !info.absolute { info.value += 1 }
+                    info.undo_action = .Restore
+                }
+                .StorePosition | .RestorePosition => {
+                    if !info.clear && !info.stores_position {
+                        info.stores_position = true
+                        info.store_position = d.cp_offset
+                    }
+                    // Capture zero is always set correctly if we succeed, so there is no need to undo it. Stores and
+                    // clears of captures alternate; other registers may be assigned more than once in a loop.
+                    info.undo_action = if reg <= 1 { .Ignore } else if a.action is .StorePosition { .Clear } else { .Restore }
+                }
+                .ClearCaptures => {
+                    // If we've already set the position we have to ignore historically earlier clearing operations.
+                    if !info.stores_position { info.clear = true }
+                    info.undo_action = .Restore
+                }
+                _ => trap<()>("unreachable: deferred action")
+            }
+            infos[reg] = info
+        }
+    }
+    infos
+}
+
+/// `Trace::PerformDeferredActions`
+priv fn perform_deferred_actions<M: Masm>(mut m: M, infos: [RegisterFlushInfo]) {
+    // Count pushes performed to force a stack limit check occasionally.
+    let pushes: i32 = 0
+    for i in 0..infos.len() {
+        let info = infos[i]
+        let reg = i.to_i32()
+        // Prepare for the undo-action.
+        if info.undo_action is .Restore {
+            pushes += 1
+            let stack_check = pushes == K_STACK_LIMIT_SLACK_SLOT_COUNT
+            if stack_check { pushes = 0 }
+            m.push_register(reg, stack_check)
+        }
+        // Perform the chronologically last action (or accumulated increment) for the register.
+        if info.stores_position {
+            m.write_current_position_to_register(reg, info.store_position)
+        } else if info.clear {
+            m.clear_registers(reg, reg)
+        } else if info.absolute {
+            m.set_register(reg, info.value)
+        } else if info.value != 0 {
+            m.advance_register(reg, info.value)
+        }
+    }
+}
+
+/// `Trace::RestoreAffectedRegisters`
+priv fn restore_affected_registers<M: Masm>(mut m: M, infos: [RegisterFlushInfo]) {
+    let reg = infos.len().to_i64() - 1
+    while reg >= 0 {
+        match infos[reg.to_u64()].undo_action {
+            .Restore => m.pop_register(reg.to_i32())
+            .Clear => {
+                let clear_to = reg
+                while reg > 0 && infos[(reg - 1).to_u64()].undo_action is .Clear { reg -= 1 }
+                m.clear_registers(reg.to_i32(), clear_to.to_i32())
+            }
+            .Ignore => {}
+        }
+        reg -= 1
+    }
+}
+
+/// The atomic loop choice whose undo frame `flush` may skip, or `NONE`: retreating before re-entering the outer scan
+/// cannot turn a failed continuation into a match, and restoring would make the outer retry O(n^2) on long runs.
+priv fn Compiler.drain_useless_loop(mut c: Compiler, t: Trace, successor: u32) -> u32 {
+    if t.parked_grant is .None || !(c.node(successor).kind is .LoopChoice) { return NONE }
+    // Parking is only sound for a single-code-unit body; a wider body could skip a matching start position.
+    if c.fixed_length_body_iteration_length(successor) != 1 { return NONE }
+    let uniform_prefix = t.parked_grant is .ParkedUniformPrefix | .ParkedNonEmptyUniformPrefix
+    let ok = match c.atomic_loop_kind(successor) {
+        .None => false
+        .AtEnd | .Total | .Disjoint => t.cp_offset == 0 || (t.cp_offset > 0 && uniform_prefix)
+        .Boundary => t.cp_offset > 0 && uniform_prefix
+    }
+    if ok { successor } else { NONE }
+}
+
+/// `Trace::Flush`: normalizes the state of the code generator, so that generic code can follow. If `success`, matching
+/// has succeeded, so nothing is pushed because the stack is about to be discarded.
+pub fn flush<M: Masm>(mut c: Compiler, mut m: M, t: Trace, successor: u32, success: bool) fails { TooLarge } {
+    // The current position register is not needed after a successful match, except that global mode starts the next
+    // match from it.
+    let update_current_position = t.cp_offset != 0 && (!success || m.base().global_mode.is_global())
+    if t.actions == NONE && (t.backtrack == NO_LABEL || success) {
+        // Just some deferred cp advances to fix and we are back to a normal situation.
+        if update_current_position { m.advance_current_position(t.cp_offset) }
+        emit(mut c, mut m, successor, Trace {})?
+        return
+    }
+    let useless = if success { NONE } else { c.drain_useless_loop(t, successor) }
+    let skip_position_save = useless != NONE
+    // A concrete backtrack location, set up by a choice node, means a deferred save of the current position.
+    if !skip_position_save && t.backtrack != NO_LABEL && !success { m.push_current_position() }
+    let infos = c.scan_deferred_actions(t)
+    // Only IGNORE-only undo can skip the whole undo frame.
+    let skip_undo_frame = false
+    if useless != NONE && c.keep_recursing() {
+        skip_undo_frame = true
+        for info in infos { if !(info.undo_action is .Ignore) { skip_undo_frame = false } }
+    }
+    perform_deferred_actions(mut m, infos)
+    if update_current_position { m.advance_current_position(t.cp_offset) }
+    if success {
+        emit(mut c, mut m, successor, Trace {})?
+        return
+    }
+    if skip_undo_frame {
+        // Nothing to undo: the body's failures go to the outer backtrack directly. Emit as a plain choice, to bypass
+        // the loop's check for a non-trivial trace.
+        let new_state = Trace {}
+        new_state.set_backtrack(t.backtrack)
+        // Same target, so our grant transfers. Materializing a nonempty prefix upgrades it.
+        new_state.set_parked_grant(if t.cp_offset > 0 { .ParkedNonEmptyUniformPrefix } else { t.parked_grant })
+        emit_choice(mut c, mut m, useless, new_state)?
+        return
+    }
+    let undo = m.new_label()
+    m.push_backtrack(undo)
+    if c.keep_recursing() {
+        emit(mut c, mut m, successor, Trace {})?
+    } else {
+        add_work(mut c, m, successor)
+        let l = node_label(mut c, mut m, successor)
+        m.go_to(l)
+    }
+    // On backtrack we need to restore state.
+    m.bind_jump_target(undo)
+    restore_affected_registers(mut m, infos)
+    if t.backtrack == NO_LABEL {
+        m.backtrack()
+    } else {
+        if !skip_position_save { m.pop_current_position() }
+        m.go_to(t.backtrack)
+    }
+}
+
+/// `SpecialLoopState`: for fixed length greedy loops (counted loops like .*) and for omnivorous non-greedy loops (the
+/// initial loop ahead of a non-anchored regexp).
+@derive(Copy)
+pub struct SpecialLoopState {
+    /// Step backwards (fixed length greedy loop) or forwards (non-greedy omnivorous loop)
+    step_label: u32
+    loop_top_label: u32
+    loop_choice_node: u32
+    backtrack_trace: Trace
+}
+
+@derive(Copy, Eq)
+pub enum LimitResult { Done, Continue }
+
+/// `Node::LimitVersions`: limits how many non-generic versions of a node's code are generated.
+pub fn limit_versions<M: Masm>(mut c: Compiler, mut m: M, n: u32, t: Trace) -> LimitResult fails { TooLarge } {
+    // If we are generating a fixed length loop then don't stop and don't reuse code.
+    if t.special_loop_state != NONE { return .Continue }
+    if t.is_trivial() {
+        let l = node_label(mut c, mut m, n)
+        if m.is_bound(l) || c.node(n).on_work_list || !c.keep_recursing() {
+            // A generic version is already scheduled to be generated, or we have recursed too deeply: just jump.
+            m.go_to(l)
+            add_work(mut c, m, n)
+            return .Done
+        }
+        // Generate a generic version of the node and bind the label for later use.
+        m.bind(l)
+        return .Continue
+    }
+    c.nodes[n.to_u64()].trace_count += 1
+    if c.keep_recursing() && c.optimize && c.node(n).trace_count < K_MAX_COPIES_CODE_GENERATED { return .Continue }
+    // Code has been generated for this node too many times or recursion is too deep. Switch to a generic version.
+    let was_limiting = c.limiting_recursion
+    c.limiting_recursion = true
+    flush(mut c, mut m, t, n, false)?
+    c.limiting_recursion = was_limiting
+    .Done
+}
+
+/// `Node::Emit`: generates a goto to this node or actually generates the code at this point.
+pub fn emit<M: Masm>(mut c: Compiler, mut m: M, n: u32, t: Trace) fails { TooLarge } {
+    match c.node(n).kind {
+        .End => emit_end(mut c, mut m, n, t)?
+        .NegativeSubmatchSuccess => emit_negative_submatch_success(mut c, mut m, n)
+        .Action => emit_action(mut c, mut m, n, t)?
+        .Choice | .NegativeLookaroundChoice => emit_choice(mut c, mut m, n, t)?
+        .LoopChoice => emit_loop_choice(mut c, mut m, n, t)?
+        .BackReference => emit_back_reference(mut c, mut m, n, t)?
+        .Assertion => emit_assertion(mut c, mut m, n, t)?
+        .Text => emit_text(mut c, mut m, n, t)?
+        .UnanchoredAdvance => emit_unanchored_advance(mut c, mut m, n, t)?
+    }
+}
+
+priv fn emit_negative_submatch_success<M: Masm>(mut c: Compiler, mut m: M, n: u32) {
+    // We are completely independent of the trace, since we ignore it, so this code can be used as the generic version.
+    if !node_is_bound(c, m, n) { bind_node(mut c, mut m, n) }
+    let node = c.node(n)
+    // Throw away everything on the backtrack stack since the start of the negative submatch and restore the position.
+    m.read_current_position_from_register(node.current_position_register)
+    m.read_stack_pointer_from_register(node.stack_pointer_register)
+    if node.clear_register_count > 0 {
+        // Clear any captures that might have been performed during the success of the body.
+        m.clear_registers(node.clear_register_from, node.clear_register_from + node.clear_register_count - 1)
+    }
+    // At the top of the unwound stack is the backtrack that the BeginNegativeSubmatch node got.
+    m.backtrack()
+}
+
+priv fn emit_end<M: Masm>(mut c: Compiler, mut m: M, n: u32, t: Trace) fails { TooLarge } {
+    if c.node(n).end_action is .Backtrack {
+        // This node always backtracks, and we can do that immediately without flushing first.
+        if t.is_trivial() && !node_is_bound(c, m, n) { bind_node(mut c, mut m, n) }
+        m.go_to(t.backtrack)
+        return
+    }
+    if !t.is_trivial() {
+        flush(mut c, mut m, t, n, true)?
+        return
+    }
+    if !node_is_bound(c, m, n) { bind_node(mut c, mut m, n) }
+    let _ = m.succeed()
+}

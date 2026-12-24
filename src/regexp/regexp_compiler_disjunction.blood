@@ -1,0 +1,193 @@
+/// Port of V8 src/regexp/regexp-compiler-tonode.cc (Disjunction)
+namespace v8.regexp
+
+/// The atom a tree starts with, or `NONE` (`StartsWithAtom`, `FirstAtom`).
+priv fn Zone.first_atom(z: Zone, tree: u32) -> u32 {
+    let t = z.tree(tree)
+    if t.kind is .Atom { return tree }
+    if !(t.kind is .Text) { return NONE }
+    let e = t.list.to_u64()
+    if z.elements[e].len() == 0 || !z.elements[e][0].is_atom { return NONE }
+    z.elements[e][0].tree
+}
+
+/// What atoms compare by: the matcher's case equivalence under /i.
+priv fn char_key(c: u16, flags: Flags) -> u32 {
+    if flags.is_ignore_case() { equivalence_key(c.to_u32(), flags.is_either_unicode()) } else { c.to_u32() }
+}
+
+priv struct SortItem { key: u32, tree: u32 }
+
+/// Stable merge sort by key.
+priv fn stable_sort(mut items: Vec<SortItem>) {
+    let n = items.len()
+    let width: u64 = 1
+    while width < n {
+        let out: Vec<SortItem> = []
+        let start: u64 = 0
+        while start < n {
+            let mid = std.num.min(start + width, n)
+            let end = std.num.min(mid + width, n)
+            let a = start
+            let b = mid
+            while a < mid || b < end {
+                let from_a = b >= end || (a < mid && items[a].key <= items[b].key)
+                let i = if from_a { a } else { b }
+                out.push(SortItem { key: items[i].key, tree: items[i].tree })
+                if from_a { a += 1 } else { b += 1 }
+            }
+            start = end
+        }
+        items = move out
+        width *= 2
+    }
+}
+
+/// `Disjunction::SortConsecutiveAtoms`: stable sorts runs of atoms by first character, since the order does not matter
+/// if they start with different characters. True if any consecutive atoms were found.
+priv fn Compiler.sort_consecutive_atoms(mut c: Compiler, list: u64) -> bool {
+    let length = c.zone.lists[list].len()
+    let found = false
+    let i: u64 = 0
+    while i < length {
+        if c.zone.first_atom(c.zone.lists[list][i]) == NONE {
+            i += 1
+            continue
+        }
+        let first = i
+        let items: Vec<SortItem> = []
+        while i < length {
+            let tree = c.zone.lists[list][i]
+            let atom = c.zone.first_atom(tree)
+            if atom == NONE { break }
+            items.push(SortItem { key: char_key(c.zone.atom_char(c.zone.tree(atom), 0), c.flags), tree })
+            i += 1
+        }
+        if items.len() > 1 { found = true }
+        stable_sort(mut items)
+        for k in 0..items.len() { c.zone.lists[list][first + k] = items[k].tree }
+    }
+    found
+}
+
+/// The rest of an alternative after a prefix that was factored out of its first atom.
+priv fn Compiler.suffix_after(mut c: Compiler, tree: u32, prefix_length: u32) -> u32 {
+    let t = c.zone.tree(tree)
+    let atom = c.zone.tree(c.zone.first_atom(tree))
+    let suffix = NONE
+    if atom.data_len != prefix_length {
+        suffix = c.zone.new_atom_at(atom.data_start + prefix_length, atom.data_len - prefix_length)
+    }
+    if t.kind is .Atom { return if suffix == NONE { c.zone.new_empty() } else { suffix } }
+    let new_text = c.zone.new_text()
+    if suffix != NONE { c.zone.append_to_text(suffix, new_text) }
+    for k in 1..c.zone.elements[t.list.to_u64()].len() {
+        c.zone.append_to_text(c.zone.elements[t.list.to_u64()][k].tree, new_text)
+    }
+    if c.zone.elements[c.zone.tree(new_text).list.to_u64()].len() == 0 { return c.zone.new_empty() }
+    new_text
+}
+
+/// `Disjunction::RationalizeConsecutiveAtoms`: optimizes ab|ac|az to a(?:b|c|z).
+priv fn Compiler.rationalize_consecutive_atoms(mut c: Compiler, list: u64) {
+    let length = c.zone.lists[list].len()
+    let out: Vec<u32> = []
+    let i: u64 = 0
+    while i < length {
+        let first_atom = c.zone.first_atom(c.zone.lists[list][i])
+        if first_atom == NONE {
+            out.push(c.zone.lists[list][i])
+            i += 1
+            continue
+        }
+        let atom = c.zone.tree(first_atom)
+        let common_prefix = char_key(c.zone.atom_char(atom, 0), c.flags)
+        let first_with_prefix = i
+        let prefix_length = atom.data_len
+        i += 1
+        while i < length {
+            let a = c.zone.first_atom(c.zone.lists[list][i])
+            if a == NONE { break }
+            let alt_atom = c.zone.tree(a)
+            if char_key(c.zone.atom_char(alt_atom, 0), c.flags) != common_prefix { break }
+            prefix_length = std.num.min(prefix_length, alt_atom.data_len)
+            i += 1
+        }
+        if i <= first_with_prefix + 2 {
+            // Just copy any non-worthwhile alternatives.
+            for j in first_with_prefix..i { out.push(c.zone.lists[list][j]) }
+            continue
+        }
+        // A worthwhile run of alternatives with a common prefix. The sort was only by one character, but there may
+        // still be a longer common prefix if the terms were similar or presorted in the input.
+        for j in first_with_prefix + 1..i {
+            if prefix_length <= 1 { break }
+            let old_atom = c.zone.tree(c.zone.first_atom(c.zone.lists[list][j]))
+            for k in 1..prefix_length {
+                let a = char_key(c.zone.atom_char(atom, k.to_u64()), c.flags)
+                if a != char_key(c.zone.atom_char(old_atom, k.to_u64()), c.flags) {
+                    prefix_length = k
+                    break
+                }
+            }
+        }
+        let prefix = c.zone.new_atom_at(atom.data_start, prefix_length)
+        let suffixes: Vec<u32> = []
+        for j in first_with_prefix..i { suffixes.push(c.suffix_after(c.zone.lists[list][j], prefix_length)) }
+        let rest = c.zone.new_disjunction(move suffixes)
+        out.push(c.zone.new_alternative([prefix, rest]))
+    }
+    c.zone.lists[list] = move out
+}
+
+/// `Disjunction::FixSingleCharacterDisjunctions`: optimizes b|c|z to [bcz].
+priv fn Compiler.fix_single_character_disjunctions(mut c: Compiler, list: u64) {
+    let length = c.zone.lists[list].len()
+    let out: Vec<u32> = []
+    let i: u64 = 0
+    while i < length {
+        let first_in_run = i
+        let contains_trail_surrogate = false
+        let ranges: Vec<CharacterRange> = []
+        while i < length {
+            let t = c.zone.tree(c.zone.lists[list][i])
+            if !(t.kind is .Atom) || t.data_len != 1 { break }
+            let ch = c.zone.atom_char(t, 0).to_u32()
+            contains_trail_surrogate = contains_trail_surrogate || is_trail_surrogate(ch)
+            ranges.push(CharacterRange.singleton(ch))
+            i += 1
+        }
+        if i > first_in_run + 1 {
+            let split = c.flags.is_either_unicode() && contains_trail_surrogate
+            let r = c.zone.add_ranges(move ranges)
+            out.push(c.zone.new_class_ranges(r, if split { CR_CONTAINS_SPLIT_SURROGATE } else { 0 }))
+        } else {
+            out.push(c.zone.lists[list][first_in_run])
+            i = first_in_run + 1
+        }
+    }
+    c.zone.lists[list] = move out
+}
+
+/// `Disjunction::ToNodeImpl`
+pub fn Compiler.disjunction_to_node(mut c: Compiler, t: Tree, on_success: u32) -> u32 {
+    let list = t.list.to_u64()
+    if c.zone.lists[list].len() > 2 {
+        // Lookbehind disjunctions must keep source order, and the code generator doesn't profit there.
+        if !c.read_backward && c.config.optimization && c.sort_consecutive_atoms(list) {
+            c.rationalize_consecutive_atoms(list)
+        }
+        c.fix_single_character_disjunctions(list)
+        if c.zone.lists[list].len() == 1 { return c.to_node(c.zone.lists[list][0], on_success) }
+    }
+    let result = c.new_choice(c.flags)
+    for i in 0..c.zone.lists[list].len() {
+        let node = c.to_node(c.zone.lists[list][i], on_success)
+        if !c.node(node).is_backtrack() { c.add_alternative(result, GuardedAlternative.of(node)) }
+    }
+    match c.alternative_count(result) {
+        0 => c.new_end(.Backtrack, c.flags)
+        1 => c.alternative(result, 0).node
+        _ => result
+    }
+}

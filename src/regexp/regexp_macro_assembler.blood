@@ -1,0 +1,399 @@
+/// Port of V8 src/regexp/regexp-macro-assembler.h, src/regexp/regexp-macro-assembler.cc
+///
+/// `Masm` is V8's `RegExpMacroAssembler`: the interface between the compiler (or a bytecode-to-native translator) and
+/// a backend. The bytecode generator implements it; a native backend implements the same trait.
+///
+/// Labels are u32 ids handed out by `new_label`. `NO_LABEL` is V8's null label and means "backtrack". Tables are
+/// passed as slices: a boolean table has `K_TABLE_SIZE` bytes, a nibble table 16 bytes or none.
+namespace v8.regexp
+
+pub const NO_LABEL: u32 = 0xffffffff
+
+pub const K_MAX_REGISTER_COUNT: i32 = 65536
+pub const K_MAX_REGISTER: i32 = 65535
+pub const K_MAX_CP_OFFSET: i32 = 32767
+pub const K_MIN_CP_OFFSET: i32 = -32767
+pub const K_MAX_EATS_AT_LEAST: i32 = 255
+pub const K_TABLE_SIZE_BITS: u32 = 7
+pub const K_TABLE_SIZE: u32 = 128
+pub const K_TABLE_MASK: u32 = 127
+
+/// `Stack::kStackLimitSlackSlotCount`: the maximal number of pushes between stack checks.
+pub const K_STACK_LIMIT_SLACK_SLOT_COUNT: i32 = 32
+
+/// `JSRegExp::kNoBacktrackLimit`
+pub const K_NO_BACKTRACK_LIMIT: u32 = 0
+
+/// Default value for `bounds_check_offset`: computed from the offset and the character count.
+pub const K_DEFAULT_BOUNDS_CHECK_OFFSET: i32 = -0x80000000
+
+@derive(Copy, Eq)
+pub enum GlobalMode { NotGlobal, GlobalNoZeroLengthCheck, Global, GlobalUnicode }
+
+pub fn GlobalMode.is_global(g: GlobalMode) -> bool { !(g is .NotGlobal) }
+pub fn GlobalMode.with_zero_length_check(g: GlobalMode) -> bool { g is .Global | .GlobalUnicode }
+pub fn GlobalMode.is_unicode(g: GlobalMode) -> bool { g is .GlobalUnicode }
+
+/// The state every macro assembler carries (V8's `RegExpMacroAssembler` fields).
+@derive(Copy)
+pub struct MasmBase {
+    /// Latin-1 subjects if set, UTF-16 otherwise
+    one_byte: bool
+    /// Whether several characters may be loaded at once
+    can_read_unaligned: bool = true
+    global_mode: GlobalMode = .NotGlobal
+    /// After how many backtracks matching aborts; `K_NO_BACKTRACK_LIMIT` for never
+    backtrack_limit: u32 = 0
+    /// Excessive backtracking falls back to the experimental engine instead of failing
+    can_fallback: bool = false
+    /// The bottom-of-stack backtrack target, set once by the compiler
+    fail_label: u32 = 0xffffffff
+}
+
+/// Operands of `skip_until_one_of_masked3`, named after the bytecodes the peephole optimizer fuses.
+pub struct SkipUntilOneOfMasked3Args {
+    bc0_cp_offset: i32
+    bc0_advance_by: i32
+    bc0_table: Vec<u8>
+    bc0_nibble_table: Vec<u8>
+    bc1_bounds_check_offset: i32
+    bc1_on_failure: u32
+    bc1_cp_offset: i32
+    bc2_characters: u32
+    bc2_mask: u32
+    bc3_by: i32
+    bc4_bounds_check_offset: i32
+    bc4_cp_offset: i32
+    bc5_characters: u32
+    bc5_mask: u32
+    bc5_on_equal: u32
+    bc6_characters: u32
+    bc6_mask: u32
+    bc6_on_equal: u32
+    bc7_characters: u32
+    bc7_mask: u32
+    fallthrough_jump_target: u32
+}
+
+pub trait Masm {
+    fn base(m: Self) -> MasmBase;
+    fn set_base(mut m: Self, b: MasmBase);
+    fn new_label(mut m: Self) -> u32;
+    fn is_bound(m: Self, label: u32) -> bool;
+    /// Whether anything jumps to a label that is not bound yet.
+    fn is_linked(m: Self, label: u32) -> bool;
+
+    /// Signed change of the current position.
+    fn advance_current_position(mut m: Self, by: i32);
+    fn advance_register(mut m: Self, reg: i32, by: i32);
+    /// Continues at the position on top of the backtrack stack.
+    fn backtrack(mut m: Self);
+    fn bind(mut m: Self, label: u32);
+    fn check_character(mut m: Self, c: u32, on_equal: u32);
+    fn check_character_after_and(mut m: Self, c: u32, and_with: u32, on_equal: u32);
+    fn check_character_gt(mut m: Self, limit: u32, on_greater: u32);
+    fn check_character_lt(mut m: Self, limit: u32, on_less: u32);
+    fn check_fixed_length_loop(mut m: Self, on_tos_equals_current_position: u32);
+    fn check_at_start(mut m: Self, cp_offset: i32, on_at_start: u32);
+    fn check_not_at_start(mut m: Self, cp_offset: i32, on_not_at_start: u32);
+    fn check_not_back_reference(mut m: Self, start_reg: i32, read_backward: bool, on_no_match: u32);
+    fn check_not_back_reference_ignore_case(
+        mut m: Self, start_reg: i32, read_backward: bool, unicode: bool, on_no_match: u32
+    );
+    fn check_not_character(mut m: Self, c: u32, on_not_equal: u32);
+    fn check_not_character_after_and(mut m: Self, c: u32, and_with: u32, on_not_equal: u32);
+    /// Subtracts `minus`, ands with `and_with` and compares with `c`.
+    fn check_not_character_after_minus_and(mut m: Self, c: u32, minus: u32, and_with: u32, on_not_equal: u32);
+    /// Both bounds inclusive.
+    fn check_character_in_range(mut m: Self, from: u32, to: u32, on_in_range: u32);
+    fn check_character_not_in_range(mut m: Self, from: u32, to: u32, on_not_in_range: u32);
+    /// True if the check was emitted.
+    fn check_character_in_range_array(mut m: Self, ranges: [CharacterRange], on_in_range: u32) -> bool;
+    fn check_character_not_in_range_array(mut m: Self, ranges: [CharacterRange], on_not_in_range: u32) -> bool;
+    /// Jumps if the byte at the current character modulo the table size is not zero.
+    fn check_bit_in_table(mut m: Self, table: [u8], on_bit_set: u32);
+
+    // Scan helpers. Each loads the character at `cp_offset` and advances the position by `advance_by` until its stop
+    // condition holds. On `on_match` the position is unadvanced; on `on_no_match` it is where the load at `cp_offset`
+    // went out of bounds.
+    fn skip_until_bit_in_table(
+        mut m: Self, cp_offset: i32, table: [u8], nibble_table: [u8], advance_by: i32, bounds_check_offset: i32
+        on_match: u32, on_no_match: u32
+    );
+    fn skip_until_bit_in_table_use_simd(_m: Self, _advance_by: i32) -> bool { false }
+    fn skip_until_char_and(
+        mut m: Self, cp_offset: i32, advance_by: i32, c: u32, mask: u32, bounds_check_offset: i32, on_match: u32
+        on_no_match: u32
+    ) {
+        let l = m.new_label()
+        m.bind(l)
+        m.load_current_character(cp_offset, on_no_match, true, 1, bounds_check_offset)
+        m.check_character_after_and(c, mask, on_match)
+        m.advance_current_position(advance_by)
+        m.go_to(l)
+    }
+    fn skip_until_char_and_use_simd(_m: Self, _advance_by: i32) -> bool { false }
+    fn skip_until_char(
+        mut m: Self, cp_offset: i32, advance_by: i32, c: u32, bounds_check_offset: i32, on_match: u32, on_no_match: u32
+    ) {
+        let l = m.new_label()
+        m.bind(l)
+        m.load_current_character(cp_offset, on_no_match, true, 1, bounds_check_offset)
+        m.check_character(c, on_match)
+        m.advance_current_position(advance_by)
+        m.go_to(l)
+    }
+    fn skip_until_char_use_simd(_m: Self, _advance_by: i32) -> bool { false }
+    fn skip_until_char_or_char(
+        mut m: Self, cp_offset: i32, advance_by: i32, char1: u32, char2: u32, bounds_check_offset: i32, on_match: u32
+        on_no_match: u32
+    ) {
+        let l = m.new_label()
+        m.bind(l)
+        m.load_current_character(cp_offset, on_no_match, true, 1, bounds_check_offset)
+        m.check_character(char1, on_match)
+        m.check_character(char2, on_match)
+        m.advance_current_position(advance_by)
+        m.go_to(l)
+    }
+    fn skip_until_char_or_char_use_simd(_m: Self, _advance_by: i32) -> bool { false }
+    fn skip_until_gt_or_not_bit_in_table(
+        mut m: Self, cp_offset: i32, advance_by: i32, c: u32, table: [u8], bounds_check_offset: i32, on_match: u32
+        on_no_match: u32
+    ) {
+        let l = m.new_label()
+        let advance_and_continue = m.new_label()
+        m.bind(l)
+        m.load_current_character(cp_offset, on_no_match, true, 1, bounds_check_offset)
+        m.check_character_gt(c, on_match)
+        m.check_bit_in_table(table, advance_and_continue)
+        m.go_to(on_match)
+        m.bind(advance_and_continue)
+        m.advance_current_position(advance_by)
+        m.go_to(l)
+    }
+    fn skip_until_one_of_masked(
+        mut m: Self, cp_offset: i32, advance_by: i32, both_chars: u32, both_mask: u32, max_offset: i32, chars1: u32
+        mask1: u32, chars2: u32, mask2: u32, on_match1: u32, on_match2: u32, on_failure: u32
+    ) {
+        let l = m.new_label()
+        let found = m.new_label()
+        m.bind(l)
+        m.check_position(max_offset, on_failure)
+        m.load_current_character(cp_offset, on_failure, false, 4, K_DEFAULT_BOUNDS_CHECK_OFFSET)
+        m.check_character_after_and(both_chars, both_mask, found)
+        m.advance_current_position(advance_by)
+        m.go_to(l)
+        m.bind(found)
+        m.check_character_after_and(chars1, mask1, on_match1)
+        m.check_character_after_and(chars2, mask2, on_match2)
+        m.advance_current_position(advance_by)
+        m.go_to(l)
+    }
+    fn skip_until_one_of_masked3_use_simd(_m: Self, _args: SkipUntilOneOfMasked3Args) -> bool { false }
+    fn skip_until_one_of_masked3(mut m: Self, args: SkipUntilOneOfMasked3Args) {
+        // The numbers are those of the bytecodes in the peephole sequence; see the peephole optimizer.
+        let bc0 = m.new_label()
+        let bc1 = m.new_label()
+        let bc3 = m.new_label()
+        let bc4 = m.new_label()
+        m.bind(bc0)
+        m.skip_until_bit_in_table(
+            args.bc0_cp_offset, args.bc0_table, args.bc0_nibble_table, args.bc0_advance_by, args.bc0_cp_offset, bc1, bc1
+        )
+        m.bind(bc1)
+        m.load_current_character(args.bc1_cp_offset, args.bc1_on_failure, true, 4, args.bc1_bounds_check_offset)
+        m.check_character_after_and(args.bc2_characters, args.bc2_mask, bc4)
+        m.bind(bc3)
+        m.advance_current_position(args.bc3_by)
+        m.go_to(bc0)
+        m.bind(bc4)
+        m.load_current_character(args.bc4_cp_offset, bc3, true, 4, args.bc4_bounds_check_offset)
+        m.check_character_after_and(args.bc5_characters, args.bc5_mask, args.bc5_on_equal)
+        m.check_character_after_and(args.bc6_characters, args.bc6_mask, args.bc6_on_equal)
+        m.check_not_character_after_and(args.bc7_characters, args.bc7_mask, bc3)
+        m.go_to(args.fallthrough_jump_target)
+    }
+
+    /// Whether `table_switch_on_bits` is available. It dispatches on bits [shift, shift + log2(table_size)) of the
+    /// current character; `emit_table_switch_table` later emits the table once every target is bound.
+    fn can_table_switch_on_bits(_m: Self) -> bool { false }
+    fn table_switch_on_bits(mut _m: Self, _shift: u32, _table_size: u32, _table: u32) {
+        trap<()>("unreachable: table_switch_on_bits")
+    }
+    fn emit_table_switch_table(mut _m: Self, _table: u32, _targets: [u32]) {
+        trap<()>("unreachable: emit_table_switch_table")
+    }
+
+    /// Checks that the offset is in bounds. May overwrite the current character.
+    fn check_position(mut m: Self, cp_offset: i32, on_outside_input: u32);
+    /// Checks a standard class against the current character. May clobber the current character.
+    fn check_special_class_ranges(mut m: Self, set: StandardCharacterSet, on_no_match: u32);
+    /// Binds a label that is the target of an indirect jump (control-flow integrity).
+    fn bind_jump_target(mut m: Self, label: u32) { m.bind(label) }
+    fn fail_match(mut m: Self);
+    fn go_to(mut m: Self, label: u32);
+    fn if_register_ge(mut m: Self, reg: i32, comparand: i32, if_ge: u32);
+    fn if_register_lt(mut m: Self, reg: i32, comparand: i32, if_lt: u32);
+    fn if_register_eq_pos(mut m: Self, reg: i32, if_eq: u32);
+    fn load_current_character_impl(
+        mut m: Self, cp_offset: i32, on_end_of_input: u32, check_bounds: bool, characters: i32, bounds_check_offset: i32
+    );
+    /// `LoadCurrentCharacter`
+    fn load_current_character(
+        mut m: Self, cp_offset: i32, on_end_of_input: u32, check_bounds: bool, characters: i32, bounds_check_offset: i32
+    ) {
+        let offset = if bounds_check_offset == K_DEFAULT_BOUNDS_CHECK_OFFSET {
+            bounds_check_offset_for(cp_offset, characters)
+        } else {
+            bounds_check_offset
+        }
+        m.load_current_character_impl(cp_offset, on_end_of_input, check_bounds, characters, offset)
+    }
+    fn pop_current_position(mut m: Self);
+    fn pop_register(mut m: Self, reg: i32);
+    /// Pushes the label on the backtrack stack, for a later `backtrack`. Always checks the stack limit.
+    fn push_backtrack(mut m: Self, label: u32);
+    fn push_current_position(mut m: Self);
+    fn push_register(mut m: Self, reg: i32, check_stack_limit: bool);
+    fn read_current_position_from_register(mut m: Self, reg: i32);
+    fn read_stack_pointer_from_register(mut m: Self, reg: i32);
+    fn set_current_position_from_end(mut m: Self, by: i32);
+    fn set_register(mut m: Self, reg: i32, to: i32);
+    /// True if matching (with a global regexp) will be restarted.
+    fn succeed(mut m: Self) -> bool;
+    fn write_current_position_to_register(mut m: Self, reg: i32, cp_offset: i32);
+    fn clear_registers(mut m: Self, reg_from: i32, reg_to: i32);
+    fn write_stack_pointer_to_register(mut m: Self, reg: i32);
+    fn record_comment(mut _m: Self, _comment: str) {}
+    /// Whether the code prologue pushes the fail label, so that patterns that never backtrack need no stack.
+    fn prologue_pushes_fail_label(_m: Self) -> bool { false }
+}
+
+/// `CalculateBoundsCheckOffset`
+pub fn bounds_check_offset_for(cp_offset: i32, characters: i32) -> i32 {
+    if cp_offset >= 0 { cp_offset + characters - 1 } else { cp_offset }
+}
+
+/// Loads one character with the default bounds check.
+pub fn load_char<M: Masm>(mut m: M, cp_offset: i32, on_end_of_input: u32, check_bounds: bool) {
+    m.load_current_character(cp_offset, on_end_of_input, check_bounds, 1, K_DEFAULT_BOUNDS_CHECK_OFFSET)
+}
+
+/// `CheckNotInSurrogatePair`: the position is not between the halves of a surrogate pair.
+pub fn check_not_in_surrogate_pair<M: Masm>(mut m: M, cp_offset: i32, on_failure: u32) {
+    let ok = m.new_label()
+    // Check that the current character is not a trail surrogate.
+    load_char(mut m, cp_offset, ok, true)
+    m.check_character_not_in_range(TRAIL_SURROGATE_START, TRAIL_SURROGATE_END, ok)
+    // Check that the previous character is not a lead surrogate.
+    load_char(mut m, cp_offset - 1, ok, true)
+    m.check_character_in_range(LEAD_SURROGATE_START, LEAD_SURROGATE_END, on_failure)
+    m.bind(ok)
+}
+
+/// `UnanchoredAdvance`: a step of the unanchored search loop, by one code unit, or one code point in unicode mode.
+pub fn unanchored_advance<M: Masm>(mut m: M, unicode: bool, on_failure: u32) {
+    if !unicode || m.base().one_byte {
+        m.check_position(0, on_failure)
+        m.advance_current_position(1)
+        return
+    }
+    let is_lead_surrogate = m.new_label()
+    let advance_1_char = m.new_label()
+    let advance_2_chars = m.new_label()
+    let done = m.new_label()
+    load_char(mut m, 0, on_failure, true)
+    m.check_character_in_range(LEAD_SURROGATE_START, LEAD_SURROGATE_END, is_lead_surrogate)
+    m.advance_current_position(1)
+    m.go_to(done)
+    m.bind(is_lead_surrogate)
+    load_char(mut m, 1, advance_1_char, true)
+    m.check_character_in_range(TRAIL_SURROGATE_START, TRAIL_SURROGATE_END, advance_2_chars)
+    m.bind(advance_1_char)
+    m.advance_current_position(1)
+    m.go_to(done)
+    m.bind(advance_2_chars)
+    m.advance_current_position(2)
+    m.bind(done)
+}
+
+/// `CanOptimizeSpecialClassRanges`
+pub fn can_optimize_special_class_ranges(set: StandardCharacterSet, one_byte: bool) -> bool {
+    // V8 leaves \s for two-byte inputs, and \S, to the generic code.
+    match set {
+        .NotWhitespace | .Unset => false
+        .Whitespace => one_byte
+        _ => true
+    }
+}
+
+/// `word_character_map`: \w for the first 256 characters.
+pub fn is_word_character(c: u32) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+/// `CaseInsensitiveCompareNonUnicode`: code unit by code unit.
+pub fn case_insensitive_equal_non_unicode(a: [u16], b: [u16]) -> bool {
+    for i in 0..a.len() {
+        if a[i] == b[i] { continue }
+        if equivalence_key(a[i].to_u32(), false) != equivalence_key(b[i].to_u32(), false) { return false }
+    }
+    true
+}
+
+/// The code point at `i` of `s`, pairing surrogates (`U16_NEXT`).
+@inline
+pub fn code_point_at(s: [u16], i: u64) -> u32 {
+    let c = s[i].to_u32()
+    if is_lead_surrogate(c) && i + 1 < s.len() {
+        let t = s[i + 1].to_u32()
+        if is_trail_surrogate(t) { return combine_surrogate_pair(c, t) }
+    }
+    c
+}
+
+/// `CaseInsensitiveCompareUnicode`: code point by code point, by simple case folding.
+pub fn case_insensitive_equal_unicode(a: [u16], b: [u16]) -> bool {
+    let i: u64 = 0
+    while i < a.len() {
+        let c1 = code_point_at(a, i)
+        let c2 = code_point_at(b, i)
+        if (c1 > 0xffff) != (c2 > 0xffff) { return false }
+        i += if c1 > 0xffff { 2 } else { 1 }
+        if c1 == c2 { continue }
+        if equivalence_key(c1, true) != equivalence_key(c2, true) { return false }
+    }
+    true
+}
+
+/// `MakeRangeArray`: [from0, to0, from1, to1, ...] with exclusive ends; the last end is missing if the range is open.
+pub fn make_range_array(ranges: [CharacterRange]) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for r in ranges {
+        out.push(r.from.to_u16())
+        // Ranges may use 0x10ffff as the end marker irrespective of unicode mode.
+        let to = r.to & 0xffff
+        if to != 0xffff { out.push((to + 1).to_u16()) }
+    }
+    out
+}
+
+/// `IsCharacterInRangeArray`
+pub fn is_character_in_range_array(c: u32, ranges: [u16]) -> bool {
+    let n = ranges.len()
+    if c < ranges[0].to_u32() { return false }
+    // The last range may be open-ended.
+    if c >= ranges[n - 1].to_u32() { return n % 2 != 0 }
+    let lower: u64 = 0
+    let upper = n
+    let mid: u64 = 0
+    while lower < upper {
+        mid = lower + (upper - lower) / 2
+        let elem = ranges[mid].to_u32()
+        if c < elem { upper = mid } else if c > elem { lower = mid + 1 } else { break }
+    }
+    let start = if c >= ranges[mid].to_u32() { mid } else { mid - 1 }
+    // Ranges start at even indices and end at odd indices.
+    start % 2 == 0
+}

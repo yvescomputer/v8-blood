@@ -1,0 +1,712 @@
+/// Port of V8 src/regexp/regexp-compiler-tonode.cc, and `Compiler::PreprocessRegExp` of src/regexp/regexp-compiler.cc
+namespace v8.regexp
+
+pub fn Compiler.set_too_big(mut c: Compiler) { c.too_big = true }
+
+priv fn Compiler.new_backtrack(mut c: Compiler) -> u32 { c.new_end(.Backtrack, c.flags) }
+
+/// `Tree::ToNode`. A subtree that can't succeed becomes a backtrack node instead of nodes that first match something
+/// and then inevitably backtrack.
+pub fn Compiler.to_node(mut c: Compiler, tree: u32, on_success: u32) -> u32 {
+    if c.node(on_success).is_backtrack() { return on_success }
+    if c.to_node_depth > K_MAX_TO_NODE_RECURSION { c.too_big = true }
+    // This may not be the expected kind of node, but all call sites have to check for a backtrack anyway.
+    if c.too_big { return c.new_backtrack() }
+    c.to_node_depth += 1
+    let n = c.to_node_impl(tree, on_success)
+    c.to_node_depth -= 1
+    n
+}
+
+priv fn Compiler.to_node_impl(mut c: Compiler, tree: u32, on_success: u32) -> u32 {
+    let t = c.zone.tree(tree)
+    match t.kind {
+        .Atom => {
+            c.zone.elements.push([TextElement { cp_offset: -1, is_atom: true, tree }])
+            c.text_or_backtrack((c.zone.elements.len() - 1).to_u32(), on_success)
+        }
+        .Text => c.text_or_backtrack(t.list, on_success)
+        .ClassRanges => c.class_ranges_to_node(tree, on_success)
+        .ClassSetOperand => c.class_set_operand_to_node(t, on_success)
+        .ClassSetExpression => {
+            let root = c.zone.compute_expression(tree)
+            c.to_node(root, on_success)
+        }
+        .Disjunction => c.disjunction_to_node(t, on_success)
+        .Quantifier => c.quantifier_to_node(t.min, t.max, t.quantifier is .Greedy, t.body, on_success, false)
+        .Assertion => c.assertion_to_node(t.assertion, on_success)
+        .BackReference => {
+            // Only one of the captures can actually match. Since back references to unmatched captures are treated as
+            // empty, create back references to all possible captures.
+            let node = on_success
+            for i in 0..c.zone.lists[t.list.to_u64()].len() {
+                let capture = c.zone.lists[t.list.to_u64()][i]
+                c.zone.trees[capture.to_u64()].is_backreferenced = true
+                let reg = c.zone.tree(capture).index * 2
+                node = c.new_back_reference_node(reg, reg + 1, c.read_backward, node, c.flags)
+            }
+            node
+        }
+        .Empty => on_success
+        .Group => {
+            let previous = c.flags
+            c.flags = Flags { bits: t.flags }
+            let n = c.to_node(t.body, on_success)
+            c.flags = previous
+            n
+        }
+        .Lookaround => c.lookaround_to_node(t, on_success)
+        .Capture => c.capture_to_node(t.body, on_success, tree)
+        .Alternative => c.alternative_to_node(t, on_success)
+    }
+}
+
+priv fn Compiler.text_or_backtrack(mut c: Compiler, elements: u32, on_success: u32) -> u32 {
+    let n = c.new_text_node(elements, c.read_backward, on_success, c.flags)
+    if c.one_byte && !c.can_match_latin1(n) { return c.new_backtrack() }
+    n
+}
+
+priv fn compare_inverse_ranges(ranges: [CharacterRange], special_class: [u32]) -> bool {
+    if ranges.len() != special_class.len() / 2 + 1 { return false }
+    let range = ranges[0]
+    if range.from != 0 { return false }
+    let i: u64 = 0
+    while i < special_class.len() {
+        if special_class[i] != range.to + 1 { return false }
+        range = ranges[i / 2 + 1]
+        if special_class[i + 1] != range.from { return false }
+        i += 2
+    }
+    range.to == MAX_CODE_POINT
+}
+
+priv fn compare_ranges(ranges: [CharacterRange], special_class: [u32]) -> bool {
+    if ranges.len() * 2 != special_class.len() { return false }
+    for i in 0..ranges.len() {
+        if ranges[i].from != special_class[i * 2] || ranges[i].to != special_class[i * 2 + 1] - 1 { return false }
+    }
+    true
+}
+
+/// `ClassRanges::is_standard`: detects the standard sets, and remembers what it found.
+pub fn Zone.is_standard(mut z: Zone, class: u32) -> bool {
+    let t = z.tree(class)
+    if (t.class_flags & CR_NEGATED) != 0 { return false }
+    if !(t.standard is .Unset) { return true }
+    let r = z.class_ranges_ranges(class).to_u64()
+    let set: StandardCharacterSet = if compare_ranges(z.ranges[r], SPACE_RANGES) {
+        .Whitespace
+    } else if compare_inverse_ranges(z.ranges[r], SPACE_RANGES) {
+        .NotWhitespace
+    } else if compare_inverse_ranges(z.ranges[r], LINE_TERMINATOR_RANGES) {
+        .NotLineTerminator
+    } else if compare_ranges(z.ranges[r], LINE_TERMINATOR_RANGES) {
+        .LineTerminator
+    } else if compare_ranges(z.ranges[r], WORD_RANGES) {
+        .Word
+    } else if compare_inverse_ranges(z.ranges[r], WORD_RANGES) {
+        .NotWord
+    } else {
+        .Unset
+    }
+    z.trees[class.to_u64()].standard = set
+    !(set is .Unset)
+}
+
+/// `UnicodeRangeSplitter`: splits ranges into code points of the BMP, code points outside of it that become surrogate
+/// pairs, and lone surrogates, which need special matching to make sure we do not split surrogate pairs.
+struct UnicodeRangeSplitter {
+    bmp: Vec<CharacterRange>
+    non_bmp: Vec<CharacterRange>
+    lead_surrogates: Vec<CharacterRange>
+    trail_surrogates: Vec<CharacterRange>
+}
+
+fn UnicodeRangeSplitter.of(base: [CharacterRange]) -> UnicodeRangeSplitter {
+    let s = UnicodeRangeSplitter { bmp: [], non_bmp: [], lead_surrogates: [], trail_surrogates: [] }
+    for range in base {
+        s.add_part(range, 0, LEAD_SURROGATE_START - 1, 0)
+        s.add_part(range, LEAD_SURROGATE_START, LEAD_SURROGATE_END, 1)
+        s.add_part(range, TRAIL_SURROGATE_START, TRAIL_SURROGATE_END, 2)
+        s.add_part(range, TRAIL_SURROGATE_END + 1, NON_BMP_START - 1, 0)
+        s.add_part(range, NON_BMP_START, NON_BMP_END, 3)
+    }
+    ranges_canonicalize(mut s.bmp)
+    ranges_canonicalize(mut s.non_bmp)
+    ranges_canonicalize(mut s.lead_surrogates)
+    ranges_canonicalize(mut s.trail_surrogates)
+    s
+}
+
+priv fn UnicodeRangeSplitter.add_part(mut s: UnicodeRangeSplitter, range: CharacterRange, start: u32, end: u32, target: i32) {
+    let from = std.num.max(start, range.from)
+    let to = std.num.min(end, range.to)
+    if from > to { return }
+    let part = CharacterRange { from, to }
+    match target {
+        0 => s.bmp.push(part)
+        1 => s.lead_surrogates.push(part)
+        2 => s.trail_surrogates.push(part)
+        _ => s.non_bmp.push(part)
+    }
+}
+
+/// Trail ranges of one range of lead surrogates.
+priv struct LeadGroup { lead: CharacterRange, trail: Vec<CharacterRange> }
+
+priv struct SurrogatePairs { groups: Vec<LeadGroup>, full: Vec<CharacterRange> }
+
+priv fn SurrogatePairs.add_range(mut p: SurrogatePairs, from_l: u32, to_l: u32, from_t: u32, to_t: u32) {
+    let lead = CharacterRange { from: from_l, to: to_l }
+    let trail = CharacterRange { from: from_t, to: to_t }
+    for i in 0..p.groups.len() {
+        if p.groups[i].lead == lead {
+            p.groups[i].trail.push(trail)
+            return
+        }
+    }
+    if from_t == TRAIL_SURROGATE_START && to_t == TRAIL_SURROGATE_END {
+        p.full.push(lead)
+        return
+    }
+    p.groups.push(LeadGroup { lead, trail: [trail] })
+}
+
+/// `AddNonBmpSurrogatePairs`: translates code point ranges to code units, grouped by the lead surrogate to avoid
+/// emitting excessive code. The groups are disjoint; V8 emits them in hash table order, here it is source order.
+priv fn Compiler.add_non_bmp_surrogate_pairs(mut c: Compiler, result: u32, on_success: u32, non_bmp: [CharacterRange]) {
+    let p = SurrogatePairs { groups: [], full: [] }
+    for range in non_bmp {
+        // E.g. [\u10005-\u11005] becomes \ud800[\udc05-\udfff]|[\ud801-\ud803][\udc00-\udfff]|\ud804[\udc00-\udc05]
+        let from_l = lead_surrogate(range.from).to_u32()
+        let from_t = trail_surrogate(range.from).to_u32()
+        let to_l = lead_surrogate(range.to).to_u32()
+        let to_t = trail_surrogate(range.to).to_u32()
+        if from_l == to_l {
+            p.add_range(from_l, to_l, from_t, to_t)
+            continue
+        }
+        if from_t != TRAIL_SURROGATE_START {
+            p.add_range(from_l, from_l, from_t, TRAIL_SURROGATE_END)
+            from_l += 1
+        }
+        if to_t != TRAIL_SURROGATE_END {
+            p.add_range(to_l, to_l, TRAIL_SURROGATE_START, to_t)
+            to_l -= 1
+        }
+        if from_l <= to_l { p.add_range(from_l, to_l, TRAIL_SURROGATE_START, TRAIL_SURROGATE_END) }
+    }
+    if p.full.len() != 0 {
+        ranges_canonicalize(mut p.full)
+        let trail = CharacterRange { from: TRAIL_SURROGATE_START, to: TRAIL_SURROGATE_END }
+        let node = c.new_text_for_surrogate_pair(p.full.clone(), [trail], false, c.read_backward, on_success, c.flags)
+        c.add_alternative(result, GuardedAlternative.of(node))
+    }
+    for i in 0..p.groups.len() {
+        ranges_canonicalize(mut p.groups[i].trail)
+        let node = c.new_text_for_surrogate_pair(
+            [p.groups[i].lead], p.groups[i].trail.clone(), true, c.read_backward, on_success, c.flags
+        )
+        c.add_alternative(result, GuardedAlternative.of(node))
+    }
+}
+
+/// `Lookaround::Builder`
+@derive(Copy)
+struct LookaroundBuilder {
+    is_positive: bool
+    on_success: u32
+    on_match_success: u32
+    stack_pointer_register: i32
+    position_register: i32
+}
+
+fn Compiler.lookaround_builder(
+    mut c: Compiler, is_positive: bool, on_success: u32, stack_pointer_register: i32, position_register: i32
+    capture_register_count: i32, capture_register_start: i32
+) -> LookaroundBuilder {
+    let on_match_success = if is_positive {
+        c.new_positive_submatch_success(
+            stack_pointer_register, position_register, capture_register_count, capture_register_start, on_success, c.flags
+        )
+    } else {
+        c.new_negative_submatch_success(
+            stack_pointer_register, position_register, capture_register_count, capture_register_start, c.flags
+        )
+    }
+    LookaroundBuilder { is_positive, on_success, on_match_success, stack_pointer_register, position_register }
+}
+
+/// `Lookaround::Builder::ForMatch`
+fn Compiler.lookaround_for_match(mut c: Compiler, b: LookaroundBuilder, body: u32) -> u32 {
+    if b.is_positive {
+        return c.new_begin_positive_submatch(
+            b.stack_pointer_register, b.position_register, body, b.on_match_success, c.flags
+        )
+    }
+    // The first alternative of the choice is the negative match. On success, the end node backtracks. On failure, the
+    // second alternative is tried and leads to success.
+    let choice = c.new_negative_lookaround_choice(GuardedAlternative.of(body), GuardedAlternative.of(b.on_success), c.flags)
+    c.new_begin_negative_submatch(b.stack_pointer_register, b.position_register, choice, c.flags)
+}
+
+/// `NegativeLookaroundAgainstReadDirectionAndMatch`
+priv fn Compiler.lookaround_then_match(
+    mut c: Compiler, move lookbehind: Vec<CharacterRange>, move ranges: Vec<CharacterRange>, on_success: u32
+    read_backward: bool
+) -> u32 {
+    let match_node = c.new_text_for_ranges(move ranges, read_backward, on_success, c.flags)
+    let stack_register = c.unicode_lookaround_stack_reg()
+    let position_register = c.unicode_lookaround_position_reg()
+    let b = c.lookaround_builder(false, match_node, stack_register, position_register, 0, -1)
+    let negative = c.new_text_for_ranges(move lookbehind, !read_backward, b.on_match_success, c.flags)
+    c.lookaround_for_match(b, negative)
+}
+
+/// `MatchAndNegativeLookaroundInReadDirection`
+priv fn Compiler.match_then_lookaround(
+    mut c: Compiler, move ranges: Vec<CharacterRange>, move lookahead: Vec<CharacterRange>, on_success: u32
+    read_backward: bool
+) -> u32 {
+    let stack_register = c.unicode_lookaround_stack_reg()
+    let position_register = c.unicode_lookaround_position_reg()
+    let b = c.lookaround_builder(false, on_success, stack_register, position_register, 0, -1)
+    let negative = c.new_text_for_ranges(move lookahead, read_backward, b.on_match_success, c.flags)
+    let after = c.lookaround_for_match(b, negative)
+    c.new_text_for_ranges(move ranges, read_backward, after, c.flags)
+}
+
+/// `ClassRanges::ToNodeImpl`
+priv fn Compiler.class_ranges_to_node(mut c: Compiler, class: u32, on_success: u32) -> u32 {
+    let r = c.zone.class_ranges_ranges(class).to_u64()
+    ranges_canonicalize(mut c.zone.ranges[r])
+    let t = c.zone.tree(class)
+    if needs_unicode_case_equivalents(c.flags) && (t.class_flags & CR_NO_CASE_FOLDING_NEEDED) == 0 {
+        add_unicode_case_equivalents_to(mut c.zone.ranges[r])
+    }
+    if !c.flags.is_either_unicode() || c.one_byte || (t.class_flags & CR_CONTAINS_SPLIT_SURROGATE) != 0 {
+        let n = c.new_class_text_node(class, c.read_backward, on_success, c.flags)
+        if c.one_byte && !c.can_match_latin1(n) { return c.new_backtrack() }
+        return n
+    }
+    // With /v, character classes are never negated, except for the "nothing range" of an empty set.
+    let ranges = if (t.class_flags & CR_NEGATED) != 0 { ranges_negate(c.zone.ranges[r]) } else { c.zone.ranges[r].clone() }
+    if ranges.len() == 0 { return c.new_backtrack() }
+    if t.standard is .Everything {
+        // AdvanceStringIndex, ES2015 21.2.5.2.3
+        assert !c.read_backward
+        return c.new_unanchored_advance(on_success, c.flags)
+    }
+    // Surrogate pairs become two code units. Lone surrogates require lookarounds to ensure we don't match in the
+    // middle of a surrogate pair.
+    let result = c.new_choice(c.flags)
+    let s = UnicodeRangeSplitter.of(ranges)
+    let backward = c.read_backward
+    if s.bmp.len() != 0 {
+        let node = c.new_text_for_ranges(s.bmp.clone(), backward, on_success, c.flags)
+        c.add_alternative(result, GuardedAlternative.of(node))
+    }
+    if s.non_bmp.len() != 0 { c.add_non_bmp_surrogate_pairs(result, on_success, s.non_bmp) }
+    if s.lead_surrogates.len() != 0 {
+        // E.g. \ud801 becomes \ud801(?![\udc00-\udfff]).
+        let lead = s.lead_surrogates.clone()
+        let trail: Vec<CharacterRange> = [CharacterRange { from: TRAIL_SURROGATE_START, to: TRAIL_SURROGATE_END }]
+        let node = if backward {
+            c.lookaround_then_match(move trail, move lead, on_success, true)
+        } else {
+            c.match_then_lookaround(move lead, move trail, on_success, false)
+        }
+        c.add_alternative(result, GuardedAlternative.of(node))
+    }
+    if s.trail_surrogates.len() != 0 {
+        // E.g. \udc01 becomes (?<![\ud800-\udbff])\udc01
+        let trail = s.trail_surrogates.clone()
+        let lead: Vec<CharacterRange> = [CharacterRange { from: LEAD_SURROGATE_START, to: LEAD_SURROGATE_END }]
+        let node = if backward {
+            c.match_then_lookaround(move trail, move lead, on_success, true)
+        } else {
+            c.lookaround_then_match(move lead, move trail, on_success, false)
+        }
+        c.add_alternative(result, GuardedAlternative.of(node))
+    }
+    // `kMaxRangesToInline`, arbitrary.
+    if ranges.len() > 32 { c.set_do_not_inline(result) }
+    if c.alternative_count(result) == 1 { return c.alternative(result, 0).node }
+    result
+}
+
+/// `ClassSetOperand::ToNodeImpl`
+priv fn Compiler.class_set_operand_to_node(mut c: Compiler, t: Tree, on_success: u32) -> u32 {
+    let alternatives: Vec<u32> = []
+    // Strings are sorted by length, longer ones first. An empty string comes after the character ranges.
+    let empty_string = NONE
+    if t.strings != NONE {
+        for s in c.zone.strings[t.strings.to_u64()] {
+            if c.zone.tree(s.tree).kind is .Empty { empty_string = s.tree } else { alternatives.push(s.tree) }
+        }
+    }
+    if c.zone.ranges[t.ranges.to_u64()].len() != 0 {
+        // In unicode sets mode the parser has folded the case at the precise locations.
+        alternatives.push(c.zone.new_class_ranges(t.ranges, CR_NO_CASE_FOLDING_NEEDED))
+    }
+    if empty_string != NONE { alternatives.push(empty_string) }
+    if alternatives.len() == 0 { return c.new_backtrack() }
+    let tree = if alternatives.len() == 1 { alternatives[0] } else { c.zone.new_disjunction(move alternatives) }
+    c.to_node(tree, on_success)
+}
+
+/// `ClassSetExpression::ComputeExpression`: evaluates the set operations. Returns the resulting operand.
+pub fn Zone.compute_expression(mut z: Zone, root: u32) -> u32 {
+    let t = z.tree(root)
+    if t.kind is .ClassSetOperand { return root }
+    let list = t.list.to_u64()
+    let result = z.compute_expression(z.lists[list][0])
+    let count = z.lists[list].len()
+    for i in 1..count {
+        let op = z.compute_expression(z.lists[list][i])
+        match t.operation {
+            .Union => z.operand_union(result, op)
+            .Intersection => z.operand_filter(result, op, true)
+            .Subtraction => z.operand_filter(result, op, false)
+        }
+    }
+    let r = z.tree(result).ranges.to_u64()
+    if t.operation is .Union { ranges_canonicalize(mut z.ranges[r]) }
+    if t.is_negated {
+        let negated = ranges_negate(z.ranges[r])
+        z.ranges[r] = move negated
+        z.trees[root.to_u64()].is_negated = false
+    }
+    // Store the result as single operand of the current node.
+    z.lists[list] = [result]
+    result
+}
+
+/// `ClassSetOperand::Union`
+priv fn Zone.operand_union(mut z: Zone, result: u32, other: u32) {
+    let a = z.tree(result)
+    let b = z.tree(other)
+    let more = z.ranges[b.ranges.to_u64()].clone()
+    for r in more { z.ranges[a.ranges.to_u64()].push(r) }
+    if !z.has_strings(b) { return }
+    if a.strings == NONE {
+        let id = z.add_strings([])
+        z.trees[result.to_u64()].strings = id
+        a.strings = id
+    }
+    for i in 0..z.strings[b.strings.to_u64()].len() {
+        let chars = z.strings[b.strings.to_u64()][i].chars.clone()
+        let tree = z.strings[b.strings.to_u64()][i].tree
+        class_strings_insert(mut z.strings[a.strings.to_u64()], move chars, tree)
+    }
+}
+
+/// `ClassSetOperand::Intersect` and `Subtract`: keeps what is, or is not, in `other`.
+priv fn Zone.operand_filter(mut z: Zone, result: u32, other: u32, keep_common: bool) {
+    let a = z.tree(result)
+    let b = z.tree(other)
+    let r = a.ranges.to_u64()
+    let o = b.ranges.to_u64()
+    let ranges = if keep_common { ranges_intersect(z.ranges[r], z.ranges[o]) } else { ranges_subtract(z.ranges[r], z.ranges[o]) }
+    z.ranges[r] = move ranges
+    if !z.has_strings(a) { return }
+    let kept: Vec<ClassString> = []
+    for s in z.strings[a.strings.to_u64()] {
+        let common = b.strings != NONE && class_strings_find(z.strings[b.strings.to_u64()], s.chars).1
+        if common == keep_common { kept.push(ClassString { chars: s.chars.clone(), tree: s.tree }) }
+    }
+    z.strings[a.strings.to_u64()] = move kept
+}
+
+/// `BoundaryAssertionAsLookaround`: desugars \b to (?<=\w)(?=\W)|(?<=\W)(?=\w) and \B to (?<=\w)(?=\w)|(?<=\W)(?=\W).
+priv fn Compiler.boundary_as_lookaround(mut c: Compiler, on_success: u32, is_boundary: bool) -> u32 {
+    let word_range: Vec<CharacterRange> = []
+    add_class_escape(.Word, mut word_range, true)
+    let stack_register = c.unicode_lookaround_stack_reg()
+    let position_register = c.unicode_lookaround_position_reg()
+    let result = c.new_choice(c.flags)
+    for lookbehind_for_word in [true, false] {
+        let lookahead_for_word = is_boundary != lookbehind_for_word
+        // Look to the left.
+        let lookbehind = c.lookaround_builder(lookbehind_for_word, on_success, stack_register, position_register, 0, -1)
+        let backward = c.new_text_for_ranges(word_range.clone(), true, lookbehind.on_match_success, c.flags)
+        let left = c.lookaround_for_match(lookbehind, backward)
+        // Look to the right.
+        let lookahead = c.lookaround_builder(lookahead_for_word, left, stack_register, position_register, 0, -1)
+        let forward = c.new_text_for_ranges(word_range.clone(), false, lookahead.on_match_success, c.flags)
+        let node = c.lookaround_for_match(lookahead, forward)
+        c.add_alternative(result, GuardedAlternative.of(node))
+    }
+    result
+}
+
+/// `Assertion::ToNodeImpl`
+priv fn Compiler.assertion_to_node(mut c: Compiler, assertion: AssertionType, on_success: u32) -> u32 {
+    match assertion {
+        .StartOfLine => c.new_assertion_node(.AfterNewline, on_success, c.flags)
+        .StartOfInput => c.new_assertion_node(.AtStart, on_success, c.flags)
+        .EndOfInput => c.new_assertion_node(.AtEnd, on_success, c.flags)
+        .Boundary => {
+            if needs_unicode_case_equivalents(c.flags) { return c.boundary_as_lookaround(on_success, true) }
+            c.new_assertion_node(.AtBoundary, on_success, c.flags)
+        }
+        .NonBoundary => {
+            if needs_unicode_case_equivalents(c.flags) { return c.boundary_as_lookaround(on_success, false) }
+            c.new_assertion_node(.AtNonBoundary, on_success, c.flags)
+        }
+        .EndOfBuffer => {
+            // \Z matches at end-of-input, or at end-of-input preceded by a line terminator or \r\n. Desugared as
+            // (?=(?:\r\n|[LF CR LS PS]) AT_END)|AT_END.
+            let stack_register = c.allocate_register()
+            let position_register = c.allocate_register()
+            let lookahead = c.lookaround_builder(true, on_success, stack_register, position_register, 0, -1)
+            let crlf = c.zone.new_atom([0x0d, 0x0a])
+            let crlf_at_end = c.new_assertion_node(.AtEnd, lookahead.on_match_success, c.flags)
+            c.zone.elements.push([TextElement { cp_offset: -1, is_atom: true, tree: crlf }])
+            let crlf_matcher = c.new_text_node((c.zone.elements.len() - 1).to_u32(), false, crlf_at_end, c.flags)
+            let terminator = c.zone.new_standard_class(.LineTerminator)
+            let lt_at_end = c.new_assertion_node(.AtEnd, lookahead.on_match_success, c.flags)
+            let lt_matcher = c.new_class_text_node(terminator, false, lt_at_end, c.flags)
+            let inner = c.new_choice(c.flags)
+            c.add_alternative(inner, GuardedAlternative.of(crlf_matcher))
+            c.add_alternative(inner, GuardedAlternative.of(lt_matcher))
+            let lookahead_node = c.lookaround_for_match(lookahead, inner)
+            c.choice_or_at_end(lookahead_node, on_success)
+        }
+        .EndOfLine => {
+            // $ in multiline regexps is an alternation of a positive lookahead for a newline and end-of-input.
+            let stack_register = c.allocate_register()
+            let position_register = c.allocate_register()
+            let success = c.new_positive_submatch_success(stack_register, position_register, 0, -1, on_success, c.flags)
+            let newline = c.zone.new_standard_class(.LineTerminator)
+            let newline_matcher = c.new_class_text_node(newline, false, success, c.flags)
+            let end_of_line = c.new_begin_positive_submatch(
+                stack_register, position_register, newline_matcher, success, c.flags
+            )
+            c.choice_or_at_end(end_of_line, on_success)
+        }
+    }
+}
+
+priv fn Compiler.choice_or_at_end(mut c: Compiler, first: u32, on_success: u32) -> u32 {
+    let result = c.new_choice(c.flags)
+    c.add_alternative(result, GuardedAlternative.of(first))
+    let at_end = c.new_assertion_node(.AtEnd, on_success, c.flags)
+    c.add_alternative(result, GuardedAlternative.of(at_end))
+    result
+}
+
+/// `Lookaround::ToNodeImpl`
+priv fn Compiler.lookaround_to_node(mut c: Compiler, t: Tree, on_success: u32) -> u32 {
+    let stack_register = c.allocate_register()
+    let position_register = c.allocate_register()
+    let was_reading_backward = c.read_backward
+    c.read_backward = t.lookaround is .Lookbehind
+    let b = c.lookaround_builder(
+        t.is_positive, on_success, stack_register, position_register, t.capture_count * 2, 2 + t.capture_from * 2
+    )
+    let body = c.to_node(t.body, b.on_match_success)
+    let result = body
+    if !(c.node(body).is_backtrack() && (t.is_positive || c.too_big)) { result = c.lookaround_for_match(b, body) }
+    c.read_backward = was_reading_backward
+    result
+}
+
+/// `Capture::ToNode`; `capture` is `NONE` for the implicit capture 0.
+priv fn Compiler.capture_to_node(mut c: Compiler, body: u32, on_success: u32, capture: u32) -> u32 {
+    let start_reg = if capture == NONE { 0 } else { c.zone.tree(capture).index * 2 }
+    let end_reg = start_reg + 1
+    if c.read_backward {
+        end_reg = start_reg
+        start_reg += 1
+    }
+    let store_end = c.new_store_position(end_reg, on_success, c.flags, capture)
+    let body_node = c.to_node(body, store_end)
+    if c.node(body_node).is_backtrack() { return body_node }
+    c.new_store_position(start_reg, body_node, c.flags, capture)
+}
+
+/// `AssertionSequenceRewriter`: flattens nested alternatives and groups with the same flags, folds identical
+/// consecutive assertions, and replaces \b\B by a node that always fails.
+priv struct AssertionSequenceRewriter { list: Vec<u32>, flags: Flags, seen_assertions: u32, sequence_start: i64 }
+
+priv fn Compiler.append_flattened(mut c: Compiler, mut w: AssertionSequenceRewriter, term: u32) {
+    let t = c.zone.tree(term)
+    if t.kind is .Assertion {
+        let bit: u32 = match t.assertion {
+            .StartOfLine => 1
+            .StartOfInput => 2
+            .EndOfLine => 4
+            .EndOfInput => 8
+            .EndOfBuffer => 16
+            .Boundary => 32
+            .NonBoundary => 64
+        }
+        if (w.seen_assertions & bit) != 0 { return }
+        w.seen_assertions |= bit
+        if (w.seen_assertions & 96) == 96 {
+            w.list.truncate(w.sequence_start.to_u64())
+            let ranges = c.zone.add_ranges([])
+            w.list.push(c.zone.new_class_ranges(ranges, 0))
+            return
+        }
+        if w.sequence_start == -1 { w.sequence_start = w.list.len().to_i64() }
+        w.list.push(term)
+        return
+    }
+    if t.kind is .Alternative {
+        for i in 0..c.zone.lists[t.list.to_u64()].len() { c.append_flattened(mut w, c.zone.lists[t.list.to_u64()][i]) }
+        return
+    }
+    if t.kind is .Group && t.flags == w.flags.bits {
+        c.append_flattened(mut w, t.body)
+        return
+    }
+    w.seen_assertions = 0
+    w.sequence_start = -1
+    w.list.push(term)
+}
+
+/// `Alternative::ToNodeImpl`
+priv fn Compiler.alternative_to_node(mut c: Compiler, t: Tree, on_success: u32) -> u32 {
+    let w = AssertionSequenceRewriter { list: [], flags: c.flags, seen_assertions: 0, sequence_start: -1 }
+    for i in 0..c.zone.lists[t.list.to_u64()].len() { c.append_flattened(mut w, c.zone.lists[t.list.to_u64()][i]) }
+    let current = on_success
+    let count = w.list.len()
+    for i in 0..count { current = c.to_node(w.list[if c.read_backward { i } else { count - 1 - i }], current) }
+    current
+}
+
+/// `ExpansionLimiter::kMaxExpansionFactor`: how much we unroll quantifier loops.
+priv const K_MAX_EXPANSION_FACTOR: i32 = 6
+
+/// `ExpansionLimiter`: true if it is OK to expand by a factor. The caller restores `current_expansion_factor`.
+priv fn Compiler.limit_expansion(mut c: Compiler, factor: i32) -> bool {
+    let saved = c.current_expansion_factor
+    if saved > K_MAX_EXPANSION_FACTOR { return false }
+    if factor > K_MAX_EXPANSION_FACTOR {
+        c.current_expansion_factor = K_MAX_EXPANSION_FACTOR + 1
+        return false
+    }
+    c.current_expansion_factor = saved * factor
+    c.current_expansion_factor <= K_MAX_EXPANSION_FACTOR
+}
+
+/// `Quantifier::ToNode`. x{f,t} becomes this:
+///
+///                 (r++)<-.
+///                   |     `
+///                   |     (x)
+///                   v     ^
+///          (r=0)-->(?)---/ [if r < t]
+///                   |
+///       [if r >= f] \----> ...
+pub fn Compiler.quantifier_to_node(
+    mut c: Compiler, min: i32, max: i32, is_greedy: bool, body: u32, on_success: u32, not_at_start: bool
+) -> u32 {
+    // This can happen due to recursion.
+    if max == 0 { return on_success }
+    let body_tree = c.zone.tree(body)
+    let body_can_be_empty = body_tree.min_match == 0
+    let body_start_reg = K_NO_REGISTER
+    let capture_registers = c.zone.capture_registers(body)
+    if !capture_registers.is_valid() {
+        c.too_big = true
+        return c.new_backtrack()
+    }
+    // At the start of the next iteration the captures must be cleared, so that /(?:x(.)?z){2}/ applied to "xyzxz"
+    // captures "" rather than "y" from the first repeat.
+    let needs_capture_clearing = !capture_registers.is_empty() && max != 1
+    if body_can_be_empty {
+        body_start_reg = c.allocate_register()
+    } else if c.optimize && c.config.unroll && !needs_capture_clearing {
+        let saved = c.current_expansion_factor
+        // Only unroll if there are no captures and the body can't be empty.
+        let ok = c.limit_expansion(min + (if max != min { 1 } else { 0 }))
+        if min > 0 && min <= 3 && ok {
+            let new_max = if max == K_INFINITY { max } else { max - min }
+            // Get the loop or optional matches after the fixed ones, then unroll the forced matches.
+            let answer = c.quantifier_to_node(0, new_max, is_greedy, body, on_success, true)
+            for _ in 0..min { answer = c.to_node(body, answer) }
+            c.current_expansion_factor = saved
+            return answer
+        }
+        c.current_expansion_factor = saved
+        if max <= 3 && min == 0 {
+            if c.limit_expansion(max) {
+                // Unroll the optional matches up to max.
+                let answer = on_success
+                for _ in 0..max {
+                    let alternation = c.new_choice(c.flags)
+                    let body_node = c.to_node(body, answer)
+                    let first = if is_greedy { body_node } else { on_success }
+                    let second = if is_greedy { on_success } else { body_node }
+                    c.add_alternative(alternation, GuardedAlternative.of(first))
+                    c.add_alternative(alternation, GuardedAlternative.of(second))
+                    if not_at_start && !c.read_backward { c.nodes[alternation.to_u64()].not_at_start = true }
+                    answer = alternation
+                }
+                c.current_expansion_factor = saved
+                return answer
+            }
+            c.current_expansion_factor = saved
+        }
+    }
+    let has_min = min > 0
+    let has_max = max < K_INFINITY
+    let needs_counter = has_min || has_max
+    let reg_ctr = if needs_counter { c.allocate_register() } else { K_NO_REGISTER }
+    let center = c.new_loop_choice(body_can_be_empty, c.read_backward, c.flags)
+    if not_at_start && !c.read_backward { c.nodes[center.to_u64()].not_at_start = true }
+    let loop_return = center
+    if needs_counter { loop_return = c.new_increment_register(reg_ctr, loop_return, c.flags) }
+    if body_can_be_empty {
+        // Check if the body was empty and then backtrack.
+        loop_return = c.new_empty_match_check(body_start_reg, reg_ctr, min, loop_return, c.flags)
+    }
+    let body_node = c.to_node(body, loop_return)
+    if c.node(body_node).is_backtrack() {
+        // The body can never match. Without a minimum number of iterations we can go straight to whatever comes after.
+        return if has_min { body_node } else { on_success }
+    }
+    // Store the start position so we can bail out if the body was empty.
+    if body_can_be_empty { body_node = c.new_restore_position(body_start_reg, body_node, c.flags) }
+    if needs_capture_clearing { body_node = c.new_clear_captures(capture_registers, body_node, c.flags) }
+    let body_alt = GuardedAlternative.of(body_node)
+    if has_max { body_alt.add_guard(Guard { reg: reg_ctr, op: .Lt, value: max }) }
+    let rest_alt = GuardedAlternative.of(on_success)
+    if has_min { rest_alt.add_guard(Guard { reg: reg_ctr, op: .Geq, value: min }) }
+    if is_greedy {
+        c.add_loop_alternative(center, body_alt)
+        c.add_continue_alternative(center, rest_alt)
+    } else {
+        c.add_continue_alternative(center, rest_alt)
+        c.add_loop_alternative(center, body_alt)
+    }
+    let result = center
+    if min > 0 && body_tree.min_match > 0 && !c.read_backward {
+        let eats = std.num.min(255, std.num.min(256, min) * std.num.min(256, body_tree.min_match))
+        result = c.new_eats_at_least(eats, result, c.flags)
+    }
+    if needs_counter { result = c.new_set_register_for_loop(reg_ctr, 0, result, c.flags) }
+    result
+}
+
+/// `Compiler::PreprocessRegExp`: the start node of the graph for a parse tree. The caller checks `too_big`.
+pub fn Compiler.preprocess(mut c: Compiler, tree: u32, contains_anchor: bool) -> u32 {
+    // Wrap the body of the regexp in capture #0.
+    let captured_body = c.capture_to_node(tree, c.accept, NONE)
+    if c.zone.is_certainly_anchored_at_start(tree, RECURSION_BUDGET) || c.flags.is_sticky() { return captured_body }
+    // Add a .*? at the beginning, outside the body capture.
+    c.has_search_prefix = true
+    let everything = c.zone.new_standard_class(.Everything)
+    let loop_node = c.quantifier_to_node(0, K_INFINITY, false, everything, captured_body, contains_anchor)
+    if !contains_anchor { return loop_node }
+    // Unroll the loop once, to take care of the case that might start at the start of input.
+    let first_step = c.new_choice(c.flags)
+    c.add_alternative(first_step, GuardedAlternative.of(captured_body))
+    let step = c.to_node(c.zone.new_standard_class(.Everything), loop_node)
+    c.add_alternative(first_step, GuardedAlternative.of(step))
+    first_step
+}

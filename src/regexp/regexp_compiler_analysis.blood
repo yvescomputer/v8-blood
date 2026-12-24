@@ -1,0 +1,314 @@
+/// Port of V8 src/regexp/regexp-compiler.cc (Analysis, AssertionPropagator, EatsAtLeastPropagator, atomic loops)
+namespace v8.regexp
+
+/// Depth of the graph walk at which analysis reports a stack overflow; V8 checks the native stack.
+priv const MAX_ANALYSIS_DEPTH: u32 = 20000
+
+/// `NodeInfo::AddFromFollowing`: a node has to know what the node after it needs to know.
+priv fn Compiler.add_interests(mut c: Compiler, n: u32, following: u32) {
+    let f = c.node(following)
+    let i = n.to_u64()
+    if f.follows_word_interest { c.nodes[i].follows_word_interest = true }
+    if f.follows_newline_interest { c.nodes[i].follows_newline_interest = true }
+    if f.follows_start_interest { c.nodes[i].follows_start_interest = true }
+}
+
+priv fn saturated_eats(x: i32) -> EatsAtLeastInfo {
+    let e = std.num.min(x, K_MAX_EATS_AT_LEAST)
+    EatsAtLeastInfo { from_possibly_start: e, from_not_start: e }
+}
+
+/// `AnalyzeRegExp`: propagates assertions and computes the eats_at_least values.
+pub fn Compiler.analyze(mut c: Compiler, n: u32) fails { Error } { c.ensure_analyzed(n, 0)? }
+
+priv fn Compiler.ensure_analyzed(mut c: Compiler, n: u32, depth: u32) fails { Error } {
+    if depth > MAX_ANALYSIS_DEPTH { fail .AnalysisStackOverflow }
+    let i = n.to_u64()
+    if c.nodes[i].been_analyzed || c.nodes[i].being_analyzed { return }
+    c.nodes[i].being_analyzed = true
+    c.analyze_node(n, depth + 1)?
+    c.nodes[i].being_analyzed = false
+    c.nodes[i].been_analyzed = true
+}
+
+priv fn Compiler.eats(c: Compiler, n: u32) -> EatsAtLeastInfo { c.nodes[n.to_u64()].eats_at_least }
+
+priv fn Compiler.analyze_node(mut c: Compiler, n: u32, depth: u32) fails { Error } {
+    let i = n.to_u64()
+    let kind = c.nodes[i].kind
+    let next = c.nodes[i].on_success
+    match kind {
+        .End | .NegativeSubmatchSuccess => {}
+        .Text => {
+            c.make_case_independent(n)
+            c.ensure_analyzed(next, depth)?
+            c.calculate_offsets(n)
+            // The eats_at_least value is not used if reading backward.
+            if !c.nodes[i].read_backward {
+                c.nodes[i].eats_at_least = saturated_eats(c.text_length(n) + c.eats(next).from_not_start)
+            }
+        }
+        .Action => {
+            c.ensure_analyzed(next, depth)?
+            c.add_interests(n, next)
+            match c.nodes[i].action {
+                // Take the data from the successor of the success node, ignoring the body of the lookahead.
+                .BeginPositiveSubmatch => {
+                    c.nodes[i].eats_at_least = c.eats(c.node(c.nodes[i].success_node).on_success)
+                }
+                // This rewinds the input.
+                .PositiveSubmatchSuccess => {}
+                .EatsAtLeast => {
+                    let eats = c.eats(next)
+                    eats.set_max(c.nodes[i].characters)
+                    c.nodes[i].eats_at_least = eats
+                }
+                _ => c.nodes[i].eats_at_least = c.eats(next)
+            }
+        }
+        .UnanchoredAdvance => {
+            c.ensure_analyzed(next, depth)?
+            c.add_interests(n, next)
+            c.nodes[i].eats_at_least = saturated_eats(1 + c.eats(next).from_not_start)
+        }
+        .Choice => {
+            for k in 0..c.alternative_count(n) {
+                let alt = c.alternative(n, k).node
+                c.ensure_analyzed(alt, depth)?
+                c.add_interests(n, alt)
+                // The minimum possible match from a choice node is the minimum of its successors.
+                let eats = if k == 0 { saturated_eats(K_MAX_EATS_AT_LEAST) } else { c.eats(n) }
+                eats.set_min(c.eats(alt))
+                c.nodes[i].eats_at_least = eats
+            }
+        }
+        .LoopChoice => {
+            let continue_node = c.nodes[i].continue_node
+            let loop_node = c.nodes[i].loop_node
+            c.ensure_analyzed(continue_node, depth)?
+            c.add_interests(n, continue_node)
+            if !c.nodes[i].read_backward { c.nodes[i].eats_at_least = c.eats(continue_node) }
+            // The loop comes last since it may need the value of this node to get a correct result.
+            c.ensure_analyzed(loop_node, depth)?
+            c.add_interests(n, loop_node)
+        }
+        .NegativeLookaroundChoice => {
+            let lookaround = c.alternative(n, 0).node
+            let continue_node = c.alternative(n, 1).node
+            c.ensure_analyzed(lookaround, depth)?
+            c.add_interests(n, lookaround)
+            c.ensure_analyzed(continue_node, depth)?
+            c.add_interests(n, continue_node)
+            c.nodes[i].eats_at_least = c.eats(continue_node)
+        }
+        .BackReference => {
+            c.ensure_analyzed(next, depth)?
+            if !c.nodes[i].read_backward { c.nodes[i].eats_at_least = c.eats(next) }
+        }
+        .Assertion => {
+            c.ensure_analyzed(next, depth)?
+            let eats = c.eats(next)
+            // If we know we are not at the start, "how many characters will you match if you succeed?" can be answered
+            // with anything, since false implies false.
+            if c.nodes[i].assertion is .AtStart { eats.from_not_start = K_MAX_EATS_AT_LEAST }
+            c.nodes[i].eats_at_least = eats
+        }
+    }
+}
+
+/// `FixedLengthLoopLengthForAlternative`: the fixed match length of the nodes that go from this alternative back to the
+/// choice node.
+pub fn Compiler.fixed_length_loop_length(c: Compiler, choice: u32, alternative: GuardedAlternative) -> i32 {
+    let length: i32 = 0
+    let n = alternative.node
+    // Later we will generate code for all these text nodes using recursion, so we have to limit the number.
+    let recursion_depth: i32 = 0
+    while n != choice {
+        if recursion_depth > K_MAX_RECURSION { return K_TOO_COMPLEX_FOR_FIXED_LENGTH_LOOPS }
+        recursion_depth += 1
+        if !(c.nodes[n.to_u64()].kind is .Text) { return K_TOO_COMPLEX_FOR_FIXED_LENGTH_LOOPS }
+        length += c.text_length(n)
+        n = c.nodes[n.to_u64()].on_success
+    }
+    if c.nodes[choice.to_u64()].read_backward { length = -length }
+    // Check that we can jump by the whole text length.
+    if length < K_MIN_CP_OFFSET || length > K_MAX_CP_OFFSET { return K_TOO_COMPLEX_FOR_FIXED_LENGTH_LOOPS }
+    length
+}
+
+/// `LoopChoiceNode::FixedLengthBodyIterationLength`
+pub fn Compiler.fixed_length_body_iteration_length(c: Compiler, loop_choice: u32) -> i32 {
+    c.fixed_length_loop_length(loop_choice, c.alternative(loop_choice, 0))
+}
+
+/// `RangesSubsetOfSpecialClass`: whether every range fits inside a single entry of a table of [from, to) pairs.
+pub fn ranges_subset_of_special_class(ranges: [CharacterRange], special_class: [u32]) -> bool {
+    let k: u64 = 0
+    for range in ranges {
+        while k < special_class.len() && special_class[k + 1] <= range.from { k += 2 }
+        if k >= special_class.len() || range.from < special_class[k] || range.to >= special_class[k + 1] { return false }
+    }
+    true
+}
+
+/// `AppendTextElementMatchSet`: false if the match set is not statically known. Atoms only get their case equivalents
+/// at emission time.
+pub fn Compiler.append_element_match_set(mut c: Compiler, elm: TextElement, flags: Flags, mut out: Vec<CharacterRange>) -> bool {
+    if !elm.is_atom {
+        c.append_class_match_set(elm.tree, mut out)
+        return true
+    }
+    if flags.is_ignore_case() { return false }
+    let atom = c.zone.tree(elm.tree)
+    for j in 0..atom.data_len.to_u64() { out.push(CharacterRange.singleton(c.zone.atom_char(atom, j).to_u32())) }
+    true
+}
+
+/// `AnalyzeAtomicLoopBody`: (the body is a fixed-length chain back to the loop, the set of its characters is known).
+priv fn Compiler.analyze_atomic_loop_body(mut c: Compiler, loop_choice: u32, mut body_set: Vec<CharacterRange>) -> (bool, bool) {
+    let set_known = true
+    let n = c.alternative(loop_choice, 0).node
+    for _ in 0..K_MAX_RECURSION + 1 {
+        if n == loop_choice { return (true, set_known) }
+        let node = c.node(n)
+        if !(node.kind is .Text) { return (false, set_known) }
+        if node.read_backward {
+            set_known = false
+        } else {
+            let e = node.elements.to_u64()
+            for i in 0..c.zone.elements[e].len() {
+                if !c.append_element_match_set(c.zone.elements[e][i], node.flags, mut body_set) { set_known = false }
+            }
+        }
+        n = node.on_success
+    }
+    (false, set_known)
+}
+
+/// `ContinuationAlwaysSucceeds`: whether the node has a path to ACCEPT that consumes nothing and fails no assertion.
+/// The budget bounds the node visits, which are exponential for re-convergent nullable subtrees.
+priv fn Compiler.continuation_always_succeeds(c: Compiler, n: u32, depth: i32, mut budget: i32) -> bool {
+    if depth > K_MAX_RECURSION || n == NONE { return false }
+    budget -= 1
+    if budget < 0 { return false }
+    let node = c.node(n)
+    match node.kind {
+        .Action => {
+            // An empty match check emits a conditional backtrack, and a negative lookaround fails whenever its inner
+            // match succeeds. The others have no failure branch of their own.
+            if node.action is .EmptyMatchCheck | .BeginNegativeSubmatch { return false }
+            c.continuation_always_succeeds(node.on_success, depth + 1, mut budget)
+        }
+        .End => node.end_action is .Accept
+        .Choice | .LoopChoice => {
+            // A lower-priority alternative is still reached by the continuation's own backtracking. Guarded ones may
+            // be blocked, so they are skipped.
+            for i in 0..c.alternative_count(n) {
+                let alt = c.alternative(n, i)
+                if !alt.has_guard && c.continuation_always_succeeds(alt.node, depth + 1, mut budget) { return true }
+            }
+            false
+        }
+        // A text consumes; anything else is not provably infallible.
+        _ => false
+    }
+}
+
+/// Facts about the continuation of a fixed-length loop.
+@derive(Copy)
+priv struct ContinuationAnalysis {
+    /// AT_END, position-insensitive actions, ACCEPT: fails at every retreat position
+    at_end_accept: bool = false
+    /// Cannot fail at the greedy extent
+    always_succeeds: bool = false
+    /// Starts with \b: over a word-character body every interior retry fails at the assertion
+    starts_with_boundary: bool = false
+    /// The first characters the continuation can accept are all in `first_set`
+    first_set_known: bool = false
+}
+
+/// `AnalyzeAtomicLoopContinuation`
+priv fn Compiler.analyze_atomic_loop_continuation(
+    mut c: Compiler, alt: GuardedAlternative, mut first_set: Vec<CharacterRange>
+) -> ContinuationAnalysis {
+    let result = ContinuationAnalysis {}
+    if alt.has_guard { return result }
+    let n = alt.node
+    let budget: i32 = 1000
+    result.always_succeeds = c.continuation_always_succeeds(n, 0, mut budget)
+    let head = c.node(n)
+    result.starts_with_boundary = head.kind is .Assertion && head.assertion is .AtBoundary
+    let at_end_alive = head.kind is .Assertion && head.assertion is .AtEnd
+    let first_alive = true
+    for depth in 0..K_MAX_RECURSION + 1 {
+        let node = c.node(n)
+        match node.kind {
+            .Assertion => {
+                // Only a leading AT_END.
+                if depth > 0 { at_end_alive = false }
+                n = node.on_success
+            }
+            .Action => {
+                match node.action {
+                    .StorePosition | .ClearCaptures => {}
+                    // Cross-attempt state (counted-loop registers).
+                    .SetRegisterForLoop | .IncrementRegister => first_alive = false
+                    _ => return result
+                }
+                n = node.on_success
+            }
+            .End | .NegativeSubmatchSuccess => {
+                result.at_end_accept = at_end_alive && node.end_action is .Accept
+                return result
+            }
+            _ => {
+                if first_alive && node.kind is .Text && !node.read_backward {
+                    // Only the atom's first character enters the set.
+                    let elm = c.zone.elements[node.elements.to_u64()][0]
+                    if !elm.is_atom {
+                        c.append_class_match_set(elm.tree, mut first_set)
+                        result.first_set_known = true
+                    } else if !node.flags.is_ignore_case() {
+                        first_set.push(CharacterRange.singleton(c.zone.atom_char(c.zone.tree(elm.tree), 0).to_u32()))
+                        result.first_set_known = true
+                    }
+                }
+                return result
+            }
+        }
+    }
+    result
+}
+
+/// `ClassifyAtomicLoop`: a fixed-length greedy body and a continuation that provably cannot benefit from retreating.
+priv fn Compiler.classify_atomic_loop(mut c: Compiler, loop_choice: u32) -> AtomicLoopKind {
+    if c.alternative_count(loop_choice) != 2 { return .None }
+    let body_set: Vec<CharacterRange> = []
+    let body = c.analyze_atomic_loop_body(loop_choice, mut body_set)
+    if !body.0 { return .None }
+    let first_set: Vec<CharacterRange> = []
+    let cont = c.analyze_atomic_loop_continuation(c.alternative(loop_choice, 1), mut first_set)
+    if cont.at_end_accept { return .AtEnd }
+    if cont.always_succeeds { return .Total }
+    if !body.1 { return .None }
+    ranges_canonicalize(mut body_set)
+    // Disjointness is strictly stronger than the boundary rule where both apply.
+    if cont.first_set_known {
+        ranges_canonicalize(mut first_set)
+        if !ranges_intersects(body_set, first_set) { return .Disjoint }
+    }
+    if cont.starts_with_boundary && ranges_subset_of_special_class(body_set, WORD_RANGES) { return .Boundary }
+    .None
+}
+
+/// `LoopChoiceNode::atomic_loop_kind`
+pub fn Compiler.atomic_loop_kind(mut c: Compiler, loop_choice: u32) -> AtomicLoopKind {
+    if !c.config.atomic_loop { return .None }
+    let i = loop_choice.to_u64()
+    if !c.nodes[i].atomic_loop_kind_valid {
+        let kind = c.classify_atomic_loop(loop_choice)
+        c.nodes[i].atomic_loop_kind = kind
+        c.nodes[i].atomic_loop_kind_valid = true
+    }
+    c.nodes[i].atomic_loop_kind
+}
