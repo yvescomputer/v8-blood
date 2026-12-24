@@ -34,7 +34,7 @@ const [, differential, rest] = /switch \(id\) {([^]*?)default:([^]*)/.exec(impl)
 const denied = new Set(cases(rest.slice(0, rest.indexOf('// The default case'))));
 denied.delete('IsSmi');
 denied.delete('LeakHole');
-const fuzzing = [...expand('FOR_EACH_INTRINSIC_TEST', expand('FOR_EACH_INTRINSIC_WASM_TEST', new Map([['ArrayBufferDetach', 0], ['ArrayBufferSetDetachKey', 0]]))).keys()].filter(n => !denied.has(n)).sort();
+const fuzzing = [...expand('FOR_EACH_INTRINSIC_TEST', expand('FOR_EACH_INTRINSIC_WASM_TEST', new Map([['ArrayBufferDetach', 0], ['IsSmi', 0], ['ArrayBufferSetDetachKey', 0]]))).keys()].filter(n => !denied.has(n)).sort();
 const allowed = cases(differential).filter(n => found.has(n)).sort();
 const items = [...found].sort(([a], [b]) => (a < b ? -1 : 1));
 let o = `/// Port of V8 src/runtime/runtime.h, src/runtime/runtime.cc: the names of the runtime functions
