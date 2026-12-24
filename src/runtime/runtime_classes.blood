@@ -1,4 +1,243 @@
-/// The runtime functions of V8 src/runtime/runtime-classes.cc. Nothing of them is ported yet.
+/// Class definitions, and super property accesses.
+/// Port of V8 src/runtime/runtime-classes.cc
 namespace v8
 
-pub fn install_classes_runtime(iso: Iso) needs { Rt } {}
+fn throw_unsupported_super(iso: Iso, a: RuntimeArgs) -> Val needs { Rt } fails { JsThrow } { reference_error<Val>(iso, .UnsupportedSuper, [])? }
+fn throw_static_prototype(iso: Iso, a: RuntimeArgs) -> Val needs { Rt } fails { JsThrow } { type_error<Val>(iso, .StaticPrototype, [])? }
+fn throw_super_already_called(iso: Iso, a: RuntimeArgs) -> Val needs { Rt } fails { JsThrow } { reference_error<Val>(iso, .SuperAlreadyCalled, [])? }
+fn throw_super_not_called(iso: Iso, a: RuntimeArgs) -> Val needs { Rt } fails { JsThrow } { reference_error<Val>(iso, .SuperNotCalled, [])? }
+/// The error of calling a class constructor, from the realm of the class
+pub fn throw_constructor_non_callable<T>(iso: Iso, f: Val) -> T needs { Rt } fails { JsThrow } {
+    let name = sfi_name(iso, function_shared(f))
+    let realm = ctx_get(context_native_context(function_context(f)), NC_TYPE_ERROR_FUNCTION)
+    let e = if str_len(name) == 0 { new_error_of(iso, realm, .AnonymousConstructorNonCallable, []) } else { new_error_of(iso, realm, .ConstructorNonCallable, [name]) }
+    throw(iso, e)?
+    fail JsThrow {}
+}
+fn runtime_throw_constructor_non_callable(iso: Iso, a: RuntimeArgs) -> Val needs { Rt } fails { JsThrow } { throw_constructor_non_callable<Val>(iso, a.arg(0))? }
+pub fn throw_not_super_constructor(iso: Iso, constructor: Val, function: Val) needs { Rt } fails { JsThrow } {
+    let super_name = if is_js_function(constructor) { sfi_name(iso, function_shared(constructor)) } else if constructor == iso.null() { iso.root(R_NULL_STRING) } else { no_side_effects_to_string(iso, constructor) }
+    if str_len(super_name) == 0 { super_name = iso.root(R_NULL_STRING) }
+    let name = sfi_name(iso, function_shared(function))
+    if str_len(name) == 0 { type_error<()>(iso, .NotSuperConstructorAnonymousClass, [super_name])? } else { type_error<()>(iso, .NotSuperConstructor, [super_name, name])? }
+}
+fn runtime_throw_not_super_constructor(iso: Iso, a: RuntimeArgs) -> Val needs { Rt } fails { JsThrow } {
+    throw_not_super_constructor(iso, a.arg(0), a.arg(1))?
+    iso.undefined()
+}
+
+// ---- DefineClass
+
+/// GetMethodAndSetName: the argument a placeholder stands for. Sets a method's name to `key` if the class did not know it.
+fn method_with_name(iso: Iso, a: RuntimeArgs, index: Val, prefix: Val, key: Val) -> Val needs { Rt } fails { JsThrow } {
+    let i = index.usmi()
+    let f = a.arg(i)
+    if i >= CLASS_FIRST_DYNAMIC_ARGUMENT && !sfi_has_shared_name(function_shared(f)) { set_function_name(iso, f, if is_number(key) { number_to_string(iso, key) } else { key }, prefix)? }
+    f
+}
+fn copy_pair(iso: Iso, v: Val) -> Val needs { Rt } { new_accessor_pair(iso, v.f(ACCESSOR_PAIR_GETTER), v.f(ACCESSOR_PAIR_SETTER)) }
+
+/// ShallowCopyDictionaryTemplate; both dictionaries have three words per entry: key, value, details
+fn copy_dictionary_template(iso: Iso, template: Val, shape: HashShape) -> Val needs { Rt } {
+    let d = copy_fixed_array(iso, template)
+    for e in 0..hash_table_capacity(d) {
+        let i = ht_index(shape, e) + 1
+        let v = fa_get(d, i)
+        if has_type(v, ACCESSOR_PAIR_TYPE) { fa_set(iso, d, i, copy_pair(iso, v)) }
+    }
+    d
+}
+/// SubstituteValues
+fn substitute_values(iso: Iso, d: Val, shape: HashShape, a: RuntimeArgs) needs { Rt } fails { JsThrow } {
+    for e in 0..hash_table_capacity(d) {
+        let i = ht_index(shape, e)
+        let key = fa_get(d, i)
+        if key == iso.undefined() || key == iso.the_hole() { continue }
+        let v = fa_get(d, i + 1)
+        if has_type(v, ACCESSOR_PAIR_TYPE) {
+            let getter = v.f(ACCESSOR_PAIR_GETTER)
+            if getter.is_smi() { store_field(iso, v, ACCESSOR_PAIR_GETTER, method_with_name(iso, a, getter, iso.root(R_GET_STRING), key)?) }
+            let setter = v.f(ACCESSOR_PAIR_SETTER)
+            if setter.is_smi() { store_field(iso, v, ACCESSOR_PAIR_SETTER, method_with_name(iso, a, setter, iso.root(R_SET_STRING), key)?) }
+        } else if v.is_smi() { fa_set(iso, d, i + 1, method_with_name(iso, a, v, iso.root(R_EMPTY_STRING), key)?) }
+    }
+}
+fn is_empty_dictionary(d: Val) -> bool needs { std.Unsafe } { ht_nof(d) == 0 }
+
+/// AddDescriptorsByTemplate for a class whose names are all known
+fn add_descriptors(iso: Iso, map: Val, template: Val, elements_template: Val, receiver: Val, a: RuntimeArgs) needs { Rt } fails { JsThrow } {
+    let n = da_len(template)
+    let descriptors = new_descriptor_array(iso, 0, n)
+    let elements = if elements_template == iso.root(R_EMPTY_SLOW_ELEMENT_DICTIONARY) { elements_template } else { copy_dictionary_template(iso, elements_template, SHAPE_NUMBER_DICTIONARY) }
+    let count: u64 = 0
+    for i in 0..n { if da_details(template, i).kind() == KIND_DATA { count += 1 } }
+    let properties = new_property_array(iso, count)
+    // Read values from properties and set them as fields.
+    let field: u64 = 0
+    check(map_inobject_properties(map) == 0, "a class has its properties out of the object")
+    for i in 0..n {
+        let value = da_strong_value(template, i)
+        let name = da_key(template, i)
+        let x = da_details(template, i)
+        if has_type(value, ACCESSOR_PAIR_TYPE) { value = copy_pair(iso, value) }
+        if is_interesting_name(iso, name) { map_set_bits3(map, MAP3_MAY_HAVE_INTERESTING_PROPERTIES, true) }
+        if x.kind() == KIND_DATA {
+            // The methods have shared names.
+            if value.is_smi() { value = a.arg(value.usmi()) }
+            let details = field_details(KIND_DATA, x.attributes(), CONST, optimal_rep(iso, value), FIRST_OUT_OF_OBJECT_OFFSET_IN_WORDS + field, false)
+            pa_set(iso, properties, field, value)
+            field += 1
+            da_append(iso, descriptors, Descriptor { key: name, value: wrap_field_type(FIELD_TYPE_ANY), details: details })
+        } else {
+            if has_type(value, ACCESSOR_PAIR_TYPE) {
+                let getter = value.f(ACCESSOR_PAIR_GETTER)
+                if getter.is_smi() { store_field(iso, value, ACCESSOR_PAIR_GETTER, a.arg(getter.usmi())) }
+                let setter = value.f(ACCESSOR_PAIR_SETTER)
+                if setter.is_smi() { store_field(iso, value, ACCESSOR_PAIR_SETTER, a.arg(setter.usmi())) }
+            }
+            da_append(iso, descriptors, Descriptor { key: name, value: value.strong(), details: x })
+        }
+    }
+    for i in 0..n { update_protector(iso, receiver, da_key(template, i), false) }
+    map_initialize_descriptors(iso, map, descriptors)
+    let has_elements = !is_empty_dictionary(elements)
+    if has_elements {
+        substitute_values(iso, elements, SHAPE_NUMBER_DICTIONARY, a)?
+        map_set_elements_kind(map, DICTIONARY_ELEMENTS)
+    }
+    if count > 0 { map_set_out_of_object_unused(map, 0) }
+    // Atomically commit the changes.
+    set_map(iso, receiver, map)
+    if has_elements { set_elements(iso, receiver, elements) }
+    if count > 0 { set_properties(iso, receiver, properties) }
+}
+/// AddDescriptorsByTemplate for a class with computed names, or with many
+fn add_dictionaries(iso: Iso, map: Val, template: Val, elements_template: Val, computed: Val, receiver: Val, a: RuntimeArgs) needs { Rt } fails { JsThrow } {
+    let properties = copy_dictionary_template(iso, template, SHAPE_NAME_DICTIONARY)
+    let elements = copy_dictionary_template(iso, elements_template, SHAPE_NUMBER_DICTIONARY)
+    // Merge computed properties with properties and elements dictionary templates.
+    for i in 0..fa_len(computed) {
+        let flags = fa_get(computed, i).usmi()
+        let kind = flags & 3
+        let key_index = flags >> 2
+        let k = key_of_name(iso, a.arg(key_index))
+        if k.is_element() { class_add_to_elements(iso, elements, k.index.to_u32(), key_index, kind, key_index + 1) } else {
+            class_add_to_properties(iso, properties, k.name, key_index, kind, key_index + 1)
+            if is_interesting_name(iso, k.name) { nd_set_may_have_interesting(properties, true) }
+        }
+    }
+    // Replace all indices with proper methods.
+    substitute_values(iso, properties, SHAPE_NAME_DICTIONARY, a)?
+    for e in 0..hash_table_capacity(properties) {
+        let key = nd_key(properties, e)
+        if key != iso.undefined() && key != iso.the_hole() { update_protector(iso, receiver, key, false) }
+    }
+    let has_elements = !is_empty_dictionary(elements)
+    if has_elements {
+        substitute_values(iso, elements, SHAPE_NUMBER_DICTIONARY, a)?
+        map_set_elements_kind(map, DICTIONARY_ELEMENTS)
+    }
+    // Atomically commit the changes.
+    set_map(iso, receiver, map)
+    set_properties(iso, receiver, properties)
+    if has_elements { set_elements(iso, receiver, elements) }
+}
+fn add_class_members(iso: Iso, map: Val, template: Val, elements: Val, computed: Val, receiver: Val, a: RuntimeArgs) needs { Rt } fails { JsThrow } {
+    if has_type(template, DESCRIPTOR_ARRAY_TYPE) { return add_descriptors(iso, map, template, elements, receiver, a)? }
+    map_set_is_dictionary(map, true)
+    map_initialize_descriptors(iso, map, iso.root(R_EMPTY_DESCRIPTOR_ARRAY))
+    map_set_bits3(map, MAP3_IS_MIGRATION_TARGET, false)
+    map_set_bits3(map, MAP3_MAY_HAVE_INTERESTING_PROPERTIES, true)
+    map_set_construction_counter(map, NO_SLACK_TRACKING)
+    // We care about name property only for class constructor.
+    add_dictionaries(iso, map, template, elements, computed, receiver, a)?
+}
+/// InitClassPrototype
+fn init_class_prototype(iso: Iso, boilerplate: Val, prototype: Val, parent: Val, constructor: Val, a: RuntimeArgs) needs { Rt } fails { JsThrow } {
+    let map = map_copy_drop_descriptors(iso, prototype.map())
+    map_set_bits3(map, MAP3_IS_PROTOTYPE_MAP, true)
+    map_set_prototype(iso, map, parent, true)
+    update_protectors_on_set_prototype(iso, prototype, parent)
+    store_field(iso, constructor, JS_FUNCTION_WITH_PROTOTYPE_PROTOTYPE_OR_INITIAL_MAP, prototype)
+    add_class_members(iso, map, boilerplate.f(CLASS_BOILERPLATE_INSTANCE_PROPERTIES_TEMPLATE), boilerplate.f(CLASS_BOILERPLATE_INSTANCE_ELEMENTS_TEMPLATE), boilerplate.f(CLASS_BOILERPLATE_INSTANCE_COMPUTED_PROPERTIES), prototype, a)?
+}
+/// InitClassConstructor
+fn init_class_constructor(iso: Iso, boilerplate: Val, parent: Val, constructor: Val, a: RuntimeArgs) needs { Rt } fails { JsThrow } {
+    let map = map_copy_drop_descriptors(iso, constructor.map())
+    if parent != NO_VAL {
+        // Set map's prototype without enabling prototype setup mode for superclass because it does not make sense.
+        map_set_prototype(iso, map, parent, false)
+        // Ensure that setup mode will never be enabled for superclass.
+        make_prototypes_fast(iso, parent, true)
+    }
+    add_class_members(iso, map, boilerplate.f(CLASS_BOILERPLATE_STATIC_PROPERTIES_TEMPLATE), boilerplate.f(CLASS_BOILERPLATE_STATIC_ELEMENTS_TEMPLATE), boilerplate.f(CLASS_BOILERPLATE_STATIC_COMPUTED_PROPERTIES), constructor, a)?
+}
+/// Runtime_DefineClass: the class boilerplate, the constructor, the superclass (the hole if there is none), and the methods and computed
+/// names. The result is the prototype.
+fn define_class(iso: Iso, a: RuntimeArgs) -> Val needs { Rt } fails { JsThrow } {
+    let boilerplate = a.arg(0)
+    let constructor = a.arg(CLASS_CONSTRUCTOR_ARGUMENT)
+    let super_class = a.arg(2)
+    check(boilerplate.f(CLASS_BOILERPLATE_ARGUMENTS_COUNT).usmi() == a.n, "arguments of a class")
+    let prototype_parent = NO_VAL
+    let constructor_parent = NO_VAL
+    if super_class == iso.the_hole() {
+        prototype_parent = nc(iso, NC_INITIAL_OBJECT_PROTOTYPE)
+    } else if super_class == iso.null() {
+        prototype_parent = iso.null()
+    } else if is_constructor(super_class) {
+        let p = get_property(iso, super_class, key_of_name(iso, iso.root(R_PROTOTYPE_STRING)))?
+        if !is_js_receiver(p) && p != iso.null() { return type_error<Val>(iso, .PrototypeParentNotAnObject, [p])? }
+        prototype_parent = p
+        // Create new handle to avoid |constructor_parent| corruption because of |super_class| handle value overwriting via |args[2]|.
+        constructor_parent = super_class
+    } else { return type_error<Val>(iso, .ExtendsValueNotConstructor, [super_class])? }
+    let prototype = new_js_object_from_map(iso, map_create(iso, 0))
+    // Temporarily change the prototype argument, which the templates refer to.
+    st(a.at - CLASS_PROTOTYPE_ARGUMENT * 8, prototype.bits)
+    init_class_constructor(iso, boilerplate, constructor_parent, constructor, a)?
+    init_class_prototype(iso, boilerplate, prototype, prototype_parent, constructor, a)?
+    prototype
+}
+
+// ---- super properties
+
+/// GetSuperHolder of the prototype of the home object
+fn super_holder(iso: Iso, home_object: Val, k: Key, store: bool) -> Val needs { Rt } fails { JsThrow } {
+    let p = map_prototype(home_object.map())
+    if !is_js_receiver(p) {
+        let name = k.get_name(iso)
+        return if store { type_error<Val>(iso, .NonObjectPropertyStoreWithProperty, [p, name])? } else { type_error<Val>(iso, .NonObjectPropertyLoadWithProperty, [p, name])? }
+    }
+    p
+}
+fn load_from_super(iso: Iso, receiver: Val, home_object: Val, k: Key) -> Val needs { Rt } fails { JsThrow } {
+    let holder = super_holder(iso, home_object, k, false)?
+    let l = lookup_from(iso, receiver, k, holder, false)
+    l.get(false)?
+}
+fn store_to_super(iso: Iso, receiver: Val, home_object: Val, k: Key, value: Val) -> Val needs { Rt } fails { JsThrow } {
+    let holder = super_holder(iso, home_object, k, true)?
+    let l = lookup_from(iso, receiver, k, holder, false)
+    let _ = l.set_super(value, .ByLanguageMode)?
+    value
+}
+fn runtime_load_from_super(iso: Iso, a: RuntimeArgs) -> Val needs { Rt } fails { JsThrow } { load_from_super(iso, a.arg(0), a.arg(1), key_of_name(iso, a.arg(2)))? }
+fn runtime_load_keyed_from_super(iso: Iso, a: RuntimeArgs) -> Val needs { Rt } fails { JsThrow } { load_from_super(iso, a.arg(0), a.arg(1), key_of_value(iso, to_property_key(iso, a.arg(2))?))? }
+fn runtime_store_to_super(iso: Iso, a: RuntimeArgs) -> Val needs { Rt } fails { JsThrow } { store_to_super(iso, a.arg(0), a.arg(1), key_of_name(iso, a.arg(2)), a.arg(3))? }
+fn runtime_store_keyed_to_super(iso: Iso, a: RuntimeArgs) -> Val needs { Rt } fails { JsThrow } { store_to_super(iso, a.arg(0), a.arg(1), key_of_value(iso, to_property_key(iso, a.arg(2))?), a.arg(3))? }
+
+pub fn install_classes_runtime(iso: Iso) needs { Rt } {
+    let e = entry_id()
+    set_runtime_function(iso, RT_THROW_UNSUPPORTED_SUPER_ERROR, Sys.runtime_entry(e, |i, move a| js(i, try throw_unsupported_super(i, a))))
+    set_runtime_function(iso, RT_THROW_CONSTRUCTOR_NON_CALLABLE_ERROR, Sys.runtime_entry(e, |i, move a| js(i, try runtime_throw_constructor_non_callable(i, a))))
+    set_runtime_function(iso, RT_THROW_STATIC_PROTOTYPE_ERROR, Sys.runtime_entry(e, |i, move a| js(i, try throw_static_prototype(i, a))))
+    set_runtime_function(iso, RT_THROW_SUPER_ALREADY_CALLED_ERROR, Sys.runtime_entry(e, |i, move a| js(i, try throw_super_already_called(i, a))))
+    set_runtime_function(iso, RT_THROW_SUPER_NOT_CALLED, Sys.runtime_entry(e, |i, move a| js(i, try throw_super_not_called(i, a))))
+    set_runtime_function(iso, RT_THROW_NOT_SUPER_CONSTRUCTOR, Sys.runtime_entry(e, |i, move a| js(i, try runtime_throw_not_super_constructor(i, a))))
+    set_runtime_function(iso, RT_DEFINE_CLASS, Sys.runtime_entry(e, |i, move a| js(i, try define_class(i, a))))
+    set_runtime_function(iso, RT_LOAD_FROM_SUPER, Sys.runtime_entry(e, |i, move a| js(i, try runtime_load_from_super(i, a))))
+    set_runtime_function(iso, RT_LOAD_KEYED_FROM_SUPER, Sys.runtime_entry(e, |i, move a| js(i, try runtime_load_keyed_from_super(i, a))))
+    set_runtime_function(iso, RT_STORE_TO_SUPER, Sys.runtime_entry(e, |i, move a| js(i, try runtime_store_to_super(i, a))))
+    set_runtime_function(iso, RT_STORE_KEYED_TO_SUPER, Sys.runtime_entry(e, |i, move a| js(i, try runtime_store_keyed_to_super(i, a))))
+}
