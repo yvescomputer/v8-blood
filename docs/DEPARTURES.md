@@ -96,8 +96,7 @@ Source text:
 
 Behaviour that is left out or done elsewhere:
 
-- Regular expression literals are not validated. Each one is noted in `Parser.regexp_literals`, and the regexp stage has to report its early errors.
-- `x ** y` with literal operands is not folded, because that needs V8's `math::pow`; the bytecode computes it.
+- Every regular expression literal is parsed once with `v8.regexp` for its early errors. The result is dropped, and the literal is compiled when it runs.
 - `FindVariableDeclaredIn` looks at declarations in source order and not in the order of a hash table. The first conflict is reported.
 - The callback for compile hints from the embedder, the intrinsics allowed with `--fuzzing`, parse tasks on other threads, use of the logger and
   runtime call statistics are left out. Use counters are in `Parser.use_counts`.
@@ -131,7 +130,7 @@ Execution:
 - The interpreter runs on u32 words; the bytecode is checked once when it is loaded instead of at each access.
 - Interrupts are not polled and subjects cannot change representation during a match. The caller that owns the isolate has to add
   that when it exists; `MatchResult.Retry` is kept for it.
-- Atoms are searched with `std.bytes.find` in Latin-1 subjects and a plain scan in UTF-16 ones, not with `StringSearch`.
+- Atoms are searched with `v8.strings.StringSearch`, which is built for each search instead of kept in the isolate.
 - `RegExp` holds its own code. There is no compilation cache, no results cache and no tier-up, because all three live on the heap.
 - After a zero-length match at the end of a batch, `GlobalExecRunner` advances the index for every engine; V8 only does it for
   Irregexp and relies on the linear engine to do it.
@@ -190,3 +189,14 @@ information, no CET landing pads (`endbr64` emits nothing). Macros that exist on
 
 ### Executable memory
 - `CodeRange` is a small first-fit manager over `mmap` and `mprotect`. Pages are writable or executable, never both.
+
+## Between the parts
+- One service, `v8.Sys`, has the memory calls of the heap and of the code range. One, `v8.base.logging`, has fatal errors and checks.
+  `dbg` prints nothing in a release build, so a fatal error or an `unimplemented` trap there ends the process without its message.
+- The heap's string hash reads raw memory (`rapidhash_memory`), because Blood has no slices over it. `v8.strings` has the same function
+  for slices, and a test compares the two.
+- The collector and `current_sp` run the stubs of `src/codegen/x64/stack_stub.blood`, V8's `PushAllRegistersAndIterateStack` and a stub that
+  returns the stack pointer.
+- The defaults of `HeapLayout`, `IsolateLayout` and `RootLayout` repeat numbers of the runtime. `macro_assembler_layout_tests.blood` compares them.
+- Not connected yet: the heap does not allocate code objects from a `CodeRange`, the front end's strings, scopes and literals do not become
+  heap objects, and the regexp engine has no `JSRegExp`.

@@ -1,0 +1,78 @@
+# Notes on writing Blood 0.0.22
+
+What the stages so far ran into, with the way around it.
+
+## Toolchain
+- `export PATH="$HOME/.blood/bin:$PATH" BLOOD_JOBS=4`, and `ulimit -s 65536` for tests and tools.
+- Run `blood check` before `blood test`: one broken file refuses every test. `--all-errors` prints more than one error per phase.
+- `blood check` also reads `out/`, so put no `.blood` files there. It refuses a package that contains a symlink.
+- `blood test -k TEXT` matches a case-sensitive part of the test's name, not a regex and not a file. A FILE argument selects by file.
+  `--exact` needs `-k`. `--all-reaching` runs everything. A test times out after 30 s; `--timeout 300` changes that.
+- `blood fmt` does not exist yet. `blood lint --fix` adds `@derive(Copy)` and nothing else.
+- `blood lint` reports `unwired_export` for a public function that only tests call, and `assertless_test` for a test whose assertions are in a
+  helper with `v8.base.check` or an `assert` of its own. Both are expected here until the later stages exist.
+- `blood lint` warns about `conditional_assert` when a test asserts only inside a closure: let the helper return a bool and assert that.
+- Replacing a binary that still runs fails with "Text file busy".
+- zsh: quote globs (`--include='*.blood'`), write `${b}:src` and not `$b:src`, and remember that variables are not split into words.
+
+## Names
+- `scope`, `region` and `recur` are keywords. Methods cannot be called `copy` or `clone`; use `duplicate`.
+- A name exists once per namespace, and a namespace spans directories. The runtime (`v8`) and its test helpers share one.
+- A function without a modifier is visible in its whole namespace; `priv` limits a method to the file. Struct fields need `pub` to be read or set
+  from another namespace.
+
+## Strings and text
+- `$x` and `${e}` interpolate; `$$` is a dollar sign. `{name}` is plain text.
+- The closing `"""` of a block string starts its line.
+- `str` has no `+`. `Vec` has no `join` (`std.text.join`), slices have no `contains`, ranges have no `any`.
+- `Bytes` has no `[]`: use `.byte(i)` or `.view_of()`. `b""` is ambiguous for a generic slice: `let empty: Vec<u8> = []`.
+- `str` fields have to be cloned to be returned. `text.find` fails with `NotFound`: `?? default`. `std.text.Char` has no `Show`.
+
+## Literals and types
+- A literal needs a slot type or a suffix on the first element: `[(0u64, 1)]`, `[0.0f64, 1.0]`, `0..5u64`. The same goes for an integer in an `if` inside an
+  interpolation. `'c'.to_u16()` is refused.
+- A shift amount has the type of the left operand.
+- There is no u128 (`mul_wide` gives `.lo` and `.hi`), no hexadecimal float (`f64.from_bits`), and no value for an enum's variants.
+- Struct field defaults are literals only. Constants cannot hold slices, or structs with slice fields: use tuples of scalars.
+- `.Variant` and `.None` need an expected type in every branch. For a generic `T` write `Option<T>`, not `T?`.
+- There is no tuple assignment, no pattern for arrays, slices or ranges in `match`, and no argument label at a call.
+- A struct with a `str` cannot derive `Copy`. The base of a struct update comes last: `T { a: x, ..BASE }`.
+- An `if` whose branches are a slice of `s` and `s` itself does not type.
+
+## Arithmetic
+- Overflow traps, also in release builds. `@overflow(wrap)` changes that for one function and not for those it calls; `wrapping_*` for one operation.
+- Conversions between integers wrap or truncate without a word: `.to_u8()` needs an explicit check of the range. Float to integer saturates, NaN gives 0.
+
+## Generics and traits
+- With several bounds call `Trait.method<C>(..)`. One bound does not satisfy another. Trait methods cannot have `requires`; constants can be used in it.
+- A value taken out of a borrowed container in generic code needs `.clone()` with `Copy + Clone`.
+- A generic call whose type is not inferred needs it: `fatal<()>("..")`.
+- `.loc()` can be ambiguous on a concrete type; call another method of the trait.
+
+## Closures
+- A closure is a literal at a call. A stored callback is a field of type `fn(..)` holding a `priv fn`; copy it to a local before calling it.
+
+## Effects and errors
+- `needs` comes before `fails`. `try` on a function that cannot fail is an error.
+- `catch` names the failure and covers all of them (`_ => ?`); `_ =>` alone gives the lint `silent_catch`. A failing call in tail position needs `?`.
+- The last expression of a function without a result must not have a value: `let _ = f()`.
+- Only tests and `main` can `provide { std.Unsafe }`. Nest the rest inside: `provide { std.Unsafe } { provide { Sys } { .. } }`.
+- `std.sys.Stdio` next to extern services gives "unsupported construct". `std.SecureMap.new()` needs `std.sys.Random`.
+- A `@c_fn` export is kept only when a root refers to it: `if false { let _ = f(0) }`.
+- Machine code is called through an extern service method with `@indirect`, whose first argument is the address.
+
+## Borrowing
+- A field of `p` cannot be passed to a method that takes `mut p` (`aliased_call_arguments`): copy it to a local first.
+- `Vec.pop` fails with `NotFound`. There is no `while let`: `while expr is .Some(x)`. A search loop is `for .. { break x } else { y }`.
+
+## Raw memory and the collector
+- There is no public way to see raw memory as a slice, so code over heap memory cannot share functions that take slices.
+- The conservative scan sees the stack and registers. Values in a Blood `Vec` are invisible to it: use `RootList` or the register stack.
+- A stack overflow is a plain SIGSEGV, and `std` cannot tell how much stack is left. Count the depth, use an explicit stack, or ask `v8.current_sp`.
+
+## Tests and debugging
+- `assert` takes no message, and `std.test.assert_eq` prints only the label.
+- `dbg(x)` moves a read parameter (`dbg(x.clone())`), prints only with `--show-output`, and is removed from release builds.
+
+## Speed
+- A parameter `mut [i32]` is about 15 % faster than `mut Vec<i32>` in a hot loop.
