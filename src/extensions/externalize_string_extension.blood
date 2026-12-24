@@ -1,0 +1,72 @@
+/// The functions that --expose-externalize-string adds. Port of V8 src/extensions/externalize-string-extension.cc.
+namespace v8
+
+fn extension_externalize_string(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let s = a.arg(iso, 0)
+    if !is_string(s) { return simple_error<Val>(iso, "First parameter to externalizeString() must be a string.")? }
+    if !supports_externalization(iso, s, str_is_one_byte(s)) { return simple_error<Val>(iso, "string does not support externalization.")? }
+    make_external(iso, s)
+    iso.undefined()
+}
+/// CreateExternalizableString: `s`, or a copy that externalizeString accepts
+fn create_externalizable(iso: Iso, s: Val, one_byte: bool) -> Val needs { Rt } fails { JsThrow } {
+    if supports_externalization(iso, s, one_byte) { return s }
+    // Return the string if it is already externalized.
+    if str_rep(s) == EXTERNAL_STRING_TAG { return s }
+    if in_read_only_space(iso, s) { return simple_error<Val>(iso, "Read-only strings cannot be externalized.")? }
+    if str_rep(s) == CONS_STRING_TAG && !is_flat(s) && str_len(s.f(CONS_STRING_FIRST)) != 0 && str_is_one_byte(s.f(CONS_STRING_FIRST)) && str_is_one_byte(s.f(CONS_STRING_SECOND)) {
+        throw(iso, new_string(iso, "Cannot create externalizable two-byte string from one-byte ConsString. Create at least one part of the ConsString with createExternalizableTwoByteString()"))?
+    }
+    // All other strings can be implicitly flattened.
+    let units: Vec<u16> = []
+    append_whole(iso, mut units, s)
+    if one_byte { return new_string_utf16(iso, units) }
+    let r = new_raw_two_byte_string(iso, units.len())
+    for i in 0..units.len() { r.set_u16(STRING_SIZE + i * 2, units[i]) }
+    r
+}
+fn extension_create_externalizable_string(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let s = a.arg(iso, 0)
+    if !is_string(s) { return simple_error<Val>(iso, "First parameter to createExternalizableString() must be a string.")? }
+    create_externalizable(iso, s, str_is_one_byte(s))?
+}
+fn extension_create_externalizable_two_byte_string(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let s = a.arg(iso, 0)
+    if !is_string(s) { return simple_error<Val>(iso, "First parameter to createExternalizableString() must be a string.")? }
+    create_externalizable(iso, s, false)?
+}
+fn extension_create_uncached_external_string(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let s = a.arg(iso, 0)
+    if !is_string(s) || str_len(s) == 0 { return simple_error<Val>(iso, "First parameter to createUncachedExternalString() must be a non-empty string.")? }
+    new_external_copy(iso, s)
+}
+fn extension_is_one_byte_string(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    if a.count() != 1 || !is_string(a.arg(iso, 0)) { return simple_error<Val>(iso, "isOneByteString() requires a single string argument.")? }
+    iso.boolean(str_is_one_byte(a.arg(iso, 0)))
+}
+/// ExternalizeStringExtension::BuildSource: the constants. The lengths are those of V8 without compressed pointers.
+const EXTERNALIZE_STRING_SOURCE: str = "let kExternalStringMinOneByteLength = 1;let kExternalStringMinTwoByteLength = 1;let kExternalStringMinOneByteCachedLength = 9;let kExternalStringMinTwoByteCachedLength = 5;"
+
+fn extension_function(iso: Iso, target: Val, name: str, entry: u64) needs { Rt } { let _ = install_function_as(iso, target, intern(iso, name), name, entry, 0, false, NONE) }
+/// Genesis::InstallExtensions, for a native context that is the current one
+pub fn install_extensions(iso: Iso, native: Val) needs { Rt } {
+    let g = ctx_get(native, EXTENSION_INDEX)
+    let e = entry_id()
+    if flag(iso, FLAG_EXPOSE_EXTERNALIZE_STRING) {
+        extension_function(iso, g, "externalizeString", Sys.entry(e, |i, a| js(i, try extension_externalize_string(i, a))))
+        extension_function(iso, g, "createExternalizableString", Sys.entry(e, |i, a| js(i, try extension_create_externalizable_string(i, a))))
+        extension_function(iso, g, "createExternalizableTwoByteString", Sys.entry(e, |i, a| js(i, try extension_create_externalizable_two_byte_string(i, a))))
+        extension_function(iso, g, "createUncachedExternalString", Sys.entry(e, |i, a| js(i, try extension_create_uncached_external_string(i, a))))
+        extension_function(iso, g, "isOneByteString", Sys.entry(e, |i, a| js(i, try extension_is_one_byte_string(i, a))))
+        run_extension_source(iso, native, "v8/externalize", EXTERNALIZE_STRING_SOURCE)
+    }
+    if flag(iso, FLAG_EXPOSE_STATISTICS) { extension_function(iso, g, "getV8Statistics", Sys.entry(e, |i, a| js(i, try extension_statistics(i, a)))) }
+}
+/// Genesis::CompileExtension
+fn run_extension_source(iso: Iso, native: Val, name: str, source: str) needs { Rt } {
+    let _ = no_throw(iso, try extension_steps(iso, native, name, source))
+}
+fn extension_steps(iso: Iso, native: Val, name: str, source: str) -> Val needs { Rt } fails { JsThrow } {
+    let shared = compile_script(iso, new_string(iso, source), new_script_details(new_string(iso, name)), false)?
+    run_script(iso, shared, native)?
+}
