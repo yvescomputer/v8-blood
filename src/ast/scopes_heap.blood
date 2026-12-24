@@ -1,0 +1,371 @@
+/// Scopes and the heap: ScopeInfos from the analyzed scopes of a parse, and what a later parse needs to know of them.
+/// Port of V8 src/objects/scope-info.cc (ScopeInfo::Create), src/ast/scopes.cc (AllocateScopeInfos, the reading side of
+/// DeserializeScopeChain)
+namespace v8
+
+/// The heap objects that belong to a parse. The parse itself is outside of the heap and names them by number.
+@derive(Copy)
+pub struct ParseHeap {
+    /// See `new_ast_string_table`.
+    pub names: Val
+    /// Scope::scope_info_ of the scopes of this parse, by ScopeId; undefined if there is none.
+    pub scope_infos: Val
+    /// The scope infos that the parse started from, by their index in Ast.scope_infos.
+    pub outer_infos: Val
+    pub script: Val
+}
+/// For an analyzed tree. `outer_infos` comes from `outer_scope_infos`.
+pub fn new_parse_heap(iso: Iso, a: v8.ast.Ast, outer_infos: Val, script: Val) -> ParseHeap needs { Rt } {
+    let names = new_ast_string_table(iso, a.strings)
+    ParseHeap { names: names, scope_infos: new_fixed_array(iso, a.scopes.len()), outer_infos: outer_infos, script: script }
+}
+/// Scope::scope_info; undefined if the scope has none.
+pub fn ParseHeap.scope_info(h: ParseHeap, a: v8.ast.Ast, s: v8.ast.ScopeId) -> Val needs { std.Unsafe } {
+    let i = a.scopes[s.ix()].scope_info
+    if i >= 0 { fa_get(h.outer_infos, i.to_u64()) } else { fa_get(h.scope_infos, s.ix()) }
+}
+
+fn scope_type_number(t: v8.common.ScopeType) -> u32 {
+    match t {
+        .Script => SCOPE_SCRIPT, .ReplMode => SCOPE_REPL_MODE, .Eval => SCOPE_EVAL, .Module => SCOPE_MODULE, .Class => SCOPE_CLASS,
+        .Function => SCOPE_FUNCTION, .Catch => SCOPE_CATCH, .Block => SCOPE_BLOCK, .With => SCOPE_WITH, .ShadowRealm => SCOPE_SHADOW_REALM,
+    }
+}
+fn scope_type_from_number(t: u32) -> v8.common.ScopeType {
+    match t {
+        SCOPE_SCRIPT => .Script, SCOPE_REPL_MODE => .ReplMode, SCOPE_EVAL => .Eval, SCOPE_MODULE => .Module, SCOPE_CLASS => .Class,
+        SCOPE_FUNCTION => .Function, SCOPE_CATCH => .Catch, SCOPE_BLOCK => .Block, SCOPE_WITH => .With, _ => .ShadowRealm,
+    }
+}
+pub fn variable_mode_number(m: v8.common.VariableMode) -> u32 {
+    match m {
+        .Let => 0, .Const => 1, .Using => 2, .AwaitUsing => 3, .Var => 4, .Temporary => 5, .Dynamic => 6, .DynamicGlobal => 7, .DynamicLocal => 8,
+        .PrivateMethod => 9, .PrivateSetterOnly => 10, .PrivateGetterOnly => 11, .PrivateGetterAndSetter => 12,
+    }
+}
+fn variable_mode_from_number(m: u32) -> v8.common.VariableMode {
+    match m {
+        0 => .Let, 1 => .Const, 2 => .Using, 3 => .AwaitUsing, 4 => .Var, 5 => .Temporary, 6 => .Dynamic, 7 => .DynamicGlobal, 8 => .DynamicLocal,
+        9 => .PrivateMethod, 10 => .PrivateSetterOnly, 11 => .PrivateGetterOnly, _ => .PrivateGetterAndSetter,
+    }
+}
+/// The variable's properties as a scope info has them. `parameter` is its number if it is one.
+fn variable_info(v: v8.ast.Variable, scope_start: i32, parameter: Option<u64>) -> VariableInfo {
+    let position = NO_LOCAL_POSITION
+    if v.initializer_position != v8.ast.kNoSourcePosition { position = std.num.min(std.num.max(0, v.initializer_position - scope_start).to_u32(), NO_LOCAL_POSITION) }
+    if parameter is .Some(p) { position = p.to_u32() }
+    VariableInfo.new(variable_mode_number(v.mode), !v.needs_initialization, v.maybe_assigned, parameter is .Some(_), position, v.is_static)
+}
+
+/// ScopeInfo::Create. `outer` is undefined if no scope around has a context.
+pub fn create_scope_info(iso: Iso, a: v8.ast.Ast, names: Val, id: v8.ast.ScopeId, outer: Val) -> Val needs { Rt } {
+    let s = id.ix()
+    let t = a.scopes[s].scope_type
+    let is_function = t == .Function
+    let is_declaration = a.scopes[s].is_declaration_scope
+    let context_locals: Vec<v8.ast.VarId> = []
+    let module_variables: Vec<v8.ast.VarId> = []
+    let header = a.scopes[s].context_header_length()
+    for v in a.scopes[s].locals {
+        let x = a.vars[v.ix()]
+        if x.location == .Context || x.location == .ReplGlobal { context_locals.push(v) } else if x.location == .Module { module_variables.push(v) }
+    }
+    // With duplicate parameters they do not have to be in the order of their slots.
+    let by_slot = context_locals.clone()
+    for v in context_locals { by_slot[(a.vars[v.ix()].index - header).to_u64()] = v }
+
+    let receiver = VAR_NONE
+    if is_declaration && a.scopes[s].has_this_declaration {
+        let v = a.vars[a.scopes[s].receiver.ix()]
+        receiver = if !v.is_used { VAR_UNUSED } else if v.is_context_slot() { VAR_CONTEXT } else { VAR_STACK }
+    }
+    let function_var = a.scopes[s].function_var
+    // There is always room for the debug name.
+    let function_variable = if is_function || t == .Module || t == .Eval || a.scopes[s].is_script() { VAR_UNUSED } else { VAR_NONE }
+    if is_function && function_var.is_some() {
+        let v = a.vars[function_var.ix()]
+        function_variable = if !v.is_used { VAR_UNUSED } else if v.is_context_slot() { VAR_CONTEXT } else { VAR_STACK }
+    }
+    let has_brand = if t == .Class { a.scopes[s].brand.is_some() } else { a.scopes[s].is_constructor_scope() && a.scopes[s].class_scope_has_private_brand }
+    let save_class_variable = t == .Class && a.scopes[s].should_save_class_variable()
+    let parameter_count = if is_declaration { a.scopes[s].num_parameters.to_u64() } else { 0 }
+    let has_outer = outer != iso.undefined()
+    let module_info = if t == .Module { new_source_text_module_info(iso, a, names, a.scopes[s].module.to_u64()) } else { iso.undefined() }
+    let force_context = !is_function && !a.scopes[s].is_script() && a.scopes[s].outer.is_some() && a.scopes[s].language_mode > a.scopes[a.scopes[s].outer.ix()].language_mode
+
+    let flags = scope_type_number(t) | si_receiver_bits(receiver) | si_function_variable_bits(function_variable)
+    if is_declaration {
+        flags |= SI_DECLARATION_SCOPE | si_function_kind_bits(a.scopes[s].function_kind.to_u32())
+        if a.scopes[s].sloppy_eval_can_extend_vars { flags |= SI_SLOPPY_EVAL_CAN_EXTEND_VARS }
+    }
+    if a.scopes[s].language_mode == .Strict { flags |= SI_STRICT }
+    if has_brand { flags |= SI_CLASS_SCOPE_HAS_PRIVATE_BRAND }
+    if save_class_variable { flags |= SI_HAS_SAVED_CLASS_VARIABLE }
+    if is_function {
+        flags |= SI_HAS_INFERRED_FUNCTION_NAME
+        if a.scopes[s].arguments.is_some() { flags |= SI_ALLOCATES_ARGUMENTS }
+        if a.scopes[s].has_simple_parameters { flags |= SI_HAS_SIMPLE_PARAMETERS }
+    }
+    if has_outer { flags |= SI_HAS_OUTER_SCOPE_INFO }
+    if force_context { flags |= SI_FORCE_CONTEXT_ALLOCATION }
+    if a.scopes[s].private_name_lookup_skips_outer_class { flags |= SI_PRIVATE_NAME_LOOKUP_SKIPS_OUTER_CLASS }
+    if a.scopes[s].has_context_extension_slot() { flags |= SI_HAS_CONTEXT_EXTENSION_SLOT }
+    if a.scopes[s].is_hidden { flags |= SI_IS_HIDDEN }
+    if a.scopes[s].is_wrapped_function { flags |= SI_IS_WRAPPED_FUNCTION }
+    if a.scopes[s].has_context_cells { flags |= SI_HAS_CONTEXT_CELLS }
+    if a.scopes[s].is_hoisted_in_context { flags |= SI_IS_HOISTED_IN_CONTEXT }
+
+    let info = new_scope_info(iso, flags, context_locals.len(), module_variables.len())
+    let start = a.scopes[s].start_position
+    si_set_parameter_count(info, parameter_count)
+    si_set_positions(info, start, a.scopes[s].end_position)
+    // Of parameters with the same name, the last one has the slot.
+    let parameters: Vec<Option<u64>> = []
+    for _ in by_slot { parameters.push(.None) }
+    for p in 0..parameter_count {
+        let x = a.vars[a.scopes[s].params[p].ix()]
+        if x.location == .Context { parameters[(x.index - header).to_u64()] = .Some(p) }
+    }
+    for i in 0..by_slot.len() {
+        let v = by_slot[i]
+        let x = a.vars[v.ix()]
+        si_set_local(iso, info, i, ast_string(iso, names, a.strings, x.name), variable_info(x, start, parameters[i]))
+    }
+    if t == .Module {
+        si_set_module_info(iso, info, module_info)
+        for i in 0..module_variables.len() {
+            let x = a.vars[module_variables[i].ix()]
+            si_set_module_variable(iso, info, i, ast_string(iso, names, a.strings, x.name), x.index, variable_info(x, start, .None))
+        }
+    }
+    if save_class_variable {
+        let x = a.vars[a.scopes[s].class_variable.ix()]
+        si_set_saved_class_variable(iso, info, if context_locals.len() < MAX_INLINED_LOCAL_NAMES { smi(x.index) } else { ast_string(iso, names, a.strings, x.name) })
+    }
+    if function_variable != VAR_NONE {
+        let name = SMI_ZERO
+        let slot: i32 = -1
+        if is_function && function_var.is_some() {
+            slot = a.vars[function_var.ix()].index
+            name = ast_string(iso, names, a.strings, a.vars[function_var.ix()].name)
+        }
+        si_set_function_name(iso, info, name)
+        si_set_function_name_index(info, slot)
+    }
+    if has_outer { si_set_outer(iso, info, outer) }
+    if is_function {
+        let unused: u64 = 0
+        for i in 0..std.num.min(31, parameter_count) { if !a.vars[a.scopes[s].params[i].ix()].is_used { unused |= 1u64 << i.to_u32() } }
+        si_set_unused_parameter_bits(info, unused)
+    }
+    check(si_context_length(info) == a.scopes[s].num_heap_slots.to_u64(), "scope->num_heap_slots() == scope_info->ContextLength()")
+    info
+}
+
+/// ScopeInfo::UniqueIdInScript, the same number as `Ast.unique_id_in_script`.
+fn si_unique_id_in_script(s: Val) -> i32 needs { std.Unsafe } {
+    let t = si_scope_type(s)
+    if t == SCOPE_SCRIPT || t == SCOPE_REPL_MODE || t == SCOPE_EVAL || t == SCOPE_MODULE { return -2 }
+    if si_flags(s) & SI_IS_WRAPPED_FUNCTION != 0 { return -1 }
+    si_start_position(s) + (if v8.objects.FunctionKind.from_u32(si_function_kind(s)).is_default_constructor() { 1 } else { 0 })
+}
+
+/// Scope infos of an earlier compile that the scopes of this one are to share.
+struct ReusableScopeInfos { index: Map<i32, u64>, infos: RootList }
+fn ReusableScopeInfos.find(r: ReusableScopeInfos, id: i32) -> Option<Val> needs { Rt } {
+    if r.index.lookup(id) is .Some(i) { .Some(r.infos.get(i)) } else { .None }
+}
+
+/// DeclarationScope::AllocateScopeInfos for the function `literal` whose SharedFunctionInfo is `shared`.
+pub fn allocate_scope_infos(iso: Iso, mut a: v8.ast.Ast, h: ParseHeap, literal: v8.ast.NodeId, shared: Val, max_info_id: i32) needs { Rt } {
+    let scope = a.function(literal).scope
+    let outer = iso.undefined()
+    if a.scopes[scope.ix()].outer.is_some() {
+        let o = a.outer_scope_with_context(scope)
+        if o.is_some() { outer = h.scope_info(a, o) }
+    }
+    let reusable = ReusableScopeInfos { index: Map.new(), infos: RootList.new(iso) }
+    let infos = h.script.f(SCRIPT_INFOS)
+    let shared_outer = sfi_outer_scope_info(iso, shared)
+    if fa_len(infos) != 0 {
+        for i in a.function(literal).function_literal_id.to_u64()..(max_info_id + 1).to_u64() {
+            let m = wfa_get(infos, i)
+            if !m.is_weak() { continue }
+            let info = m.val()
+            if has_type(info, SHARED_FUNCTION_INFO_TYPE) {
+                let own = sfi_scope_info(iso, info)
+                info = if own != iso.root(R_EMPTY_SCOPE_INFO) { own } else { sfi_outer_scope_info(iso, info) }
+                if info == iso.undefined() { continue }
+            }
+            while info != shared_outer {
+                let id = si_unique_id_in_script(info)
+                if reusable.index.contains(id) { break }
+                reusable.index.insert(id, reusable.infos.push(info))
+                if !si_has_outer(info) { break }
+                info = si_outer(info)
+            }
+        }
+    }
+    allocate_scope_infos_below(iso, mut a, h, scope, outer, reusable)
+    reusable.infos.release(iso)
+    // A SharedFunctionInfo has a scope info even if nothing needs it.
+    if h.scope_info(a, scope) == iso.undefined() { fa_set(iso, h.scope_infos, scope.ix(), create_scope_info(iso, a, h.names, scope, outer)) }
+}
+/// Scope::AllocateScopeInfosRecursively
+fn allocate_scope_infos_below(iso: Iso, mut a: v8.ast.Ast, h: ParseHeap, s: v8.ast.ScopeId, outer: Val, reusable: ReusableScopeInfos) needs { Rt } {
+    let next_outer = outer
+    if reusable.find(a.unique_id_in_script(s)) is .Some(info) {
+        check(si_scope_type(info) == scope_type_number(a.scopes[s.ix()].scope_type), "scope_info_->scope_type() == scope_type_")
+        check(si_context_length(info) == a.scopes[s.ix()].num_heap_slots.to_u64(), "scope_info_->ContextLength() == num_heap_slots_")
+        fa_set(iso, h.scope_infos, s.ix(), info)
+    } else if a.scopes[s.ix()].needs_scope_info() {
+        fa_set(iso, h.scope_infos, s.ix(), create_scope_info(iso, a, h.names, s, outer))
+    }
+    let needs_context = a.scopes[s.ix()].needs_context()
+    if needs_context { next_outer = fa_get(h.scope_infos, s.ix()) }
+    let inner = a.scopes[s.ix()].inner
+    while inner.is_some() {
+        if !needs_context { a.scopes[inner.ix()].is_hoisted_in_context = a.scopes[s.ix()].is_hoisted_in_context }
+        if !a.scopes[inner.ix()].is_function() || a.scopes[inner.ix()].should_eager_compile_now() {
+            allocate_scope_infos_below(iso, mut a, h, inner, next_outer, reusable)
+        } else if reusable.find(a.unique_id_in_script(inner)) is .Some(info) {
+            fa_set(iso, h.scope_infos, inner.ix(), info)
+        }
+        inner = a.scopes[inner.ix()].sibling
+    }
+}
+/// SharedFunctionInfo::GetOuterScopeInfo; undefined if there is none.
+pub fn sfi_outer_scope_info(iso: Iso, s: Val) -> Val needs { std.Unsafe } {
+    let info = sfi_scope_info(iso, s)
+    if info != iso.root(R_EMPTY_SCOPE_INFO) { return if si_has_outer(info) { si_outer(info) } else { iso.undefined() } }
+    let o = s.f(SHARED_FUNCTION_INFO_OUTER_SCOPE_INFO_OR_FEEDBACK_METADATA)
+    if has_type(o, SCOPE_INFO_TYPE) { o } else { iso.undefined() }
+}
+
+// ---- scope infos for the next parse
+
+/// A heap string in the parse's table. The string is flat: names are internalized.
+pub fn ast_string_of(mut strings: v8.ast.AstStrings, s: Val) -> v8.ast.StringId needs { Rt } {
+    if s.is_smi() || !is_string(s) { return v8.ast.kNoString }
+    let c = flat_chars(s)
+    let id = if c.one_byte { with_bytes(c.addr, c.len, |b| strings.get_one_byte_string(b)) } else { with_units(c.addr, c.len, |u| strings.get_two_byte_string(u)) }
+    keep_alive(s)
+    id
+}
+
+/// What DeserializeScopeChain reads of a scope info.
+fn scope_info_data(iso: Iso, mut strings: v8.ast.AstStrings, s: Val) -> v8.ast.ScopeInfoData needs { Rt } {
+    let flags = si_flags(s)
+    let header = si_context_header_length(s).to_i32()
+    let context_locals: Vec<v8.ast.ContextLocal> = []
+    si_each_local(iso, s, |name, i| {
+        let v = si_local_info(s, i)
+        context_locals.push(v8.ast.ContextLocal {
+            name: ast_string_of(mut strings, name), index: header + i.to_i32(), mode: variable_mode_from_number(v.mode()),
+            needs_initialization: v.needs_initialization(), maybe_assigned: v.maybe_assigned(), is_static: v.is_static(),
+            initializer_position: si_initializer_position(s, v),
+        })
+    })
+    let module_locals: Vec<v8.ast.ModuleLocal> = []
+    for i in 0..si_module_variable_count(s) {
+        let m = si_module_variable_at(s, i)
+        module_locals.push(v8.ast.ModuleLocal {
+            name: ast_string_of(mut strings, si_module_variable_name(s, i)), cell_index: m.cell_index, mode: variable_mode_from_number(m.info.mode()),
+            needs_initialization: m.info.needs_initialization(), maybe_assigned: m.info.maybe_assigned(),
+            initializer_position: si_initializer_position(s, m.info),
+        })
+    }
+    let info = v8.ast.ScopeInfoData {
+        scope_type: scope_type_from_number(flags & 15), language_mode: if flags & SI_STRICT != 0 { .Strict } else { .Sloppy },
+        function_kind: v8.objects.FunctionKind.from_u32(si_function_kind(s)), is_declaration_scope: flags & SI_DECLARATION_SCOPE != 0,
+        sloppy_eval_can_extend_vars: flags & SI_SLOPPY_EVAL_CAN_EXTEND_VARS != 0, has_simple_parameters: flags & SI_HAS_SIMPLE_PARAMETERS != 0,
+        class_scope_has_private_brand: flags & SI_CLASS_SCOPE_HAS_PRIVATE_BRAND != 0,
+        private_name_lookup_skips_outer_class: flags & SI_PRIVATE_NAME_LOOKUP_SKIPS_OUTER_CLASS != 0,
+        is_debug_evaluate_scope: flags & SI_IS_DEBUG_EVALUATE_SCOPE != 0, has_context_cells: flags & SI_HAS_CONTEXT_CELLS != 0,
+        is_hoisted_in_context: flags & SI_IS_HOISTED_IN_CONTEXT != 0, context_locals: move context_locals, module_locals: move module_locals,
+        has_allocated_receiver: si_has_allocated_receiver(s), context_length: si_context_length(s).to_i32(),
+        start_position: si_start_position(s), end_position: si_end_position(s),
+    }
+    let receiver = si_receiver_context_slot(s)
+    if receiver != NOT_FOUND { info.receiver_context_slot_index = receiver.to_i32() }
+    let function_slot = si_function_context_slot(s)
+    if function_slot != NOT_FOUND {
+        info.function_name = ast_string_of(mut strings, si_function_name(s))
+        info.function_context_slot_index = function_slot.to_i32()
+    }
+    if flags & SI_HAS_SAVED_CLASS_VARIABLE != 0 {
+        let i = si_saved_class_variable(iso, s).to_i32()
+        info.saved_class_variable_index = i
+        for l in info.context_locals { if l.index == header + i { info.saved_class_variable_name = l.name } }
+    }
+    info
+}
+
+/// The scopes around a function or an eval, the innermost first, for the parser and for `new_parse_heap`.
+pub struct OuterScopeInfos { pub data: Vec<v8.ast.ScopeInfoData>, pub heap: Val }
+/// The reading side of Parser::DeserializeScopeChain and Scope::DeserializeScopeChain. `info` is undefined if nothing around has a context.
+///
+/// V8 walks the chain of scope infos and, by way of the scripts, the evals in it that have none. The parser wants to know both in one list.
+pub fn outer_scope_infos(iso: Iso, mut strings: v8.ast.AstStrings, info0: Val, script0: Val, is_eval: bool) -> OuterScopeInfos needs { Rt } {
+    let undefined = iso.undefined()
+    let data: Vec<v8.ast.ScopeInfoData> = []
+    let heap = new_fixed_array(iso, 4)
+    let info = info0
+    if info == undefined { return OuterScopeInfos { data: move data, heap: heap } }
+    // The script and the scope info of the innermost eval that was not passed yet.
+    let script = script0
+    let eval_outer = script_eval_from_scope_info(iso, script)
+    if eval_outer != undefined && is_eval {
+        // The parser makes the scope of the eval that is compiled now.
+        script = script_eval_from_shared(iso, script).f(SHARED_FUNCTION_INFO_SCRIPT)
+        eval_outer = script_eval_from_scope_info(iso, script)
+    }
+    while info != undefined {
+        let at = data.len()
+        if info == eval_outer {
+            let position = script.f(SCRIPT_EVAL_FROM_POSITION).smi()
+            data.push(v8.ast.ScopeInfoData {
+                scope_type: .Eval, language_mode: .Sloppy, is_declaration_scope: true, is_empty_eval: true, start_position: position, end_position: position,
+                eval_position: position,
+            })
+            heap = fa_set_and_grow(iso, heap, at, iso.root(R_EMPTY_SCOPE_INFO))
+            script = eval_from_script(iso, script)
+            eval_outer = if script == undefined { undefined } else { script_eval_from_scope_info(iso, script) }
+            continue
+        }
+        let d = scope_info_data(iso, mut strings, info)
+        if d.scope_type == .Eval {
+            if script != undefined && script_eval_from_shared(iso, script) != undefined {
+                d.eval_position = script.f(SCRIPT_EVAL_FROM_POSITION).smi()
+                script = eval_from_script(iso, script)
+                eval_outer = script_eval_from_scope_info(iso, script)
+            } else {
+                script = undefined
+                eval_outer = undefined
+            }
+        }
+        let is_script = d.scope_type == .Script || d.scope_type == .ReplMode
+        data.push(move d)
+        heap = fa_set_and_grow(iso, heap, at, info)
+        if is_script { return OuterScopeInfos { data: move data, heap: heap } }
+        info = if si_has_outer(info) { si_outer(info) } else { undefined }
+    }
+    // The script scope of the parser gets the scope info of the global `this`.
+    heap = fa_set_and_grow(iso, heap, data.len(), iso.root(R_GLOBAL_THIS_BINDING_SCOPE_INFO))
+    OuterScopeInfos { data: move data, heap: heap }
+}
+/// The script of the function that called the eval; undefined if this is not known.
+fn eval_from_script(iso: Iso, script: Val) -> Val needs { std.Unsafe } {
+    let shared = script_eval_from_shared(iso, script)
+    if shared == iso.undefined() { shared } else { shared.f(SHARED_FUNCTION_INFO_SCRIPT) }
+}
+/// Script::eval_from_shared; undefined if the script is not an eval or the caller is not known.
+pub fn script_eval_from_shared(iso: Iso, script: Val) -> Val needs { std.Unsafe } {
+    let v = script.f(SCRIPT_EVAL_FROM_SHARED_OR_WRAPPED_ARGUMENTS)
+    if has_type(v, SHARED_FUNCTION_INFO_TYPE) { v } else { iso.undefined() }
+}
+/// Script::eval_from_scope_info; undefined if there is none.
+pub fn script_eval_from_scope_info(iso: Iso, script: Val) -> Val needs { std.Unsafe } {
+    let v = script.f(SCRIPT_EVAL_FROM_SCOPE_INFO)
+    if has_type(v, SCOPE_INFO_TYPE) { v } else { iso.undefined() }
+}

@@ -1,0 +1,312 @@
+/// From source text to functions that can run: scripts, evals, functions made from strings, and functions that are compiled at their first call.
+/// Port of V8 src/codegen/compiler.cc (the unoptimized pipeline), src/interpreter/interpreter.cc (InterpreterCompilationJob) and
+/// src/codegen/script-details.h
+namespace v8
+
+/// Where a script comes from, as the embedder tells it. NO_VAL is for what is not given.
+@derive(Copy)
+pub struct ScriptDetails {
+    pub name: Val
+    pub line_offset: i32 = 0
+    pub column_offset: i32 = 0
+    /// ORIGIN_* bits
+    pub origin_options: u64 = 0
+    pub source_map_url: Val
+    pub host_defined_options: Val
+    /// The parameter names of a function whose body the source is
+    pub wrapped_arguments: Val
+    pub context_extension_count: u32 = 0
+    pub repl_mode: bool = false
+}
+pub fn new_script_details(name: Val) -> ScriptDetails { ScriptDetails { name, source_map_url: NO_VAL, host_defined_options: NO_VAL, wrapped_arguments: NO_VAL } }
+
+// ---- jobs
+
+/// The generator's flags, from the engine's
+fn generator_flags(iso: Iso, flags: v8.parsing.UnoptimizedCompileFlags) -> GeneratorFlags needs { Rt } {
+    GeneratorFlags {
+        builder: BytecodeBuilderOptions {
+            reo: flag(iso, FLAG_IGNITION_REO), elide_noneffectful: flag(iso, FLAG_IGNITION_ELIDE_NONEFFECTFUL_BYTECODES),
+            filter_expression_positions: flag(iso, FLAG_IGNITION_FILTER_EXPRESSION_POSITIONS), omit_source_positions: !flags.collect_source_positions,
+        },
+        private_field_bytecodes: flag(iso, FLAG_PRIVATE_FIELD_BYTECODES), enumerated_keyed_access: flag(iso, FLAG_ENABLE_ENUMERATED_KEYED_ACCESS_BYTECODE),
+        super_ic: flag(iso, FLAG_SUPER_IC), for_of_optimization: flag(iso, FLAG_FOR_OF_OPTIMIZATION),
+        array_destructure_bytecode: flag(iso, FLAG_ARRAY_DESTRUCTURE_BYTECODE), cache_property_key_string_adds: flag(iso, FLAG_CACHE_PROPERTY_KEY_STRING_ADDS),
+        share_named_property_feedback: flag(iso, FLAG_IGNITION_SHARE_NAMED_PROPERTY_FEEDBACK), omit_default_ctors: flag(iso, FLAG_OMIT_DEFAULT_CTORS),
+        proto_assign_seq_opt: flag(iso, FLAG_PROTO_ASSIGN_SEQ_OPT), proto_assign_seq_opt_count: flag_int(iso, FLAG_PROTO_ASSIGN_SEQ_OPT_COUNT).to_u64(),
+        switch_table_min_cases: flag_int(iso, FLAG_SWITCH_TABLE_MIN_CASES).to_u64(), switch_table_spread_threshold: flag_int(iso, FLAG_SWITCH_TABLE_SPREAD_THRESHOLD),
+        trace: flag(iso, FLAG_TRACE), max_function_context_slots: if flag(iso, FLAG_TEST_SMALL_MAX_FUNCTION_CONTEXT_STUB_SIZE) { 10 } else { 16381 },
+        block_coverage: flags.block_coverage_enabled,
+    }
+}
+/// Script::FindSharedFunctionInfo for a literal; undefined if there is none.
+fn shared_function_info_of(iso: Iso, a: v8.ast.Ast, h: ParseHeap, literal: v8.ast.NodeId) -> Val needs { std.Unsafe } { script_find_info(iso, h.script, a.functions[a.function_index(literal)].function_literal_id.to_u64()) }
+
+/// One InterpreterCompilationJob: bytecode for `literal`, whose SharedFunctionInfo is `s`. False if the tree is too deep.
+/// The inner functions that want to be compiled at once go to `todo`.
+fn compile_literal(iso: Iso, mut p: v8.parsing.Parser, h: ParseHeap, literal: v8.ast.NodeId, s: Val, mut todo: Vec<v8.ast.NodeId>) -> bool needs { Rt } {
+    let g = new_bytecode_generator(std.mem.replace(mut p.ast, v8.ast.Ast.placeholder()), literal, generator_flags(iso, p.flags))
+    g.max_depth = max_tree_depth(iso).to_u32()
+    // ExecuteJob
+    g.generate()
+    for n in g.eager_inner_literals { todo.push(n) }
+    if g.stack_overflow {
+        p.ast = std.mem.replace(mut g.ast, v8.ast.Ast.placeholder())
+        if !is_uncompiled_data(sfi_data(s)) { create_and_set_uncompiled_data(iso, p.ast, h, p.preparse_data, literal, s) }
+        return false
+    }
+    // UpdateSharedFunctionFlagsAfterCompilation
+    let l = g.ast.functions[g.ast.function_index(literal)]
+    sfi_set_flags(s, SFI_DUPLICATE_PARAMETERS, if l.has_duplicate_parameters { SFI_DUPLICATE_PARAMETERS } else { 0 })
+    update_and_finalize_expected_properties(s, l.expected_property_count)
+    sfi_set_scope_info(iso, s, h.scope_info(g.ast, l.scope))
+    // FinalizeJob, InstallUnoptimizedCode
+    let bytecode = finalize_bytecode(iso, mut g, h, p.preparse_data)
+    sfi_set_feedback_metadata(iso, s, new_feedback_metadata(iso, g.b.feedback))
+    s.set_u16(SHARED_FUNCTION_INFO_AGE, 0)
+    sfi_set_data(iso, s, bytecode)
+    p.ast = std.mem.replace(mut g.ast, v8.ast.Ast.placeholder())
+    true
+}
+/// IterativelyExecuteAndFinalizeUnoptimizedCompilationJobs: `shared` and the functions in it that are compiled together with it
+fn compile_literals(iso: Iso, mut p: v8.parsing.Parser, h: ParseHeap, shared: Val) -> bool needs { Rt } {
+    let max_id = p.max_info_id
+    allocate_scope_infos(iso, mut p.ast, h, p.literal, shared, max_id)
+    let todo: Vec<v8.ast.NodeId> = [p.literal]
+    let ok = true
+    while todo.try_pop() is .Some(literal) {
+        let s = if literal == p.literal { shared } else { shared_function_info_of(iso, p.ast, h, literal) }
+        if s == iso.undefined() || sfi_is_compiled(s) { continue }
+        if !compile_literal(iso, mut p, h, literal, s, mut todo) { ok = false }
+    }
+    ok
+}
+
+/// CompileToplevel. `outer_info` is the scope info around an eval, or undefined. Returns the SharedFunctionInfo of the outermost function.
+fn compile_toplevel(iso: Iso, script: Val, mut info: ParseInfo) -> Val needs { Rt } fails { JsThrow } {
+    if info.p.literal.is_none() { return throw_pending_compilation_error<Val>(iso, script, info)? }
+    // GetOrCreateTopLevelSharedFunctionInfo
+    script_ensure_infos(iso, script, (info.p.max_info_id + 1).to_u64())
+    let h = new_parse_heap(iso, info.p.ast, info.outer_infos, script)
+    let shared = shared_function_info_of(iso, info.p.ast, h, info.p.literal)
+    if shared == iso.undefined() { shared = new_shared_function_info_for_literal(iso, info.p.ast, h, info.p.preparse_data, info.p.literal, .None, true) }
+    if !compile_literals(iso, mut info.p, h, shared) { return throw_pending_compilation_error<Val>(iso, script, info)? }
+    if flag(iso, FLAG_STRESS_LAZY) { stress_lazy(iso, script) }
+    script_set_flags(script, SCRIPT_IS_COMPILED, SCRIPT_IS_COMPILED)
+    shared
+}
+/// StressLazy
+fn stress_lazy(iso: Iso, script: Val) needs { Rt } {
+    let infos = script.f(SCRIPT_INFOS)
+    for i in 0..fa_len(infos) {
+        let m = wfa_get(infos, i)
+        if !m.is_weak() || !has_type(m.val(), SHARED_FUNCTION_INFO_TYPE) || sfi_is_compiled(m.val()) { continue }
+        if (try { compile_shared(iso, m.val())? }) is .Err(_) { clear_exception(iso) }
+    }
+}
+
+// ---- functions that are compiled later
+
+/// Compiler::Compile for a SharedFunctionInfo that has no bytecode
+pub fn compile_shared(iso: Iso, shared: Val) needs { Rt } fails { JsThrow } {
+    let script = shared.f(SHARED_FUNCTION_INFO_SCRIPT)
+    let info = parse_any(iso, shared, compile_flags_for_function(iso, shared))
+    if info.p.literal.is_none() { throw_pending_compilation_error<()>(iso, script, info)? }
+    let h = new_parse_heap(iso, info.p.ast, info.outer_infos, script)
+    if !compile_literals(iso, mut info.p, h, shared) { throw_pending_compilation_error<()>(iso, script, info)? }
+}
+/// Compiler::Compile for a function, and Runtime_CompileLazy
+pub fn compile_function(iso: Iso, f: Val) needs { Rt } fails { JsThrow } {
+    if has_no_stack_for_compilation(iso) { throw_stack_overflow(iso)? }
+    let shared = function_shared(f)
+    if !sfi_is_compiled(shared) { compile_shared(iso, shared)? }
+    initialize_feedback_cell(iso, f)
+}
+/// Compiler::CollectSourcePositions: the positions of a function that was compiled without them. False if there was too little stack.
+pub fn collect_source_positions(iso: Iso, shared: Val) -> bool needs { Rt } {
+    let bytecode = sfi_data(shared)
+    check(has_type(bytecode, BYTECODE_ARRAY_TYPE), "shared_info->HasBytecodeArray()")
+    let flags = compile_flags_for_function(iso, shared)
+    flags.collect_source_positions = true
+    flags.is_reparse = true
+    if !has_no_stack_for_compilation(iso) {
+        let info = parse_any(iso, shared, flags)
+        if info.p.literal.is_some() {
+            let g = new_bytecode_generator(std.mem.replace(mut info.p.ast, v8.ast.Ast.placeholder()), info.p.literal, generator_flags(iso, flags))
+            g.max_depth = max_tree_depth(iso).to_u32()
+            g.generate()
+            if !g.stack_overflow {
+                let _ = g.b.finish()
+                check(g.b.writer.bytes.len() == bytecode_len(bytecode), "the same bytecode as at the first time")
+                bytecode_set_source_positions(iso, bytecode, new_source_position_table(iso, g))
+                return true
+            }
+        }
+    }
+    // SetSourcePositionsFailedToCollect
+    bytecode_set_source_positions(iso, bytecode, iso.root(R_EXCEPTION))
+    false
+}
+/// SharedFunctionInfo::EnsureSourcePositionsAvailable
+pub fn ensure_source_positions(iso: Iso, shared: Val) needs { Rt } {
+    let data = sfi_data(shared)
+    if has_type(data, BYTECODE_ARRAY_TYPE) && data.f(BYTECODE_ARRAY_SOURCE_POSITION_TABLE) == iso.undefined() { let _ = collect_source_positions(iso, shared) }
+}
+
+// ---- scripts
+
+/// SetScriptFieldsFromDetails
+fn set_script_details(iso: Iso, script: Val, d: ScriptDetails) needs { Rt } {
+    if d.name != NO_VAL {
+        store_field(iso, script, SCRIPT_NAME, d.name)
+        store_init(script, SCRIPT_LINE_OFFSET, smi(d.line_offset))
+        store_init(script, SCRIPT_COLUMN_OFFSET, smi(d.column_offset))
+    }
+    script_set_flags(script, 15u64 << SCRIPT_ORIGIN_OPTIONS_SHIFT.to_u32(), d.origin_options << SCRIPT_ORIGIN_OPTIONS_SHIFT.to_u32())
+    if d.source_map_url != NO_VAL && is_string(d.source_map_url) && str_len(d.source_map_url) > 0 { store_field(iso, script, SCRIPT_SOURCE_MAPPING_URL, d.source_map_url) }
+    if d.host_defined_options != NO_VAL { store_field(iso, script, SCRIPT_HOST_DEFINED_OPTIONS, d.host_defined_options) }
+}
+fn default_language_mode(iso: Iso) -> v8.common.LanguageMode needs { std.Unsafe } { if flag(iso, FLAG_USE_STRICT) { .Strict } else { .Sloppy } }
+
+/// Compiler::GetSharedFunctionInfoForScript, for source text `source`, a string
+pub fn compile_script(iso: Iso, source0: Val, d: ScriptDetails, eager: bool) -> Val needs { Rt } fails { JsThrow } {
+    let source = flatten(iso, source0)
+    let mode = default_language_mode(iso)
+    let cached = if d.repl_mode { CachedScript { script: NO_VAL, shared: NO_VAL } } else { compilation_cache_lookup_script(iso, source, d) }
+    if cached.shared != NO_VAL { return cached.shared }
+    let flags = compile_flags_for_toplevel(iso, mode, d.repl_mode, d.origin_options & ORIGIN_IS_MODULE != 0, flag(iso, FLAG_LAZY))
+    flags.is_eager = eager
+    flags.compile_hints_magic_enabled = flag(iso, FLAG_COMPILE_HINTS_MAGIC)
+    flags.compile_hints_per_function_magic_enabled = flags.compile_hints_magic_enabled
+    let script = cached.script
+    if script == NO_VAL {
+        script = create_script(iso, source, mut flags, NO_VAL, d.origin_options)
+        set_script_details(iso, script, d)
+    } else { flags.script_id = script.f(SCRIPT_ID).smi() }
+    let parsed = parse_program(iso, script, flags, iso.undefined(), v8.ast.kNoSourcePosition)
+    let shared = compile_toplevel(iso, script, mut parsed)?
+    if !d.repl_mode { compilation_cache_put_script(iso, source, shared) }
+    shared
+}
+/// Compiler::GetWrappedFunction: `source` is the body of a function with the parameters `d.wrapped_arguments`.
+/// `extensions` are objects whose properties are in scope around it.
+pub fn compile_wrapped_function(iso: Iso, source0: Val, native: Val, extensions: [Val], d: ScriptDetails) -> Val needs { Rt } fails { JsThrow } {
+    let source = flatten(iso, source0)
+    let cached = compilation_cache_lookup_script(iso, source, d)
+    let result = cached.shared
+    if result == NO_VAL {
+        let flags = compile_flags_for_toplevel(iso, default_language_mode(iso), d.repl_mode, false, flag(iso, FLAG_LAZY))
+        // The eval scope is a scope for the function's declaration.
+        flags.is_eval = true
+        flags.function_syntax_kind = .Wrapped
+        flags.collect_source_positions = true
+        let outer = iso.undefined()
+        for _ in extensions { outer = new_with_scope_info(iso, outer) }
+        let script = create_script(iso, source, mut flags, d.wrapped_arguments, d.origin_options)
+        set_script_details(iso, script, d)
+        let parsed = parse_program(iso, script, flags, outer, v8.ast.kNoSourcePosition)
+        let top = compile_toplevel(iso, script, mut parsed)?
+        let infos = script.f(SCRIPT_INFOS)
+        for i in 0..fa_len(infos) {
+            let m = wfa_get(infos, i)
+            if !m.is_weak() || !has_type(m.val(), SHARED_FUNCTION_INFO_TYPE) || sfi_syntax_kind(m.val()) != SYNTAX_WRAPPED { continue }
+            result = m.val()
+            break
+        }
+        keep_alive(top)
+        check(result != NO_VAL, "a wrapped script has a wrapped function")
+        compilation_cache_put_script(iso, source, result)
+    }
+    let context = native
+    let info = iso.undefined()
+    for e in extensions {
+        info = new_with_scope_info(iso, info)
+        context = new_with_context(iso, context, info, e)
+    }
+    new_js_function(iso, result, context)
+}
+
+// ---- eval and the Function constructor
+
+/// OriginOptionsForEval
+fn origin_options_for_eval(iso: Iso, outer: Val) -> u64 needs { Rt } {
+    let script = outer.f(SHARED_FUNCTION_INFO_SCRIPT)
+    if script == iso.undefined() { 0 } else { script_origin_options(script) & (ORIGIN_IS_SHARED_CROSS_ORIGIN | ORIGIN_IS_OPAQUE) }
+}
+/// The frame of the innermost JavaScript function that is not a builtin; 0 if there is none.
+fn top_javascript_frame(iso: Iso) -> u64 needs { Rt } {
+    let fp = iso.g(ISO_FRAME)
+    while fp != 0 {
+        if (ld(fp + FRAME_RETURN) >> 32) & FRAME_BUILTIN.to_u64() == 0 { return fp }
+        fp = ld(fp)
+    }
+    0
+}
+/// Compiler::GetFunctionFromEval. `outer0` is the SharedFunctionInfo of the caller of a direct eval. `eval_position` is -1 for an
+/// indirect eval, and for functions made from strings, which have `single_function` set and the end of their parameters.
+pub fn get_function_from_eval(iso: Iso, source0: Val, outer0: Val, context: Val, strict: bool, single_function: bool, parameters_end: i32, eval_position0: i32, private_name_lookup_skips_outer_class: bool) -> Val needs { Rt } fails { JsThrow } {
+    let source = flatten(iso, source0)
+    let outer = outer0
+    let position = eval_position0
+    let cache_position = if single_function && parameters_end != -1 { -parameters_end } else { position }
+    let kind = SCRIPT_DIRECT_EVAL
+    let use_cache = true
+    if position == -1 {
+        // Neither a direct eval nor known from where: the position is that of the innermost function, as a bytecode offset below zero.
+        kind = if single_function { SCRIPT_FUNCTION_CONSTRUCTOR } else { SCRIPT_INDIRECT_EVAL }
+        let fp = top_javascript_frame(iso)
+        let found = false
+        if fp != 0 {
+            let f = Val { bits: ld(fp - FRAME_FUNCTION) }
+            if ctx_get(function_native_context(f), NC_SECURITY_TOKEN) == ctx_get(context_native_context(context), NC_SECURITY_TOKEN) {
+                outer = function_shared(f)
+                position = -Val { bits: ld(fp - FRAME_BYTECODE_OFFSET) }.smi()
+                found = true
+            }
+        }
+        if !found {
+            position = 0
+            use_cache = false
+        }
+    }
+    let mode = language_mode_of(strict)
+    if use_cache {
+        let cached = compilation_cache_lookup_eval(iso, source, outer, context, strict, cache_position)
+        if cached.function != NO_VAL {
+            let f = cached.function
+            feedback_cell_count_closure(iso, function_feedback_cell(f))
+            store_field(iso, f, JS_FUNCTION_CONTEXT, context)
+            return f
+        }
+        if cached.shared != NO_VAL {
+            let f = new_js_function(iso, cached.shared, context)
+            initialize_feedback_cell(iso, f)
+            compilation_cache_update_eval(iso, source, outer, f, strict, cache_position)
+            return f
+        }
+    }
+    let flags = compile_flags_for_toplevel(iso, mode, false, false, flag(iso, FLAG_LAZY_EVAL))
+    flags.is_eval = true
+    flags.private_name_lookup_skips_outer_class = private_name_lookup_skips_outer_class
+    if single_function { flags.parse_restriction = .OnlySingleFunctionLiteral }
+    let script = create_script(iso, source, mut flags, NO_VAL, origin_options_for_eval(iso, outer))
+    script_set_flags(script, SCRIPT_COMPILATION_KIND_MASK, kind)
+    store_field(iso, script, SCRIPT_EVAL_FROM_SHARED_OR_WRAPPED_ARGUMENTS, outer)
+    store_init(script, SCRIPT_EVAL_FROM_POSITION, smi(position))
+    let info = iso.undefined()
+    if !is_native_context(context) {
+        info = ctx_scope_info(context)
+        store_field(iso, script, SCRIPT_EVAL_FROM_SCOPE_INFO, info)
+    }
+    let parsed = parse_program(iso, script, flags, info, parameters_end)
+    use_cache = use_cache && parsed.p.allow_eval_cache
+    let shared = compile_toplevel(iso, script, mut parsed)?
+    let f = new_js_function(iso, shared, context)
+    initialize_feedback_cell(iso, f)
+    if use_cache { compilation_cache_put_eval(iso, source, outer, f, cache_position) }
+    f
+}
+/// Compiler::GetFunctionFromValidatedString, once it is clear that the context may do this. `source` is a string.
+pub fn get_function_from_validated_string(iso: Iso, native: Val, source: Val, single_function: bool, parameters_end: i32) -> Val needs { Rt } fails { JsThrow } {
+    get_function_from_eval(iso, source, function_shared(ctx_get(native, NC_EMPTY_FUNCTION)), native, false, single_function, parameters_end, -1, false)?
+}

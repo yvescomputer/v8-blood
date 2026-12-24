@@ -1,0 +1,203 @@
+/// Parsing what is on the heap: the flags for a script or a function, the script of a source, and running the parser on it.
+/// Port of V8 src/parsing/parse-info.cc (the flags, CreateScript), src/parsing/parsing.cc, and of src/parsing/parser.cc ParseProgram, ParseFunction
+/// and SetDebugMagicCommentFields
+namespace v8
+
+/// ParseInfo after a parse: the parser with its results, and the scope infos that the parse started from (see `ParseHeap`).
+pub struct ParseInfo { pub p: v8.parsing.Parser, pub outer_infos: Val }
+
+/// UnoptimizedCompileFlags::UnoptimizedCompileFlags with the flags of the engine
+fn new_compile_flags(iso: Iso) -> v8.parsing.UnoptimizedCompileFlags needs { Rt } {
+    v8.parsing.UnoptimizedCompileFlags {
+        allow_natives_syntax: flag(iso, FLAG_ALLOW_NATIVES_SYNTAX), allow_lazy_compile: true,
+        collect_source_positions: !flag(iso, FLAG_ENABLE_LAZY_SOURCE_POSITIONS), allow_heap_allocation: true,
+        js_decorators: flag(iso, FLAG_JS_DECORATORS), js_regexp_buffer_boundaries: flag(iso, FLAG_JS_REGEXP_BUFFER_BOUNDARIES),
+        js_source_phase_imports: flag(iso, FLAG_JS_SOURCE_PHASE_IMPORTS), js_defer_import_eval: flag(iso, FLAG_JS_DEFER_IMPORT_EVAL),
+        harmony_import_attributes: flag(iso, FLAG_HARMONY_IMPORT_ATTRIBUTES), js_esm_ns_reexport: flag(iso, FLAG_JS_ESM_NS_REEXPORT),
+        single_assignment_var_is_initializer: flag(iso, FLAG_SINGLE_ASSIGNMENT_VAR_IS_INITIALIZER), max_lazy: flag(iso, FLAG_MAX_LAZY),
+    }
+}
+fn language_mode_of(strict: bool) -> v8.common.LanguageMode { if strict { .Strict } else { .Sloppy } }
+/// UnoptimizedCompileFlags::ForToplevelCompile
+pub fn compile_flags_for_toplevel(iso: Iso, language_mode: v8.common.LanguageMode, repl_mode: bool, is_module: bool, lazy: bool) -> v8.parsing.UnoptimizedCompileFlags needs { Rt } {
+    let flags = new_compile_flags(iso)
+    flags.is_toplevel = true
+    flags.allow_lazy_parsing = lazy
+    flags.allow_lazy_compile = lazy
+    flags.outer_language_mode = language_mode
+    flags.is_repl_mode = repl_mode
+    flags.is_module = is_module
+    flags
+}
+/// UnoptimizedCompileFlags::ForScriptCompile
+pub fn compile_flags_for_script(iso: Iso, script: Val) -> v8.parsing.UnoptimizedCompileFlags needs { Rt } {
+    let bits = script_flags(script)
+    let flags = compile_flags_for_toplevel(iso, language_mode_of(bits & SCRIPT_OUTER_IS_STRICT != 0), bits & SCRIPT_IS_REPL_MODE != 0, script_is_module(script), flag(iso, FLAG_LAZY))
+    set_flags_from_script(mut flags, script)
+    if script_is_wrapped(script) {
+        flags.function_syntax_kind = .Wrapped
+        flags.is_eval = true
+    }
+    flags
+}
+/// SetFlagsForFunctionFromScript
+fn set_flags_from_script(mut flags: v8.parsing.UnoptimizedCompileFlags, script: Val) needs { std.Unsafe } {
+    flags.script_id = script.f(SCRIPT_ID).smi()
+    flags.is_eval = flags.is_toplevel && script_has_eval_origin(script)
+    flags.is_module = script_is_module(script)
+    if !script_is_user_javascript(script) { flags.block_coverage_enabled = false }
+    if flags.is_toplevel && script_compilation_kind(script) == SCRIPT_FUNCTION_CONSTRUCTOR { flags.parse_restriction = .OnlySingleFunctionLiteral }
+}
+/// UnoptimizedCompileFlags::ForFunctionCompile
+pub fn compile_flags_for_function(iso: Iso, shared: Val) -> v8.parsing.UnoptimizedCompileFlags needs { Rt } {
+    let script = shared.f(SHARED_FUNCTION_INFO_SCRIPT)
+    let flags = new_compile_flags(iso)
+    // SetFlagsFromFunction
+    let bits = sfi_flags(shared)
+    let bits2 = sfi_flags2(shared)
+    flags.outer_language_mode = language_mode_of(bits & SFI_STRICT != 0)
+    flags.function_kind = v8.objects.FunctionKind.from_u32(sfi_kind(shared))
+    flags.function_syntax_kind = match sfi_syntax_kind(shared) {
+        SYNTAX_ANONYMOUS_EXPRESSION => .AnonymousExpression, SYNTAX_NAMED_EXPRESSION => .NamedExpression, SYNTAX_DECLARATION => .Declaration,
+        SYNTAX_ACCESSOR_OR_METHOD => .AccessorOrMethod, _ => .Wrapped,
+    }
+    flags.requires_instance_members_initializer = bits & SFI_REQUIRES_MEMBERS_INITIALIZER != 0
+    flags.class_scope_has_private_brand = bits2 & SFI2_CLASS_SCOPE_HAS_PRIVATE_BRAND != 0
+    flags.has_static_private_methods_or_accessors = bits2 & SFI2_HAS_STATIC_PRIVATE_METHODS_OR_ACCESSORS != 0
+    flags.private_name_lookup_skips_outer_class = bits & SFI_PRIVATE_NAME_LOOKUP_SKIPS_OUTER_CLASS != 0
+    flags.is_toplevel = bits & SFI_TOP_LEVEL != 0
+    flags.is_hoisted_in_context = bits & SFI_IS_HOISTED_IN_CONTEXT != 0
+    set_flags_from_script(mut flags, script)
+    flags.allow_lazy_parsing = true
+    flags.is_lazy_compile = true
+    flags.is_repl_mode = script_flags(script) & SCRIPT_IS_REPL_MODE != 0
+    flags.class_initializer_allows_await = bits & SFI_CLASS_INITIALIZER_ALLOWS_AWAIT != 0
+    flags
+}
+
+/// ParseInfo::CreateScript. `wrapped_arguments` is a FixedArray of names, or NO_VAL.
+pub fn create_script(iso: Iso, source: Val, mut flags: v8.parsing.UnoptimizedCompileFlags, wrapped_arguments: Val, origin_options: u64) -> Val needs { Rt } {
+    let script = new_script(iso, source)
+    flags.script_id = script.f(SCRIPT_ID).smi()
+    let bits = origin_options << SCRIPT_ORIGIN_OPTIONS_SHIFT.to_u32()
+    if flags.is_repl_mode { bits |= SCRIPT_IS_REPL_MODE }
+    if flags.outer_language_mode == .Strict { bits |= SCRIPT_OUTER_IS_STRICT }
+    if wrapped_arguments != NO_VAL {
+        bits |= SCRIPT_WRAPPED
+        store_field(iso, script, SCRIPT_EVAL_FROM_SHARED_OR_WRAPPED_ARGUMENTS, wrapped_arguments)
+    } else if flags.is_eval { bits |= SCRIPT_DIRECT_EVAL }
+    script_set_flags(script, script_flags(script), bits)
+    script
+}
+
+/// ScannerStream::For
+fn source_stream(iso: Iso, source: Val, start: u64, end: u64) -> v8.parsing.CharStream needs { Rt } {
+    let c = flat_chars(source)
+    let stream = if c.one_byte { with_bytes(c.addr, c.len, |b| v8.parsing.CharStream.of_one_byte_range(b, start, end)) } else { with_units(c.addr, c.len, |u| v8.parsing.CharStream.of_two_byte_range(u, start, end)) }
+    keep_alive(source)
+    stream
+}
+/// How many bytes of the machine stack are left for deep trees
+@overflow(wrap)
+fn stack_left(iso: Iso) -> u64 needs { Rt } {
+    let sp = current_sp(iso)
+    let limit = iso.g(ISO_STACK_LIMIT)
+    if sp > limit { sp - limit } else { 0 }
+}
+/// kStackSpaceRequiredForCompilation: whether there is too little of the stack left to begin
+pub fn has_no_stack_for_compilation(iso: Iso) -> bool needs { Rt } { stack_left(iso) < 0x2_8000 }
+/// The parser and the generator count the levels that they go down. A level of the parser takes 1.1 KB at most.
+pub fn max_tree_depth(iso: Iso) -> i32 needs { Rt } { std.num.min(stack_left(iso) / 1400, 2400).to_i32() }
+
+fn new_parser(iso: Iso, script: Val, flags: v8.parsing.UnoptimizedCompileFlags, start: u64, end: u64) -> v8.parsing.Parser needs { Rt } {
+    let a = v8.ast.Ast.new(iso.g(ISO_HASH_SEED))
+    a.flags = v8.ast.AstFlags {
+        script_context_cells: flag(iso, FLAG_SCRIPT_CONTEXT_CELLS), function_context_cells: flag(iso, FLAG_FUNCTION_CONTEXT_CELLS),
+        function_context_cells_max_size: flag_int(iso, FLAG_FUNCTION_CONTEXT_CELLS_MAX_SIZE).to_i32(),
+        ignition_elide_redundant_tdz_checks: flag(iso, FLAG_IGNITION_ELIDE_REDUNDANT_TDZ_CHECKS),
+    }
+    let stream = source_stream(iso, script.f(SCRIPT_SOURCE), start, end)
+    let p = v8.parsing.Parser.new(move a, move stream, flags)
+    p.max_depth = max_tree_depth(iso)
+    p.collect_source_ranges = flags.block_coverage_enabled
+    p
+}
+/// PrepareWrappedArguments
+fn set_wrapped_arguments(iso: Iso, mut p: v8.parsing.Parser, script: Val) needs { Rt } {
+    p.is_wrapped_as_function = true
+    let names = script.f(SCRIPT_EVAL_FROM_SHARED_OR_WRAPPED_ARGUMENTS)
+    for i in 0..fa_len(names) { p.wrapped_arguments.push(ast_string_of(mut p.ast.strings, internalize_string(iso, fa_get(names, i)))) }
+}
+/// parsing::ParseProgram. `outer_info` is the scope info around an eval, or undefined; `p.literal` is kNoNode if it fails.
+pub fn parse_program(iso: Iso, script: Val, flags: v8.parsing.UnoptimizedCompileFlags, outer_info: Val, parameters_end_pos: i32) -> ParseInfo needs { Rt } {
+    let source = script.f(SCRIPT_SOURCE)
+    let p = new_parser(iso, script, flags, 0, str_len(source))
+    p.parameters_end_pos = parameters_end_pos
+    let outer = outer_scope_infos(iso, mut p.ast.strings, outer_info, script, flags.is_eval)
+    if script_is_wrapped(script) { set_wrapped_arguments(iso, mut p, script) }
+    let heap = outer.heap
+    p.parse_program(move outer.data, script.f(SCRIPT_EVAL_FROM_POSITION).smi())
+    set_debug_magic_comment_fields(iso, script, source, p.scanner.debug_magic_comment_locations())
+    ParseInfo { p: move p, outer_infos: heap }
+}
+/// parsing::ParseFunction
+pub fn parse_function(iso: Iso, shared: Val, flags: v8.parsing.UnoptimizedCompileFlags) -> ParseInfo needs { Rt } {
+    let script = shared.f(SHARED_FUNCTION_INFO_SCRIPT)
+    let start = sfi_start_position(iso, shared)
+    let end = sfi_end_position(iso, shared)
+    check(end.to_u64() <= str_len(script.f(SCRIPT_SOURCE)), "shared function end position beyond source length")
+    let p = new_parser(iso, script, flags, start.to_u64(), end.to_u64())
+    let outer = outer_scope_infos(iso, mut p.ast.strings, sfi_outer_scope_info(iso, shared), script, false)
+    if flags.function_syntax_kind == .Wrapped { set_wrapped_arguments(iso, mut p, script) }
+    let data = sfi_data(shared)
+    if has_type(data, UNCOMPILED_DATA_WITH_PREPARSE_DATA_TYPE) {
+        // ConsumedPreparseData::For
+        let list: Vec<v8.parsing.PreparseData> = []
+        let root = read_preparse_data(data.f(UNCOMPILED_DATA_WITH_PREPARSE_DATA_PREPARSE_DATA), mut list)
+        p.consume_preparse_data(move list, root)
+    }
+    let name = ast_string_of(mut p.ast.strings, flatten(iso, sfi_name(iso, shared)))
+    let heap = outer.heap
+    p.parse_lazy_function(move outer.data, start, end, shared.u32_at(SHARED_FUNCTION_INFO_FUNCTION_LITERAL_ID).to_i32(), name)
+    ParseInfo { p: move p, outer_infos: heap }
+}
+/// parsing::ParseAny
+pub fn parse_any(iso: Iso, shared: Val, flags: v8.parsing.UnoptimizedCompileFlags) -> ParseInfo needs { Rt } {
+    if flags.is_toplevel { return parse_program(iso, shared.f(SHARED_FUNCTION_INFO_SCRIPT), flags, sfi_outer_scope_info(iso, shared), v8.ast.kNoSourcePosition) }
+    parse_function(iso, shared, flags)
+}
+
+/// Parser::SetDebugMagicCommentFields
+fn set_debug_magic_comment_fields(iso: Iso, script: Val, source: Val, l: v8.parsing.DebugMagicCommentLocations) needs { Rt } {
+    let n = str_len(source)
+    if is_comment_value(l.source_url, n) { store_field(iso, script, SCRIPT_SOURCE_URL, substring(iso, source, l.source_url.beg_pos.to_u64(), l.source_url.end_pos.to_u64())) }
+    // What the API gives comes first.
+    if script.f(SCRIPT_SOURCE_MAPPING_URL) == iso.undefined() && is_comment_value(l.source_mapping_url, n) {
+        store_field(iso, script, SCRIPT_SOURCE_MAPPING_URL, substring(iso, source, l.source_mapping_url.beg_pos.to_u64(), l.source_mapping_url.end_pos.to_u64()))
+    }
+    if is_comment_value(l.debug_id, n) { store_field(iso, script, SCRIPT_DEBUG_ID, substring(iso, source, l.debug_id.beg_pos.to_u64(), l.debug_id.end_pos.to_u64())) }
+}
+fn is_comment_value(l: v8.parsing.Location, len: u64) -> bool { l.beg_pos >= 0 && l.end_pos > l.beg_pos && l.end_pos.to_u64() <= len }
+
+/// PendingCompilationErrorHandler::ReportErrors: throws what stopped the parser.
+pub fn throw_pending_compilation_error<T>(iso: Iso, script: Val, info: ParseInfo) -> T needs { Rt } fails { JsThrow } {
+    let h = info.p.pending_error_handler
+    if h.stack_overflow || !h.has_pending_error { throw_stack_overflow(iso)? }
+    let names = new_ast_string_table(iso, info.p.ast.strings)
+    let d = h.error_details
+    let args: Vec<Val> = [NO_VAL, NO_VAL, NO_VAL]
+    let roots = new_fixed_array(iso, 3)
+    let n = d.arg_count()
+    for i in 0..n {
+        args[i] = ast_string(iso, names, info.p.ast.strings, d.args[i])
+        fa_set(iso, roots, i, args[i])
+    }
+    let e = new_error(iso, NC_SYNTAX_ERROR_FUNCTION, d.message, args[0..n])
+    keep_alive(roots)
+    // Isolate::ThrowAt
+    add_property(iso, e, iso.root(R_ERROR_START_POS_SYMBOL), smi(d.start_position), DONT_ENUM)
+    add_property(iso, e, iso.root(R_ERROR_END_POS_SYMBOL), smi(d.end_position), DONT_ENUM)
+    add_property(iso, e, iso.root(R_ERROR_SCRIPT_SYMBOL), script, DONT_ENUM)
+    throw(iso, e)?
+    fatal<T>("throw returns")
+}

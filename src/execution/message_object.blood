@@ -1,0 +1,116 @@
+/// The message that goes with an exception: what was thrown, and where. d8 prints it when nothing catches the exception.
+/// Port of JSMessageObject of V8 src/objects/js-objects.cc, of MessageHandler of src/execution/messages.cc, and of CreateMessage, ThrowAt and
+/// ComputeLocation of src/execution/isolate.cc. A message is a FixedArray here: only the runtime sees it.
+namespace v8
+
+const MSG_EXCEPTION: u64 = 0
+const MSG_SCRIPT: u64 = 1
+/// The SharedFunctionInfo while the position is an offset in its bytecode, else a Smi
+const MSG_SHARED: u64 = 2
+const MSG_START: u64 = 3
+const MSG_END: u64 = 4
+const MSG_FIELDS: u64 = 5
+
+/// MessageLocation. `script` is NO_VAL if the location is not known; `shared` is NO_VAL if start and end are positions in the source.
+@derive(Copy)
+pub struct MessageLocation { pub script: Val, pub shared: Val, pub start: i32, pub end: i32 }
+const NO_LOCATION: MessageLocation = MessageLocation { script: NO_VAL, shared: NO_VAL, start: -1, end: -1 }
+
+fn has_source(script: Val) -> bool needs { std.Unsafe } { has_type(script, SCRIPT_TYPE) && is_string(script.f(SCRIPT_SOURCE)) }
+
+/// Isolate::ComputeLocation: the innermost JavaScript frame
+pub fn compute_location(iso: Iso) -> MessageLocation needs { Rt } {
+    let fp = iso.g(ISO_FRAME)
+    while fp != 0 {
+        let kind = Val { bits: ld(fp + FRAME_RETURN) }
+        if kind.usmi().to_u32() & FRAME_BUILTIN == 0 {
+            let shared = function_shared(Val { bits: ld(fp - FRAME_FUNCTION) })
+            let script = shared.f(SHARED_FUNCTION_INFO_SCRIPT)
+            if !has_source(script) { return NO_LOCATION }
+            let offset = Val { bits: ld(fp - FRAME_BYTECODE_OFFSET) }
+            return MessageLocation { script: script, shared: shared, start: offset.smi(), end: -1 }
+        }
+        fp = ld(fp)
+    }
+    NO_LOCATION
+}
+/// ComputeLocationFromException: where the parser found an error
+fn location_from_exception(iso: Iso, e: Val) -> MessageLocation needs { Rt } {
+    let start = get_data_property(iso, e, iso.root(R_ERROR_START_POS_SYMBOL))
+    let end = get_data_property(iso, e, iso.root(R_ERROR_END_POS_SYMBOL))
+    let script = get_data_property(iso, e, iso.root(R_ERROR_SCRIPT_SYMBOL))
+    if !start.is_smi() || !end.is_smi() || !has_type(script, SCRIPT_TYPE) { return NO_LOCATION }
+    MessageLocation { script: script, shared: NO_VAL, start: start.smi(), end: end.smi() }
+}
+/// ComputeLocationFromSimpleStackTrace: where an error was made
+fn location_from_stack_trace(iso: Iso, e: Val) -> MessageLocation needs { Rt } {
+    let raw = get_data_property(iso, e, iso.root(R_ERROR_STACK_SYMBOL))
+    if !has_type(raw, FIXED_ARRAY_TYPE) { return NO_LOCATION }
+    for i in 0..fa_len(raw) / CALL_SITE_FIELDS {
+        let f = fa_get(raw, i * CALL_SITE_FIELDS + CSF_FUNCTION)
+        if !is_js_function(f) { continue }
+        let shared = function_shared(f)
+        let script = shared.f(SHARED_FUNCTION_INFO_SCRIPT)
+        if !sfi_is_user_javascript(iso, shared) || !has_source(script) { continue }
+        let offset = fa_get(raw, i * CALL_SITE_FIELDS + CSF_OFFSET).smi()
+        if fa_get(raw, i * CALL_SITE_FIELDS + CSF_FLAGS).usmi() & CALL_SITE_IS_POSITION_COMPUTED != 0 { return MessageLocation { script: script, shared: NO_VAL, start: offset, end: offset + 1 } }
+        return MessageLocation { script: script, shared: shared, start: offset, end: -1 }
+    }
+    NO_LOCATION
+}
+/// Isolate::CreateMessage
+pub fn new_message(iso: Iso, exception: Val) -> Val needs { Rt } {
+    let l = NO_LOCATION
+    if is_js_object(exception) {
+        l = location_from_exception(iso, exception)
+        if l.script == NO_VAL { l = location_from_stack_trace(iso, exception) }
+    }
+    if l.script == NO_VAL { l = compute_location(iso) }
+    let m = new_fixed_array(iso, MSG_FIELDS)
+    fa_set(iso, m, MSG_EXCEPTION, exception)
+    if l.script != NO_VAL { fa_set(iso, m, MSG_SCRIPT, l.script) }
+    fa_set(iso, m, MSG_SHARED, if l.shared != NO_VAL { l.shared } else { SMI_ZERO })
+    fa_init(m, MSG_START, smi(l.start))
+    fa_init(m, MSG_END, smi(l.end))
+    m
+}
+/// Isolate::ThrowAt
+pub fn throw_at(iso: Iso, e: Val, l: MessageLocation) needs { Rt } fails { JsThrow } {
+    if l.script != NO_VAL && l.shared == NO_VAL {
+        let _ = set_property(iso, e, key_of_name(iso, iso.root(R_ERROR_START_POS_SYMBOL)), smi(l.start), .Throw)?
+        let _ = set_property(iso, e, key_of_name(iso, iso.root(R_ERROR_END_POS_SYMBOL)), smi(l.end), .Throw)?
+        let _ = set_property(iso, e, key_of_name(iso, iso.root(R_ERROR_SCRIPT_SYMBOL)), l.script, .Throw)?
+    }
+    throw(iso, e)?
+}
+
+pub fn message_exception(m: Val) -> Val needs { std.Unsafe } { fa_get(m, MSG_EXCEPTION) }
+/// JSMessageObject::EnsureSourcePositionsAvailable
+fn message_positions(iso: Iso, m: Val) needs { Rt } {
+    let shared = fa_get(m, MSG_SHARED)
+    if shared.is_smi() { return }
+    let position = function_source_position(iso, shared, fa_get(m, MSG_START).usmi())
+    fa_init(m, MSG_START, smi_u(position))
+    fa_init(m, MSG_END, smi_u(position + 1))
+    fa_init(m, MSG_SHARED, SMI_ZERO)
+}
+/// The source position of an offset in the bytecode of `shared`
+pub fn function_source_position(iso: Iso, shared: Val, offset: u64) -> u64 needs { Rt } {
+    let code = sfi_data(shared)
+    if has_type(code, BYTECODE_ARRAY_TYPE) { bytecode_source_position(iso, code, offset) } else { 0 }
+}
+/// What d8 shows of a message's location. `line` is -1 if there is none; columns count from 0.
+pub struct MessageText { pub resource: Val, pub line: i64, pub start_column: u64, pub end_column: u64, pub source_line: Val }
+pub fn message_text(iso: Iso, m: Val) -> MessageText needs { Rt } {
+    let script = fa_get(m, MSG_SCRIPT)
+    let none = MessageText { resource: iso.undefined(), line: -1, start_column: 0, end_column: 0, source_line: iso.root(R_EMPTY_STRING) }
+    if !has_type(script, SCRIPT_TYPE) { return none }
+    message_positions(iso, m)
+    none.resource = script.f(SCRIPT_NAME)
+    let start = fa_get(m, MSG_START).smi()
+    if start < 0 { return none }
+    let p = script_position_info(iso, script, start.to_u64(), true)
+    if !p.valid { return none }
+    let length = std.num.max(fa_get(m, MSG_END).smi() - start, 0).to_u64()
+    MessageText { resource: none.resource, line: p.line.to_i64() + 1, start_column: p.column, end_column: p.column + length, source_line: substring(iso, script.f(SCRIPT_SOURCE), p.line_start, p.line_end) }
+}
