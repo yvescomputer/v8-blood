@@ -84,3 +84,10 @@ What the stages so far ran into, with the way around it.
 
 ## Speed
 - A parameter `mut [i32]` is about 15 % faster than `mut Vec<i32>` in a hot loop.
+- A release build puts every function into one of 256 shards by the hash of its name, and gives a shard copies of at most 40 small unmarked functions of other
+  shards, those of its own namespace first. When hundreds of small closures (`|i, a| js(i, try f(i, a))`) are in reach, they fill that pool and
+  `std.ffi.MutPtr.read` is a call in the hottest loop: the interpreter was 3 to 4 times slower without a change to it. A function that has an owning
+  `fn` type in its signature is not a candidate, which is why `js` has the parameter `_out_of_line: Option<fn(u64) -> u64>`.
+- `tools/build/release.py` builds from a copy of the sources in which installers and other cold functions are marked `@cold`. Look at the machine code
+  (`perf annotate`) after a merge that adds many builtins.
+- `@inline(always)` works across shards; plain `@inline` is a hint.

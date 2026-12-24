@@ -133,6 +133,29 @@ Behaviour that is left out or done elsewhere:
   `DEFINE_REQUIREMENT`. `--stack-size` limits the native stack only. Values are those of a release build for x64 on Linux.
 - The bytecode decoder prints a constant that is not a string or a number as `<TYPE>`.
 
+## Interpreter and inline caches (`src/interpreter/interpreter*`, `src/ic`)
+- The interpreter is one Blood function with a loop and a match over the bytecodes, not a code object per bytecode. Calls of JavaScript from JavaScript stay in
+  that loop: they push a frame on the register stack and go on. Only a builtin, an accessor or a trap that calls back makes a new native frame.
+- A handler is always data: a Smi, a `LoadHandler`/`StoreHandler`, or a weak reference to a cell or a map. V8 has `Code` handlers for slow accesses; here those have
+  Smi handlers of a kind of their own.
+- An access that misses makes a full lookup of its own first and then the handler; V8 uses one `LookupIterator` for both.
+- There is no homomorphic state, so a site that sees many maps with one layout becomes megamorphic. `CloneObjectIC` has no side-step transitions, and object
+  literals and arrays have no allocation sites or mementos: an array literal does not learn the elements kind of the arrays before it.
+- `DefineKeyedOwnPropertyInLiteral` records no feedback. `for-in` has no `ForInEnumeratorHolder`.
+- Interrupts at loops and calls are termination, garbage collection and the first feedback vector. There is nothing to tier up to; the natives that ask about
+  optimized code answer as with `--jitless`, and `%GetFeedback` returns undefined.
+- `--stack-size` is the size of the register stack; the native stack may be eight times as big, because Blood's frames are bigger than V8's.
+- A chain of bound functions is followed in a loop, and its arguments are collected once.
+
+## Exceptions and d8 (`src/execution/message_object.blood`, `src/d8`, `src/extensions`)
+- A `JSMessageObject` is a FixedArray, and there is one message listener.
+- d8 has no Worker, so there is one isolate and one thread, and no `os`, `d8.dom`, `d8.serializer`, `d8.profiler`, `d8.log`, FastCAPI functions, interceptors,
+  `performance.measureMemory` or interactive shell. What needs a Worker traps with "unimplemented: Worker".
+- Access checks know the security tokens of realms and the policies of `d8.test`'s objects. The functions of d8 themselves do not check their receiver.
+- An external string has a copy of its characters, which it owns, and no resource object. Strings in the young generation can be externalized.
+- With `--mock-arraybuffer-allocator` a big buffer has 64 KB, as in V8; `--multi-mapped-mock-allocator` is not there.
+- `gc({ type: 'minor' })` with `--handle-weak-ref-weakly-in-minor-gc` is a full collection.
+
 ## Bytecode compiler (`src/interpreter/bytecode_*`, `src/codegen/compiler.blood`)
 
 - The builder, the register optimizer, the writer and the constant array builder are structs that the generator owns. Constants are AST values until the function is
@@ -157,7 +180,6 @@ Behaviour that is left out or done elsewhere:
 - Without Intl, methods like `Array.prototype.toLocaleString` pass no locale arguments on.
 - The `zipKeyed` helper has the type of the `zip` helper with keys, and `windows` keeps its window in a ring buffer.
 - The callbacks of an embedder that decide about code from strings are absent; only the flag of the context counts. There are no trace categories.
-- `%GetPrivateMember`, `%SetPrivateMember` and `%HasPrivateMember` are not there.
 
 ## Promises, collections, buffers, modules
 - Microtasks: one loop in Blood stands for the CSA builtin RunMicrotasks and the C++ entry around it. A queue that belongs to a context
