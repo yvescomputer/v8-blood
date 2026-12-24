@@ -1,0 +1,195 @@
+/// Tests of the small macros over fields, roots and the stack that the other tests do not reach
+namespace v8.codegen.x64
+
+test "macro assembler x64: fields, roots and quads" {
+    provide { std.Unsafe } { provide { v8.codegen.CodeVm, Generated } {
+        let r = v8.codegen.CodeRange.reserve(0x1_0000, 0)?
+        defer r.release()
+        let f = FakeIsolate.new()
+        let object = f.object(f.old() + 0x4000, 0x40a)
+        let table = f.object(f.old() + 0x5000, 0x41)
+        let results = f.base + 0x4000
+        // A function that adds one, called through the table of Wasm code pointers.
+        let w = f.masm()
+        w.leaq(rax, mem(rdi, 1))
+        w.Ret()
+        let target = install(r, mut w)?
+        // Keeps the arguments of the check of a skipped barrier and overwrites the registers a C function may overwrite.
+        let verify = f.masm()
+        verify.movq(rax, imm64((f.base + 0x710).to_i64()))
+        verify.movq(mem(rax, 0), rdi)
+        verify.movq(mem(rax, 8), rsi)
+        for reg in [rax, rcx, rdx, rsi, rdi, r8, r9, r10, r11] { verify.xorl(reg, reg) }
+        verify.Pcmpeqd(xmm2, xmm2)
+        verify.ret(0)
+        f.put(f.old() + 0x7000 + 3 * 8, target)
+        f.set(0x2000 + 9 * 8, table)
+        f.put(table - 1 + 16 + 5 * 8, 0x5555)
+        f.put(object - 1 + 8, 0x1111)
+        f.put(object - 1 + 16, 0x2222)
+        f.put(object - 1 + 24, 7 << 32)
+        f.put(object - 1 + 32, 0xffff_fff9_0000_0000)
+        let dispatch_table = f.old() + 0x8000
+        f.set(0x130, dispatch_table)
+        f.put(dispatch_table + 7 * 32, target)
+        f.put(dispatch_table + 7 * 32 + 16, 3)
+        let a = f.masm(true)
+        a.masm.roots.builtins_constants_table = 9
+        a.masm.runtime.wasm_code_pointer_table = v8.codegen.ExternalReference.at(f.old() + 0x7000)
+        a.masm.runtime.supports_cetss = v8.codegen.ExternalReference.at(f.base + 0x700)
+        a.masm.runtime.verify_skipped_write_barrier = v8.codegen.ExternalReference.at(install(r, mut verify)?)
+        a.CodeEntry()
+        entry_code(mut a)
+        a.masm.has_frame = true
+        a.movq(r12, imm64(results.to_i64()))
+        a.movq(rbx, rdi)
+        let expected: Vec<u64> = []
+        // Loads of fields.
+        a.LoadInterpreterDataBytecodeArray(rax, rbx)
+        a.movq(mem(r12, 0), rax); expected.push(0x1111)
+        a.LoadInterpreterDataInterpreterTrampoline(rax, rbx)
+        a.movq(mem(r12, 8), rax); expected.push(0x2222)
+        a.LoadTaggedFieldWithoutDecompressing(rax, FieldOperand(rbx, 8))
+        a.movq(mem(r12, 16), rax); expected.push(0x1111)
+        a.LoadTaggedSignedField(rax, FieldOperand(rbx, 24))
+        a.movq(mem(r12, 24), rax); expected.push(7 << 32)
+        a.SmiUntagField(rax, FieldOperand(rbx, 32))
+        a.movq(mem(r12, 32), rax); expected.push(0xffff_ffff_ffff_fff9)
+        a.SmiUntagFieldUnsigned(rax, FieldOperand(rbx, 24))
+        a.movq(mem(r12, 40), rax); expected.push(7)
+        a.movq(rcx, FieldOperand(rbx, 32))
+        a.SmiToInt32_2(rax, rcx)
+        a.movq(mem(r12, 48), rax); expected.push(0xffff_fff9)
+        a.LoadExternalPointerField(rax, FieldOperand(rbx, 16))
+        a.movq(mem(r12, 56), rax); expected.push(0x2222)
+        a.LoadFromConstantsTable(rax, 5)
+        a.movq(mem(r12, 64), rax); expected.push(0x5555)
+        a.LoadTaggedRoot(rax, root(9))
+        a.CompareTaggedRoot(rax, root(9))
+        a.Check(equal, .NoReason)
+        a.CmpTagged(rax, rbx)
+        a.Check(not_equal, .NoReason)
+        a.movq(mem(r12, 72), rax); expected.push(table)
+        a.movl(rcx, imm(7 << 8))
+        a.LoadParameterCountFromJSDispatchTable(rax, rcx)
+        a.movq(mem(r12, 80), rax); expected.push(3)
+        // Stores.
+        a.StoreTaggedRoot(mem(r12, 88), root(9)); expected.push(table)
+        a.StoreTaggedSignedField(mem(r12, 96), v8.codegen.Smi { value: -3 }); expected.push(0xffff_fffd_0000_0000)
+        a.AtomicStoreTaggedField(mem(r12, 104), rbx); expected.push(object)
+        a.StoreTrustedPointerField(mem(r12, 112), rbx); expected.push(object)
+        a.StoreCodePointerField(mem(r12, 120), rbx); expected.push(object)
+        a.movl(rax, imm(0x77))
+        a.StoreRootRelative(0x708 - ROOT_REGISTER_BIAS, rax)
+        // The stack.
+        a.PushTaggedField(FieldOperand(rbx, 8))
+        a.PopQuad(mem(r12, 128)); expected.push(0x1111)
+        a.PushQuad(FieldOperand(rbx, 16))
+        a.PopQuad(mem(r12, 136)); expected.push(0x2222)
+        a.PushImm32(-5)
+        a.PopQuad(mem(r12, 144)); expected.push(0xffff_ffff_ffff_fffb)
+        a.movq(rax, FieldOperand(rbx, 24))
+        a.PushDispatchHandle(rax, rcx)
+        a.xorl(rax, rax)
+        a.PopDispatchHandle(rax, rcx)
+        a.movq(mem(r12, 152), rax); expected.push(7 << 32)
+        a.movq(r14, rsp)
+        a.PushTaggedStackPadding()
+        a.movq(rax, mem(rsp, 0))
+        a.DropStackPadding()
+        a.cmpq(r14, rsp)
+        a.Check(equal, .NoReason)
+        a.movq(mem(r12, 160), rax); expected.push(0)
+        // Constants and vectors.
+        a.Move_imm(rax, imm(-1))
+        a.movq(mem(r12, 168), rax); expected.push(0xffff_ffff_ffff_ffff)
+        a.Move_imm(rax, imm_reloc(0x1234, v8.codegen.RelocMode.JS_DISPATCH_HANDLE))
+        a.movq(mem(r12, 176), rax); expected.push(0x1234)
+        a.Move_f64_bits(xmm1, 0x3ff0_0000_0000_0000)
+        a.Move_xmm(xmm2, xmm1)
+        a.Movhps3(xmm3, xmm2, FieldOperand(rbx, 8))
+        a.Movups(mem(r12, 184), xmm3); expected.push(0x3ff0_0000_0000_0000); expected.push(0x1111)
+        a.Movlps3(xmm3, xmm3, FieldOperand(rbx, 16))
+        a.Movups(mem(r12, 200), xmm3); expected.push(0x2222); expected.push(0x1111)
+        a.Pextrd(rax, xmm3, 2)
+        a.movq(mem(r12, 216), rax); expected.push(0x1111)
+        a.movl(rax, imm(0x99))
+        let _ = a.Pinsrd(xmm3, rax, 1)
+        a.Movsd(mem(r12, 224), xmm3); expected.push(0x99_0000_2222)
+        a.Cmpeqsd(xmm2, xmm1)
+        a.Movsd(mem(r12, 232), xmm2); expected.push(0xffff_ffff_ffff_ffff)
+        a.Move_f32_bits(xmm1, 0x7fc0_0000)
+        a.Cmpeqss(xmm1, xmm1)
+        a.Movss(mem(r12, 240), xmm1)
+        a.movl(mem(r12, 244), imm(0)); expected.push(0)
+        a.xorl(rax, rax)
+        a.Cmpq(rax, 0)
+        a.Check(equal, .NoReason)
+        a.Cmpq(rbx, 1000)
+        a.Check(above, .NoReason)
+        // Calls.
+        a.movl(mem(r12, 248), imm(3))
+        a.LoadWasmCodePointer(rcx, mem(r12, 248))
+        a.movl(rdi, imm(41))
+        a.CallWasmCodePointer(rcx)
+        a.movq(mem(r12, 248), rax); expected.push(42)
+        a.movl(rcx, imm(3))
+        a.movl(rdi, imm(42))
+        a.CallWasmCodePointerNoSignatureCheck(rcx)
+        a.movq(mem(r12, 256), rax); expected.push(43)
+        a.movl(rcx, imm(1))
+        a.IncsspqIfSupported(rcx, rdx)
+        // The shadow stack is off here, so the instruction itself is not reached.
+        a.Move_f64_bits(xmm2, 0x1234)
+        a.movl(rcx, imm(0x31))
+        a.movl(rdx, imm(0x32))
+        a.CallVerifySkippedWriteBarrierStubSaveRegisters(rbx, r12, .Save)
+        a.shlq(rcx, imm(8))
+        a.orq(rcx, rdx)
+        a.Movsd(mem(r12, 272), xmm2)
+        a.movq(mem(r12, 264), rcx); expected.push(0x3132); expected.push(0x1234)
+        // Landing pads.
+        let pad = a.new_label()
+        a.jmp(pad)
+        a.AssertUnreachable(.UnexpectedReturnFromThrow)
+        a.DebugBreak()
+        a.Trap()
+        a.BindJumpTarget(pad)
+        a.ExceptionHandler()
+        let handler = a.new_label()
+        a.BindExceptionHandler(handler)
+        a.AssertFpAligned()
+        a.AssertSpAlignedForCall()
+        exit_code(mut a)
+        let _ = Generated.call1(install(r, mut a)?, object)
+        for i in 0..expected.len() {
+            std.test.assert_eq("result $i is ${v8.diagnostics.to_hex(f.at(results + i * 8))}", f.at(results + i * 8), expected[i])
+        }
+        assert f.get(0x708) == 0x77 && f.get(0x710) == object && f.get(0x718) == results
+        f.release()
+    } }
+}
+
+test "macro assembler x64: code marked for deoptimization" {
+    provide { std.Unsafe } { provide { v8.codegen.CodeVm, Generated } {
+        let r = v8.codegen.CodeRange.reserve(0x1_0000, 0)?
+        defer r.release()
+        let f = FakeIsolate.new()
+        // The code object's pointer is in front of the instructions: the layout finds it from the start of the code.
+        let code = f.object(f.old() + 0x4000, 0x41)
+        let start = f.old() + 0x6000
+        let abort = install_abort_stub(r, f.base + 0x500)?
+        for marked in [false, true] {
+            let a = hard_abort_assembler(abort)
+            f.put((start.to_i64() + a.masm.heap.code_from_instruction_start.to_i64()).to_u64(), code)
+            f.put(code - 1 + a.masm.heap.code_flags.to_u64(), if marked { 1 << a.masm.heap.code_marked_for_deoptimization_bit.to_u64() } else { 0 })
+            save_stack_for_abort(mut a, f.base + 0x500)
+            a.movq(kJavaScriptCallCodeStartRegister, rdi)
+            a.AssertNotDeoptimized(r8)
+            a.movl(rax, imm(5))
+            a.ret(0)
+            assert Generated.call1(install(r, mut a)?, start) == if marked { 1000 + v8.codegen.AbortReason.InvalidDeoptimizedCode.id().to_u64() } else { 5 }
+        }
+        f.release()
+    } }
+}

@@ -1,0 +1,169 @@
+/// Port of V8 src/diagnostics/disassembler.h, src/diagnostics/disassembler.cc
+///
+/// Prints code with its addresses, offsets, comments and relocation entries. V8 asks the isolate for the names of objects,
+/// builtins and roots; here the caller gives them in `ListingNames`, and what has no name is shown as an address.
+namespace v8.diagnostics
+
+/// Names for what relocation entries refer to, by the value embedded in the code.
+pub struct ListingNames {
+    pub converter: NameConverter
+    pub objects: Map<u64, str>
+    pub external_references: Map<u64, str>
+    /// Names of called code by entry address: `Builtin::Name` or the kind of the code.
+    pub code_targets: Map<u64, str>
+    /// Names of the code installed in the dispatch table, by handle.
+    pub dispatch_handles: Map<u64, str>
+    /// Names of the deoptimization reasons by number.
+    pub deopt_reasons: Vec<str>
+}
+
+pub fn ListingNames.new() -> ListingNames {
+    ListingNames { converter: NameConverter.new(), objects: Map.new(), external_references: Map.new(), code_targets: Map.new(), dispatch_handles: Map.new(), deopt_reasons: [] }
+}
+
+/// Which part of the code to print and how.
+@derive(Copy) pub struct ListingOptions {
+    /// Address that is highlighted; with a `range_limit`, only that many bytes before and after it are printed.
+    pub current_pc: u64 = 0,
+    pub range_limit: u64 = 0,
+    pub log_colour: bool = false,
+}
+
+/// The column after which relocation information starts.
+const RELOC_INFO_POSITION: u64 = 57
+
+priv fn padded(text: str, width: u64) -> str {
+    let out = text.clone()
+    while out.len() < width { out = "$out " }
+    out
+}
+priv fn right_aligned(text: str, width: u64) -> str {
+    let out = text.clone()
+    while out.len() < width { out = " $out" }
+    out
+}
+priv fn zero_padded(text: str, width: u64) -> str {
+    let out = text.clone()
+    while out.len() < width { out = "0$out" }
+    out
+}
+priv fn known(names: Map<u64, str>, value: u64) -> str {
+    let name = names.get(value) ?? ""
+    if name == "" { "0x${to_hex(value)}" } else { name }
+}
+
+/// The text of one relocation entry of code that runs at `address`.
+pub fn reloc_info_text(info: v8.codegen.RelocInfo, code: [u8], address: u64, names: ListingNames) -> str {
+    let pc = info.pc.to_u64()
+    let mode = info.mode
+    if mode == v8.codegen.RelocMode.DEOPT_SCRIPT_OFFSET { return "    ;; debug: deopt position, script offset '${info.data}'" }
+    if mode == v8.codegen.RelocMode.DEOPT_INLINING_ID { return "    ;; debug: deopt position, inlining id '${info.data}'" }
+    if mode == v8.codegen.RelocMode.DEOPT_REASON {
+        let reason = info.data.to_u64()
+        let name = if reason < names.deopt_reasons.len() { names.deopt_reasons[reason].clone() } else { "$reason" }
+        return "    ;; debug: deopt reason '$name'"
+    }
+    if mode == v8.codegen.RelocMode.DEOPT_ID { return "    ;; debug: deopt index ${info.data}" }
+    if mode == v8.codegen.RelocMode.DEOPT_NODE_ID { return "    ;; debug: deopt node id ${info.data.to_u32()}" }
+    if mode == v8.codegen.RelocMode.FULL_EMBEDDED_OBJECT {
+        return "    ;; object: ${known(names.objects, v8.codegen.read_u64(code, pc))}"
+    }
+    if mode == v8.codegen.RelocMode.EXTERNAL_REFERENCE {
+        return "    ;; external reference (${known(names.external_references, v8.codegen.read_u64(code, pc))})"
+    }
+    if mode == v8.codegen.RelocMode.JS_DISPATCH_HANDLE {
+        let handle = v8.codegen.read_u32(code, pc).to_u64()
+        let name = names.dispatch_handles.get(handle) ?? ""
+        return if name == "" { "    ;; js dispatch handle:0x${to_hex(handle)}" } else { "    ;; js dispatch handle:0x${to_hex(handle)} $name" }
+    }
+    if mode.is_code_target_mode() && mode != v8.codegen.RelocMode.NO_INFO {
+        return "    ;; code: ${known(names.code_targets, v8.codegen.x64.target_address_at(code, address, pc))}"
+    }
+    "    ;; ${mode.name()}"
+}
+
+priv fn DecodedLines.dump(mut d: DecodedLines) {
+    d.lines.push(d.line.clone())
+    d.line = ""
+}
+priv struct DecodedLines { lines: Vec<str>, line: str }
+
+/// Prints `code`, the instructions of code that runs at `address`; returns one line per instruction, comment and additional
+/// relocation entry. The tables are those of `CodeDesc`.
+pub fn disassemble_code(code: [u8], address: u64, reloc_table: [u8], code_comments: [u8], jump_table_info: [u8], names: ListingNames, options: ListingOptions = ListingOptions {}) -> Vec<str> {
+    let out = DecodedLines { lines: [], line: "" }
+    let converter = names.converter.clone()
+    converter.code_start = address
+    converter.code_size = code.len()
+    let decoder = v8.diagnostics.x64.DecoderX64.new(converter, [b for b in code], address, .ContinueOnUnimplementedOpcode)
+    let rit = v8.codegen.RelocIterator.new(reloc_table, v8.codegen.ALL_RELOC_MODES_MASK)
+    let cit = v8.codegen.CodeCommentsIterator.new()
+    let table_info = v8.codegen.JumpTableInfoIterator.new()
+    let pc = 0u64
+    while pc < code.len() {
+        // First decode the instruction so that its length is known.
+        let prev_pc = pc
+        let text = ""
+        if !rit.done && rit.info.pc.to_u64() == pc && rit.info.mode == v8.codegen.RelocMode.INTERNAL_REFERENCE {
+            // A raw pointer embedded in the code stream.
+            let target = v8.codegen.read_u64(code, pc)
+            let entry = if target >= address { target - address } else { target }
+            text = "${zero_padded(to_hex(target), 8)}       jump table entry ${right_aligned("$entry", 4)}"
+            pc += 8
+        } else if table_info.has_current(jump_table_info) && table_info.current(jump_table_info).pc_offset.to_u64() == pc {
+            text = "jump table entry ${zero_padded(to_hex(table_info.current(jump_table_info).target.to_u32().to_u64()), 8)}"
+            pc += 4
+            table_info.next()
+        } else {
+            let instruction = decoder.decode_with_bytes(pc)
+            text = instruction.text.clone()
+            pc += instruction.length
+        }
+        if options.range_limit != 0 {
+            if address + pc > options.current_pc + options.range_limit { break }
+            if address + pc + options.range_limit <= options.current_pc { continue }
+        }
+        // The relocation entries of this instruction. Those of deoptimization belong to the exact position, not before it.
+        let entries: Vec<v8.codegen.RelocInfo> = []
+        while !rit.done && (rit.info.pc.to_u64() < pc || rit.info.pc.to_u64() == pc && rit.info.mode.is_deopt()) {
+            entries.push(rit.info)
+            rit.next(reloc_table)
+        }
+        while cit.has_current(code_comments) {
+            let at = cit.pc_offset(code_comments).to_u64()
+            if at >= pc { break }
+            if options.range_limit == 0 || at + options.range_limit + address > options.current_pc {
+                let comment = cit.comment(code_comments)
+                out.line = if options.log_colour { "\x1b[34m                  $comment\x1b[;m" } else { "                  $comment" }
+                out.dump()
+            }
+            cit.next(code_comments)
+        }
+        let current = options.log_colour && address + prev_pc == options.current_pc
+        if current { out.line = "\x1b[33;1m" }
+        let location = if address + prev_pc == 0 { "0" } else { "0x${to_hex(address + prev_pc)}" }
+        out.line = "${out.line}$location  ${right_aligned(to_hex(prev_pc), 4)}  $text"
+        for i in 0..entries.len() {
+            if i > 0 { out.dump() }
+            out.line = "${padded(out.line, RELOC_INFO_POSITION)}${reloc_info_text(entries[i], code, address, names)}"
+        }
+        if current { out.line = "${out.line}\x1b[m" }
+        out.dump()
+    }
+    // Comments after the last instruction.
+    while cit.has_current(code_comments) {
+        let at = cit.pc_offset(code_comments).to_u64()
+        if options.range_limit == 0 || at + options.range_limit + address == options.current_pc {
+            out.lines.push("                  ${cit.comment(code_comments)}")
+        }
+        cit.next(code_comments)
+    }
+    out.lines
+}
+
+/// Prints the instructions of code that was not installed yet; the values of its relocation entries are the indexes in `desc`.
+pub fn disassemble_desc(desc: v8.codegen.CodeDesc, names: ListingNames) -> Vec<str> {
+    let code: Vec<u8> = []
+    for i in 0..desc.instruction_size().to_u64() { code.push(desc.buffer[i]) }
+    disassemble_code(code, 0, desc.reloc_info, desc.code_comments(), desc.jump_table_info(), names)
+}
