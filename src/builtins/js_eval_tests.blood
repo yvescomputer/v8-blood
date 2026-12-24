@@ -52,6 +52,8 @@ fn Lowering.list(mut l: Lowering, ids: v8.ast.NodeList) -> Val needs { Rt } {
     for i in 0..ids.len.to_u64() { fa_set(l.iso, a, i, l.node(l.ast.node_at(ids, i))) }
     a
 }
+/// A name for a variable that the parser made.
+fn Lowering.unnamed(l: Lowering, v: v8.ast.VarId) -> Val needs { Rt } { intern(l.iso, "%${v.ix()}") }
 fn token_code(t: v8.parsing.Token) -> Val { smi_u(t.to_u8().to_u64()) }
 fn Lowering.node(mut l: Lowering, n: v8.ast.NodeId) -> Val needs { Rt } {
     let iso = l.iso
@@ -68,7 +70,7 @@ fn Lowering.node(mut l: Lowering, n: v8.ast.NodeId) -> Val needs { Rt } {
             .TheHole => iso.the_hole(),
             _ => fatal<Val>("a literal the test evaluator does not know"),
         }]),
-        .VariableProxy { .. } => ev(iso, EV_NAME, [l.text(l.ast.proxy_name(n))]),
+        .VariableProxy { .. } => ev(iso, EV_NAME, [if l.ast.strings.length(l.ast.proxy_name(n)) == 0 { l.unnamed(l.ast.proxy_var(n)) } else { l.text(l.ast.proxy_name(n)) }]),
         .Property { obj, key } => {
             let o = l.node(obj)
             ev(iso, EV_PROPERTY, [o, l.node(key), iso.boolean(l.ast.has_flag(n, v8.ast.kNodeOptionalChainLink))])
@@ -97,14 +99,16 @@ fn Lowering.node(mut l: Lowering, n: v8.ast.NodeId) -> Val needs { Rt } {
         }
         .FunctionLiteral { index } => {
             let f = l.ast.functions[index.to_u64()]
-            let count = f.parameter_count.to_u64()
+            let count = l.ast.scopes[f.scope.ix()].params.len()
             let names = new_fixed_array(iso, count)
             for i in 0..count {
                 let v = l.ast.scopes[f.scope.ix()].params[i]
-                fa_set(iso, names, i, l.text(l.ast.vars[v.ix()].name))
+                let name = l.ast.vars[v.ix()].name
+                fa_set(iso, names, i, if l.ast.strings.length(name) == 0 { l.unnamed(v) } else { l.text(name) })
             }
             let body = l.list(f.body)
-            ev(iso, EV_FUNCTION, [names, body])
+            let kind = if is_arrow_function(l.ast.scopes[f.scope.ix()].function_kind.to_u32()) { 1 } else if f.syntax_kind == .AccessorOrMethod { 2 } else { 0 }
+            ev(iso, EV_FUNCTION, [names, body, smi_u(kind), iso.boolean(l.ast.scopes[f.scope.ix()].has_rest), smi_u(f.function_length.to_u64())])
         }
         .Assignment { op, target, value } => {
             let t = l.node(target)
@@ -250,7 +254,10 @@ fn call_closure(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
     let node = fa_get(n, 0)
     let scope = new_scope(iso, fa_get(n, 1))
     let names = part(node, 0)
-    for i in 0..fa_len(names) { let _ = set_own_property(iso, scope, key_of_name(iso, fa_get(names, i)), a.arg(iso, i), NONE)? }
+    for i in 0..fa_len(names) {
+        let v = if i + 1 == fa_len(names) && part(node, 3) == iso.boolean(true) { js_array_from(iso, a.rest(i)) } else { a.arg(iso, i) }
+        let _ = set_own_property(iso, scope, key_of_name(iso, fa_get(names, i)), v, NONE)?
+    }
     let arguments = new_js_array(iso, PACKED_ELEMENTS, 0, 0)
     for v in a.rest(0) { let _ = array_push(iso, arguments, [v])? }
     let _ = set_own_property(iso, scope, key_of_name(iso, iso.root(R_ARGUMENTS_STRING)), arguments, NONE)?
@@ -420,8 +427,11 @@ fn Frame.eval(mut f: Frame, n: Val) -> Val needs { Rt } fails { JsThrow } {
             o
         }
         EV_FUNCTION => {
-            let g = create_builtin_function(iso, iso.root(R_EMPTY_STRING), Sys.entry(entry_id(), |i, a| js(i, try call_closure(i, a))), fa_len(part(n, 0)), false)
-            let c = js_array_from(iso, [n, f.scope, iso.undefined()])
+            let entry = Sys.entry(entry_id(), |i, a| js(i, try call_closure(i, a)))
+            let name = iso.root(R_EMPTY_STRING)
+            let length = part(n, 4).usmi()
+            let g = if part(n, 2) == SMI_ZERO { create_constructor(iso, name, JS_OBJECT_TYPE, JS_OBJECT_SIZE + 32, 4, iso.the_hole(), entry, length) } else { create_builtin_function(iso, name, entry, length, false) }
+            let c = js_array_from(iso, [n, f.scope, if part(n, 2) == smi(1) { f.this } else { iso.undefined() }])
             add_property(iso, g, iso.root(R_ERROR_STACK_SYMBOL), c, DONT_ENUM)
             g
         }
@@ -562,8 +572,34 @@ fn hex4(c: u16) -> str {
     for i in 0u16..4 { out.push(digits[((c >> ((3 - i) * 4)) & 15).to_u64()]) }
     std.text.from_utf8_slice(out) ?? ""
 }
+/// Adds what programs need and nothing installs yet: the constants of the global object, and Symbol.
+fn complete_realm(iso: Iso) needs { Rt } {
+    let global = nc(iso, NC_GLOBAL_PROXY)
+    for (name, v) in [("undefined", iso.undefined()), ("NaN", iso.root(R_NAN_VALUE)), ("Infinity", iso.root(R_INFINITY_VALUE))] {
+        if !no_throw(iso, try has_property(iso, global, key(iso, name))) { define(iso, global, name, v, DONT_ENUM | DONT_DELETE | READ_ONLY) }
+    }
+    let symbol = global_constructor(iso, NC_SYMBOL_FUNCTION)
+    if !no_throw(iso, try has_property(iso, symbol, key(iso, "match"))) {
+        set_builtin_code(iso, symbol, Sys.entry(entry_id(), |i, a| js(i, try test_symbol(i, a))))
+        for (name, root) in [
+            ("iterator", R_ITERATOR_SYMBOL), ("match", R_MATCH_SYMBOL), ("matchAll", R_MATCH_ALL_SYMBOL), ("replace", R_REPLACE_SYMBOL), ("search", R_SEARCH_SYMBOL), ("split", R_SPLIT_SYMBOL),
+            ("species", R_SPECIES_SYMBOL), ("toPrimitive", R_TO_PRIMITIVE_SYMBOL), ("toStringTag", R_TO_STRING_TAG_SYMBOL),
+        ] { define(iso, symbol, name, iso.root(root), DONT_ENUM | DONT_DELETE | READ_ONLY) }
+    }
+    let iterators = nc(iso, NC_INITIAL_ITERATOR_PROTOTYPE)
+    if !no_throw(iso, try has_property(iso, iterators, key_of_name(iso, iso.root(R_ITERATOR_SYMBOL)))) {
+        let _ = install_function_as(iso, iterators, iso.root(R_ITERATOR_SYMBOL), "[Symbol.iterator]", Sys.entry(entry_id(), |i, a| a.receiver()), 0, true, DONT_ENUM)
+    }
+}
+fn test_symbol(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let s = to_string(iso, a.arg(iso, 0))?
+    let r = new_symbol(iso)
+    store_field(iso, r, SYMBOL_DESCRIPTION, s)
+    r
+}
 /// Runs cases, which are a program and what Node shows for it, and prints those that differ. Returns their number.
 fn count_failures(iso: Iso, cases: [(str, str)]) -> u64 needs { Rt } {
+    complete_realm(iso)
     let failures: u64 = 0
     for (source, expected) in cases {
         let r = match try js_eval(iso, source) {
