@@ -98,3 +98,4 @@ JSON.parse("{a")
 Error.prepareStackTrace = (e, s) => [String(e), s.length > 0, typeof s[0].getLineNumber(), s[0].getFunctionName(), s[0].isNative(), s[0].isToplevel()]; function f() { return new Error("z").stack }; let r = f(); Error.prepareStackTrace = undefined; r
 function f() { let o = {}; Error.captureStackTrace(o, f); return o.stack }; function g() { return f() }; [f().includes("at f ("), g().includes("at f ("), g().includes("at g (")]
 let o = {}; Error.captureStackTrace(o); o.stack.split("\n")[0]
+let a = "a"; try { while (true) a += a } catch (e) { var m = [e.message] } try { a in a } catch (e) { m.push(e.name, e.message) } m
