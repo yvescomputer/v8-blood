@@ -1,0 +1,542 @@
+/// Lookups: finding a property along the prototype chain, and changing it where it was found.
+/// Port of V8 src/objects/lookup.h, lookup-inl.h and src/objects/lookup.cc.
+/// Interceptors, access checks and WebAssembly objects are the parts of V8's iterator that only an embedder can create; a map that
+/// asks for access checks traps.
+namespace v8
+
+pub const NO_INDEX: u64 = 0xffff_ffff_ffff_ffff
+/// JSObject::kMaxElementIndex: larger integer indices are only elements of typed arrays.
+pub const MAX_ELEMENT_INDEX: u64 = 0xffff_fffe
+/// Stands for "no object" where V8 has a null handle.
+pub const NO_VAL: Val = Val { bits: 1 }
+
+/// LookupIterator::State
+@derive(Copy, Eq)
+pub enum LookupState {
+    NotFound
+    /// The last object in the chain was a typed array and the index or numeric string is not in it: the lookup ends.
+    TypedArrayIndexNotFound
+    JsProxy
+    ModuleNamespace
+    Accessor
+    Data
+    /// The property is about to be added: the transition is known.
+    Transition
+    /// A character or the length of a string that is not wrapped.
+    StringStart
+}
+
+/// PropertyKey: a unique name or an integer index. The name of an index may be missing.
+@derive(Copy)
+pub struct Key { name: Val, index: u64 }
+
+pub fn key_of_index(i: u64) -> Key { Key { name: NO_VAL, index: i } }
+/// The key for a Name, which may be an index.
+pub fn key_of_name(iso: Iso, n: Val) -> Key needs { Rt } {
+    if is_string(n) {
+        let i = string_as_integer_index(iso, n)
+        if i != NOT_FOUND { return Key { name: n, index: i } }
+    }
+    Key { name: unique_name(iso, n), index: NO_INDEX }
+}
+/// Object::ToIntegerIndex, for numbers
+fn number_as_integer_index(v: Val) -> u64 needs { std.Unsafe } {
+    if v.is_smi() { return if v.smi() >= 0 { v.usmi() } else { NO_INDEX } }
+    if !is_heap_number(v) { return NO_INDEX }
+    let x = v.f64_at(HEAP_NUMBER_VALUE)
+    if !(x >= 0.0 && x <= 9007199254740991.0) { return NO_INDEX }
+    let i = x.to_u64()
+    if i.to_f64() == x { i } else { NO_INDEX }
+}
+/// The key for a Name or a Number.
+pub fn key_of_value(iso: Iso, v: Val) -> Key needs { Rt } {
+    let i = number_as_integer_index(v)
+    if i != NO_INDEX { return key_of_index(i) }
+    key_of_name(iso, if is_number(v) { number_to_string(iso, v) } else { v })
+}
+/// PropertyKey::PropertyKey(isolate, key, success): any value as a property key.
+pub fn key_from(iso: Iso, v: Val) -> Key needs { Rt } fails { JsThrow } {
+    let i = number_as_integer_index(v)
+    if i != NO_INDEX { return key_of_index(i) }
+    key_of_name(iso, to_name(iso, v)?)
+}
+pub fn Key.is_element(k: Key) -> bool { k.index != NO_INDEX }
+/// PropertyKey::GetName
+pub fn Key.get_name(k: Key, iso: Iso) -> Val needs { Rt } { if k.name == NO_VAL { index_to_string(iso, k.index) } else { k.name } }
+
+/// LookupIterator
+pub struct Lookup {
+    iso: Iso,
+    receiver: Val,
+    /// Where the search starts; differs from the receiver for super properties.
+    start: Val,
+    holder: Val,
+    name: Val,
+    index: u64,
+    state: LookupState,
+    details: Details,
+    /// The descriptor, dictionary entry or element entry.
+    number: u64,
+    transition: Val,
+    /// Whether only the start object is searched.
+    own: bool,
+}
+
+pub fn lookup_from(iso: Iso, receiver: Val, k: Key, start: Val, own: bool) -> Lookup needs { Rt } {
+    let l = Lookup { iso: iso, receiver: receiver, start: start, holder: start, name: k.name, index: k.index, state: .NotFound, details: Details { bits: 0 }, number: NOT_FOUND, transition: NO_VAL, own: own }
+    if k.index != NO_INDEX {
+        // If we're not looking at a typed array, a large index is handled as a name.
+        if k.index > MAX_ELEMENT_INDEX && !is_js_typed_array(start) { l.name = unique_name(iso, k.get_name(iso)) } else if k.name != NO_VAL && !is_internalized(k.name) { l.name = NO_VAL }
+    } else {
+        l.name = unique_name(iso, k.name)
+        // Private symbols are never looked up on the prototype chain.
+        if is_any_private(l.name) { l.own = true }
+    }
+    l.begin()
+    l
+}
+pub fn lookup(iso: Iso, receiver: Val, k: Key) -> Lookup needs { Rt } { lookup_from(iso, receiver, k, receiver, false) }
+pub fn lookup_own(iso: Iso, receiver: Val, k: Key) -> Lookup needs { Rt } { lookup_from(iso, receiver, k, receiver, true) }
+
+pub fn Lookup.is_element(l: Lookup) -> bool { l.index != NO_INDEX }
+/// IsElement(object): whether the key names an element of the object.
+pub fn Lookup.is_element_of(l: Lookup, o: Val) -> bool needs { std.Unsafe } { l.index <= MAX_ELEMENT_INDEX || (l.index != NO_INDEX && is_typed_array_or_rab_gsab_kind(js_elements_kind(o))) }
+pub fn Lookup.is_found(l: Lookup) -> bool { l.state != .NotFound }
+pub fn Lookup.key(l: Lookup) -> Key { Key { name: l.name, index: l.index } }
+/// GetName
+pub fn Lookup.get_name(mut l: Lookup) -> Val needs { Rt } {
+    if l.name == NO_VAL { l.name = index_to_string(l.iso, l.index) }
+    l.name
+}
+fn Lookup.is_private(l: Lookup) -> bool needs { std.Unsafe } { l.index == NO_INDEX && is_any_private(l.name) }
+
+/// LookupIterator::Start
+fn Lookup.begin(mut l: Lookup) needs { Rt } {
+    let iso = l.iso
+    l.number = NOT_FOUND
+    if is_js_receiver(l.start) { l.holder = l.start } else {
+        if is_string(l.start) && ((l.index == NO_INDEX && l.name == iso.root(R_LENGTH_STRING)) || l.index < str_len(l.start)) {
+            l.state = .StringStart
+            return
+        }
+        if l.own {
+            l.state = .NotFound
+            return
+        }
+        let m = if l.start.is_smi() { iso.root(R_HEAP_NUMBER_MAP) } else { l.start.map() }
+        l.holder = map_prototype(prototype_chain_root_map(iso, m))
+        check(is_js_receiver(l.holder), "a property of undefined or null")
+    }
+    l.state = l.look_in(l.holder, .NotFound)
+    if !l.is_found() { l.next_internal() }
+}
+/// LookupIterator::Next
+pub fn Lookup.next(mut l: Lookup) needs { Rt } {
+    let before = l.state
+    l.state = .NotFound
+    if before == .ModuleNamespace {
+        l.state = l.look_in(l.holder, before)
+        if l.is_found() { return }
+    }
+    l.next_internal()
+}
+/// LookupIterator::NextInternal
+fn Lookup.next_internal(mut l: Lookup) needs { Rt } {
+    let o = l.holder
+    while true {
+        let m = o.map()
+        let p = map_prototype(m)
+        if p == l.iso.null() || (l.own && !has_type(o, JS_GLOBAL_PROXY_TYPE)) {
+            l.state = .NotFound
+            l.holder = o
+            return
+        }
+        o = p
+        l.state = l.look_in(o, .NotFound)
+        if l.is_found() {
+            l.holder = o
+            return
+        }
+    }
+}
+/// LookupIterator::Restart
+pub fn Lookup.restart(mut l: Lookup) needs { Rt } {
+    l.details = Details { bits: 0 }
+    l.begin()
+}
+/// LookupIterator::NotFound
+fn Lookup.not_found(l: Lookup, o: Val) -> LookupState needs { Rt } {
+    if !is_js_typed_array(o) { return .NotFound }
+    if l.index != NO_INDEX { return .TypedArrayIndexNotFound }
+    if is_string(l.name) && is_special_index(l.iso, l.name) { .TypedArrayIndexNotFound } else { .NotFound }
+}
+/// LookupInHolder, LookupInSpecialHolder and LookupInRegularHolder. `after` is the state the object was left in.
+fn Lookup.look_in(mut l: Lookup, o: Val, after: LookupState) -> LookupState needs { Rt } {
+    let iso = l.iso
+    let m = o.map()
+    if is_special_receiver_type(map_type(m)) {
+        if after == .NotFound && !l.is_private() {
+            if map_type(m) == JS_PROXY_TYPE { return .JsProxy }
+            if is_module_namespace(o) { return .ModuleNamespace }
+        }
+        if map_bits1(m, MAP_IS_ACCESS_CHECK_NEEDED) { return unimplemented<LookupState>("access checks") }
+        if map_type(m) == JS_GLOBAL_OBJECT_TYPE && !l.is_element_of(o) {
+            let d = global_dictionary(o)
+            l.number = gd_find(iso, d, l.name)
+            if l.number == NOT_FOUND || cell_value(gd_cell(d, l.number)) == iso.root(R_PROPERTY_CELL_HOLE_VALUE) { return .NotFound }
+            l.details = gd_details(d, l.number)
+            return if l.details.is_accessor() { .Accessor } else { .Data }
+        }
+        if map_type(m) == JS_PROXY_TYPE && l.is_element() { return .NotFound }
+    }
+    if l.is_element_of(o) {
+        l.number = element_entry(iso, o, l.index)
+        if l.number == NOT_FOUND { return if is_js_typed_array(o) { .TypedArrayIndexNotFound } else { .NotFound } }
+        l.details = element_details(o, l.number)
+    } else if !map_is_dictionary(m) {
+        let d = map_descriptors(m)
+        l.number = da_search(iso, d, l.name, map_own_descriptors(m))
+        if l.number == NOT_FOUND { return l.not_found(o) }
+        l.details = da_details(d, l.number)
+    } else {
+        let d = property_dictionary(iso, o)
+        l.number = nd_find(iso, d, l.name)
+        if l.number == NOT_FOUND { return l.not_found(o) }
+        l.details = nd_details(d, l.number)
+    }
+    if l.details.is_accessor() { .Accessor } else { .Data }
+}
+fn is_module_namespace(o: Val) -> bool needs { std.Unsafe } { has_type(o, JS_MODULE_NAMESPACE_TYPE) || has_type(o, JS_DEFERRED_MODULE_NAMESPACE_TYPE) }
+/// IsSpecialIndex: whether a string is the canonical form of a number that is not an integer index.
+pub fn is_special_index(iso: Iso, s: Val) -> bool needs { Rt } {
+    let n = str_len(s)
+    if n == 0 { return false }
+    // A canonical number starts with a digit, a minus sign, or the first letter of NaN or Infinity.
+    let c = char_at(s, 0)
+    if !((c >= 48 && c <= 57) || c == 45 || c == 73 || c == 78) { return false }
+    let units = flat_chars(flatten(iso, s)).to_units()
+    v8.numbers.is_special_index(units.view_of())
+}
+/// ReloadPropertyInformation
+fn Lookup.reload(mut l: Lookup) needs { Rt } { l.state = l.look_in(l.holder, .ModuleNamespace) }
+/// LookupIterator::RecheckTypedArrayBounds: after user code ran.
+pub fn Lookup.recheck_typed_array_bounds(mut l: Lookup) needs { Rt } {
+    if !l.is_element_of(l.holder) { return }
+    l.number = element_entry(l.iso, l.holder, l.index)
+    if l.number == NOT_FOUND { return }
+    l.details = element_details(l.holder, l.number)
+    l.state = .Data
+}
+/// GetStoreTarget: the global object behind a global proxy.
+pub fn Lookup.store_target(l: Lookup) -> Val needs { std.Unsafe } {
+    if is_js_global_proxy(l.receiver) {
+        let p = map_prototype(l.receiver.map())
+        if is_js_global_object(p) { return p }
+    }
+    l.receiver
+}
+/// HolderIsReceiver
+pub fn Lookup.holder_is_receiver(l: Lookup) -> bool { l.own || l.receiver == l.holder }
+/// HolderIsReceiverOrHiddenPrototype
+pub fn Lookup.holder_is_receiver_or_hidden(l: Lookup) -> bool needs { std.Unsafe } { l.holder_is_receiver() || (is_js_global_proxy(l.receiver) && map_prototype(l.receiver.map()) == l.holder) }
+/// GetReceiverMap
+pub fn Lookup.receiver_map(l: Lookup) -> Val needs { std.Unsafe } { if l.receiver.is_smi() { l.iso.root(R_HEAP_NUMBER_MAP) } else { l.receiver.map() } }
+/// ExtendingNonExtensible. The flag js_nonextensible_applies_to_private is off.
+pub fn Lookup.extending_non_extensible(l: Lookup, receiver: Val) -> bool needs { std.Unsafe } { !map_bits3(receiver.map(), MAP3_IS_EXTENSIBLE) && !l.is_private() }
+
+// ---- values
+
+/// FetchValue, GetDataValue, GetAccessors
+pub fn Lookup.value(l: Lookup) -> Val needs { Rt } {
+    let iso = l.iso
+    let o = l.holder
+    if l.state == .StringStart {
+        if l.index != NO_INDEX { return single_character_string(iso, char_at(flatten(iso, l.start), l.index)) }
+        return smi_u(str_len(l.start))
+    }
+    if l.is_element_of(o) { return element_get(iso, o, l.number) }
+    if is_js_global_object(o) { return cell_value(gd_cell(global_dictionary(o), l.number)) }
+    if map_is_dictionary(o.map()) { return nd_value(property_dictionary(iso, o), l.number) }
+    if l.details.location() == LOCATION_FIELD { return field_value(iso, o, l.details) }
+    da_strong_value(map_descriptors(o.map()), l.number)
+}
+/// WriteDataValue
+pub fn Lookup.write_value(l: Lookup, v: Val) needs { Rt } {
+    let o = l.holder
+    if l.is_element_of(o) { return element_set(l.iso, o, l.number, v) }
+    if !map_is_dictionary(o.map()) {
+        if l.details.location() == LOCATION_FIELD { write_to_field(l.iso, o, l.details, v) }
+        return
+    }
+    // PropertyCell::PrepareForAndSetValue already wrote the value into the cell.
+    if !is_js_global_object(o) { nd_set_value(l.iso, property_dictionary(l.iso, o), l.number, v) }
+}
+/// GetPropertyCell
+pub fn Lookup.property_cell(l: Lookup) -> Val needs { std.Unsafe } { gd_cell(global_dictionary(l.holder), l.number) }
+/// CanStayConst
+fn Lookup.can_stay_const(l: Lookup, v: Val) -> bool needs { std.Unsafe } {
+    let hole = l.iso.root(R_UNINITIALIZED_VALUE)
+    if v == hole { return true }
+    let old = raw_field(l.iso, l.holder, l.details)
+    if l.details.representation() == REP_DOUBLE { return is_number(v) && is_uninitialized_double(l.iso, old) }
+    old == hole
+}
+
+// ---- changing the property that was found
+
+/// PrepareForDataProperty: makes sure that the property can hold the value.
+pub fn Lookup.prepare_for_value(mut l: Lookup, v: Val) needs { Rt } {
+    let iso = l.iso
+    let o = l.holder
+    if is_js_proxy(o) { return }
+    if l.is_element_of(o) {
+        let kind = js_elements_kind(o)
+        if is_typed_array_or_rab_gsab_kind(kind) || !(kind <= HOLEY_FROZEN_ELEMENTS) { return }
+        let to = optimal_elements_kind(iso, v)
+        if is_holey_kind(kind) { to = holey_kind(to) }
+        to = more_general_kind(kind, to)
+        if kind != to { transition_elements_kind(iso, o, to) }
+        // Copy the backing store if it is copy-on-write.
+        if !is_double_kind(to) { ensure_writable_elements(iso, o) }
+        return
+    }
+    if is_js_global_object(o) {
+        let d = global_dictionary(o)
+        l.details = gd_details(d, l.number)
+        let _ = cell_prepare_and_set(iso, d, l.number, v, l.details)
+        return
+    }
+    let constness = CONST
+    if l.details.constness() == CONST {
+        if has_fast_properties(o) { if !l.can_stay_const(v) { constness = MUTABLE } } else {
+            let d = property_dictionary(iso, o)
+            let old = nd_value(d, l.number)
+            // DictCanStayConst
+            if v != iso.root(R_UNINITIALIZED_VALUE) && old != iso.root(R_UNINITIALIZED_VALUE) && old != v {
+                l.details = l.details.with_constness(MUTABLE)
+                nd_set_details(d, l.number, l.details)
+            }
+            return
+        }
+    } else { constness = MUTABLE }
+    if !has_fast_properties(o) { return }
+    let old = o.map()
+    let new = map_update(iso, old)
+    if !map_is_dictionary(new) {
+        new = map_prepare_for_data_property(iso, new, l.number, constness, v)
+        if old == new {
+            // Update the property details if the representation was None or the constness changed.
+            if l.details.constness() != constness || l.details.representation() == REP_NONE { l.details = da_details(map_descriptors(new), l.number) }
+            return
+        }
+    }
+    migrate_to_map(iso, o, new)
+    l.reload()
+    if map_is_dictionary(new) && constness == MUTABLE {
+        l.details = l.details.with_constness(MUTABLE)
+        nd_set_details(property_dictionary(iso, o), l.number, l.details)
+    }
+}
+/// ReconfigureDataProperty: gives the property that was found another value and other attributes.
+pub fn Lookup.reconfigure_data(mut l: Lookup, v: Val, attributes: u32) needs { Rt } {
+    let iso = l.iso
+    let o = l.holder
+    if is_js_proxy(o) { return }
+    if l.is_element_of(o) {
+        element_reconfigure(iso, o, l.number, v, attributes)
+        l.reload()
+    } else if has_fast_properties(o) {
+        let m = reconfigure_existing_property(iso, o.map(), l.number, attributes, MUTABLE)
+        if !map_is_dictionary(m) { m = map_prepare_for_data_property(iso, m, l.number, MUTABLE, v) }
+        migrate_to_map(iso, o, m)
+        l.reload()
+    }
+    if !l.is_element_of(o) && !has_fast_properties(o) {
+        let before = l.details.attributes()
+        if map_is_prototype(o.map()) && ((before & READ_ONLY == 0 && attributes & READ_ONLY != 0) || before & DONT_ENUM != attributes & DONT_ENUM) { invalidate_prototype_chains(iso, o.map()) }
+        if is_js_global_object(o) {
+            l.details = cell_property_details(cell_prepare_and_set(iso, global_dictionary(o), l.number, v, cell_details(KIND_DATA, attributes, CELL_MUTABLE)))
+        } else {
+            let d = property_dictionary(iso, o)
+            l.details = dictionary_details(KIND_DATA, attributes, MUTABLE).with_index(nd_details(d, l.number).dictionary_index())
+            nd_set_value(iso, d, l.number, v)
+            nd_set_details(d, l.number, l.details)
+        }
+        l.state = .Data
+    }
+    l.write_value(v)
+}
+
+// ---- adding a property
+
+/// PrepareTransitionToDataProperty
+pub fn Lookup.prepare_transition(mut l: Lookup, o: Val, v: Val, attributes0: u32, keyed: bool) needs { Rt } {
+    if l.state == .Transition { return }
+    let iso = l.iso
+    let attributes = if l.is_private() { attributes0 | DONT_ENUM } else { attributes0 }
+    let m = map_update(iso, o.map())
+    l.state = .Transition
+    if map_is_dictionary(m) {
+        if map_type(m) == JS_GLOBAL_OBJECT_TYPE {
+            l.details = cell_details(KIND_DATA, attributes, cell_initial_type(iso, v))
+            l.transition = new_property_cell(iso, l.name, l.details, v)
+        } else {
+            // Don't set enumeration index (it will be set during value store).
+            l.details = dictionary_details(KIND_DATA, attributes, CONST)
+            l.transition = m
+        }
+        return
+    }
+    let t = map_transition_to_data_property(iso, m, l.name, v, attributes, CONST, keyed)
+    l.transition = t
+    l.details = if map_is_dictionary(t) { dictionary_details(KIND_DATA, attributes, CONST) } else { da_details(map_descriptors(t), map_own_descriptors(t) - 1) }
+}
+/// ApplyTransitionToDataProperty
+pub fn Lookup.apply_transition(mut l: Lookup, o: Val) needs { Rt } {
+    let iso = l.iso
+    l.holder = o
+    if is_js_global_object(o) {
+        invalidate_prototype_chains(iso, o.map())
+        // Install a property cell.
+        let d = gd_add(iso, global_dictionary(o), l.name, l.transition)
+        store_field(iso, o, JS_RECEIVER_PROPERTIES_OR_HASH, d)
+        l.number = gd_find(iso, d, l.name)
+        l.details = cell_property_details(l.transition)
+        l.state = .Data
+        return
+    }
+    let t = l.transition
+    let simple = map_back_pointer(t) == o.map()
+    if !l.own && !map_is_dictionary(t) && !map_is_prototype(t) && !map_validity_cell_is_valid(t) {
+        // Only LookupIterator instances with DEFAULT (full prototype chain) configuration can produce valid transition handler maps.
+        store_field(iso, t, MAP_PROTOTYPE_VALIDITY_CELL, get_or_create_validity_cell(iso, t))
+    }
+    if !is_js_proxy(o) { migrate_to_map(iso, o, t) }
+    if simple {
+        l.number = map_own_descriptors(t) - 1
+        l.details = da_details(map_descriptors(t), l.number)
+        l.state = .Data
+    } else if map_is_dictionary(o.map()) {
+        if map_is_prototype(o.map()) && is_js_object(o) { invalidate_prototype_chains(iso, o.map()) }
+        let d = nd_add(iso, property_dictionary(iso, o), l.name, iso.root(R_UNINITIALIZED_VALUE), l.details)
+        set_properties(iso, o, d)
+        if is_interesting_name(iso, l.name) { nd_set_may_have_interesting(d, true) }
+        l.number = nd_find(iso, d, l.name)
+        l.details = nd_details(d, l.number)
+        l.state = .Data
+    } else { l.reload() }
+}
+/// JSReceiver::DeleteNormalizedProperty
+fn delete_normalized_property(iso: Iso, o: Val, e: u64) needs { Rt } {
+    if map_is_prototype(o.map()) && is_js_object(o) { invalidate_prototype_chains(iso, o.map()) }
+    if is_js_global_object(o) {
+        let d = global_dictionary(o)
+        let c = gd_cell(d, e)
+        store_field(iso, o, JS_RECEIVER_PROPERTIES_OR_HASH, gd_delete(iso, d, e))
+        return cell_clear_and_invalidate(iso, c)
+    }
+    set_properties(iso, o, nd_delete(iso, property_dictionary(iso, o), e))
+}
+/// LookupIterator::Delete
+pub fn Lookup.delete(mut l: Lookup) needs { Rt } {
+    let iso = l.iso
+    let o = l.holder
+    if l.is_element_of(o) { element_delete(iso, o, l.number) } else {
+        if has_fast_properties(o) {
+            normalize_properties(iso, o, if map_is_prototype(o.map()) { KEEP_INOBJECT_PROPERTIES } else { CLEAR_INOBJECT_PROPERTIES }, 0, true)
+            l.reload()
+        }
+        delete_normalized_property(iso, o, l.number)
+        if is_js_object(o) { reoptimize_if_prototype(iso, o) }
+    }
+    l.state = .NotFound
+}
+/// LookupIterator::TransitionToAccessorProperty. A getter or setter that is null stays what it was.
+pub fn Lookup.transition_to_accessor(mut l: Lookup, getter: Val, setter: Val, attributes: u32) needs { Rt } {
+    let iso = l.iso
+    let o = l.store_target()
+    if !l.is_element_of(o) && !map_is_dictionary(o.map()) {
+        let old = o.map()
+        if l.holder != o {
+            l.holder = o
+            l.state = .NotFound
+        }
+        let m = map_transition_to_accessor_property(iso, old, l.name, if l.state == .NotFound { NOT_FOUND } else { l.number }, getter, setter, attributes)
+        let simple = map_back_pointer(m) == old
+        migrate_to_map(iso, o, m)
+        if simple {
+            l.number = map_own_descriptors(m) - 1
+            l.details = da_details(map_descriptors(m), l.number)
+            l.state = .Accessor
+            return
+        }
+        l.reload()
+        if !map_is_dictionary(m) { return }
+    }
+    let pair = NO_VAL
+    if l.state == .Accessor && has_type(l.value(), ACCESSOR_PAIR_TYPE) {
+        pair = l.value()
+        // If the component and attributes are identical, nothing has to be done.
+        if pair.f(ACCESSOR_PAIR_GETTER) == getter && pair.f(ACCESSOR_PAIR_SETTER) == setter {
+            if l.details.attributes() == attributes {
+                if !l.is_element_of(o) { reoptimize_if_prototype(iso, o) }
+                return
+            }
+        } else {
+            pair = new_accessor_pair(iso, pair.f(ACCESSOR_PAIR_GETTER), pair.f(ACCESSOR_PAIR_SETTER))
+            accessor_pair_set(iso, pair, getter, setter)
+        }
+    } else {
+        pair = new_accessor_pair(iso, iso.null(), iso.null())
+        accessor_pair_set(iso, pair, getter, setter)
+    }
+    l.transition_to_pair(pair, attributes)
+}
+/// LookupIterator::TransitionToAccessorPair: for an AccessorPair or an AccessorInfo
+pub fn Lookup.transition_to_pair(mut l: Lookup, pair: Val, attributes: u32) needs { Rt } {
+    let iso = l.iso
+    let o = l.store_target()
+    l.holder = o
+    if l.is_element_of(o) {
+        // TODO(verwaest): Move code into the element accessor.
+        let d = num_set(iso, normalize_elements(iso, o), l.index.to_u32(), pair, o, dictionary_details(KIND_ACCESSOR, attributes, MUTABLE))
+        require_slow_elements(iso, o, d)
+        if js_elements_kind(o) == SLOW_SLOPPY_ARGUMENTS_ELEMENTS {
+            let store = js_elements(o)
+            if l.number != NOT_FOUND && l.number < sloppy_mapped_len(store) { sloppy_set_mapped(iso, store, l.number, iso.the_hole()) }
+            sloppy_set_arguments(iso, store, d)
+        } else { set_elements(iso, o, d) }
+        return l.reload()
+    }
+    let prototype = map_is_prototype(o.map())
+    if prototype { invalidate_prototype_chains(iso, o.map()) }
+    // Normalize object to make this operation simple.
+    normalize_properties(iso, o, if prototype { KEEP_INOBJECT_PROPERTIES } else { CLEAR_INOBJECT_PROPERTIES }, 0, true)
+    set_normalized_property(iso, o, l.name, pair, dictionary_details(KIND_ACCESSOR, attributes, MUTABLE))
+    reoptimize_if_prototype(iso, o)
+    l.reload()
+}
+/// JSObject::SetNormalizedProperty
+pub fn set_normalized_property(iso: Iso, o: Val, name0: Val, v: Val, details: Details) needs { Rt } {
+    let name = unique_name(iso, name0)
+    if is_js_global_object(o) {
+        let d = global_dictionary(o)
+        let e = gd_find(iso, d, name)
+        if e == NOT_FOUND {
+            let c = new_property_cell(iso, name, details.with_cell_type(cell_initial_type(iso, v)), v)
+            return store_field(iso, o, JS_RECEIVER_PROPERTIES_OR_HASH, gd_add(iso, d, name, c))
+        }
+        let _ = cell_prepare_and_set(iso, d, e, v, details)
+        return
+    }
+    let d = property_dictionary(iso, o)
+    let e = nd_find(iso, d, name)
+    if e == NOT_FOUND {
+        d = nd_add(iso, d, name, v, details)
+        set_properties(iso, o, d)
+    } else {
+        nd_set_value(iso, d, e, v)
+        nd_set_details(d, e, details.with_index(nd_details(d, e).dictionary_index()))
+    }
+    if is_interesting_name(iso, name) { nd_set_may_have_interesting(d, true) }
+}
