@@ -1,0 +1,274 @@
+/// Port of V8 src/strings/unicode.h, src/strings/unicode-inl.h, src/strings/unicode.cc
+///
+/// The tables V8 keeps for builds without ICU (`#ifndef V8_INTL_SUPPORT`) are not here: V8 itself refuses to
+/// build that way (`char-predicates.cc` has an `#error`), and `unicode_tables.blood` holds the ICU properties.
+namespace v8.strings
+
+pub const kMaxCodePoint: u32 = 0x10FFFF
+pub const kMaxNonSurrogateCharCode: u32 = 0xFFFF
+pub const kMaxLatin1: u32 = 0xFF
+
+/// Signals an invalid sequence when converting to or from UTF-8.
+pub const kBadChar: u32 = 0xFFFD
+pub const kBufferEmpty: u32 = 0
+/// Any non-valid code point: the incremental decoder needs more bytes.
+pub const kIncomplete: u32 = 0xFFFFFFFC
+pub const kMaxOneByteChar: u32 = 0x7F
+pub const kMaxTwoByteChar: u32 = 0x7FF
+pub const kMaxThreeByteChar: u32 = 0xFFFF
+/// `Utf16::kNoPreviousCharacter`.
+pub const kNoPreviousCharacter: u32 = 0xFFFFFFFF
+pub const kSizeOfUnmatchedSurrogate: u64 = 3
+pub const kBytesSavedByCombiningSurrogates: u64 = 2
+
+@inline pub fn is_lead_surrogate(c: u32) -> bool { c & 0x1FFC00 == 0xD800 }
+@inline pub fn is_trail_surrogate(c: u32) -> bool { c & 0x1FFC00 == 0xDC00 }
+@inline pub fn is_surrogate_pair(lead: u32, trail: u32) -> bool { is_lead_surrogate(lead) && is_trail_surrogate(trail) }
+@inline pub fn combine_surrogate_pair(lead: u32, trail: u32) -> u32 {
+    0x10000 + ((lead & 0x3FF) << 10) + (trail & 0x3FF)
+}
+@inline pub fn lead_surrogate(c: u32) -> u16 { (0xD800 + (((c - 0x10000) >> 10) & 0x3FF)).to_u16() }
+@inline pub fn trail_surrogate(c: u32) -> u16 { (0xDC00 + (c & 0x3FF)).to_u16() }
+
+@inline pub fn is_line_terminator(c: u32) -> bool { c == 0x0A || c == 0x0D || c == 0x2028 || c == 0x2029 }
+@inline pub fn is_string_literal_line_terminator(c: u32) -> bool { c == 0x0A || c == 0x0D }
+
+/// Whether a UTF-16 string has a surrogate that is not part of a pair.
+pub fn has_unpaired_surrogate(s: [u16]) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s[i].to_u32()
+        if is_lead_surrogate(c) {
+            if i + 1 >= s.len() || !is_trail_surrogate(s[i + 1].to_u32()) { return true }
+            i += 1
+        } else if is_trail_surrogate(c) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// The string with U+FFFD for every surrogate that is not part of a pair.
+pub fn replace_unpaired_surrogates(s: [u16]) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity<u16>(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s[i].to_u32()
+        if is_lead_surrogate(c) && i + 1 < s.len() && is_trail_surrogate(s[i + 1].to_u32()) {
+            out.push(s[i])
+            out.push(s[i + 1])
+            i += 2
+            continue
+        }
+        out.push(if is_lead_surrogate(c) || is_trail_surrogate(c) { 0xFFFD } else { s[i] })
+        i += 1
+    }
+    out
+}
+
+/// The states of the UTF-8 decoding automaton (`Utf8DfaDecoder::State`).
+pub const kUtf8Reject: u8 = 0
+pub const kUtf8Accept: u8 = 12
+
+const kUtf8Transitions: [u8; 128] = [
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    9, 9, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
+    4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
+    10, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 6, 5, 5,
+    11, 7, 7, 7, 8, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9,
+]
+
+const kUtf8States: [u8; 108] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    12, 0, 0, 0, 24, 36, 48, 60, 72, 0, 84, 96,
+    0, 12, 12, 12, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 24, 24, 24, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 24, 24, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 36, 36, 36, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 36, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 24, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 36, 36, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+/// One step of the automaton (`Utf8DfaDecoder::Decode`).
+@inline pub fn utf8_dfa_decode(byte: u8, mut state: u8, mut buffer: u32) -> () {
+    let kind: u8 = if byte < 0x80 { 0 } else { kUtf8Transitions[(byte - 0x80).to_u64()] }
+    state = kUtf8States[(state + kind).to_u64()]
+    buffer = (buffer << 6) | (byte.to_u32() & (0x7Fu32 >> (kind >> 1).to_u32()))
+}
+
+const kWtf8Transitions: [u8; 128] = [
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    8, 8, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
+    4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
+    9, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
+    10, 6, 6, 6, 7, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
+]
+
+const kWtf8States: [u8; 88] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    11, 0, 0, 0, 22, 33, 44, 55, 0, 66, 77,
+    0, 11, 11, 11, 0, 0, 0, 0, 0, 0, 0,
+    0, 22, 22, 22, 0, 0, 0, 0, 0, 0, 0,
+    0, 33, 33, 33, 0, 0, 0, 0, 0, 0, 0,
+    0, 33, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 22, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 33, 33, 0, 0, 0, 0, 0, 0, 0,
+]
+
+pub const kWtf8Accept: u8 = 11
+
+/// One step of the generalized automaton, which lets surrogates through (`GeneralizedUtf8DfaDecoder::Decode`).
+@inline pub fn wtf8_dfa_decode(byte: u8, mut state: u8, mut buffer: u32) -> () {
+    let kind: u8 = if byte < 0x80 { 0 } else { kWtf8Transitions[(byte - 0x80).to_u64()] }
+    state = kWtf8States[(state + kind).to_u64()]
+    buffer = (buffer << 6) | (byte.to_u32() & (0x7Fu32 >> (kind >> 1).to_u32()))
+}
+
+/// Decodes the byte at `cursor` and moves on (`Utf8::ValueOfIncremental`): the code point, `kIncomplete`, or
+/// `kBadChar` for an invalid sequence. Finish a stream with [[utf8_value_of_incremental_finish]].
+pub fn utf8_value_of_incremental(bytes: [u8], mut cursor: u64, mut state: u8, mut buffer: u32) -> u32 {
+    let old_state = state
+    let next = bytes[cursor]
+    cursor += 1
+    if next < 0x80 && old_state == kUtf8Accept { return next.to_u32() }
+    utf8_dfa_decode(next, mut state, mut buffer)
+    if state == kUtf8Accept {
+        let t = buffer
+        buffer = 0
+        return t
+    }
+    if state == kUtf8Reject {
+        state = kUtf8Accept
+        buffer = 0
+        // A bad byte that was to continue a sequence is read again from the initial state.
+        if old_state != kUtf8Accept { cursor -= 1 }
+        return kBadChar
+    }
+    kIncomplete
+}
+
+/// Ends incremental decoding: an unfinished sequence becomes a replacement character.
+pub fn utf8_value_of_incremental_finish(mut state: u8) -> u32 {
+    if state == kUtf8Accept { return kBufferEmpty }
+    state = kUtf8Accept
+    kBadChar
+}
+
+/// Decodes one code point at `cursor` and moves past it (`Utf8::ValueOf`).
+pub fn utf8_value_of(bytes: [u8], mut cursor: u64) -> u32 {
+    if cursor >= bytes.len() { return kBadChar }
+    let state = kUtf8Accept
+    let buffer: u32 = 0
+    let t = utf8_value_of_incremental(bytes, mut cursor, mut state, mut buffer)
+    while cursor < bytes.len() && t == kIncomplete {
+        t = utf8_value_of_incremental(bytes, mut cursor, mut state, mut buffer)
+    }
+    if state == kUtf8Accept { t } else { kBadChar }
+}
+
+/// Bytes that `c` adds to a UTF-8 string after `previous` (`Utf8::Length`).
+pub fn utf8_length(c: u32, previous: u32) -> u64 {
+    if c <= kMaxOneByteChar { return 1 }
+    if c <= kMaxTwoByteChar { return 2 }
+    if c <= kMaxThreeByteChar {
+        return if is_surrogate_pair(previous, c) { kSizeOfUnmatchedSurrogate - kBytesSavedByCombiningSurrogates } else { 3 }
+    }
+    4
+}
+
+/// Appends `c` as UTF-8 (`Utf8::Encode`). A trail surrogate after its lead replaces the three bytes the lead took.
+pub fn utf8_encode(mut out: Vec<u8>, c: u32, previous: u32, replace_invalid: bool) -> () {
+    if c <= kMaxOneByteChar {
+        out.push(c.to_u8())
+    } else if c <= kMaxTwoByteChar {
+        out.push((0xC0 | (c >> 6)).to_u8())
+        out.push((0x80 | (c & 0x3F)).to_u8())
+    } else if c <= kMaxThreeByteChar {
+        if is_surrogate_pair(previous, c) {
+            out.truncate(out.len() - kSizeOfUnmatchedSurrogate)
+            utf8_encode(mut out, combine_surrogate_pair(previous, c), kNoPreviousCharacter, replace_invalid)
+            return
+        }
+        let u = if replace_invalid && (is_lead_surrogate(c) || is_trail_surrogate(c)) { kBadChar } else { c }
+        out.push((0xE0 | (u >> 12)).to_u8())
+        out.push((0x80 | ((u >> 6) & 0x3F)).to_u8())
+        out.push((0x80 | (u & 0x3F)).to_u8())
+    } else {
+        out.push((0xF0 | (c >> 18)).to_u8())
+        out.push((0x80 | ((c >> 12) & 0x3F)).to_u8())
+        out.push((0x80 | ((c >> 6) & 0x3F)).to_u8())
+        out.push((0x80 | (c & 0x3F)).to_u8())
+    }
+}
+
+/// A UTF-16 string as UTF-8. With `replace_invalid`, unpaired surrogates become U+FFFD; without it they are
+/// written as three-byte sequences (WTF-8).
+pub fn utf16_to_utf8(s: [u16], replace_invalid: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(s.len())
+    let last = kNoPreviousCharacter
+    for u in s {
+        let c = u.to_u32()
+        utf8_encode(mut out, c, last, false)
+        last = c
+    }
+    if !replace_invalid || !has_unpaired_surrogate(s) { return out }
+    utf16_to_utf8(replace_unpaired_surrogates(s), false)
+}
+
+/// A Latin-1 string as UTF-8.
+pub fn latin1_to_utf8(s: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(s.len())
+    for b in s { utf8_encode(mut out, b.to_u32(), kNoPreviousCharacter, false) }
+    out
+}
+
+/// Whether `c` is a code point other than a surrogate, a noncharacter or U+FFFD (`Utf8::IsValidCharacter`).
+pub fn is_valid_character(c: u32) -> bool {
+    c < 0xD800 || (c >= 0xE000 && c < 0xFDD0) || (c > 0xFDEF && c <= 0x10FFFF && c & 0xFFFE != 0xFFFE && c != kBadChar)
+}
+
+/// Whether the bytes are valid UTF-8.
+pub fn utf8_validate_encoding(bytes: [u8]) -> bool {
+    let state = kUtf8Accept
+    let buffer: u32 = 0
+    for b in bytes {
+        utf8_dfa_decode(b, mut state, mut buffer)
+        if state == kUtf8Reject { return false }
+        if state == kUtf8Accept { buffer = 0 }
+    }
+    state == kUtf8Accept
+}
+
+/// Whether the bytes are valid WTF-8: UTF-8 plus surrogates, except as a pair.
+pub fn wtf8_validate_encoding(bytes: [u8]) -> bool {
+    let state = kWtf8Accept
+    let current: u32 = 0
+    let previous: u32 = 0
+    for b in bytes {
+        wtf8_dfa_decode(b, mut state, mut current)
+        if state == kUtf8Reject { return false }
+        if state == kWtf8Accept {
+            if is_trail_surrogate(current) && is_lead_surrogate(previous) { return false }
+            previous = current
+            current = 0
+        }
+    }
+    state == kWtf8Accept
+}
+
+/// The byte offsets of the encoded surrogates of a valid WTF-8 string.
+pub fn wtf8_scan_for_surrogates(wtf8: [u8]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..wtf8.len() {
+        if wtf8[i] == 0xED && wtf8[i + 1] & 0x20 != 0 { out.push(i) }
+    }
+    out
+}

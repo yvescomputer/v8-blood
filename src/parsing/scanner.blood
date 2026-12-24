@@ -1,0 +1,377 @@
+/// Port of V8 src/parsing/scanner.h, src/parsing/scanner-inl.h, src/parsing/scanner.cc
+///
+/// This file holds the scanner's state, its token queue and everything the parser asks of it;
+/// `scanner_scan.blood` scans the tokens.
+namespace v8.parsing
+
+/// An interval of source positions; invalid if `beg_pos` is negative.
+@derive(Copy, Eq, Show) pub struct Location {
+    pub beg_pos: i32
+    pub end_pos: i32
+}
+
+pub fn Location.new(beg_pos: i32, end_pos: i32) -> Location { Location { beg_pos, end_pos } }
+pub fn Location.invalid() -> Location { Location { beg_pos: -1, end_pos: -1 } }
+pub fn Location.len(l: Location) -> i32 { l.end_pos - l.beg_pos }
+pub fn Location.is_valid(l: Location) -> bool { l.beg_pos >= 0 && l.beg_pos <= l.end_pos }
+
+/// How a number literal was written.
+@derive(Copy, Eq) pub enum NumberKind { ImplicitOctal, Binary, Octal, Hex, Decimal, DecimalWithLeadingZero }
+
+/// The current and look-ahead tokens.
+pub struct TokenDesc {
+    pub location: Location = Location { beg_pos: 0, end_pos: 0 }
+    pub literal_chars: LiteralBuffer
+    pub raw_literal_chars: LiteralBuffer
+    pub token: Token = .Uninitialized
+    pub invalid_template_escape_message: v8.common.MessageTemplate = .None
+    pub invalid_template_escape_location: Location = Location { beg_pos: 0, end_pos: 0 }
+    pub number_kind: NumberKind = .Decimal
+    pub smi_value: u32 = 0
+    pub after_line_terminator: bool = false
+}
+
+fn TokenDesc.new() -> TokenDesc { TokenDesc { literal_chars: LiteralBuffer.new(), raw_literal_chars: LiteralBuffer.new() } }
+
+/// An integer or null element of an array literal, see [[Scanner.scan_array_literal_elements]].
+@derive(Copy) pub struct ArrayLiteralElement {
+    pub is_null: bool
+    pub number: f64
+    pub location: Location
+}
+
+/// Source locations of the values of the debug magic comments. A location is invalid if there was no such comment
+/// or the last one was malformed, and empty if the last one had an empty value.
+@derive(Copy) pub struct DebugMagicCommentLocations {
+    pub source_url: Location = Location { beg_pos: -1, end_pos: -1 }
+    pub source_mapping_url: Location = Location { beg_pos: -1, end_pos: -1 }
+    pub debug_id: Location = Location { beg_pos: -1, end_pos: -1 }
+}
+
+/// A position to return to (`Scanner::BookmarkScope`).
+@derive(Copy) pub struct Bookmark {
+    priv position: u64
+    priv had_parser_error: bool
+}
+
+const kNoBookmark: u64 = 0xFFFFFFFFFFFFFFFE
+const kBookmarkWasApplied: u64 = 0xFFFFFFFFFFFFFFFF
+const kArrayLiteralElementBatchSize: u64 = 64
+
+pub struct Scanner {
+    pub stream: CharStream
+    is_module: bool
+    /// Indices into `tokens`.
+    current_ix: u64 = 0
+    next_ix: u64 = 1
+    next_next_ix: u64 = 2
+    next_next_next_ix: u64 = 3
+    tokens: Vec<TokenDesc>
+    /// One character of look-ahead, or `kEndOfInput`.
+    c0: u32 = 0
+    array_literal_elements: Vec<ArrayLiteralElement> = []
+    found_html_comment: bool = false
+    debug_magic_comment_locations: DebugMagicCommentLocations = DebugMagicCommentLocations {}
+    saw_source_mapping_url_magic_comment_at_sign: bool = false
+    saw_magic_comment_compile_hints_all: bool = false
+    saw_non_comment: bool = false
+    per_function_compile_hint_positions: Vec<i32> = []
+    per_function_compile_hint_positions_idx: u64 = 0
+    /// Last-seen positions of potentially problematic tokens.
+    octal_pos: Location = Location { beg_pos: -1, end_pos: -1 }
+    octal_message: v8.common.MessageTemplate = .None
+    scanner_error: v8.common.MessageTemplate = .None
+    scanner_error_location: Location = Location { beg_pos: 0, end_pos: 0 }
+    /// `--enable-experimental-regexp-engine`: takes the `l` flag of regular expressions.
+    pub allow_linear_regexp_flag: bool = false
+}
+
+pub fn Scanner.new(move stream: CharStream, is_module: bool) -> Scanner {
+    Scanner { stream: move stream, is_module, tokens: [TokenDesc.new(), TokenDesc.new(), TokenDesc.new(), TokenDesc.new()] }
+}
+
+/// Reads the first token.
+pub fn Scanner.initialize(mut s: Scanner) -> () {
+    // "get" and "set" in object literals are recognized by their identifiers.
+    s.advance()
+    s.current_ix = 0
+    s.next_ix = 1
+    s.next_next_ix = 2
+    s.next_next_next_ix = 3
+    s.found_html_comment = false
+    s.scanner_error = .None
+    s.tokens[s.next_ix].after_line_terminator = true
+    s.scan()
+}
+
+/// Stops scanning: from here on every token is `Illegal`, which unwinds the parser.
+pub fn Scanner.set_parser_error(mut s: Scanner) -> () {
+    if s.has_parser_error() { return }
+    s.c0 = kEndOfInput
+    s.stream.set_parser_error()
+    for i in 0..4 {
+        if s.tokens[i].token != .Uninitialized { s.tokens[i].token = .Illegal }
+    }
+}
+
+pub fn Scanner.reset_parser_error_flag(mut s: Scanner) -> () { s.stream.reset_parser_error_flag() }
+@inline pub fn Scanner.has_parser_error(s: Scanner) -> bool { s.stream.has_parser_error() }
+
+/// Returns the next token and moves on.
+pub fn Scanner.next(mut s: Scanner) -> Token {
+    // Rotate through the tokens. If the token after next is lined up already it becomes next, and the storage of
+    // the previous token waits unscanned at the end of the queue; otherwise that storage takes the new next token.
+    let previous = s.current_ix
+    s.current_ix = s.next_ix
+    if s.tokens[s.next_next_ix].token == .Uninitialized {
+        s.next_ix = previous
+        s.tokens[previous].after_line_terminator = false
+        s.scan()
+    } else {
+        s.next_ix = s.next_next_ix
+        if s.tokens[s.next_next_next_ix].token == .Uninitialized {
+            s.next_next_ix = previous
+        } else {
+            s.next_next_ix = s.next_next_next_ix
+            s.next_next_next_ix = previous
+        }
+        s.tokens[previous].token = .Uninitialized
+    }
+    s.tokens[s.current_ix].token
+}
+
+/// The token after `peek`.
+pub fn Scanner.peek_ahead(mut s: Scanner) -> Token {
+    if s.tokens[s.next_next_ix].token != .Uninitialized { return s.tokens[s.next_next_ix].token }
+    let temp = s.next_ix
+    s.next_ix = s.next_next_ix
+    s.tokens[s.next_ix].after_line_terminator = false
+    s.scan()
+    s.next_next_ix = s.next_ix
+    s.next_ix = temp
+    s.tokens[s.next_next_ix].token
+}
+
+/// The token after `peek_ahead`, which must have been called.
+pub fn Scanner.peek_ahead_ahead(mut s: Scanner) -> Token {
+    if s.tokens[s.next_next_next_ix].token != .Uninitialized { return s.tokens[s.next_next_next_ix].token }
+    let temp = s.next_ix
+    s.next_ix = s.next_next_next_ix
+    s.tokens[s.next_ix].after_line_terminator = false
+    s.scan()
+    s.next_next_next_ix = s.next_ix
+    s.next_ix = temp
+    s.tokens[s.next_next_next_ix].token
+}
+
+/// The token last returned by `next`.
+@inline pub fn Scanner.current_token(s: Scanner) -> Token { s.tokens[s.current_ix].token }
+@inline pub fn Scanner.location(s: Scanner) -> Location { s.tokens[s.current_ix].location }
+@inline pub fn Scanner.peek(s: Scanner) -> Token { s.tokens[s.next_ix].token }
+@inline pub fn Scanner.peek_location(s: Scanner) -> Location { s.tokens[s.next_ix].location }
+
+/// Whether there was an invalid hex or unicode escape sequence.
+pub fn Scanner.has_error(s: Scanner) -> bool { s.scanner_error != .None }
+pub fn Scanner.error(s: Scanner) -> v8.common.MessageTemplate { s.scanner_error }
+pub fn Scanner.error_location(s: Scanner) -> Location { s.scanner_error_location }
+
+pub fn Scanner.has_invalid_template_escape(s: Scanner) -> bool {
+    s.tokens[s.current_ix].invalid_template_escape_message != .None
+}
+pub fn Scanner.invalid_template_escape_message(s: Scanner) -> v8.common.MessageTemplate {
+    s.tokens[s.current_ix].invalid_template_escape_message
+}
+pub fn Scanner.clear_invalid_template_escape_message(mut s: Scanner) -> () {
+    s.tokens[s.current_ix].invalid_template_escape_message = .None
+}
+pub fn Scanner.invalid_template_escape_location(s: Scanner) -> Location {
+    s.tokens[s.current_ix].invalid_template_escape_location
+}
+
+fn literal_contains_escapes(t: TokenDesc) -> bool {
+    let source_length = t.location.end_pos - t.location.beg_pos
+    // Without the quotes.
+    if t.token == .String { source_length -= 2 }
+    t.literal_chars.len().to_i32() != source_length
+}
+
+pub fn Scanner.literal_contains_escapes(s: Scanner) -> bool { literal_contains_escapes(s.tokens[s.current_ix]) }
+pub fn Scanner.next_literal_contains_escapes(s: Scanner) -> bool { literal_contains_escapes(s.tokens[s.next_ix]) }
+
+/// The current token's literal: identifier, number, or string and template contents.
+pub fn Scanner.current_literal(s: Scanner) -> view LiteralBuffer from { s } { s.tokens[s.current_ix].literal_chars }
+pub fn Scanner.next_literal(s: Scanner) -> view LiteralBuffer from { s } { s.tokens[s.next_ix].literal_chars }
+/// The current template token's literal as written.
+pub fn Scanner.current_raw_literal(s: Scanner) -> view LiteralBuffer from { s } { s.tokens[s.current_ix].raw_literal_chars }
+
+/// Interns the current token's literal.
+pub fn Scanner.current_symbol(s: Scanner, mut strings: v8.ast.AstStrings) -> v8.ast.StringId {
+    s.current_literal().intern(mut strings)
+}
+pub fn Scanner.next_symbol(s: Scanner, mut strings: v8.ast.AstStrings) -> v8.ast.StringId {
+    s.next_literal().intern(mut strings)
+}
+pub fn Scanner.current_raw_symbol(s: Scanner, mut strings: v8.ast.AstStrings) -> v8.ast.StringId {
+    s.current_raw_literal().intern(mut strings)
+}
+
+pub fn LiteralBuffer.intern(b: LiteralBuffer, mut strings: v8.ast.AstStrings) -> v8.ast.StringId {
+    if b.is_one_byte { strings.get_one_byte_string(b.one_byte) } else { strings.get_two_byte_string(b.two_byte) }
+}
+
+/// The value of the current number token.
+pub fn Scanner.double_value(s: Scanner) -> f64 {
+    let t = s.tokens[s.current_ix]
+    number_literal_value(t.literal_chars.one_byte, t.number_kind)
+}
+
+/// The value of the last smi that was scanned.
+pub fn Scanner.smi_value(s: Scanner) -> u32 { s.tokens[s.current_ix].smi_value }
+
+/// Whether the next token is exactly this literal, with no escape sequences or line continuations. The token's
+/// length rules those out: it is the literal plus two quotes.
+pub fn Scanner.next_literal_exactly_equals(s: Scanner, text: [u8]) -> bool {
+    let t = s.tokens[s.next_ix]
+    t.location.len() == text.len().to_i32() + 2 && t.literal_chars.equals(text)
+}
+
+pub fn Scanner.current_literal_equals(s: Scanner, text: [u8]) -> bool { s.tokens[s.current_ix].literal_chars.equals(text) }
+
+pub fn Scanner.octal_position(s: Scanner) -> Location { s.octal_pos }
+pub fn Scanner.octal_message(s: Scanner) -> v8.common.MessageTemplate { s.octal_message }
+pub fn Scanner.clear_octal_position(mut s: Scanner) -> () {
+    s.octal_pos = Location.invalid()
+    s.octal_message = .None
+}
+
+/// Whether a line terminator precedes the next token, possibly inside a multi-line comment.
+@inline pub fn Scanner.has_line_terminator_before_next(s: Scanner) -> bool { s.tokens[s.next_ix].after_line_terminator }
+pub fn Scanner.has_line_terminator_after_next(mut s: Scanner) -> bool {
+    let _ = s.peek_ahead()
+    s.tokens[s.next_next_ix].after_line_terminator
+}
+pub fn Scanner.has_line_terminator_after_next_next(mut s: Scanner) -> bool {
+    let _ = s.peek_ahead_ahead()
+    s.tokens[s.next_next_next_ix].after_line_terminator
+}
+
+/// Checks the character after `peek`; says no if look-ahead is buffered.
+pub fn Scanner.has_immediate_comma_or_right_bracket(s: Scanner) -> bool {
+    s.tokens[s.next_next_ix].token == .Uninitialized && (s.c0 == ',' || s.c0 == ']')
+}
+
+pub fn Scanner.found_html_comment(s: Scanner) -> bool { s.found_html_comment }
+pub fn Scanner.debug_magic_comment_locations(s: Scanner) -> DebugMagicCommentLocations { s.debug_magic_comment_locations }
+pub fn Scanner.saw_source_mapping_url_magic_comment_at_sign(s: Scanner) -> bool { s.saw_source_mapping_url_magic_comment_at_sign }
+pub fn Scanner.saw_magic_comment_compile_hints_all(s: Scanner) -> bool { s.saw_magic_comment_compile_hints_all }
+
+/// Whether a `functionsCalledOnLoad` comment names the function at `position`. Positions must be asked for in order.
+pub fn Scanner.has_per_function_compile_hint(mut s: Scanner, position: i32) -> bool {
+    // Newlines at the end of the comment and the like may put the hints off a little.
+    let slack: i32 = 3
+    let n = s.per_function_compile_hint_positions.len()
+    while s.per_function_compile_hint_positions_idx < n
+        && s.per_function_compile_hint_positions[s.per_function_compile_hint_positions_idx] < position - slack {
+        s.per_function_compile_hint_positions_idx += 1
+    }
+    if s.per_function_compile_hint_positions_idx >= n { return false }
+    let hint = s.per_function_compile_hint_positions[s.per_function_compile_hint_positions_idx]
+    hint >= position - slack && hint <= position + slack
+}
+
+/// The position of the look-ahead character.
+@inline pub fn Scanner.source_pos(s: Scanner) -> i32 { s.stream.pos().to_i32() - 1 }
+
+/// Moves forward so that the token at `pos` is the next one. Only for positions behind the look-ahead token.
+pub fn Scanner.seek_forward(mut s: Scanner, pos: i32) -> () {
+    if pos == s.tokens[s.next_ix].location.beg_pos { return }
+    let current_pos = s.source_pos()
+    assert pos >= current_pos
+    if pos != current_pos {
+        s.stream.seek(pos.to_u64())
+        s.advance()
+        // Only the `}` that ends a function is ever sought; it does not matter whether a newline was skipped.
+        s.tokens[s.next_ix].after_line_terminator = false
+    }
+    s.scan()
+}
+
+/// Rewinds or moves on to the token that starts at `position`.
+priv fn Scanner.seek_next(mut s: Scanner, position: u64) -> () {
+    for i in 0..4 {
+        s.tokens[i].token = .Uninitialized
+        s.tokens[i].invalid_template_escape_message = .None
+    }
+    s.stream.seek(position)
+    s.c0 = s.stream.advance()
+    s.tokens[s.next_ix].after_line_terminator = false
+    s.scan()
+}
+
+pub fn Bookmark.new(s: Scanner) -> Bookmark { Bookmark { position: kNoBookmark, had_parser_error: s.has_parser_error() } }
+pub fn Bookmark.set(mut b: Bookmark, position: u64) -> () { b.position = position }
+pub fn Bookmark.has_been_set(b: Bookmark) -> bool { b.position != kNoBookmark && b.position != kBookmarkWasApplied }
+pub fn Bookmark.has_been_applied(b: Bookmark) -> bool { b.position == kBookmarkWasApplied }
+
+/// Returns the scanner to the bookmark.
+pub fn Bookmark.apply(mut b: Bookmark, mut s: Scanner) -> () requires b.has_been_set() {
+    if b.had_parser_error {
+        s.set_parser_error()
+    } else {
+        s.reset_parser_error_flag()
+        s.seek_next(b.position)
+    }
+    b.position = kBookmarkWasApplied
+}
+
+/// With a comma next, takes a run of integer and null elements with their commas from the current buffer and leaves
+/// the last comma as the next token. The elements stay in [[Scanner.array_literal_element]] until the next call.
+pub fn Scanner.scan_array_literal_elements(mut s: Scanner) -> u64 {
+    if s.tokens[s.next_ix].token != .Comma || s.tokens[s.next_next_ix].token != .Uninitialized { return 0 }
+    if !v8.strings.is_decimal_digit(s.c0) && s.c0 != 'n' { return 0 }
+    let begin_pos = s.source_pos()
+    let comma_pos: i32 = -1
+    s.array_literal_elements.clear()
+    let resume: u64 = 0
+    let cursor: u64 = 0
+    let text = s.stream.buffered()
+    while s.array_literal_elements.len() < kArrayLiteralElementBatchSize {
+        let element_begin = cursor
+        let number: u64 = 0
+        let is_null = false
+        if cursor < text.len() && v8.strings.is_decimal_digit(text[cursor].to_u32()) {
+            if text[cursor] == '0' {
+                // Legacy octal and prefixed literals fail the comma check below.
+                cursor += 1
+            } else {
+                // Up to 15 digits are exact in a double.
+                let limit = std.num.min(cursor + 15, text.len())
+                while cursor < limit && v8.strings.is_decimal_digit(text[cursor].to_u32()) {
+                    number = number * 10 + (text[cursor] - '0').to_u64()
+                    cursor += 1
+                }
+            }
+        } else if text.len() - cursor >= 4 && text[cursor] == 'n' && text[cursor + 1] == 'u' && text[cursor + 2] == 'l' && text[cursor + 3] == 'l' {
+            cursor += 4
+            is_null = true
+        } else {
+            break
+        }
+        // The code unit after the comma must be in the buffer too, to go on from there.
+        if text.len() - cursor < 2 || text[cursor] != ',' { break }
+        comma_pos = begin_pos + cursor.to_i32()
+        s.array_literal_elements.push(ArrayLiteralElement {
+            is_null, number: number.to_f64(), location: Location.new(begin_pos + element_begin.to_i32(), comma_pos)
+        })
+        cursor += 1
+        resume = cursor
+    }
+    let count = s.array_literal_elements.len()
+    if count == 0 { return 0 }
+    s.c0 = s.stream.resume_at(resume)
+    s.tokens[s.next_ix].location = Location.new(comma_pos, comma_pos + 1)
+    s.tokens[s.next_ix].after_line_terminator = false
+    count
+}
+
+pub fn Scanner.array_literal_element(s: Scanner, i: u64) -> ArrayLiteralElement { s.array_literal_elements[i] }

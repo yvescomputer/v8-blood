@@ -1,0 +1,417 @@
+/// Port of V8 src/parsing/scanner-character-streams.h, src/parsing/scanner-character-streams.cc and the
+/// `Utf16CharacterStream` part of src/parsing/scanner.h
+///
+/// Departures: a stream owns its source text, so there is no relocating or locking of heap strings; the virtual
+/// `ReadBlock` is a match on the kind of source; and an embedder's `ExternalSourceStream` is a list of chunks that
+/// is handed over up front instead of a callback.
+namespace v8.parsing
+
+/// The scanner's end-of-input marker: no code point.
+pub const kEndOfInput: u32 = 0xFFFFFFFF
+
+const kBufferSize: u64 = 512
+const kUtf8Bom: u32 = 0xFEFF
+
+/// How streamed chunks are encoded (`ScriptCompiler::StreamedSource::Encoding`). `FlexibleUtf16` takes one-byte and
+/// two-byte chunks in any order.
+@derive(Copy, Eq) pub enum StreamEncoding { OneByte, TwoByte, Utf8, Windows1252, FlexibleUtf16 }
+
+/// A piece of a streamed source.
+pub enum SourceChunk {
+    One { data: Vec<u8> }
+    Two { data: Vec<u16> }
+}
+
+priv fn SourceChunk.len(c: SourceChunk) -> u64 {
+    match c {
+        .One { data } => data.len()
+        .Two { data } => data.len()
+    }
+}
+
+/// A position in a UTF-8 stream: bytes, UTF-16 code units, and a character that a chunk border cut.
+@derive(Copy) priv struct StreamPosition {
+    bytes: u64 = 0
+    chars: u64 = 0
+    incomplete_char: u32 = 0
+    state: u8 = 12
+}
+
+/// A fetched chunk and where it starts. For encodings other than UTF-8 only `start.chars` counts.
+priv struct StreamChunk {
+    data: SourceChunk
+    start: StreamPosition
+}
+
+priv enum StreamKind {
+    /// `UnbufferedCharacterStream`: the buffer is the whole text.
+    TwoByte
+    /// `BufferedCharacterStream`: Latin-1 text, widened block by block.
+    OneByte { data: Vec<u8> }
+    Chunked { encoding: StreamEncoding }
+}
+
+/// A stream of UTF-16 code units, read through a buffer.
+pub struct CharStream {
+    priv buffer: Vec<u16>
+    /// Index into the buffer of the next code unit. One past the end after end of input was read.
+    priv cursor: u64
+    /// The stream position of the buffer's first code unit.
+    priv buffer_pos: u64
+    priv has_parser_error: bool = false
+    priv kind: StreamKind
+    /// Chunks not fetched yet, last one first.
+    priv pending: Vec<SourceChunk> = []
+    priv chunks: Vec<StreamChunk> = []
+    /// `Utf8ExternalStreamingStream::current_`.
+    priv current_chunk: u64 = 0
+    priv current: StreamPosition = StreamPosition {}
+}
+
+/// A stream over UTF-16 text, up to `end_pos` and starting at `start_pos`.
+pub fn CharStream.of_two_byte_range(text: [u16], start_pos: u64, end_pos: u64) -> CharStream requires start_pos <= end_pos && end_pos <= text.len() {
+    CharStream { buffer: text[0..end_pos].to_vec(), cursor: start_pos, buffer_pos: 0, kind: .TwoByte }
+}
+
+pub fn CharStream.of_two_byte(text: [u16]) -> CharStream { CharStream.of_two_byte_range(text, 0, text.len()) }
+
+/// A stream over Latin-1 text, up to `end_pos` and starting at `start_pos`.
+pub fn CharStream.of_one_byte_range(text: [u8], start_pos: u64, end_pos: u64) -> CharStream requires start_pos <= end_pos && end_pos <= text.len() {
+    CharStream {
+        buffer: Vec.with_capacity<u16>(kBufferSize), cursor: 0, buffer_pos: start_pos,
+        kind: .OneByte { data: text[0..end_pos].to_vec() }
+    }
+}
+
+pub fn CharStream.of_one_byte(text: [u8]) -> CharStream { CharStream.of_one_byte_range(text, 0, text.len()) }
+
+/// A stream over UTF-8 text, decoded once; invalid sequences become U+FFFD.
+pub fn CharStream.of_utf8(text: [u8]) -> CharStream {
+    let d = v8.strings.Utf8Decoder.new(text, .Lossy)
+    if d.is_one_byte() { return CharStream.of_one_byte(d.decode_latin1(text)) }
+    CharStream.of_two_byte(d.decode_utf16(text))
+}
+
+/// A stream over chunks in the order they arrive. An empty chunk ends the stream early.
+pub fn CharStream.of_chunks(move chunks: Vec<SourceChunk>, encoding: StreamEncoding) -> CharStream {
+    chunks.reverse()
+    CharStream { buffer: [], cursor: 0, buffer_pos: 0, kind: .Chunked { encoding }, pending: move chunks }
+}
+
+@inline pub fn CharStream.pos(s: CharStream) -> u64 { s.buffer_pos + s.cursor }
+
+/// Stops the stream: from here on it only reports end of input.
+pub fn CharStream.set_parser_error(mut s: CharStream) -> () {
+    // `pos` is one ahead of the scanner's position, so this makes the scanner stand exactly at the buffer's end.
+    s.cursor = s.buffer.len() + 1
+    s.has_parser_error = true
+}
+
+pub fn CharStream.reset_parser_error_flag(mut s: CharStream) -> () { s.has_parser_error = false }
+@inline pub fn CharStream.has_parser_error(s: CharStream) -> bool { s.has_parser_error }
+
+/// The next code unit, or `kEndOfInput`.
+@inline pub fn CharStream.peek(mut s: CharStream) -> u32 {
+    if s.cursor < s.buffer.len() { return s.buffer[s.cursor].to_u32() }
+    s.peek_slow()
+}
+
+@inline(never) priv fn CharStream.peek_slow(mut s: CharStream) -> u32 {
+    if s.read_block_checked(s.pos()) { s.buffer[s.cursor].to_u32() } else { kEndOfInput }
+}
+
+/// Reads the next code unit and moves past it. At the end it still moves on, so that `back` undoes it.
+@inline pub fn CharStream.advance(mut s: CharStream) -> u32 {
+    let c = s.peek()
+    s.cursor += 1
+    c
+}
+
+/// Undoes the most recent `advance`.
+pub fn CharStream.back(mut s: CharStream) -> () {
+    if s.cursor > 0 {
+        s.cursor -= 1
+    } else {
+        let _ = s.read_block_checked(s.pos() - 1)
+    }
+}
+
+pub fn CharStream.seek(mut s: CharStream, pos: u64) -> () {
+    if pos >= s.buffer_pos && pos < s.buffer_pos + s.buffer.len() {
+        s.cursor = pos - s.buffer_pos
+    } else {
+        let _ = s.read_block_checked(pos)
+    }
+}
+
+/// Reads past code units up to and including the first one that `check` accepts, and returns that one.
+@inline pub fn CharStream.advance_until(mut s: CharStream, check: u32 -> bool) -> u32 {
+    while true {
+        let n = s.buffer.len()
+        let i = s.cursor
+        while i < n {
+            let c = s.buffer[i].to_u32()
+            if check(c) {
+                s.cursor = i + 1
+                return c
+            }
+            i += 1
+        }
+        s.cursor = i
+        if !s.read_block_checked(s.pos()) {
+            s.cursor += 1
+            return kEndOfInput
+        }
+    }
+    kEndOfInput
+}
+
+/// Reads past ASCII code units that `is_terminator` refuses and appends them to `literal`, which must be one-byte.
+/// Returns the code unit that ended the run, or `kEndOfInput`.
+@inline pub fn CharStream.advance_until_narrowing(mut s: CharStream, mut literal: LiteralBuffer, is_terminator: u32 -> bool) -> u32 {
+    while true {
+        let n = s.buffer.len()
+        let i = s.cursor
+        while i < n {
+            let c = s.buffer[i].to_u32()
+            if c > 0x7F || is_terminator(c) {
+                s.cursor = i + 1
+                return c
+            }
+            literal.one_byte.push(c.to_u8())
+            i += 1
+        }
+        s.cursor = i
+        if !s.read_block_checked(s.pos()) {
+            s.cursor += 1
+            return kEndOfInput
+        }
+    }
+    kEndOfInput
+}
+
+/// The buffered code units from the most recently read one on; the last read must not have been end of input.
+/// Continue with [[CharStream.resume_at]].
+pub fn CharStream.buffered(s: CharStream) -> [u16] { s.buffer[s.cursor - 1..s.buffer.len()] }
+
+/// Makes the code unit at `index` of [[CharStream.buffered]] the current one.
+pub fn CharStream.resume_at(mut s: CharStream, index: u64) -> u32 {
+    s.cursor += index
+    s.buffer[s.cursor - 1].to_u32()
+}
+
+@inline(never) priv fn CharStream.read_block_checked(mut s: CharStream, position: u64) -> bool {
+    if s.has_parser_error {
+        // The buffer stays: a bookmark may rewind into it once the error is reset.
+        if position >= s.buffer_pos { s.cursor = position - s.buffer_pos }
+        return false
+    }
+    s.read_block(position)
+}
+
+/// Makes `position` the current one and buffers text from there on. False at the end of the text.
+priv fn CharStream.read_block(mut s: CharStream, position: u64) -> bool {
+    match s.kind {
+        .TwoByte => {
+            s.cursor = position
+            position < s.buffer.len()
+        }
+        .OneByte { data } => {
+            s.buffer.clear()
+            s.buffer_pos = position
+            s.cursor = 0
+            if position >= data.len() { return false }
+            let end = std.num.min(data.len(), position + kBufferSize)
+            for i in position..end { s.buffer.push(data[i].to_u16()) }
+            true
+        }
+        .Chunked { encoding } => {
+            if encoding == .Utf8 { return s.read_utf8_block(position) }
+            s.buffer.clear()
+            s.buffer_pos = position
+            s.cursor = 0
+            let c = s.find_chunk(position)
+            let offset = position - s.chunks[c].start.chars
+            match s.chunks[c].data {
+                .Two { data } => {
+                    for i in std.num.min(offset, data.len())..data.len() { s.buffer.push(data[i]) }
+                }
+                .One { data } => {
+                    let end = std.num.min(data.len(), offset + kBufferSize)
+                    for i in std.num.min(offset, end)..end {
+                        s.buffer.push(if encoding == .Windows1252 { kWindows1252ToUC16[data[i].to_u64()] } else { data[i].to_u16() })
+                    }
+                }
+            }
+            s.buffer.len() > 0
+        }
+    }
+}
+
+/// Asks for the next chunk (`GetMoreData`): an empty one at the end of the stream.
+priv fn CharStream.fetch_chunk(mut s: CharStream, start: StreamPosition) -> bool {
+    let data = s.pending.pop() ?? SourceChunk.One { data: [] }
+    let more = data.len() > 0
+    if !more { s.pending.clear() }
+    s.chunks.push(StreamChunk { data: move data, start })
+    more
+}
+
+/// The index of the chunk that `position` lies in, or of the empty last chunk (`ChunkedStream::FindChunk`).
+priv fn CharStream.find_chunk(mut s: CharStream, position: u64) -> u64 {
+    if s.chunks.is_empty() { s.fetch_chunk(StreamPosition {}) }
+    while true {
+        let last = s.chunks.len() - 1
+        let length = s.chunks[last].data.len()
+        let end = s.chunks[last].start.chars + length
+        if position < end || length == 0 { break }
+        s.fetch_chunk(StreamPosition { chars: end })
+    }
+    let c = s.chunks.len() - 1
+    while s.chunks[c].start.chars > position { c -= 1 }
+    c
+}
+
+// ---------------------------------------------------------------------------
+// Utf8ExternalStreamingStream: chunks may cut a character in two, and a byte position does not follow from a
+// character position.
+
+priv fn CharStream.utf8_chunk(s: CharStream, c: u64) -> [u8] {
+    match s.chunks[c].data {
+        .One { data } => data
+        .Two { .. } => []
+    }
+}
+
+/// Within the current chunk, moves forward to `position`.
+priv fn CharStream.skip_to_position(mut s: CharStream, position: u64) -> bool {
+    if s.current.chars == position { return true }
+    let start = s.chunks[s.current_chunk].start
+    let state = start.state
+    let incomplete = start.incomplete_char
+    let cursor = s.current.bytes - start.bytes
+    let chars = s.current.chars
+    let length = s.chunks[s.current_chunk].data.len()
+    if s.current.bytes < 3 && chars == 0 {
+        while cursor < length {
+            let t = v8.strings.utf8_value_of_incremental(s.utf8_chunk(s.current_chunk), mut cursor, mut state, mut incomplete)
+            if t == v8.strings.kIncomplete { continue }
+            if t != kUtf8Bom { chars += if t > 0xFFFF { 2 } else { 1 } }
+            break
+        }
+    }
+    while cursor < length && chars < position {
+        let t = v8.strings.utf8_value_of_incremental(s.utf8_chunk(s.current_chunk), mut cursor, mut state, mut incomplete)
+        if t != v8.strings.kIncomplete { chars += if t > 0xFFFF { 2 } else { 1 } }
+    }
+    s.current = StreamPosition { bytes: start.bytes + cursor, chars, incomplete_char: incomplete, state }
+    if cursor == length { s.current_chunk += 1 }
+    chars == position
+}
+
+priv fn CharStream.push_code_point(mut s: CharStream, t: u32) -> () {
+    if t <= 0xFFFF {
+        s.buffer.push(t.to_u16())
+    } else {
+        s.buffer.push(v8.strings.lead_surrogate(t))
+        s.buffer.push(v8.strings.trail_surrogate(t))
+    }
+}
+
+/// Fills the buffer from the current chunk, as far as it has room.
+priv fn CharStream.fill_buffer_from_current_chunk(mut s: CharStream) -> () {
+    let state = s.current.state
+    let incomplete = s.current.incomplete_char
+    let c = s.current_chunk
+    let length = s.chunks[c].data.len()
+    if length == 0 {
+        // The last, empty chunk: deal with a character that never got its other bytes.
+        let t = v8.strings.utf8_value_of_incremental_finish(mut state)
+        if t != v8.strings.kBufferEmpty {
+            s.buffer.push(t.to_u16())
+            s.current.chars += 1
+            s.current.incomplete_char = 0
+            s.current.state = state
+        }
+        return
+    }
+    let start_bytes = s.chunks[c].start.bytes
+    let cursor = s.current.bytes - start_bytes
+    let buffered = s.buffer.len()
+    if s.current.bytes < 3 && s.current.chars == 0 {
+        while cursor < length {
+            let t = v8.strings.utf8_value_of_incremental(s.utf8_chunk(c), mut cursor, mut state, mut incomplete)
+            if t == v8.strings.kIncomplete { continue }
+            // A byte order mark at the start of the stream is not copied.
+            if t != kUtf8Bom { s.push_code_point(t) }
+            break
+        }
+    }
+    while cursor < length && s.buffer.len() + 1 < kBufferSize {
+        let t = v8.strings.utf8_value_of_incremental(s.utf8_chunk(c), mut cursor, mut state, mut incomplete)
+        if t == v8.strings.kIncomplete { continue }
+        s.push_code_point(t)
+    }
+    s.current = StreamPosition {
+        bytes: start_bytes + cursor, chars: s.current.chars + (s.buffer.len() - buffered), incomplete_char: incomplete, state
+    }
+    if cursor == length { s.current_chunk += 1 }
+}
+
+/// Finds the chunk that holds `position` and makes it the current one.
+priv fn CharStream.search_position(mut s: CharStream, position: u64) -> () {
+    if s.current.chars == position { return }
+    if s.chunks.is_empty() { s.fetch_chunk(s.current) }
+    let c = s.chunks.len() - 1
+    while c > 0 && s.chunks[c].start.chars > position { c -= 1 }
+    s.current_chunk = c
+    s.current = s.chunks[c].start
+    // The last, empty chunk: `position` lies behind the end of the text.
+    if s.chunks[c].data.len() == 0 { return }
+    if c + 1 < s.chunks.len() {
+        let start = s.chunks[c].start
+        let next = s.chunks[c + 1].start
+        let ascii_only = start.incomplete_char == 0 && start.state == v8.strings.kUtf8Accept && next.bytes - start.bytes == next.chars - start.chars
+        if ascii_only {
+            let skip = position - start.chars
+            s.current = StreamPosition { bytes: start.bytes + skip, chars: start.chars + skip }
+        } else {
+            s.skip_to_position(position)
+        }
+        return
+    }
+    let more = true
+    let found = s.skip_to_position(position)
+    while more && !found {
+        more = s.fetch_chunk(s.current)
+        found = more && s.skip_to_position(position)
+    }
+}
+
+priv fn CharStream.read_utf8_block(mut s: CharStream, position: u64) -> bool {
+    s.buffer.clear()
+    s.buffer_pos = position
+    s.cursor = 0
+    s.search_position(position)
+    let out_of_data = s.current_chunk != s.chunks.len() && s.chunks[s.current_chunk].data.len() == 0 && s.current.incomplete_char == 0
+    if out_of_data { return false }
+    // One chunk may hold only a part of a character, so go on until there is something in the buffer.
+    while !out_of_data && s.buffer.is_empty() {
+        if s.current_chunk == s.chunks.len() { out_of_data = !s.fetch_chunk(s.current) }
+        s.fill_buffer_from_current_chunk()
+    }
+    !s.buffer.is_empty()
+}
+
+const kWindows1252ToUC16: [u16; 256] = windows1252_table()
+
+fn windows1252_table() -> [u16; 256] {
+    let t = [0u16; 256]
+    for i in 0..256 { t[i] = i.to_u16() }
+    let high: [u16; 32] = [
+        0x20AC, 0x0081, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x008D, 0x017D, 0x008F,
+        0x0090, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x009D, 0x017E, 0x0178,
+    ]
+    for i in 0..32 { t[0x80 + i] = high[i] }
+    t
+}
