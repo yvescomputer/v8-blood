@@ -1,0 +1,744 @@
+/// Turns the syntax tree of a function into bytecode. This file has the generator itself, its scopes, and the frame of a function's body.
+/// Port of V8 src/interpreter/bytecode-generator.h, src/interpreter/bytecode-generator.cc (the scopes, GenerateBytecode, prologues and epilogues)
+///
+/// V8 keeps the scopes on the C++ stack and undoes them in destructors. Here they are vectors in the generator with `enter_*` and `leave_*`.
+/// Nothing here touches the heap: constants that need it are noted as deferred and made by the compiler afterwards.
+namespace v8
+
+/// The flags that change the bytecode.
+@derive(Copy)
+pub struct GeneratorFlags {
+    pub builder: BytecodeBuilderOptions = BytecodeBuilderOptions {}
+    pub private_field_bytecodes: bool = false
+    pub enumerated_keyed_access: bool = true
+    pub super_ic: bool = true
+    pub for_of_optimization: bool = false
+    pub array_destructure_bytecode: bool = false
+    pub cache_property_key_string_adds: bool = true
+    pub share_named_property_feedback: bool = true
+    pub omit_default_ctors: bool = true
+    pub proto_assign_seq_opt: bool = true
+    pub proto_assign_seq_opt_count: u64 = 2
+    pub switch_table_min_cases: u64 = 6
+    pub switch_table_spread_threshold: i64 = 3
+    pub trace: bool = false
+    pub max_function_context_slots: i64 = 16381
+    pub block_coverage: bool = false
+}
+
+pub struct BytecodeGenerator {
+    pub ast: v8.ast.Ast
+    pub b: BytecodeArrayBuilder
+    pub flags: GeneratorFlags
+    pub literal: v8.ast.NodeId
+    pub kind: v8.objects.FunctionKind
+    pub closure_scope: v8.ast.ScopeId
+    pub current_scope: v8.ast.ScopeId
+    pub stack_overflow: bool = false
+    depth: u32 = 0
+
+    /// What the heap has to make: a node and its index in the constant pool.
+    pub function_literals: Vec<DeferredConstant> = []
+    pub native_function_literals: Vec<DeferredConstant> = []
+    pub object_literals: Vec<DeferredConstant> = []
+    pub array_literals: Vec<DeferredArray> = []
+    pub class_literals: Vec<DeferredConstant> = []
+    pub template_objects: Vec<DeferredConstant> = []
+    pub eval_calls: Vec<(v8.ast.NodeId, v8.ast.ScopeId)> = []
+    pub proto_assign_sequences: Vec<ProtoAssignmentSequence> = []
+    /// FunctionLiteral::set_prototype_feedback_slot
+    pub prototype_feedback_slots: Vec<(v8.ast.NodeId, u64)> = []
+    pub eager_inner_literals: Vec<v8.ast.NodeId> = []
+
+    /// TopLevelDeclarationsBuilder
+    pub declaration_slots: u64 = 0
+    pub declaration_entry: Option<u64> = .None
+
+    /// ContextScope, ControlScope, ExpressionResultScope: the innermost one is the last.
+    contexts: Vec<ContextScope> = []
+    controls: Vec<ControlScope> = []
+    results: Vec<ResultScope> = []
+    deferred: Vec<DeferredCommands> = []
+    loops: Vec<LoopBuilder> = []
+    for_ins: Vec<ForInScope> = []
+
+    pub incoming_new_target_or_generator: Register
+    current_disposables_stack: Register
+    sync_disposables: Vec<SyncDisposables> = []
+    /// current_sync_disposables_: an index into `sync_disposables`, or -1
+    current_sync_disposables: i64 = -1
+    /// optional_chaining_null_labels_
+    null_label: BytecodeLabel
+    generator_jump_table: BytecodeJumpTable
+    pub suspend_count: u64 = 0
+    hole_checks: u64 = 0
+    hole_check_vars: Vec<v8.ast.VarId> = []
+    catch_prediction: v8.common.CatchPrediction = .Uncaught
+    slot_cache: Map<SlotKey, u64>
+    pub block_coverage: bool
+    pub coverage_slots: Vec<v8.ast.SourceRange> = []
+}
+@derive(Copy)
+pub struct DeferredConstant { pub node: v8.ast.NodeId, pub entry: u64 }
+/// An array literal's boilerplate. The arguments of a call with a spread have no node of their own.
+@derive(Copy)
+pub struct DeferredArray { pub literal: v8.ast.ArrayLiteralData, pub entry: u64 }
+
+/// How deep the visitor may go. V8 looks at the machine stack.
+const MAX_VISIT_DEPTH: u32 = 3000
+
+/// UnoptimizedCompilationInfo and the constructor
+pub fn new_bytecode_generator(move ast: v8.ast.Ast, literal: v8.ast.NodeId, flags: GeneratorFlags) -> BytecodeGenerator {
+    let scope = ast.function(literal).scope
+    let kind = ast.scope(scope).function_kind
+    let parameters = ast.scope(scope).num_parameters.to_u64() + 1
+    let locals = ast.scope(scope).num_stack_slots.to_u64()
+    BytecodeGenerator {
+        ast: move ast, b: new_bytecode_array_builder(parameters, locals, flags.builder), flags: flags, literal: literal, kind: kind,
+        closure_scope: scope, current_scope: scope,
+        incoming_new_target_or_generator: Register.invalid(), current_disposables_stack: Register.invalid(),
+        null_label: BytecodeLabel { id: 0xffff_ffff }, generator_jump_table: BytecodeJumpTable { id: 0xffff_ffff },
+        slot_cache: Map.new(), block_coverage: flags.block_coverage,
+    }
+}
+
+// ---- registers
+
+/// RegisterAllocationScope is `let mark = g.register_mark()` and `g.b.release_registers(mark)`.
+pub fn BytecodeGenerator.register_mark(g: BytecodeGenerator) -> i32 { g.b.allocator.next }
+fn local_register(v: v8.ast.Variable) -> Register {
+    v8.base.check(v.location == .Local, "a local variable")
+    register(v.index)
+}
+/// AccumulatorPreservingScope
+fn BytecodeGenerator.preserve_accumulator(mut g: BytecodeGenerator, preserve: bool) -> Register {
+    if !preserve { return Register.invalid() }
+    let r = g.b.new_register()
+    g.b.store(r)
+    r
+}
+fn BytecodeGenerator.restore_accumulator(mut g: BytecodeGenerator, saved: Register) { if saved.is_valid() { g.b.load(saved) } }
+
+// ---- contexts
+
+/// ContextScope. Its place in the vector is V8's depth_.
+@derive(Copy)
+pub struct ContextScope { scope: v8.ast.ScopeId, register: Register }
+/// ContextScope::ContextScope. The accumulator has the new context. `outer_register` takes the outer one; a new register if it is invalid.
+fn BytecodeGenerator.enter_context(mut g: BytecodeGenerator, scope: v8.ast.ScopeId, outer_register: Register) {
+    if !g.contexts.is_empty() {
+        let r = if outer_register.is_valid() { outer_register } else { g.b.new_register() }
+        g.contexts[g.contexts.len() - 1].register = r
+        g.b.out(BC_PUSH_CONTEXT, [r.op()])
+    }
+    g.contexts.push(ContextScope { scope: scope, register: Register.current_context() })
+}
+/// ~ContextScope
+fn BytecodeGenerator.leave_context(mut g: BytecodeGenerator) {
+    g.contexts.truncate(g.contexts.len() - 1)
+    if g.contexts.is_empty() { return }
+    let outer = g.contexts.len() - 1
+    g.b.out(BC_POP_CONTEXT, [g.contexts[outer].register.op()])
+    g.contexts[outer].register = Register.current_context()
+}
+/// execution_context()->reg()
+fn BytecodeGenerator.context_register(g: BytecodeGenerator) -> Register { g.contexts[g.contexts.len() - 1].register }
+/// ContextChainDepth
+fn BytecodeGenerator.context_depth(g: BytecodeGenerator, scope: v8.ast.ScopeId) -> i64 { g.ast.context_chain_length(g.contexts[g.contexts.len() - 1].scope, scope).to_i64() }
+/// The register with a context of the function, or the current one and how far to walk from there.
+fn BytecodeGenerator.context_at(g: BytecodeGenerator, scope: v8.ast.ScopeId) -> (Register, i64) {
+    let depth = g.context_depth(scope)
+    let top = g.contexts.len().to_i64() - 1
+    if depth <= top { (g.contexts[(top - depth).to_u64()].register, 0) } else { (g.context_register(), depth) }
+}
+/// CurrentScope: answers the scope to go back to.
+fn BytecodeGenerator.enter_scope(mut g: BytecodeGenerator, scope: v8.ast.ScopeId) -> v8.ast.ScopeId {
+    let outer = g.current_scope
+    if scope.is_some() { g.current_scope = scope }
+    outer
+}
+pub fn BytecodeGenerator.language_mode(g: BytecodeGenerator) -> v8.common.LanguageMode { g.ast.scope(g.current_scope).language_mode }
+
+/// MultipleEntryBlockContextScope
+@derive(Copy)
+struct MultipleEntryContext { scope: v8.ast.ScopeId, inner: Register, outer: Register, entered: bool = false, saved_scope: v8.ast.ScopeId }
+fn BytecodeGenerator.new_multiple_entry_context(mut g: BytecodeGenerator, scope: v8.ast.ScopeId) -> MultipleEntryContext {
+    let m = MultipleEntryContext { scope: scope, inner: Register.invalid(), outer: Register.invalid(), saved_scope: scope }
+    if scope.is_some() {
+        m.inner = g.b.new_register()
+        m.outer = g.b.new_register()
+        g.build_new_local_block_context(scope)
+        g.b.store(m.inner)
+    }
+    m
+}
+/// SetEnteredIf
+fn BytecodeGenerator.set_entered(mut g: BytecodeGenerator, mut m: MultipleEntryContext, condition: bool) {
+    let mark = g.register_mark()
+    if condition && m.scope.is_some() && !m.entered {
+        g.b.load(m.inner)
+        m.saved_scope = g.enter_scope(m.scope)
+        g.enter_context(m.scope, m.outer)
+        m.entered = true
+    } else if !condition && m.entered {
+        g.leave_context()
+        g.current_scope = m.saved_scope
+        m.entered = false
+    }
+    g.b.release_registers(mark)
+}
+
+// ---- results of expressions
+
+@derive(Copy, Eq) @repr(u8)
+enum ResultKind { Effect, Value, ValueAsPropertyKey, Test }
+/// TestFallthrough: the branch that comes right behind the test
+@derive(Copy, Eq) @repr(u8)
+pub enum TestFallthrough { Then, Else, None }
+/// ExpressionResultScope and TestResultScope
+@derive(Copy)
+pub struct ResultScope {
+    kind: ResultKind
+    hint: u8 = HINT_UNKNOWN
+    registers: i32
+    then_label: BytecodeLabel
+    else_label: BytecodeLabel
+    fallthrough: TestFallthrough = .None
+    consumed: bool = false
+}
+const NO_LABEL: BytecodeLabel = BytecodeLabel { id: 0xffff_ffff }
+fn BytecodeGenerator.enter_result(mut g: BytecodeGenerator, kind: ResultKind) { g.results.push(ResultScope { kind: kind, registers: g.b.allocator.next, then_label: NO_LABEL, else_label: NO_LABEL }) }
+/// ~ExpressionResultScope
+fn BytecodeGenerator.leave_result(mut g: BytecodeGenerator) -> ResultScope {
+    let r = g.results[g.results.len() - 1]
+    g.results.truncate(g.results.len() - 1)
+    g.b.release_registers(r.registers)
+    r
+}
+fn BytecodeGenerator.result(g: BytecodeGenerator) -> ResultScope { g.results[g.results.len() - 1] }
+fn BytecodeGenerator.is_effect(g: BytecodeGenerator) -> bool { g.result().kind == .Effect }
+fn BytecodeGenerator.is_test(g: BytecodeGenerator) -> bool { g.result().kind == .Test }
+/// SetResultIsBoolean, SetResultIsString, SetResultIsInternalizedString
+fn BytecodeGenerator.set_result_hint(mut g: BytecodeGenerator, hint: u8) { g.results[g.results.len() - 1].hint = hint }
+fn BytecodeGenerator.set_consumed(mut g: BytecodeGenerator) { g.results[g.results.len() - 1].consumed = true }
+/// InvertControlFlow
+fn BytecodeGenerator.invert_control_flow(mut g: BytecodeGenerator) {
+    let i = g.results.len() - 1
+    let r = g.results[i]
+    g.results[i].then_label = r.else_label
+    g.results[i].else_label = r.then_label
+    g.results[i].fallthrough = match r.fallthrough { .Then => .Else, .Else => .Then, .None => .None }
+}
+/// ToBooleanModeFromTypeHint
+fn boolean_mode_of_hint(hint: u8) -> ToBooleanMode { if hint == HINT_BOOLEAN { .AlreadyBoolean } else { .ConvertToBoolean } }
+
+// ---- control scopes
+
+@derive(Copy, Eq) @repr(u8)
+enum ControlKind { TopLevel, Breakable, Iteration, TryCatch, TryFinally, DerivedConstructor }
+/// ControlScope and its subclasses. `merge` is the HoleCheckElisionMergeScope of breakable statements and loops.
+@derive(Copy)
+pub struct ControlScope {
+    kind: ControlKind
+    /// How many contexts there were.
+    contexts: u64
+    statement: v8.ast.NodeId = v8.ast.NodeId { raw: 0xFFFFFFFF }
+    break_label: BytecodeLabel = BytecodeLabel { id: 0xffff_ffff }
+    continue_label: BytecodeLabel = BytecodeLabel { id: 0xffff_ffff }
+    merge: u64 = 0xffff_ffff_ffff_ffff
+    /// For a try-finally: an index into `deferred`. `break_label` is the start of the finally block.
+    commands: u64 = 0
+    result: Register = Register { index: 0 }
+}
+@derive(Copy, Eq) @repr(u8)
+enum Command { Break, Continue, Return, AsyncReturn, Rethrow }
+fn Command.uses_accumulator(c: Command) -> bool { c != .Break && c != .Continue }
+
+fn BytecodeGenerator.enter_control(mut g: BytecodeGenerator, c: ControlScope) { g.controls.push(c) }
+fn BytecodeGenerator.leave_control(mut g: BytecodeGenerator) -> ControlScope {
+    let c = g.controls[g.controls.len() - 1]
+    g.controls.truncate(g.controls.len() - 1)
+    c
+}
+/// ControlScope::PerformCommand, from the innermost scope outwards
+fn BytecodeGenerator.perform(mut g: BytecodeGenerator, command: Command, statement: v8.ast.NodeId, position: i32) {
+    let i = g.controls.len()
+    while i > 0 {
+        i -= 1
+        if g.execute(i, command, statement, position) { return }
+    }
+    v8.base.fatal<()>("a jump out of the function")
+}
+/// The Execute methods
+fn BytecodeGenerator.execute(mut g: BytecodeGenerator, i: u64, command: Command, statement: v8.ast.NodeId, position: i32) -> bool {
+    let c = g.controls[i]
+    match c.kind {
+        .TopLevel => {
+            match command {
+                .Return => g.build_return(position)
+                .AsyncReturn => g.build_async_return(position)
+                .Rethrow => g.b.out0(BC_RE_THROW)
+                _ => v8.base.fatal<()>("break or continue at the top level")
+            }
+            true
+        }
+        .Breakable => {
+            if statement != c.statement || command != .Break { return false }
+            g.controls[i].merge &= g.hole_checks
+            g.pop_context_to(c.contexts)
+            g.b.jump(BC_JUMP, c.break_label)
+            true
+        }
+        .Iteration => {
+            if statement != c.statement { return false }
+            match command {
+                .Break => {
+                    g.pop_context_to(c.contexts)
+                    g.b.jump(BC_JUMP, c.break_label)
+                    true
+                }
+                .Continue => {
+                    g.controls[i].merge &= g.hole_checks
+                    g.pop_context_to(c.contexts)
+                    g.b.jump(BC_JUMP, c.continue_label)
+                    true
+                }
+                _ => false
+            }
+        }
+        .TryCatch => {
+            if command != .Rethrow { return false }
+            g.b.out0(BC_RE_THROW)
+            true
+        }
+        .TryFinally => {
+            g.pop_context_to(c.contexts)
+            g.record_command(c.commands, command, statement, position)
+            g.b.jump(BC_JUMP, c.break_label)
+            true
+        }
+        .DerivedConstructor => {
+            if command != .Return { return false }
+            g.pop_context_to(c.contexts)
+            g.b.set_statement_position(position, true)
+            g.b.store(c.result)
+            g.b.jump(BC_JUMP, c.break_label)
+            true
+        }
+    }
+}
+/// PopContextToExpectedDepth
+fn BytecodeGenerator.pop_context_to(mut g: BytecodeGenerator, contexts: u64) { if g.contexts.len() != contexts { g.b.out(BC_POP_CONTEXT, [g.contexts[contexts - 1].register.op()]) } }
+
+/// ControlScope::DeferredCommands: what a finally block goes on to do.
+pub struct DeferredCommands { entries: Vec<DeferredCommand>, token: Register, result: Register, message: Register, return_token: i32 = -1, async_return_token: i32 = -1, fallthrough: bool = false }
+@derive(Copy)
+struct DeferredCommand { command: Command, statement: v8.ast.NodeId, position: i32 }
+
+fn BytecodeGenerator.new_deferred_commands(mut g: BytecodeGenerator, token: Register, result: Register, message: Register) -> u64 {
+    // There's always a rethrow path.
+    g.deferred.push(DeferredCommands { entries: [DeferredCommand { command: .Rethrow, statement: v8.ast.kNoNode, position: v8.ast.kNoSourcePosition }], token: token, result: result, message: message })
+    g.deferred.len() - 1
+}
+/// GetTokenForCommand
+fn DeferredCommands.token_for(mut d: DeferredCommands, command: Command, statement: v8.ast.NodeId) -> i32 {
+    if command == .Rethrow { return FINALLY_RETHROW_TOKEN }
+    if command == .Return && d.return_token != -1 { return d.return_token }
+    if command == .AsyncReturn && d.async_return_token != -1 { return d.async_return_token }
+    let token = d.entries.len().to_i32()
+    d.entries.push(DeferredCommand { command: command, statement: statement, position: v8.ast.kNoSourcePosition })
+    if command == .Return { d.return_token = token } else if command == .AsyncReturn { d.async_return_token = token }
+    token
+}
+/// RecordCommand
+fn BytecodeGenerator.record_command(mut g: BytecodeGenerator, commands: u64, command: Command, statement: v8.ast.NodeId, position: i32) {
+    let token = g.deferred[commands].token_for(command, statement)
+    if position != v8.ast.kNoSourcePosition { g.deferred[commands].entries[token.to_u64()].position = position }
+    let result = g.deferred[commands].result
+    if command.uses_accumulator() { g.b.store(result) }
+    g.b.load_smi(token)
+    g.b.store(g.deferred[commands].token)
+    // If we're not saving the accumulator in the result register, shove a harmless value there instead so that it is still considered "killed" in the liveness analysis.
+    if !command.uses_accumulator() { g.b.store(result) }
+    if command == .Rethrow {
+        // Clear message object as we enter the catch block. It will be restored if we rethrow.
+        g.b.out0(BC_LDA_THE_HOLE)
+        g.b.out0(BC_SET_PENDING_MESSAGE)
+        g.b.store(g.deferred[commands].message)
+    }
+}
+/// RecordFallThroughPath
+fn BytecodeGenerator.record_fall_through(mut g: BytecodeGenerator, commands: u64) {
+    g.deferred[commands].fallthrough = true
+    g.b.load_smi(FINALLY_FALLTHROUGH_TOKEN)
+    g.b.store(g.deferred[commands].token)
+    // Since we're not saving the accumulator in the result register, shove a harmless value there instead so that it is still considered "killed" in the liveness analysis.
+    g.b.store(g.deferred[commands].result)
+}
+fn BytecodeGenerator.apply_deferred_command(mut g: BytecodeGenerator, commands: u64, i: u64) {
+    let e = g.deferred[commands].entries[i]
+    if e.command == .Rethrow {
+        // The pending message object is restored on exit.
+        g.b.load(g.deferred[commands].message)
+        g.b.out0(BC_SET_PENDING_MESSAGE)
+    }
+    if e.command.uses_accumulator() { g.b.load(g.deferred[commands].result) }
+    g.perform(e.command, e.statement, e.position)
+}
+/// ApplyDeferredCommands
+fn BytecodeGenerator.apply_deferred_commands(mut g: BytecodeGenerator, commands: u64) {
+    if g.b.is_dead() { return }
+    let fallthrough = g.deferred[commands].fallthrough
+    let count = g.deferred[commands].entries.len()
+    let token = g.deferred[commands].token
+    let after = g.b.new_label()
+    if count == 1 {
+        // For a single entry, just jump to the fallthrough if we don't match the entry token.
+        if fallthrough {
+            g.b.load_smi(0)
+            g.b.out(BC_TEST_REFERENCE_EQUAL, [token.op()])
+            g.b.jump_if_false(.AlreadyBoolean, after)
+        }
+        g.apply_deferred_command(commands, 0)
+    } else {
+        // For multiple entries, build a jump table and switch on the token, jumping to the fallthrough if none of them match. If fallthrough from the try block is not needed, generate a jump table with one fewer entry and reuse the fallthrough path for the first entry.
+        let base: u64 = if fallthrough { 0 } else { 1 }
+        if count - base == 1 {
+            let last = g.b.new_label()
+            g.b.load_smi(0)
+            g.b.out(BC_TEST_REFERENCE_EQUAL, [token.op()])
+            g.b.jump_if_false(.AlreadyBoolean, last)
+            g.apply_deferred_command(commands, 0)
+            g.b.bind(last)
+            g.apply_deferred_command(commands, 1)
+        } else {
+            let table = g.b.allocate_jump_table(count - base, base.to_i32())
+            g.b.load(token)
+            g.b.switch_on_smi(table)
+            if fallthrough {
+                g.b.jump(BC_JUMP, after)
+                g.b.bind_case(table, 0)
+            }
+            g.apply_deferred_command(commands, 0)
+            for i in 1..count {
+                g.b.bind_case(table, i.to_i32())
+                g.apply_deferred_command(commands, i)
+            }
+        }
+    }
+    if fallthrough { g.b.bind(after) }
+}
+
+// ---- generation
+
+/// GenerateBytecode
+pub fn BytecodeGenerator.generate(mut g: BytecodeGenerator) {
+    g.enter_context(g.closure_scope, Register.invalid())
+    g.enter_control(ControlScope { kind: .TopLevel, contexts: 1 })
+    let mark = g.register_mark()
+    g.allocate_top_level_registers()
+    // The stack check itself has no bytecode, only a position.
+    g.b.emit_function_start_source_position(g.ast.scope(g.closure_scope).start_position)
+    let suspends = g.ast.function(g.literal).suspend_count
+    if suspends > 0 {
+        g.generator_jump_table = g.b.allocate_jump_table(suspends.to_u64(), 0)
+        // If this is a resumable function, the resumed frame jumps to its suspend point here.
+        g.b.switch_on_generator_state(g.generator_object(), g.generator_jump_table)
+    }
+    let scope = g.ast.scope(g.closure_scope)
+    if scope.needs_context() && !scope.is_script() && !scope.is_module() {
+        // Push a new inner context scope for the function.
+        g.build_new_local_activation_context()
+        g.enter_context(g.closure_scope, Register.invalid())
+        g.build_local_activation_context_initialization()
+        g.generate_body()
+        g.leave_context()
+    } else { g.generate_body() }
+    // Reset variables with hole check bitmap indices for subsequent compilations in the same parsing zone.
+    for v in g.hole_check_vars { g.ast.vars[v.ix()].hole_check_bitmap_index = 0 }
+    if !g.stack_overflow {
+        v8.base.check(g.b.is_dead(), "RemainderOfBlockIsDead()")
+        if suspends > 0 {
+            g.b.trim_jump_table(g.generator_jump_table, g.suspend_count)
+        }
+    }
+    g.b.release_registers(mark)
+    let _ = g.leave_control()
+    g.leave_context()
+}
+/// GenerateBytecodeBody
+fn BytecodeGenerator.generate_body(mut g: BytecodeGenerator) {
+    g.generate_body_prologue()
+    let kind = g.kind
+    if kind.is_base_constructor() { return g.generate_base_constructor_body() }
+    if kind == .DerivedConstructor { return g.generate_derived_constructor_body() }
+    if kind.is_async_generator_function() { return g.generate_async_generator_function_body() }
+    if kind.is_async_function() || kind.is_module_with_top_level_await() { return g.generate_async_function_body() }
+    let start = g.build_initialization_block_for_parameters()
+    if kind.is_resumable_function() { g.build_generator_object_variable_initialization() }
+    g.generate_body_statements(start)
+}
+/// GenerateBodyPrologue
+fn BytecodeGenerator.generate_body_prologue(mut g: BytecodeGenerator) {
+    let s = g.closure_scope
+    let arguments = g.ast.scope(s).arguments
+    if arguments.is_some() {
+        // Allocate and initialize a new arguments object and assign to the {arguments} variable.
+        g.build_create_arguments(g.ast.scope(s).arguments_type())
+        g.build_variable_assignment(arguments, .Assign, false, false)
+    }
+    let rest = g.ast.scope(s).rest_parameter()
+    if rest.is_some() {
+        g.build_create_arguments(.RestParameter)
+        g.build_variable_assignment(rest, .Assign, false, false)
+    }
+    for v in [g.ast.scope(s).function_var, g.ast.scope(s).this_function] {
+        if v.is_none() { continue }
+        g.b.load(Register.function_closure())
+        g.build_variable_assignment(v, .Init, false, false)
+    }
+    g.visit_new_target_variable(g.ast.scope(s).new_target)
+    if g.flags.trace { g.b.call_runtime0(RT_TRACE_ENTER) }
+    // Increment the function-scope block coverage counter.
+    g.count_block_of(g.literal, .Body)
+    if g.ast.scope(s).is_script() { g.visit_global_declarations(s) } else if g.ast.scope(s).is_module() { g.visit_module_declarations(s) } else { g.visit_declarations(s) }
+    g.visit_module_namespace_imports()
+}
+fn BytecodeGenerator.build_create_arguments(mut g: BytecodeGenerator, t: v8.common.CreateArgumentsType) {
+    g.b.out0(match t { .Mapped => BC_CREATE_MAPPED_ARGUMENTS, .Unmapped => BC_CREATE_UNMAPPED_ARGUMENTS, .RestParameter => BC_CREATE_REST_PARAMETER })
+}
+/// GenerateBaseConstructorBody
+fn BytecodeGenerator.generate_base_constructor_body(mut g: BytecodeGenerator) {
+    // The derived constructor case is handled in VisitCallSuper.
+    if g.ast.scope(g.closure_scope).class_scope_has_private_brand {
+        let brand = g.ast.scope(g.ast.scope(g.closure_scope).outer).brand
+        g.build_private_brand_initialization(Register.receiver(), brand)
+    }
+    if g.ast.function(g.literal).requires_instance_members_initializer { g.build_instance_member_initialization(Register.function_closure(), Register.receiver()) }
+    g.generate_body_statements(0)
+}
+/// GenerateDerivedConstructorBody
+fn BytecodeGenerator.generate_derived_constructor_body(mut g: BytecodeGenerator) {
+    // Per spec, derived constructors can only return undefined or an object; other primitives trigger an exception in ConstructStub. Since the receiver is popped by the callee, derived constructors return |this| if the original return value was undefined. Also per spec, this return value check is done after all user code (e.g., finally blocks) are executed.
+    let check_return_value = g.b.new_label()
+    let result = g.b.new_register()
+    let return_position = g.return_position()
+    g.enter_control(ControlScope { kind: .DerivedConstructor, contexts: g.contexts.len(), break_label: check_return_value, result: result })
+    let checks = g.hole_checks
+    g.generate_body_statements_without_final_return(0)
+    g.hole_checks = checks
+    if g.b.label_is_unused(check_return_value) {
+        if !g.b.is_dead() {
+            g.build_this_variable_load()
+            g.build_return(return_position)
+        }
+    } else {
+        let return_this = g.b.new_label()
+        if !g.b.is_dead() { g.b.jump(BC_JUMP, return_this) }
+        g.b.bind(check_return_value)
+        g.b.load(result)
+        g.b.jump(BC_JUMP_IF_UNDEFINED, return_this)
+        g.build_return(return_position)
+        g.b.bind(return_this)
+        g.build_this_variable_load()
+        g.build_return(return_position)
+    }
+    let _ = g.leave_control()
+}
+/// FunctionLiteral::return_position
+fn BytecodeGenerator.return_position(g: BytecodeGenerator) -> i32 {
+    let start = g.ast.scope(g.closure_scope).start_position
+    let end = g.ast.scope(g.closure_scope).end_position - (if g.ast.function(g.literal).has_braces { 1i32 } else { 0i32 })
+    if start > end { start } else { end }
+}
+/// GenerateAsyncFunctionBody
+fn BytecodeGenerator.generate_async_function_body(mut g: BytecodeGenerator) {
+    // async function f(a, b) { init; body } becomes
+    //   .generator_object = %_AsyncFunctionEnter(...); try { init; body } catch (e) { return %_AsyncFunctionReject(.generator_object, e) }
+    g.build_generator_object_variable_initialization()
+    let outer = g.catch_prediction
+    let repl = g.ast.scope(g.closure_scope).is_repl_mode()
+    // When compiling a REPL script, use UNCAUGHT_ASYNC_AWAIT to preserve the exception message for the inspector.
+    g.catch_prediction = if repl { .UncaughtAsyncAwait } else { .AsyncAwait }
+    let prediction = g.catch_prediction
+    g.build_try_catch(prediction, v8.ast.kNoNode, { mut g =>
+        g.generate_body_statements(0)
+        g.catch_prediction = outer
+    }, { mut g, _ =>
+        let args = g.b.new_register_list(2)
+        g.b.move_register(g.generator_object(), args.at(0))
+        g.b.store(args.at(1))
+        if !repl {
+            // Exception is returned to the REPL or the promise; the message is not needed.
+            g.b.out0(BC_LDA_THE_HOLE)
+            g.b.out0(BC_SET_PENDING_MESSAGE)
+        }
+        g.b.call_runtime(RT_INLINE_ASYNC_FUNCTION_REJECT, args)
+        g.build_return(v8.ast.kNoSourcePosition)
+    })
+}
+/// BuildInitializationBlockForParametersIfExist: answers how many statements it took.
+fn BytecodeGenerator.build_initialization_block_for_parameters(mut g: BytecodeGenerator) -> u64 {
+    let body = g.ast.function(g.literal).body
+    if body.len == 0 { return 0 }
+    let first = g.ast.node_at(body, 0)
+    if !(g.ast.kind(first) is .Block { .. }) || !g.ast.has_flag(first, v8.ast.kNodeIsInitializationBlockForParameters) { return 0 }
+    let mark = g.register_mark()
+    g.visit_block_declarations_and_statements(first)
+    g.b.release_registers(mark)
+    1
+}
+/// GenerateAsyncGeneratorFunctionBody
+fn BytecodeGenerator.generate_async_generator_function_body(mut g: BytecodeGenerator) {
+    g.catch_prediction = .AsyncAwait
+    // Parameters are initialized before the generator object is there: what they throw is thrown at the call.
+    let start = g.build_initialization_block_for_parameters()
+    g.build_generator_object_variable_initialization()
+    let outer_prediction = g.catch_prediction
+    g.build_try_finally(outer_prediction, v8.ast.kNoNode, { mut g =>
+        let prediction = g.catch_prediction
+        g.build_try_catch(prediction, v8.ast.kNoNode, { mut g => g.generate_body_statements(start) }, { mut g, _ =>
+            let mark = g.register_mark()
+            let args = g.b.new_register_list(2)
+            g.b.move_register(g.generator_object(), args.at(0))
+            g.b.store(args.at(1))
+            g.b.out0(BC_LDA_THE_HOLE)
+            g.b.out0(BC_SET_PENDING_MESSAGE)
+            g.b.call_runtime(RT_INLINE_ASYNC_GENERATOR_REJECT, args)
+            g.perform(.Return, v8.ast.kNoNode, v8.ast.kNoSourcePosition)
+            g.b.release_registers(mark)
+        })
+    }, { mut g, _, _, _ =>
+        let mark = g.register_mark()
+        let arg = g.b.new_register()
+        g.b.move_register(g.generator_object(), arg)
+        g.b.call_runtime1(RT_INLINE_GENERATOR_CLOSE, arg)
+        g.b.release_registers(mark)
+    })
+}
+/// GenerateBodyStatements
+fn BytecodeGenerator.generate_body_statements(mut g: BytecodeGenerator, start: u64) {
+    g.generate_body_statements_without_final_return(start)
+    // Emit an implicit return instruction in case control flow can fall off the end of the function without an explicit return being present on all paths.
+    if g.b.is_dead() { return }
+    g.b.out0(BC_LDA_UNDEFINED)
+    let command: Command = if g.kind.is_async_function() || g.kind.is_module_with_top_level_await() { .AsyncReturn } else { .Return }
+    g.perform(command, v8.ast.kNoNode, g.return_position())
+}
+/// GenerateBodyStatementsWithoutImplicitFinalReturn
+fn BytecodeGenerator.generate_body_statements_without_final_return(mut g: BytecodeGenerator, start: u64) {
+    let body = g.ast.function(g.literal).body
+    let scope = g.closure_scope
+    if g.ast.scope(scope).has_using_declaration || g.ast.scope(scope).has_await_using_declaration { g.build_dispose_scope(scope, { mut g => g.visit_statements(body, start) }) } else { g.visit_statements(body, start) }
+}
+/// AllocateTopLevelRegisters
+fn BytecodeGenerator.allocate_top_level_registers(mut g: BytecodeGenerator) {
+    let v = if g.kind.is_resumable_function() { g.ast.scope(g.closure_scope).generator_object } else { g.ast.scope(g.closure_scope).new_target }
+    if v.is_none() { return }
+    let var = g.ast.variable(v)
+    // Either directly use the variable's register or allocate a new one.
+    if var.location == .Local { g.incoming_new_target_or_generator = register(var.index) } else { g.incoming_new_target_or_generator = g.b.new_register() }
+}
+fn BytecodeGenerator.generator_object(g: BytecodeGenerator) -> Register {
+    v8.base.check(g.kind.is_resumable_function() && g.incoming_new_target_or_generator.is_valid(), "incoming_new_target_or_generator_.is_valid()")
+    g.incoming_new_target_or_generator
+}
+/// VisitNewTargetVariable
+fn BytecodeGenerator.visit_new_target_variable(mut g: BytecodeGenerator, v: v8.ast.VarId) {
+    // The generator resume trampoline abuses the new.target register to pass in the generator object. In ordinary calls, new.target is always undefined because generator functions are non-constructible, so don't assign anything to the new.target variable.
+    if v.is_none() || g.kind.is_resumable_function() || g.ast.variable(v).location == .Local { return }
+    // Store the new target we were called with in the given variable.
+    g.b.load(g.incoming_new_target_or_generator)
+    g.build_variable_assignment(v, .Init, false, false)
+}
+/// BuildGeneratorObjectVariableInitialization
+fn BytecodeGenerator.build_generator_object_variable_initialization(mut g: BytecodeGenerator) {
+    let v = g.ast.scope(g.closure_scope).generator_object
+    let mark = g.register_mark()
+    let args = g.b.new_register_list(2)
+    let is_async = g.kind.is_async_function() && !g.kind.is_async_generator_function() || g.kind.is_module_with_top_level_await()
+    g.b.move_register(Register.function_closure(), args.at(0))
+    g.b.move_register(Register.receiver(), args.at(1))
+    g.b.call_runtime(if is_async { RT_INLINE_ASYNC_FUNCTION_ENTER } else { RT_INLINE_CREATE_JS_GENERATOR_OBJECT }, args)
+    g.b.store(g.generator_object())
+    if g.ast.variable(v).location != .Local { g.build_variable_assignment(v, .Init, false, false) }
+    g.b.release_registers(mark)
+}
+/// BuildNewLocalActivationContext
+fn BytecodeGenerator.build_new_local_activation_context(mut g: BytecodeGenerator) {
+    g.enter_result(.Value)
+    let s = g.closure_scope
+    // Create the appropriate context.
+    let slots = g.ast.scope(s).num_heap_slots.to_i64() - MIN_CONTEXT_SLOTS.to_i64()
+    if slots <= g.flags.max_function_context_slots {
+        let entry = g.b.scope_entry(s)
+        g.b.out(if g.ast.scope(s).is_eval() { BC_CREATE_EVAL_CONTEXT } else if g.ast.scope(s).has_context_cells { BC_CREATE_FUNCTION_CONTEXT_WITH_CELLS } else { BC_CREATE_FUNCTION_CONTEXT }, [entry, slots])
+    } else {
+        let arg = g.b.new_register()
+        let entry = g.b.scope_entry(s)
+        g.b.out(BC_LDA_CONSTANT, [entry])
+        g.b.store(arg)
+        g.b.call_runtime1(RT_NEW_FUNCTION_CONTEXT, arg)
+        g.b.release_register(arg)
+    }
+    let _ = g.leave_result()
+}
+/// BuildLocalActivationContextInitialization
+fn BytecodeGenerator.build_local_activation_context_initialization(mut g: BytecodeGenerator) {
+    let s = g.closure_scope
+    let receiver = g.ast.scope(s).receiver
+    if g.ast.scope(s).has_this_declaration && g.ast.variable(receiver).is_context_slot() {
+        // Context variable (at bottom of the context chain).
+        g.b.load(Register.receiver())
+        g.store_in_current_context(receiver)
+    }
+    // Copy parameters into context if necessary.
+    for i in 0..g.ast.scope(s).num_parameters.to_u64() {
+        let v = g.ast.scope(s).params[i]
+        if !g.ast.variable(v).is_context_slot() { continue }
+        g.b.load(g.b.parameter(i))
+        g.store_in_current_context(v)
+    }
+}
+fn BytecodeGenerator.store_in_current_context(mut g: BytecodeGenerator, v: v8.ast.VarId) {
+    let var = g.ast.variable(v)
+    g.b.store_context_slot(g.context_register(), var, g.ast.scope(var.scope).has_context_cells, 0)
+}
+/// BuildNewLocalBlockContext
+fn BytecodeGenerator.build_new_local_block_context(mut g: BytecodeGenerator, s: v8.ast.ScopeId) {
+    let entry = g.b.scope_entry(s)
+    g.b.out(BC_CREATE_BLOCK_CONTEXT, [entry])
+}
+
+/// BuildReturn
+fn BytecodeGenerator.build_return(mut g: BytecodeGenerator, position: i32) {
+    if g.flags.trace {
+        let mark = g.register_mark()
+        let result = g.b.new_register()
+        // Runtime returns {result} value, preserving accumulator.
+        g.b.store(result)
+        g.b.call_runtime1(RT_TRACE_EXIT, result)
+        g.b.release_registers(mark)
+    }
+    g.b.set_statement_position(position, true)
+    g.b.out0(BC_RETURN)
+}
+/// BuildAsyncReturn
+fn BytecodeGenerator.build_async_return(mut g: BytecodeGenerator, position: i32) {
+    let mark = g.register_mark()
+    if g.kind.is_async_generator_function() {
+        let args = g.b.new_register_list(3)
+        g.b.move_register(g.generator_object(), args.at(0))
+        g.b.store(args.at(1))
+        g.b.out0(BC_LDA_TRUE)
+        g.b.store(args.at(2))
+        g.b.call_runtime(RT_INLINE_ASYNC_GENERATOR_RESOLVE, args)
+    } else {
+        let args = g.b.new_register_list(2)
+        g.b.move_register(g.generator_object(), args.at(0))
+        g.b.store(args.at(1))
+        g.b.call_runtime(RT_INLINE_ASYNC_FUNCTION_RESOLVE, args)
+    }
+    g.build_return(position)
+    g.b.release_registers(mark)
+}

@@ -1,0 +1,777 @@
+/// Bytecode that reads properties, private members and super properties, and that assigns to variables, properties and patterns.
+/// Port of V8 src/interpreter/bytecode-generator.cc (properties and assignments)
+namespace v8
+
+/// BuildLoadNamedProperty
+fn BytecodeGenerator.build_load_named_property(mut g: BytecodeGenerator, object_expression: v8.ast.NodeId, object: Register, name: v8.ast.StringId) {
+    let slot = g.cached_load_slot(object_expression, name)
+    g.b.load_named_property(object, name, slot)
+}
+/// BuildSetNamedProperty
+fn BytecodeGenerator.build_set_named_property(mut g: BytecodeGenerator, object_expression: v8.ast.NodeId, object: Register, name: v8.ast.StringId) {
+    let value = g.save_value()
+    let slot = g.cached_store_slot(object_expression, name)
+    g.b.store_named(BC_SET_NAMED_PROPERTY, object, name, slot)
+    g.restore_accumulator(value)
+}
+/// BuildLoadKeyedProperty. The accumulator has the key.
+fn BytecodeGenerator.build_load_keyed_property(mut g: BytecodeGenerator, object: Register, slot: u64) {
+    if g.flags.enumerated_keyed_access && !g.for_ins.is_empty() {
+        let key = g.b.potential_variable_in_accumulator()
+        if key.is_some() {
+            let i = g.for_ins.len()
+            while i > 0 {
+                i -= 1
+                let scope = g.for_ins[i]
+                if scope.each == key { return g.b.out(BC_GET_ENUMERATED_KEYED_PROPERTY, [object.op(), scope.enum_index.op(), scope.cache_type.op(), slot.to_i64()]) }
+            }
+        }
+    }
+    g.b.out(BC_GET_KEYED_PROPERTY, [object.op(), slot.to_i64()])
+}
+
+// ---- private members
+
+/// Loads or stores `object.#field` with --private-field-bytecodes.
+fn BytecodeGenerator.build_private_field_access(mut g: BytecodeGenerator, bytecode: u8, name: v8.ast.VarId, object: Register, slot: u64) {
+    let (context, depth) = g.context_at(g.ast.variable(name).scope)
+    g.b.out(bytecode, [context.op(), g.ast.variable(name).index.to_i64(), depth, object.op(), slot.to_i64()])
+}
+/// Throws a new error with a message template and the name of a variable.
+fn BytecodeGenerator.build_throw_named_error(mut g: BytecodeGenerator, id: u64, template: v8.common.MessageTemplate, name: v8.ast.StringId) {
+    let mark = g.register_mark()
+    let args = g.b.new_register_list(2)
+    g.b.load_smi(template.to_u32().to_i32())
+    g.b.store(args.at(0))
+    g.b.load_string(name)
+    g.b.store(args.at(1))
+    g.b.call_runtime(id, args)
+    g.b.out0(BC_THROW)
+    g.b.release_registers(mark)
+}
+/// BuildInvalidPropertyAccess
+fn BytecodeGenerator.build_invalid_property_access(mut g: BytecodeGenerator, template: v8.common.MessageTemplate, property: PropertyParts) { g.build_throw_named_error(RT_NEW_TYPE_ERROR, template, g.ast.variable(property.private_name).name) }
+/// BuildPrivateDebugDynamicGet
+fn BytecodeGenerator.build_private_debug_dynamic_get(mut g: BytecodeGenerator, property: PropertyParts, object: Register) {
+    let mark = g.register_mark()
+    let args = g.b.new_register_list(2)
+    g.b.move_register(object, args.at(0))
+    g.b.load_string(g.ast.variable(property.private_name).name)
+    g.b.store(args.at(1))
+    g.b.call_runtime(RT_GET_PRIVATE_MEMBER, args)
+    g.b.release_registers(mark)
+}
+/// BuildPrivateDebugDynamicSet
+fn BytecodeGenerator.build_private_debug_dynamic_set(mut g: BytecodeGenerator, property: PropertyParts, object: Register, value: Register) {
+    let mark = g.register_mark()
+    let args = g.b.new_register_list(3)
+    g.b.move_register(object, args.at(0))
+    g.b.load_string(g.ast.variable(property.private_name).name)
+    g.b.store(args.at(1))
+    g.b.move_register(value, args.at(2))
+    g.b.call_runtime(RT_SET_PRIVATE_MEMBER, args)
+    g.b.release_registers(mark)
+}
+/// BuildPrivateDebugDynamicIn
+fn BytecodeGenerator.build_private_debug_dynamic_in(mut g: BytecodeGenerator, private_name: v8.ast.VarId, object: v8.ast.NodeId) {
+    g.visit_for_accumulator(object)
+    let mark = g.register_mark()
+    let args = g.b.new_register_list(2)
+    g.b.set_expression_position(g.ast.pos(object))
+    g.b.store(args.at(0))
+    g.b.load_string(g.ast.variable(private_name).name)
+    g.b.store(args.at(1))
+    g.b.call_runtime(RT_HAS_PRIVATE_MEMBER, args)
+    g.b.release_registers(mark)
+    g.set_result_hint(HINT_BOOLEAN)
+}
+/// BuildPrivateGetterAccess
+fn BytecodeGenerator.build_private_getter_access(mut g: BytecodeGenerator, object: Register, accessor_pair: Register) {
+    let mark = g.register_mark()
+    let accessor = g.b.new_register()
+    let args = g.b.new_register_list(1)
+    g.b.call_runtime1(RT_LOAD_PRIVATE_GETTER, accessor_pair)
+    g.b.store(accessor)
+    g.b.move_register(object, args.at(0))
+    let slot = g.b.feedback.add(SLOT_CALL)
+    g.b.call_property(accessor, args, slot)
+    g.b.release_registers(mark)
+}
+/// BuildPrivateSetterAccess
+fn BytecodeGenerator.build_private_setter_access(mut g: BytecodeGenerator, object: Register, accessor_pair: Register, value: Register) {
+    let mark = g.register_mark()
+    let accessor = g.b.new_register()
+    let args = g.b.new_register_list(2)
+    g.b.call_runtime1(RT_LOAD_PRIVATE_SETTER, accessor_pair)
+    g.b.store(accessor)
+    g.b.move_register(object, args.at(0))
+    g.b.move_register(value, args.at(1))
+    let slot = g.b.feedback.add(SLOT_CALL)
+    g.b.call_property(accessor, args, slot)
+    g.b.release_registers(mark)
+}
+/// BuildPrivateMethodIn: `#method in object`
+fn BytecodeGenerator.build_private_method_in(mut g: BytecodeGenerator, private_name: v8.ast.VarId, object: v8.ast.NodeId) {
+    let var = g.ast.vars[private_name.ix()]
+    let class_variable = g.ast.scope(var.scope).class_variable
+    if var.is_static {
+        if class_variable.is_none() {
+            // If there is no statically known class variable, the static private method was not used in the class, and only the debugger can get here.
+            g.build_throw_named_error(RT_NEW_ERROR, .InvalidUnusedPrivateStaticMethodAccessedByDebugger, var.name)
+            return
+        }
+        g.visit_for_accumulator(object)
+        let o = g.b.new_register()
+        g.b.store(o)
+        let is_object = g.b.new_label()
+        g.b.jump(BC_JUMP_IF_JS_RECEIVER, is_object)
+        let args = g.b.new_register_list(3)
+        g.b.store(args.at(2))
+        g.b.load_smi(v8.common.MessageTemplate.InvalidInOperatorUse.to_u32().to_i32())
+        g.b.store(args.at(0))
+        g.b.load_string(var.name)
+        g.b.store(args.at(1))
+        g.b.call_runtime(RT_NEW_TYPE_ERROR, args)
+        g.b.out0(BC_THROW)
+        g.b.bind(is_object)
+        g.build_variable_load_for_accumulator(class_variable, false, false)
+        g.b.out(BC_TEST_REFERENCE_EQUAL, [o.op()])
+    } else {
+        let brand = g.ast.scope(var.scope).brand
+        g.build_variable_load_for_accumulator(brand, false, false)
+        let brand_register = g.b.new_register()
+        g.b.store(brand_register)
+        g.visit_for_accumulator(object)
+        g.b.set_expression_position(g.ast.pos(object))
+        let slot = g.b.feedback.add(SLOT_HAS_KEYED)
+        g.b.compare_operation(.In, brand_register, slot)
+        g.set_result_hint(HINT_BOOLEAN)
+    }
+}
+/// BuildPrivateBrandCheck
+fn BytecodeGenerator.build_private_brand_check(mut g: BytecodeGenerator, property: PropertyParts, object: Register) {
+    let var = g.ast.vars[property.private_name.ix()]
+    let class_variable = g.ast.scope(var.scope).class_variable
+    g.b.set_expression_position(g.ast.pos(property.node))
+    if var.is_static {
+        if class_variable.is_none() { return g.build_throw_named_error(RT_NEW_ERROR, .InvalidUnusedPrivateStaticMethodAccessedByDebugger, var.name) }
+        // For static private methods, the only valid receiver is the class. Load the class constructor.
+        g.build_variable_load_for_accumulator(class_variable, false, false)
+        let return_check = g.b.new_label()
+        g.b.out(BC_TEST_REFERENCE_EQUAL, [object.op()])
+        g.b.jump_if_true(.AlreadyBoolean, return_check)
+        g.build_throw_named_error(RT_NEW_TYPE_ERROR, .InvalidPrivateBrandStatic, g.ast.variable(class_variable).name)
+        g.b.bind(return_check)
+    } else {
+        let brand = g.ast.scope(var.scope).brand
+        g.build_variable_load_for_accumulator(brand, false, false)
+        let slot = g.b.feedback.add(SLOT_LOAD_KEYED)
+        g.b.out(BC_GET_KEYED_PROPERTY, [object.op(), slot.to_i64()])
+    }
+}
+
+// ---- loads
+
+/// A Property node with what its uses look at.
+@derive(Copy)
+struct PropertyParts {
+    node: v8.ast.NodeId
+    object: v8.ast.NodeId
+    key: v8.ast.NodeId
+    kind: v8.ast.AssignType
+    /// The name of a named property, or kNoString
+    name: v8.ast.StringId
+    /// The variable of a private name, or kNoVar
+    private_name: v8.ast.VarId
+}
+/// The parts of a Property. Another reference expression gives .NonProperty.
+fn BytecodeGenerator.property_parts(g: BytecodeGenerator, n: v8.ast.NodeId) -> PropertyParts {
+    let .Property { obj, key } = g.ast.kind(n) else { return PropertyParts { node: n, object: v8.ast.kNoNode, key: v8.ast.kNoNode, kind: .NonProperty, name: v8.ast.kNoString, private_name: v8.ast.kNoVar } }
+    PropertyParts { node: n, object: obj, key: key, kind: g.ast.assign_type(n), name: g.ast.string_literal(key), private_name: if g.ast.is_private_name(key) { g.ast.proxy_var(key) } else { v8.ast.kNoVar } }
+}
+/// The home object of `super.x`
+fn BytecodeGenerator.build_home_object_load(mut g: BytecodeGenerator, p: PropertyParts) {
+    let .SuperPropertyReference { home_object } = g.ast.kind(p.object) else { return v8.base.fatal<()>("not a super property") }
+    g.build_variable_load(g.ast.proxy_var(home_object), false, false)
+}
+/// Loads the receiver, the home object and the key of a super property into the first registers of `args`.
+fn BytecodeGenerator.build_super_property_arguments(mut g: BytecodeGenerator, p: PropertyParts, args: RegisterList) {
+    g.build_this_variable_load()
+    g.b.store(args.at(0))
+    g.build_home_object_load(p)
+    g.b.store(args.at(1))
+    if p.kind == .NamedSuperProperty {
+        g.b.load_string(p.name)
+        g.b.store(args.at(2))
+    } else { g.visit_for_register(p.key, args.at(2)) }
+}
+/// VisitPropertyLoad
+fn BytecodeGenerator.visit_property_load(mut g: BytecodeGenerator, object: Register, p: PropertyParts) {
+    if g.ast.has_flag(p.node, v8.ast.kNodeOptionalChainLink) {
+        let right_range = g.allocate_coverage(p.node, .Right)
+        g.b.load(object)
+        g.b.jump(BC_JUMP_IF_UNDEFINED_OR_NULL, g.null_label)
+        g.count_block(right_range)
+    }
+    let position = g.ast.pos(p.node)
+    match p.kind {
+        .NonProperty => v8.base.fatal<()>("not a property")
+        .NamedProperty => {
+            g.b.set_expression_position(position)
+            g.build_load_named_property(p.object, object, p.name)
+        }
+        .KeyedProperty => {
+            if g.flags.private_field_bytecodes && p.private_name.is_some() {
+                g.b.set_expression_position(position)
+                let slot = g.b.feedback.add(SLOT_LOAD_KEYED)
+                return g.build_private_field_access(BC_GET_PRIVATE_FIELD, p.private_name, object, slot)
+            }
+            g.visit_for_property_key(p.key)
+            g.b.set_expression_position(position)
+            let slot = g.b.feedback.add(SLOT_LOAD_KEYED)
+            g.build_load_keyed_property(object, slot)
+        }
+        .NamedSuperProperty | .KeyedSuperProperty => g.visit_super_property_load(p, Register.invalid())
+        .PrivateSetterOnly => {
+            g.build_private_brand_check(p, object)
+            g.build_invalid_property_access(.InvalidPrivateGetterAccess, p)
+        }
+        .PrivateGetterOnly | .PrivateGetterAndSetter => {
+            let mark = g.register_mark()
+            let key = g.visit_for_new_register(p.key)
+            g.build_private_brand_check(p, object)
+            g.build_private_getter_access(object, key)
+            g.b.release_registers(mark)
+        }
+        .PrivateMethod => {
+            g.build_private_brand_check(p, object)
+            // In the case of private methods, property->key() is the function to be loaded (stored in a context slot), so load this directly.
+            g.visit_for_accumulator(p.key)
+        }
+        .PrivateDebugDynamic => g.build_private_debug_dynamic_get(p, object)
+    }
+}
+/// VisitNamedSuperPropertyLoad, VisitKeyedSuperPropertyLoad
+fn BytecodeGenerator.visit_super_property_load(mut g: BytecodeGenerator, p: PropertyParts, receiver_out: Register) {
+    let mark = g.register_mark()
+    let receiver = Register.invalid()
+    if p.kind == .NamedSuperProperty && g.flags.super_ic {
+        receiver = g.b.new_register()
+        g.build_this_variable_load()
+        g.b.store(receiver)
+        g.build_home_object_load(p)
+        g.b.set_expression_position(g.ast.pos(p.node))
+        let slot = g.cached_load_super_slot(p.name)
+        let name = g.b.string_entry(p.name)
+        g.b.out(BC_GET_NAMED_PROPERTY_FROM_SUPER, [receiver.op(), name, slot.to_i64()])
+    } else {
+        let args = g.b.new_register_list(3)
+        receiver = args.at(0)
+        g.build_super_property_arguments(p, args)
+        g.b.set_expression_position(g.ast.pos(p.node))
+        g.b.call_runtime(if p.kind == .NamedSuperProperty { RT_LOAD_FROM_SUPER } else { RT_LOAD_KEYED_FROM_SUPER }, args)
+    }
+    if receiver_out.is_valid() { g.b.move_register(receiver, receiver_out) }
+    g.b.release_registers(mark)
+}
+/// BuildOptionalChain
+fn BytecodeGenerator.build_optional_chain(mut g: BytecodeGenerator, body: (mut BytecodeGenerator) -> (), otherwise: (mut BytecodeGenerator) -> ()) {
+    let done = g.b.new_label()
+    let outer = g.null_label
+    let null_label = g.b.new_label()
+    g.null_label = null_label
+    body(mut g)
+    g.b.jump(BC_JUMP, done)
+    g.b.bind(null_label)
+    otherwise(mut g)
+    g.b.bind(done)
+    g.null_label = outer
+}
+fn BytecodeGenerator.visit_property(mut g: BytecodeGenerator, n: v8.ast.NodeId) {
+    let p = g.property_parts(n)
+    let object = if p.kind == .NamedSuperProperty || p.kind == .KeyedSuperProperty { Register.invalid() } else { g.visit_for_new_register(p.object) }
+    g.visit_property_load(object, p)
+}
+
+// ---- assignments
+
+/// AssignmentLhsData. `property.kind` is its assign type, `property.node` the expression.
+@derive(Copy)
+struct AssignmentTarget { property: PropertyParts, object: Register, key: Register, super_args: RegisterList }
+/// PrepareAssignmentLhs. `preserve` is AccumulatorPreservingMode::kPreserve.
+fn BytecodeGenerator.prepare_assignment_lhs(mut g: BytecodeGenerator, lhs: v8.ast.NodeId, preserve: bool) -> AssignmentTarget {
+    let p = g.property_parts(lhs)
+    let t = AssignmentTarget { property: p, object: Register.invalid(), key: Register.invalid(), super_args: RegisterList.empty() }
+    if p.kind == .NonProperty { return t }
+    let saved = g.preserve_accumulator(preserve)
+    match p.kind {
+        .NamedSuperProperty | .KeyedSuperProperty => {
+            t.super_args = g.b.new_register_list(4)
+            g.build_super_property_arguments(p, t.super_args)
+        }
+        .NamedProperty | .PrivateDebugDynamic => { t.object = g.visit_for_new_register(p.object) }
+        _ => {
+            t.object = g.visit_for_new_register(p.object)
+            if !(p.kind == .KeyedProperty && g.flags.private_field_bytecodes && p.private_name.is_some()) { t.key = g.visit_for_new_register(p.key) }
+        }
+    }
+    g.restore_accumulator(saved)
+    t
+}
+/// BuildFinalizeIteration
+///
+/// if (!iteration_continuation_token.done) { try { let method = iterator.return; if (method !== undefined && method !== null) { let return_result = method.call(iterator); if (!%IsJSReceiver(return_result)) throw TypeError; } } catch (e) { if (iteration_continuation != RETHROW) rethrow e; } }
+fn BytecodeGenerator.build_finalize_iteration(mut g: BytecodeGenerator, iterator: IteratorRecord, done: Register, token: Register) {
+    let mark = g.register_mark()
+    let iterator_is_done = g.b.new_label()
+    // if (!done) {
+    g.b.load(done)
+    g.b.jump_if_true(.ConvertToBoolean, iterator_is_done)
+    let inner = g.register_mark()
+    let prediction = g.catch_prediction
+    g.build_try_catch(prediction, v8.ast.kNoNode, { mut g =>
+        // let method = iterator.return;
+        // if (method !== undefined && method !== null) {
+        let method = g.b.new_register()
+        let slot = g.b.feedback.add(SLOT_LOAD_PROPERTY)
+        g.b.load_named_property(iterator.object, v8.ast.kReturnString, slot)
+        g.b.jump(BC_JUMP_IF_UNDEFINED_OR_NULL, iterator_is_done)
+        g.b.store(method)
+        // let return_result = method.call(iterator);
+        let call_slot = g.b.feedback.add(SLOT_CALL)
+        g.b.call_property(method, RegisterList.of(iterator.object), call_slot)
+        if iterator.is_async { g.build_await(v8.ast.kNoSourcePosition) }
+        g.b.jump(BC_JUMP_IF_JS_RECEIVER, iterator_is_done)
+        // Throw this exception inside of the try block so that it is suppressed by the iteration continuation if necessary.
+        let inside = g.register_mark()
+        let return_result = g.b.new_register()
+        g.b.store(return_result)
+        g.b.call_runtime1(RT_THROW_ITERATOR_RESULT_NOT_AN_OBJECT, return_result)
+        g.b.release_registers(inside)
+    }, { mut g, context =>
+        // Reuse context register to store the exception.
+        g.b.store(context)
+        // if (iteration_continuation != RETHROW) rethrow e;
+        let suppress = g.b.new_label()
+        g.b.load_smi(FINALLY_RETHROW_TOKEN)
+        g.b.out(BC_TEST_REFERENCE_EQUAL, [token.op()])
+        g.b.jump_if_true(.AlreadyBoolean, suppress)
+        g.b.load(context)
+        g.b.out0(BC_RE_THROW)
+        g.b.bind(suppress)
+    })
+    g.b.release_registers(inner)
+    g.b.bind(iterator_is_done)
+    g.b.release_registers(mark)
+}
+/// GetDestructuringDefaultValue: the target without its default value, and that value
+fn BytecodeGenerator.destructuring_target(g: BytecodeGenerator, target: v8.ast.NodeId) -> (v8.ast.NodeId, v8.ast.NodeId) {
+    match g.ast.kind(target) { .Assignment { target: inner, value, .. } => (inner, value), _ => (target, v8.ast.kNoNode) }
+}
+/// Convert a destructuring assignment to an array pattern into a sequence of iterator accesses into the value being assigned (in the accumulator).
+///
+/// [a().x, ...b] = accumulator becomes: iterator = %GetIterator(accumulator); try { // Individual assignments read off the value from iterator.next() This gets repeated per destructuring element. if (!done) { // Make sure we are considered 'done' if .next(), .done or .value fail. done = true; var next_result = iterator.next(); var tmp_done = next_result.done; if (!tmp_done) { value = next_result.value; done = false } } if (done) value = undefined; a().x = value; // A spread receives the remaining items in the iterator. … } finally { %FinalizeIteration }
+fn BytecodeGenerator.build_destructuring_array_assignment(mut g: BytecodeGenerator, values: v8.ast.NodeList, op: v8.parsing.Token, legacy_sloppy: bool) {
+    let mark = g.register_mark()
+    let count = values.len.to_u64()
+    let can_use_bytecode = g.flags.array_destructure_bytecode
+    for i in 0..count { if !g.ast.is_variable_proxy(g.ast.node_at(values, i)) { can_use_bytecode = false } }
+    if can_use_bytecode {
+        let rhs = g.save_value()
+        let outputs = g.b.new_register_list(count)
+        // Set the expression position for the bytecode to the first target.
+        if count > 0 { g.b.set_expression_position(g.ast.pos(g.ast.node_at(values, 0))) }
+        g.b.out(BC_ARRAY_DESTRUCTURE, [outputs.op(), count.to_i64()])
+        for i in 0..count {
+            let target = g.ast.node_at(values, i)
+            g.b.set_expression_position(g.ast.pos(target))
+            let lhs = g.prepare_assignment_lhs(target, false)
+            g.b.load(outputs.at(i))
+            g.build_assignment(lhs, op, legacy_sloppy)
+        }
+        g.restore_accumulator(rhs)
+        g.b.release_registers(mark)
+        return
+    }
+    let value = g.b.new_register()
+    g.b.store(value)
+    // Store the iterator in a dedicated register so that it can be closed on completion.
+    let iterator = g.build_get_iterator_record(false)
+    // Store the 'done' value in a register, for the finally block.
+    let done = g.b.new_register()
+    g.b.out0(BC_LDA_FALSE)
+    g.b.store(done)
+    g.build_try_finally(.Uncaught, v8.ast.kNoNode, { mut g =>
+        let next_result = g.b.new_register()
+        let value_slot = g.b.feedback.add(SLOT_LOAD_PROPERTY)
+        let done_slot = g.b.feedback.add(SLOT_LOAD_PROPERTY)
+        for i in 0..count {
+            let element = g.ast.node_at(values, i)
+            if g.ast.kind(element) is .Spread { expression, .. } {
+                g.build_destructuring_rest(element, expression, iterator, done, next_result, value_slot, op, legacy_sloppy)
+                break
+            }
+            let (target, default_value) = g.destructuring_target(element)
+            g.b.set_expression_position(g.ast.pos(target))
+            let lhs = g.prepare_assignment_lhs(target, false)
+            // if (!done) { // Make sure we are considered 'done' if .next(), .done or .value fail. done = true
+            let is_done = g.b.new_label()
+            g.b.load(done)
+            g.b.jump_if_true(.ConvertToBoolean, is_done)
+            g.b.out0(BC_LDA_TRUE)
+            g.b.store(done)
+            // next_result = iterator.next()
+            g.build_iterator_next(iterator, next_result)
+            // if (!next_result.done)
+            g.b.load_named_property(next_result, v8.ast.kDoneString, done_slot)
+            g.b.jump_if_true(.ConvertToBoolean, is_done)
+            // Only do the assignment if this is not a hole (i.e. 'elided').
+            if g.ast.is_the_hole_literal(target) {
+                g.b.out0(BC_LDA_FALSE)
+                g.b.store(done)
+                g.b.bind(is_done)
+                continue
+            }
+            // value = next_result.value; done = false
+            g.b.load_named_property(next_result, v8.ast.kValueString, value_slot)
+            g.b.store(next_result)
+            g.b.out0(BC_LDA_FALSE)
+            g.b.store(done)
+            g.b.load(next_result)
+            // [<pattern> = <init>] = <value>: if (<value> === undefined) <value> = <init>
+            let do_assignment = g.b.new_label()
+            if default_value.is_some() {
+                g.b.jump(BC_JUMP_IF_NOT_UNDEFINED, do_assignment)
+                // Since done == true => temp == undefined, jump directly to using the default value for that case.
+                g.b.bind(is_done)
+                g.visit_in_elision_scope(default_value)
+            } else {
+                g.b.jump(BC_JUMP, do_assignment)
+                g.b.bind(is_done)
+                g.b.out0(BC_LDA_UNDEFINED)
+            }
+            g.b.bind(do_assignment)
+            g.build_assignment(lhs, op, legacy_sloppy)
+        }
+    }, { mut g, token, _, _ => g.build_finalize_iteration(iterator, done, token) })
+    if !g.is_effect() { g.b.load(value) }
+    g.b.release_registers(mark)
+}
+/// The rest element of an array pattern: a new array with what the iterator still has
+fn BytecodeGenerator.build_destructuring_rest(mut g: BytecodeGenerator, spread: v8.ast.NodeId, target: v8.ast.NodeId, iterator: IteratorRecord, done: Register, next_result: Register, value_slot: u64, op: v8.parsing.Token, legacy_sloppy: bool) {
+    let mark = g.register_mark()
+    let is_done = g.b.new_label()
+    // A spread is turned into a loop over the remainer of the iterator.
+    g.b.set_expression_position(g.ast.pos(spread))
+    let lhs = g.prepare_assignment_lhs(target, false)
+    // var array = [];
+    let array = g.b.new_register()
+    let literal_slot = g.b.feedback.add(SLOT_LITERAL)
+    g.b.out(BC_CREATE_EMPTY_ARRAY_LITERAL, [literal_slot.to_i64()])
+    g.b.store(array)
+    // If done, jump to assigning empty array
+    g.b.load(done)
+    g.b.jump_if_true(.ConvertToBoolean, is_done)
+    // var index = 0;
+    let index = g.b.new_register()
+    g.b.load_smi(0)
+    g.b.store(index)
+    // Set done to true, since it's guaranteed to be true by the time the array fill completes.
+    g.b.out0(BC_LDA_TRUE)
+    g.b.store(done)
+    // Fill the array with the iterator.
+    let element_slot = g.b.feedback.add(SLOT_STORE_IN_ARRAY_LITERAL)
+    g.build_fill_array_with_iterator(iterator, array, index, next_result, value_slot, element_slot.to_i64())
+    g.b.bind(is_done)
+    // Assign the array to the LHS.
+    g.b.load(array)
+    g.build_assignment(lhs, op, legacy_sloppy)
+    g.b.release_registers(mark)
+}
+/// Convert a destructuring assignment to an object pattern into a sequence of property accesses into the value being assigned (in the accumulator).
+fn BytecodeGenerator.build_destructuring_object_assignment(mut g: BytecodeGenerator, n: v8.ast.NodeId, l: v8.ast.ObjectLiteralData, op: v8.parsing.Token, legacy_sloppy: bool) {
+    let mark = g.register_mark()
+    let count = l.properties.len.to_u64()
+    // Store the assignment value in a register.
+    let value = Register.invalid()
+    let rest_args = RegisterList.empty()
+    if l.has_rest_property {
+        rest_args = g.b.new_register_list(count)
+        value = rest_args.at(0)
+    } else { value = g.b.new_register() }
+    g.b.store(value)
+    // if (value === null || value === undefined) throw TypeError. Since the first property access on null/undefined will also trigger a TypeError, we can elide this check. The exception is when there are no properties and no rest property (this is an empty pattern), or when the first property is a computed name and accessing the property happens after evaluating it.
+    let first = if count > 0 { g.ast.object_property(l, 0).kind } else { v8.ast.ObjectPropertyKind.Spread }
+    if count == 0 || count == 1 && first == .Spread || g.ast.object_property(l, 0).is_computed_name && first != .Spread {
+        let is_null_or_undefined = g.b.new_label()
+        let not_null_or_undefined = g.b.new_label()
+        g.b.jump(BC_JUMP_IF_UNDEFINED_OR_NULL, is_null_or_undefined)
+        g.b.jump(BC_JUMP, not_null_or_undefined)
+        g.b.bind(is_null_or_undefined)
+        g.b.set_expression_position(g.ast.pos(n))
+        g.b.call_runtime1(RT_THROW_PATTERN_ASSIGNMENT_NON_COERCIBLE, value)
+        g.b.bind(not_null_or_undefined)
+    }
+    for i in 0..count {
+        let inner = g.register_mark()
+        let p = g.ast.object_properties[g.ast.list_at(l.properties, i).to_u64()]
+        // The key of the pattern in key.name.
+        // The value of the pattern in key.value: the target, maybe with a default.
+        let (target, default_value) = g.destructuring_target(p.value)
+        g.b.set_expression_position(g.ast.pos(target))
+        // Store this property's key and load the value name if it's a property name.
+        let value_name = v8.ast.kNoString
+        let value_key = Register.invalid()
+        if p.kind != .Spread {
+            if g.ast.is_property_name(p.key) { value_name = g.ast.string_literal(p.key) }
+            if l.has_rest_property || value_name.is_none() {
+                value_key = if l.has_rest_property { rest_args.at(i + 1) } else { g.b.new_register() }
+                if p.is_computed_name {
+                    // { [a()]: b().x } = c: ToPropertyKey happens before the reference is evaluated
+                    g.visit_for_accumulator(p.key)
+                    g.b.out0(BC_TO_NAME)
+                    g.b.store(value_key)
+                } else {
+                    // We only need the key for non-computed properties when it is numeric or is being saved for the rest_runtime_callargs.
+                    g.visit_for_register(p.key, value_key)
+                }
+            }
+        }
+        let lhs = g.prepare_assignment_lhs(target, false)
+        // Get the value from the RHS.
+        if p.kind == .Spread {
+            // The reference is evaluated before %CopyDataPropertiesWithExcludedProperties runs.
+            if count == 1 {
+                let slot = g.b.feedback.add(SLOT_CLONE_OBJECT)
+                g.b.out(BC_CLONE_OBJECT, [value.op(), encode_literal_flags(0, false).to_i64(), slot.to_i64()])
+            } else { g.b.call_runtime(RT_INLINE_COPY_DATA_PROPERTIES_WITH_EXCLUDED_PROPERTIES_ON_STACK, rest_args) }
+        } else if value_name.is_some() {
+            let slot = g.b.feedback.add(SLOT_LOAD_PROPERTY)
+            g.b.load_named_property(value, value_name, slot)
+        } else {
+            g.b.load(value_key)
+            let slot = g.b.feedback.add(SLOT_LOAD_KEYED)
+            g.b.out(BC_GET_KEYED_PROPERTY, [value.op(), slot.to_i64()])
+        }
+        // {<pattern> = <init>} = <value>: if (<value> === undefined) <value> = <init>
+        if default_value.is_some() {
+            let value_not_undefined = g.b.new_label()
+            g.b.jump(BC_JUMP_IF_NOT_UNDEFINED, value_not_undefined)
+            g.visit_in_elision_scope(default_value)
+            g.b.bind(value_not_undefined)
+        }
+        g.build_assignment(lhs, op, legacy_sloppy)
+        g.b.release_registers(inner)
+    }
+    if !g.is_effect() { g.b.load(value) }
+    g.b.release_registers(mark)
+}
+/// BuildAssignment: assigns the accumulator. `legacy_sloppy` is LookupHoistingMode::kLegacySloppy.
+fn BytecodeGenerator.build_assignment(mut g: BytecodeGenerator, t: AssignmentTarget, op: v8.parsing.Token, legacy_sloppy: bool) {
+    let p = t.property
+    match p.kind {
+        .NonProperty => {
+            match g.ast.kind(p.node) {
+                .ObjectLiteral { index } => g.build_destructuring_object_assignment(p.node, g.ast.object_literals[index.to_u64()], op, legacy_sloppy)
+                .ArrayLiteral { index } => g.build_destructuring_array_assignment(g.ast.array_literals[index.to_u64()].values, op, legacy_sloppy)
+                _ => g.build_variable_assignment(g.ast.proxy_var(p.node), op, g.ast.has_flag(p.node, v8.ast.kNodeNeedsHoleCheck), legacy_sloppy)
+            }
+        }
+        .NamedProperty => g.build_set_named_property(p.object, t.object, p.name)
+        .KeyedProperty => g.build_set_keyed_property(p, t.object, t.key)
+        .NamedSuperProperty | .KeyedSuperProperty => {
+            g.b.store(t.super_args.at(3))
+            g.b.call_runtime(if p.kind == .NamedSuperProperty { RT_STORE_TO_SUPER } else { RT_STORE_KEYED_TO_SUPER }, t.super_args)
+        }
+        .PrivateMethod => {
+            g.build_private_brand_check(p, t.object)
+            g.build_invalid_property_access(.InvalidPrivateMethodWrite, p)
+        }
+        .PrivateGetterOnly => {
+            g.build_private_brand_check(p, t.object)
+            g.build_invalid_property_access(.InvalidPrivateSetterAccess, p)
+        }
+        .PrivateSetterOnly | .PrivateGetterAndSetter => {
+            let value = g.b.new_register()
+            g.b.store(value)
+            g.build_private_brand_check(p, t.object)
+            g.build_private_setter_access(t.object, t.key, value)
+            if !g.is_effect() { g.b.load(value) }
+        }
+        .PrivateDebugDynamic => {
+            let value = g.b.new_register()
+            g.b.store(value)
+            g.build_private_debug_dynamic_set(p, t.object, value)
+            if !g.is_effect() { g.b.load(value) }
+        }
+    }
+}
+/// The store of KEYED_PROPERTY in BuildAssignment and VisitCountOperation
+fn BytecodeGenerator.build_set_keyed_property(mut g: BytecodeGenerator, p: PropertyParts, object: Register, key: Register) {
+    let slot = g.add_keyed_store_slot()
+    let value = g.save_value()
+    if g.flags.private_field_bytecodes && p.private_name.is_some() { g.build_private_field_access(BC_SET_PRIVATE_FIELD, p.private_name, object, slot) } else { g.b.out(BC_SET_KEYED_PROPERTY, [object.op(), key.op(), slot.to_i64()]) }
+    g.restore_accumulator(value)
+}
+fn BytecodeGenerator.visit_assignment(mut g: BytecodeGenerator, n: v8.ast.NodeId, op: v8.parsing.Token, target: v8.ast.NodeId, value: v8.ast.NodeId) {
+    let lhs = g.prepare_assignment_lhs(target, false)
+    g.visit_for_accumulator(value)
+    g.b.set_expression_position(g.ast.pos(n))
+    g.build_assignment(lhs, op, g.ast.has_flag(n, v8.ast.kNodeLookupHoistingLegacySloppy))
+}
+fn BytecodeGenerator.visit_compound_assignment(mut g: BytecodeGenerator, n: v8.ast.NodeId, op: v8.parsing.Token, target: v8.ast.NodeId, value: v8.ast.NodeId, binary: v8.ast.NodeId) {
+    let lhs = g.prepare_assignment_lhs(target, false)
+    let p = lhs.property
+    // Evaluate the value and potentially handle compound assignments by loading the left-hand side value and performing a binary operation.
+    match p.kind {
+        .NonProperty => g.build_variable_load(g.ast.proxy_var(target), g.ast.has_flag(target, v8.ast.kNodeNeedsHoleCheck), false)
+        .NamedProperty => g.build_load_named_property(p.object, lhs.object, p.name)
+        .KeyedProperty => {
+            let slot = g.b.feedback.add(SLOT_LOAD_KEYED)
+            if g.flags.private_field_bytecodes && p.private_name.is_some() { g.build_private_field_access(BC_GET_PRIVATE_FIELD, p.private_name, lhs.object, slot) } else {
+                g.b.load(lhs.key)
+                g.build_load_keyed_property(lhs.object, slot)
+            }
+        }
+        .NamedSuperProperty => g.b.call_runtime(RT_LOAD_FROM_SUPER, lhs.super_args.truncate(3))
+        .KeyedSuperProperty => g.b.call_runtime(RT_LOAD_KEYED_FROM_SUPER, lhs.super_args.truncate(3))
+        // BuildAssignment() will throw an error about the private method being read-only.
+        .PrivateMethod => {
+            g.build_private_brand_check(p, lhs.object)
+            g.b.load(lhs.key)
+        }
+        // For read-only properties, BuildAssignment() will throw an error about the missing setter.
+        .PrivateGetterOnly | .PrivateGetterAndSetter => {
+            g.build_private_brand_check(p, lhs.object)
+            g.build_private_getter_access(lhs.object, lhs.key)
+        }
+        .PrivateSetterOnly => {
+            // The property access is invalid, but if the brand check fails too, we need to return the error from it.
+            g.build_private_brand_check(p, lhs.object)
+            g.build_invalid_property_access(.InvalidPrivateGetterAccess, p)
+        }
+        .PrivateDebugDynamic => g.build_private_debug_dynamic_get(p, lhs.object)
+    }
+    let .BinaryOperation { op: binary_op, .. } = g.ast.kind(binary) else { return v8.base.fatal<()>("not a binary operation") }
+    let short_circuit = g.b.new_label()
+    match binary_op {
+        .Nullish => {
+            let nullish = g.b.new_label()
+            g.b.jump(BC_JUMP_IF_UNDEFINED_OR_NULL, nullish)
+            g.b.jump(BC_JUMP, short_circuit)
+            g.b.bind(nullish)
+            g.visit_in_elision_scope(value)
+        }
+        .Or => {
+            g.b.jump_if_true(.ConvertToBoolean, short_circuit)
+            g.visit_in_elision_scope(value)
+        }
+        .And => {
+            g.b.jump_if_false(.ConvertToBoolean, short_circuit)
+            g.visit_in_elision_scope(value)
+        }
+        _ => {
+            if g.ast.literal(value) is .Some(.Smi { value: smi }) { g.b.binary_operation_smi(binary_op, smi) } else {
+                let old_value = g.b.new_register()
+                g.b.store(old_value)
+                g.visit_for_accumulator(value)
+                g.b.binary_operation(binary_op, old_value)
+            }
+        }
+    }
+    g.b.set_expression_position(g.ast.pos(n))
+    g.build_assignment(lhs, op, g.ast.has_flag(n, v8.ast.kNodeLookupHoistingLegacySloppy))
+    g.b.bind(short_circuit)
+}
+/// VisitCountOperation
+fn BytecodeGenerator.visit_count_operation(mut g: BytecodeGenerator, n: v8.ast.NodeId, op: v8.parsing.Token, is_prefix: bool, expression: v8.ast.NodeId) {
+    let p = g.property_parts(expression)
+    // TODO(rmcilroy): Set is_postfix to false if visiting for effect.
+    let is_postfix = !is_prefix && !g.is_effect()
+    // Evaluate LHS expression and get old value.
+    let object = Register.invalid()
+    let key = Register.invalid()
+    let old_value = Register.invalid()
+    let super_args = RegisterList.empty()
+    match p.kind {
+        .NonProperty => g.build_variable_load_for_accumulator(g.ast.proxy_var(expression), g.ast.has_flag(expression, v8.ast.kNodeNeedsHoleCheck), false)
+        .NamedProperty => {
+            object = g.visit_for_new_register(p.object)
+            g.build_load_named_property(p.object, object, p.name)
+        }
+        .KeyedProperty => {
+            object = g.visit_for_new_register(p.object)
+            if g.flags.private_field_bytecodes && p.private_name.is_some() {
+                let slot = g.b.feedback.add(SLOT_LOAD_KEYED)
+                g.build_private_field_access(BC_GET_PRIVATE_FIELD, p.private_name, object, slot)
+            } else {
+                // Use visit for accumulator here since we need the key in the accumulator for the LoadKeyedProperty.
+                key = g.b.new_register()
+                g.visit_for_accumulator(p.key)
+                g.b.store(key)
+                let slot = g.b.feedback.add(SLOT_LOAD_KEYED)
+                g.b.out(BC_GET_KEYED_PROPERTY, [object.op(), slot.to_i64()])
+            }
+        }
+        .NamedSuperProperty | .KeyedSuperProperty => {
+            super_args = g.b.new_register_list(4)
+            g.build_super_property_arguments(p, super_args)
+            g.b.call_runtime(if p.kind == .NamedSuperProperty { RT_LOAD_FROM_SUPER } else { RT_LOAD_KEYED_FROM_SUPER }, super_args.truncate(3))
+        }
+        .PrivateMethod | .PrivateGetterOnly | .PrivateSetterOnly => {
+            object = g.visit_for_new_register(p.object)
+            g.build_private_brand_check(p, object)
+            g.build_invalid_property_access(match p.kind { .PrivateMethod => .InvalidPrivateMethodWrite, .PrivateGetterOnly => .InvalidPrivateSetterAccess, _ => .InvalidPrivateGetterAccess }, p)
+            return
+        }
+        .PrivateGetterAndSetter => {
+            object = g.visit_for_new_register(p.object)
+            key = g.visit_for_new_register(p.key)
+            g.build_private_brand_check(p, object)
+            g.build_private_getter_access(object, key)
+        }
+        .PrivateDebugDynamic => {
+            object = g.visit_for_new_register(p.object)
+            g.build_private_debug_dynamic_get(p, object)
+        }
+    }
+    // Save result for postfix expressions.
+    if is_postfix {
+        old_value = g.b.new_register()
+        // Convert old value into a number before saving it. TODO(ignition): Think about adding proper PostInc/PostDec bytecodes instead of this ToNumeric + Inc/Dec dance.
+        g.b.out0(BC_TO_NUMERIC)
+        g.b.store(old_value)
+    }
+    // Perform +1/-1 operation.
+    g.b.unary_operation(op)
+    // Store the value.
+    g.b.set_expression_position(g.ast.pos(n))
+    match p.kind {
+        .NonProperty => g.build_variable_assignment(g.ast.proxy_var(expression), op, g.ast.has_flag(expression, v8.ast.kNodeNeedsHoleCheck), false)
+        .NamedProperty => {
+            let slot = g.cached_store_slot(p.object, p.name)
+            let value = g.save_value()
+            g.b.store_named(BC_SET_NAMED_PROPERTY, object, p.name, slot)
+            g.restore_accumulator(value)
+        }
+        .KeyedProperty => g.build_set_keyed_property(p, object, key)
+        .NamedSuperProperty | .KeyedSuperProperty => {
+            g.b.store(super_args.at(3))
+            g.b.call_runtime(if p.kind == .NamedSuperProperty { RT_STORE_TO_SUPER } else { RT_STORE_KEYED_TO_SUPER }, super_args)
+        }
+        .PrivateGetterAndSetter => {
+            let value = g.b.new_register()
+            g.b.store(value)
+            g.build_private_setter_access(object, key, value)
+            if !g.is_effect() { g.b.load(value) }
+        }
+        .PrivateDebugDynamic => {
+            let value = g.b.new_register()
+            g.b.store(value)
+            g.build_private_debug_dynamic_set(p, object, value)
+        }
+        _ => v8.base.fatal<()>("handled above")
+    }
+    // Restore old value for postfix expressions.
+    if is_postfix { g.b.load(old_value) }
+}

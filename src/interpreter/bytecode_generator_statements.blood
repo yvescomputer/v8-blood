@@ -1,0 +1,976 @@
+/// Bytecode for statements and declarations.
+/// Port of V8 src/interpreter/bytecode-generator.cc (statements, loops, try, dispose scopes), src/interpreter/prototype-assignment-sequence-builder.h
+namespace v8
+
+/// The visitor. V8's Visit with its stack check.
+pub fn BytecodeGenerator.visit(mut g: BytecodeGenerator, n: v8.ast.NodeId) {
+    if g.stack_overflow { return }
+    if g.depth >= MAX_VISIT_DEPTH {
+        g.stack_overflow = true
+        return
+    }
+    g.depth += 1
+    match g.ast.kind(n) {
+        .VariableDeclaration { var, .. } => g.visit_variable_declaration(var)
+        .FunctionDeclaration { var, fun } => g.visit_function_declaration(var, fun)
+        .DoWhileStatement { cond, body } => g.visit_do_while(n, cond, body)
+        .WhileStatement { cond, body } => g.visit_while(n, cond, body)
+        .ForStatement { init, cond, next, body } => g.visit_for(n, init, cond, next, body)
+        .ForInStatement { each, subject, body, subject_scope } => g.visit_for_in(n, each, subject, body, subject_scope)
+        .ForOfStatement { each, subject, body, subject_scope, is_async } => g.visit_for_of(n, each, subject, body, subject_scope, is_async)
+        .Block { .. } => g.visit_block(n)
+        .SwitchStatement { tag, cases } => g.visit_switch(n, tag, cases)
+        .ExpressionStatement { expression } => {
+            g.b.set_statement_position(g.ast.pos(n), true)
+            g.visit_for_effect(expression)
+        }
+        .EmptyStatement => {}
+        .SloppyBlockFunctionStatement { statement, .. } => g.visit(statement)
+        .IfStatement { condition, then_statement, else_statement } => g.visit_if(n, condition, then_statement, else_statement)
+        .ContinueStatement { target } => {
+            let _ = g.allocate_coverage(n, .Continuation)
+            g.b.set_statement_position(g.ast.pos(n), true)
+            g.perform(.Continue, target, v8.ast.kNoSourcePosition)
+        }
+        .BreakStatement { target } => {
+            let _ = g.allocate_coverage(n, .Continuation)
+            g.b.set_statement_position(g.ast.pos(n), true)
+            g.perform(.Break, target, v8.ast.kNoSourcePosition)
+        }
+        .ReturnStatement { expression, kind, end_position } => {
+            let _ = g.allocate_coverage(n, .Continuation)
+            g.b.set_statement_position(g.ast.pos(n), true)
+            g.visit_for_accumulator(expression)
+            let position = if end_position == v8.ast.kFunctionLiteralReturnPosition { g.return_position() } else { end_position }
+            g.perform(if kind == .Normal { .Return } else { .AsyncReturn }, v8.ast.kNoNode, position)
+        }
+        .WithStatement { scope, expression, statement } => {
+            g.b.set_statement_position(g.ast.pos(n), true)
+            g.visit_for_accumulator(expression)
+            g.build_new_local_with_context(scope)
+            g.visit_in_scope(statement, scope)
+        }
+        .TryCatchStatement { try_block, scope, catch_block, prediction } => g.visit_try_catch(n, try_block, scope, catch_block, prediction)
+        .TryFinallyStatement { try_block, finally_block } => {
+            let prediction = g.catch_prediction
+            // We can't know whether the finally block will override ("catch") an exception thrown in the try block, so we just adopt the outer prediction.
+            g.build_try_finally(prediction, n, { mut g => g.visit(try_block) }, { mut g, _, _, _ => g.visit(finally_block) })
+        }
+        .DebuggerStatement => {
+            g.b.set_statement_position(g.ast.pos(n), true)
+            g.b.out0(BC_DEBUGGER)
+        }
+        .InitializeClassMembersStatement { fields } => { for i in 0..fields.len.to_u64() { g.build_class_property(g.ast.list_at(fields, i)) } }
+        .InitializeClassStaticElementsStatement { elements } => {
+            for i in 0..elements.len.to_u64() {
+                match g.ast.static_elements[g.ast.list_at(elements, i).to_u64()] {
+                    .Property { index } => g.build_class_property(index)
+                    .StaticBlock { block } => g.visit_block(block)
+                }
+            }
+        }
+        .AutoAccessorGetterBody { name_proxy } => {
+            g.build_variable_load(g.ast.proxy_var(name_proxy), false, false)
+            let slot = g.b.feedback.add(SLOT_LOAD_KEYED)
+            g.b.out(BC_GET_KEYED_PROPERTY, [Register.receiver().op(), slot.to_i64()])
+            g.build_return(g.ast.pos(n))
+        }
+        .AutoAccessorSetterBody { name_proxy } => {
+            let key = g.b.new_register()
+            let slot = g.add_keyed_store_slot()
+            g.build_variable_load(g.ast.proxy_var(name_proxy), false, false)
+            g.b.store(key)
+            g.b.load(g.b.parameter(0))
+            g.b.out(BC_SET_KEYED_PROPERTY, [Register.receiver().op(), key.op(), slot.to_i64()])
+        }
+        _ => g.visit_expression(n)
+    }
+    g.depth -= 1
+}
+
+// ---- declarations
+
+/// VisitDeclarations
+fn BytecodeGenerator.visit_declarations(mut g: BytecodeGenerator, s: v8.ast.ScopeId) {
+    for i in 0..g.ast.scope(s).declarations.len() {
+        let mark = g.register_mark()
+        g.visit(g.ast.scope(s).declarations[i])
+        g.b.release_registers(mark)
+    }
+}
+fn BytecodeGenerator.visit_variable_declaration(mut g: BytecodeGenerator, v: v8.ast.VarId) {
+    let var = g.ast.vars[v.ix()]
+    // Unused variables don't need to be visited.
+    if !var.is_used { return }
+    match var.location {
+        .Unallocated | .Module => v8.base.fatal<()>("a declaration that has no code")
+        .Local | .Parameter => {
+            if !var.binding_needs_init() { return }
+            g.b.out0(BC_LDA_TDZ_HOLE)
+            g.b.store(g.variable_register(v))
+        }
+        .ReplGlobal | .Context => {
+            // REPL let's are stored in script contexts. They get initialized with the hole the same way as normal context allocated variables.
+            if !var.binding_needs_init() { return }
+            g.b.out0(BC_LDA_TDZ_HOLE)
+            g.store_in_current_context(v)
+        }
+        .Lookup => {
+            let name = g.b.new_register()
+            g.b.load_string(var.name)
+            g.b.store(name)
+            g.b.call_runtime1(RT_DECLARE_EVAL_VAR, name)
+        }
+    }
+}
+fn BytecodeGenerator.visit_function_declaration(mut g: BytecodeGenerator, v: v8.ast.VarId, fun: v8.ast.NodeId) {
+    let var = g.ast.vars[v.ix()]
+    if !var.is_used { return }
+    match var.location {
+        .Unallocated | .Module => v8.base.fatal<()>("a declaration that has no code")
+        .Parameter | .Local => {
+            g.visit_function_literal(fun)
+            g.build_variable_assignment(v, .Init, false, false)
+        }
+        .ReplGlobal | .Context => {
+            g.visit_function_literal(fun)
+            g.store_in_current_context(v)
+        }
+        .Lookup => {
+            let args = g.b.new_register_list(2)
+            g.b.load_string(var.name)
+            g.b.store(args.at(0))
+            g.visit_function_literal(fun)
+            g.b.store(args.at(1))
+            g.b.call_runtime(RT_DECLARE_EVAL_FUNCTION, args)
+        }
+    }
+}
+/// VisitModuleNamespaceImports
+fn BytecodeGenerator.visit_module_namespace_imports(mut g: BytecodeGenerator) {
+    let s = g.closure_scope
+    if !g.ast.scope(s).is_module() { return }
+    let mark = g.register_mark()
+    let module_request = g.b.new_register()
+    let m = g.ast.scope(s).module.to_u64()
+    for i in 0..g.ast.modules[m].namespace_imports.len() {
+        let entry = g.ast.modules[m].entries[g.ast.modules[m].namespace_imports[i].to_u64()]
+        let v = g.ast.lookup_local(s, entry.local_name)
+        if v.is_none() || !g.ast.variable(v).is_used { continue }
+        g.b.load_smi(entry.module_request)
+        g.b.store(module_request)
+        g.b.call_runtime1(RT_GET_MODULE_NAMESPACE, module_request)
+        g.build_variable_assignment(v, .Init, false, false)
+    }
+    g.b.release_registers(mark)
+}
+/// BuildDeclareCall
+fn BytecodeGenerator.build_declare_call(mut g: BytecodeGenerator, id: u64) {
+    if g.declaration_slots == 0 { return }
+    let entry = g.b.deferred_entry()
+    g.declaration_entry = .Some(entry)
+    // Emit code to declare globals.
+    let args = g.b.new_register_list(2)
+    g.b.load_constant(entry)
+    g.b.store(args.at(0))
+    g.b.move_register(Register.function_closure(), args.at(1))
+    g.b.call_runtime(id, args)
+}
+/// VisitModuleDeclarations
+fn BytecodeGenerator.visit_module_declarations(mut g: BytecodeGenerator, s: v8.ast.ScopeId) {
+    let mark = g.register_mark()
+    for i in 0..g.ast.scope(s).declarations.len() {
+        let d = g.ast.scope(s).declarations[i]
+        let var = g.ast.variable(g.ast.declaration_var(d))
+        if !var.is_used { continue }
+        if var.location == .Module {
+            if g.ast.kind(d) is .FunctionDeclaration { fun, .. } {
+                g.add_to_eager_literals_if_eager(fun)
+                g.declaration_slots += 3
+            } else if var.is_export() && var.binding_needs_init() { g.declaration_slots += 1 }
+        } else {
+            let inner = g.register_mark()
+            g.visit(d)
+            g.b.release_registers(inner)
+        }
+    }
+    g.build_declare_call(RT_DECLARE_MODULE_EXPORTS)
+    g.b.release_registers(mark)
+}
+/// VisitGlobalDeclarations
+fn BytecodeGenerator.visit_global_declarations(mut g: BytecodeGenerator, s: v8.ast.ScopeId) {
+    let mark = g.register_mark()
+    for i in 0..g.ast.scope(s).declarations.len() {
+        let d = g.ast.scope(s).declarations[i]
+        // Var or function declarations; the lexical ones are in the script context, which is made elsewhere.
+        if g.ast.variable(g.ast.declaration_var(d)).location != .Unallocated { continue }
+        if g.ast.kind(d) is .FunctionDeclaration { fun, .. } {
+            g.declaration_slots += 2
+            g.add_to_eager_literals_if_eager(fun)
+        } else { g.declaration_slots += 1 }
+    }
+    g.build_declare_call(RT_DECLARE_GLOBALS)
+    g.b.release_registers(mark)
+}
+
+// ---- sequences of assignments to a prototype
+
+/// ProtoAssignmentSeqBuilder: names and values, and the index of the boilerplate in the constant pool
+pub struct ProtoAssignmentSequence { pub properties: Vec<(v8.ast.StringId, v8.ast.NodeId)>, pub entry: u64 }
+@derive(Copy)
+struct PrototypeAssignment { var: v8.ast.VarId, needs_hole_check: bool, name: v8.ast.StringId, value: v8.ast.NodeId }
+/// IsPrototypeAssignment: `Class_X.prototype.key = literal or function`, for one statement by itself.
+fn BytecodeGenerator.prototype_assignment(g: BytecodeGenerator, statement: v8.ast.NodeId) -> Option<PrototypeAssignment> {
+    let .ExpressionStatement { expression } = g.ast.kind(statement) else { return .None }
+    let .Assignment { op, target, value } = g.ast.kind(expression) else { return .None }
+    if op != .Assign || !g.ast.is_literal(value) && !g.ast.is_function_literal(value) { return .None }
+    let .Property { obj, key } = g.ast.kind(target) else { return .None }
+    if !g.ast.is_property_name(key) { return .None }
+    let name = g.ast.string_literal(key)
+    if name == v8.ast.kProtoString || name == v8.ast.kConstructorString { return .None }
+    let .Property { obj: class_x, key: prototype } = g.ast.kind(obj) else { return .None }
+    if !g.ast.is_string_literal(prototype) || g.ast.string_literal(prototype) != v8.ast.kPrototypeString || !g.ast.is_variable_proxy(class_x) { return .None }
+    let v = g.ast.proxy_var(class_x)
+    let var = g.ast.vars[v.ix()]
+    if var.location != .Parameter && var.location != .Local && !(var.location == .Context && !var.maybe_assigned) { return .None }
+    .Some(PrototypeAssignment { var: v, needs_hole_check: g.ast.has_flag(class_x, v8.ast.kNodeNeedsHoleCheck), name: name, value: value })
+}
+/// VisitConsecutivePrototypeAssignments: takes the assignments that `statements` has at `at`, if there are enough of them. Answers how many it took.
+fn BytecodeGenerator.visit_prototype_assignments(mut g: BytecodeGenerator, statements: v8.ast.NodeList, at: u64) -> u64 {
+    let .Some(first) = g.prototype_assignment(g.ast.node_at(statements, at)) else { return 0 }
+    let properties: Vec<(v8.ast.StringId, v8.ast.NodeId)> = []
+    let names: Map<u32, bool> = Map.new()
+    for i in at..statements.len.to_u64() {
+        let .Some(p) = g.prototype_assignment(g.ast.node_at(statements, i)) else { break }
+        // Duplicates would need the last one to win.
+        if p.var != first.var || names.contains(p.name.raw) { break }
+        names.insert(p.name.raw, true)
+        properties.push((p.name, p.value))
+    }
+    let count = properties.len()
+    if count < g.flags.proto_assign_seq_opt_count { return 0 }
+    let entry = g.b.deferred_entry()
+    let first_slot: u64 = 0
+    let have_slot = false
+    for (_, value) in properties {
+        if !g.ast.is_function_literal(value) { continue }
+        let slot = g.new_closure_slot(value)
+        if !have_slot {
+            first_slot = slot
+            have_slot = true
+        }
+        // A slot that is too large for the SharedFunctionInfo is just not kept there.
+        g.prototype_feedback_slots.push((value, slot))
+        g.add_to_eager_literals_if_eager(value)
+    }
+    g.proto_assign_sequences.push(ProtoAssignmentSequence { properties: move properties, entry: entry })
+    // Load the variable whose prototype is to be set into the accumulator.
+    g.build_variable_load(first.var, first.needs_hole_check, false)
+    g.b.out(BC_SET_PROTOTYPE_PROPERTIES, [entry.to_i64(), first_slot.to_i64()])
+    count
+}
+
+/// VisitStatements
+fn BytecodeGenerator.visit_statements(mut g: BytecodeGenerator, statements: v8.ast.NodeList, start: u64) {
+    if g.b.is_dead() { return }
+    let i = start
+    while i < statements.len.to_u64() {
+        if g.flags.proto_assign_seq_opt {
+            let taken = g.visit_prototype_assignments(statements, i)
+            if taken > 0 {
+                i += taken
+                continue
+            }
+        }
+        // Allocate an outer register allocations scope for the statement.
+        let mark = g.register_mark()
+        g.visit(g.ast.node_at(statements, i))
+        g.b.release_registers(mark)
+        if g.b.is_dead() { break }
+        i += 1
+    }
+}
+
+// ---- blocks and conditions
+
+fn BytecodeGenerator.visit_block(mut g: BytecodeGenerator, n: v8.ast.NodeId) {
+    let .Block { scope, .. } = g.ast.kind(n) else { return v8.base.fatal<()>("not a block") }
+    // Visit declarations and statements.
+    let outer = g.enter_scope(scope)
+    if scope.is_some() && g.ast.scope(scope).needs_context() {
+        g.build_new_local_block_context(scope)
+        g.enter_context(scope, Register.invalid())
+        g.visit_block_maybe_dispose(n, scope)
+        g.leave_context()
+    } else { g.visit_block_maybe_dispose(n, scope) }
+    g.current_scope = outer
+}
+fn BytecodeGenerator.visit_block_maybe_dispose(mut g: BytecodeGenerator, n: v8.ast.NodeId, scope: v8.ast.ScopeId) {
+    if scope.is_some() && (g.ast.scope(scope).has_using_declaration || g.ast.scope(scope).has_await_using_declaration) {
+        g.build_dispose_scope(scope, { mut g => g.visit_block_declarations_and_statements(n) })
+    } else { g.visit_block_declarations_and_statements(n) }
+}
+fn BytecodeGenerator.visit_block_declarations_and_statements(mut g: BytecodeGenerator, n: v8.ast.NodeId) {
+    let .Block { statements, scope } = g.ast.kind(n) else { return v8.base.fatal<()>("not a block") }
+    let break_label = g.b.new_label()
+    if scope.is_some() { g.visit_declarations(scope) }
+    if g.ast.has_flag(n, v8.ast.kNodeIsBreakable) {
+        g.enter_control(ControlScope { kind: .Breakable, contexts: g.contexts.len(), statement: n, break_label: break_label })
+        g.visit_statements(statements, 0)
+        let scope = g.leave_control()
+        // The checks that every way out of the block has made.
+        g.hole_checks = scope.merge & g.hole_checks
+    } else { g.visit_statements(statements, 0) }
+    g.end_breakable(break_label, n)
+}
+fn BytecodeGenerator.visit_if(mut g: BytecodeGenerator, n: v8.ast.NodeId, condition: v8.ast.NodeId, then_statement: v8.ast.NodeId, else_statement: v8.ast.NodeId) {
+    let c = g.new_conditional(n)
+    // HasElseStatement
+    let has_else = !g.ast.is_empty_statement(else_statement)
+    g.b.set_statement_position(g.ast.pos(n), true)
+    if g.ast.to_boolean_is_true(condition) {
+        // Generate then block unconditionally as always true.
+        g.begin_then(c)
+        g.visit(then_statement)
+    } else if g.ast.to_boolean_is_false(condition) {
+        // Generate else block unconditionally if it exists.
+        if has_else {
+            g.begin_else(c)
+            g.visit(else_statement)
+        }
+    } else {
+        // TODO(oth): If then statement is BreakStatement or ContinueStatement we can reduce number of generated jump/jump_ifs here.
+        g.visit_for_test(condition, c.then_label, c.else_label, .Then)
+        let checks = g.hole_checks
+        g.begin_then(c)
+        g.visit(then_statement)
+        let merged = g.hole_checks
+        g.hole_checks = checks
+        if has_else {
+            g.b.jump(BC_JUMP, c.end_label)
+            g.begin_else(c)
+            g.visit(else_statement)
+        }
+        g.hole_checks = merged & g.hole_checks
+    }
+    g.end_conditional(c)
+}
+/// VisitInScope
+fn BytecodeGenerator.visit_in_scope(mut g: BytecodeGenerator, statement: v8.ast.NodeId, scope: v8.ast.ScopeId) {
+    let outer = g.enter_scope(scope)
+    g.enter_context(scope, Register.invalid())
+    g.visit(statement)
+    g.leave_context()
+    g.current_scope = outer
+}
+/// BuildNewLocalWithContext
+fn BytecodeGenerator.build_new_local_with_context(mut g: BytecodeGenerator, s: v8.ast.ScopeId) {
+    let object = g.b.new_register()
+    g.b.out(BC_TO_OBJECT, [object.op()])
+    let entry = g.b.scope_entry(s)
+    g.b.out(BC_CREATE_WITH_CONTEXT, [object.op(), entry])
+    g.b.release_register(object)
+}
+/// BuildNewLocalCatchContext
+fn BytecodeGenerator.build_new_local_catch_context(mut g: BytecodeGenerator, s: v8.ast.ScopeId) {
+    let exception = g.b.new_register()
+    g.b.store(exception)
+    let entry = g.b.scope_entry(s)
+    g.b.out(BC_CREATE_CATCH_CONTEXT, [exception.op(), entry])
+    g.b.release_register(exception)
+}
+
+// ---- switch
+
+/// TryReduceToSmiSwitchCaseValue
+fn BytecodeGenerator.smi_case_value(g: BytecodeGenerator, label: v8.ast.NodeId) -> Option<i32> {
+    match g.ast.literal(label) {
+        .Some(.Smi { value }) => .Some(value)
+        // -0
+        .Some(.HeapNumber { lo, hi }) => if lo == 0 && hi << 1 == 0 { .Some(0) } else { .None }
+        _ => .None
+    }
+}
+/// SwitchInfo
+struct SwitchInfo { covered: Map<i32, u32>, min: i32, max: i32 }
+fn SwitchInfo.has(s: SwitchInfo, value: Option<i32>) -> bool { if value is .Some(v) { s.covered.contains(v) } else { false } }
+/// IsSwitchOptimizable
+fn BytecodeGenerator.switch_info(g: BytecodeGenerator, cases: v8.ast.NodeList) -> SwitchInfo {
+    let info = SwitchInfo { covered: Map.new(), min: 0, max: 0 }
+    for i in 0..cases.len.to_u64() {
+        let clause = g.ast.list_at(cases, i)
+        let label = g.ast.cases[clause.to_u64()].label
+        if label.is_none() { continue }
+        // Don't consider Smi cases after a non-literal, because we need to evaluate the non-literal.
+        if !g.ast.is_literal(label) { break }
+        if g.smi_case_value(label) is .Some(v) {
+            if info.covered.is_empty() {
+                info.min = v
+                info.max = v
+            }
+            if v < info.min { info.min = v }
+            if v > info.max { info.max = v }
+            if !info.covered.contains(v) { info.covered.insert(v, clause) }
+        }
+    }
+    // GCC also jump-table optimizes switch statements with 6 cases or more.
+    if info.covered.len() >= g.flags.switch_table_min_cases {
+        // Case spread will be used as the size of the jump table, so we need to check if it doesn't overflow by casting its min and max bounds to int64_t, and calculate if the difference is less than or equal to INT_MAX.
+        let spread = info.max.to_i64() - info.min.to_i64() + 1
+        // Check if casted spread is acceptable and doesn't overflow.
+        if spread <= 0x7fff_ffff && spread < g.flags.switch_table_spread_threshold * cases.len.to_i64() { return info }
+    }
+    // Invariant- covered_cases has all cases and only cases that will go in the jump table.
+    info.covered = Map.new()
+    info
+}
+fn BytecodeGenerator.visit_switch(mut g: BytecodeGenerator, n: v8.ast.NodeId, tag: v8.ast.NodeId, cases: v8.ast.NodeList) {
+    // We need this scope because we visit for register values. We have to maintain a execution result scope where registers can be allocated.
+    if g.b.is_dead() { return }
+    g.b.set_statement_position(g.ast.pos(n), true)
+    g.visit_for_accumulator(tag)
+    if g.b.is_dead() { return }
+    let info = g.switch_info(cases)
+    let use_table = !info.covered.is_empty()
+    // N_comp_cases is number of cases we will generate comparison jumps for. Note we ignore duplicate cases, since they are very unlikely.
+    let compares = cases.len.to_u64()
+    let table: Option<BytecodeJumpTable> = .None
+    if use_table {
+        compares -= info.covered.len()
+        table = .Some(g.b.allocate_jump_table((info.max.to_i64() - info.min.to_i64() + 1).to_u64(), info.min))
+    }
+    // Are we still using any if-else bytecodes to evaluate the switch?
+    let use_jumps = compares != 0
+    let needs_elision_scope = false
+    let sw = g.new_switch(compares, table)
+    g.enter_control(ControlScope { kind: .Breakable, contexts: g.contexts.len(), statement: n, break_label: sw.break_label })
+    if table is .Some(t) {
+        // This also fills empty slots in jump table.
+        let mark = g.register_mark()
+        let r2 = g.b.new_register()
+        let r1 = g.b.new_register()
+        g.b.store(r1)
+        // Check that the tag is a number, that it is in the range of Smis and that it is an integer.
+        g.b.out(BC_TEST_TYPE_OF, [TYPEOF_NUMBER.to_i64()])
+        g.b.jump_if_false(.AlreadyBoolean, sw.fall_through)
+        for (limit, op) in [(-0x8000_0000i32, v8.parsing.Token.GreaterThanEq), (0x7fff_ffffi32, v8.parsing.Token.LessThanEq)] {
+            g.b.load(r1)
+            // V8 compares the register with the limit that the accumulator has.
+            g.b.load_smi(limit)
+            g.b.store(r2)
+            g.b.compare_operation(op, r1, 0)
+            g.b.jump_if_false(.AlreadyBoolean, sw.fall_through)
+        }
+        g.b.load(r1)
+        g.b.binary_operation_smi(.BitOr, 0)
+        g.b.store(r2)
+        g.b.compare_operation(.EqStrict, r1, 0)
+        g.b.jump_if_false(.AlreadyBoolean, sw.fall_through)
+        g.b.load(r2)
+        // EmitJumpTableIfExists
+        g.b.switch_on_smi(t)
+        g.b.bind(sw.fall_through)
+        for v in info.min.to_i64()..info.max.to_i64() + 1 { if !info.covered.contains(v.to_i32()) { g.b.bind_case(t, v.to_i32()) } }
+        if use_jumps {
+            // When using a jump table, the first jump comparison is conditionally executed if the discriminant wasn't matched by anything in the jump table, and so needs its own scope.
+            needs_elision_scope = true
+            g.b.load(r1)
+        }
+        g.b.release_registers(mark)
+    }
+    let default_case: i64 = -1
+    let counter: u64 = 0
+    if use_jumps {
+        let tag_holder = g.b.new_register()
+        g.b.store(tag_holder)
+        let checks = g.hole_checks
+        let elided = false
+        for i in 0..cases.len.to_u64() {
+            let label = g.ast.cases[g.ast.list_at(cases, i).to_u64()].label
+            if label.is_none() { default_case = i.to_i64() } else if !info.has(g.smi_case_value(label)) {
+                // The first jump comparison is always executed (unless there is a jump table), so it's checks count for the rest.
+                if needs_elision_scope && !elided {
+                    checks = g.hole_checks
+                    elided = true
+                }
+                // Perform label comparison as if via '===' with tag.
+                g.visit_for_accumulator(label)
+                g.b.compare_operation(.EqStrict, tag_holder, 0)
+                g.b.jump_if_true(.AlreadyBoolean, sw.cases[counter])
+                counter += 1
+                needs_elision_scope = true
+            }
+        }
+        if elided { g.hole_checks = checks }
+        g.b.release_register(tag_holder)
+    }
+    // For fall-throughs after comparisons (or out-of-range/non-Smi's for jump tables).
+    g.b.jump(BC_JUMP, if default_case >= 0 { sw.default_label } else { sw.break_label })
+    // It is only correct to merge hole check states if there is a default clause, as otherwise it's unknown if the switch is exhaustive.
+    counter = 0
+    for i in 0..cases.len.to_u64() {
+        let clause = g.ast.list_at(cases, i)
+        let c = g.ast.cases[clause.to_u64()]
+        if i.to_i64() != default_case {
+            let value = g.smi_case_value(c.label)
+            if info.has(value) {
+                // Only the first of duplicate cases has an entry in the jump table.
+                let .Some(t) = table else { return v8.base.fatal<()>("no jump table") }
+                let .Some(v) = value else { return v8.base.fatal<()>("no value") }
+                if info.covered.lookup(v) is .Some(first) { 
+                    if first == clause {
+                        g.b.bind_case(t, v)
+                        g.count_case(clause)
+                    }
+                }
+            } else {
+                g.b.bind(sw.cases[counter])
+                g.count_case(clause)
+                counter += 1
+            }
+        } else {
+            g.b.bind(sw.default_label)
+            g.count_case(clause)
+        }
+        let checks = g.hole_checks
+        g.visit_statements(c.statements, 0)
+        g.controls[g.controls.len() - 1].merge &= g.hole_checks
+        g.hole_checks = checks
+    }
+    let scope = g.leave_control()
+    if default_case >= 0 { g.hole_checks = scope.merge }
+    g.end_breakable(sw.break_label, n)
+}
+
+// ---- try
+
+/// BuildTryCatch. `coverage` is the statement, if coverage counts for it. The handler gets the exception in the accumulator, and the register of the context.
+fn BytecodeGenerator.build_try_catch(mut g: BytecodeGenerator, prediction: v8.common.CatchPrediction, coverage: v8.ast.NodeId, body: (mut BytecodeGenerator) -> (), handler: (mut BytecodeGenerator, Register) -> ()) {
+    if g.b.is_dead() { return }
+    let id = g.b.new_handler_entry()
+    let exit = g.b.new_label()
+    // Preserve the context in a dedicated register, so that it can be restored when the handler is entered by the stack-unwinding machinery.
+    let context = g.b.new_register()
+    g.b.move_register(Register.current_context(), context)
+    // Evaluate the try-block inside a control scope. This simulates a handler that is intercepting 'throw' control commands.
+    g.b.mark_try_begin(id, context)
+    let throwing = g.b.potentially_throwing
+    g.enter_control(ControlScope { kind: .TryCatch, contexts: g.contexts.len() })
+    let checks = g.hole_checks
+    body(mut g)
+    let merged = g.hole_checks
+    g.hole_checks = checks
+    let _ = g.leave_control()
+    // If the try block doesn't throw, there's no need to emit the catch block; but coverage wants its counters.
+    let emit_catch = g.b.potentially_throwing != throwing || g.block_coverage
+    g.b.mark_try_end(id)
+    if emit_catch {
+        g.b.jump(BC_JUMP, exit)
+        g.b.mark_handler(id, prediction)
+        g.count_block_of(coverage, .Catch)
+        // Evaluate the catch-block.
+        handler(mut g, context)
+        merged &= g.hole_checks
+        g.b.bind(exit)
+    } else { g.b.drop_handler_entry(id) }
+    g.hole_checks = merged
+    g.count_block_of(coverage, .Continuation)
+}
+/// BuildTryFinally. The finally block gets the registers of the token, the result and the message.
+fn BytecodeGenerator.build_try_finally(mut g: BytecodeGenerator, prediction: v8.common.CatchPrediction, coverage: v8.ast.NodeId, body: (mut BytecodeGenerator) -> (), finally: (mut BytecodeGenerator, Register, Register, Register) -> ()) {
+    if g.b.is_dead() { return }
+    let id = g.b.new_handler_entry()
+    let finalization = g.b.new_label()
+    // We keep a record of all control flow that enters the finally-block to be able to dispatch to the correct continuation point after the statements in the finally-block have been evaluated.
+    //
+    // The try-finally construct can enter the finally-block in three ways: 1. By exiting the try-block normally, falling through at the end. 2. By exiting the try-block with a function-local control flow transfer (i.e. through break/continue/return statements). 3. By exiting the try-block with a thrown exception.
+    //
+    // The result register semantics depend on how the block was entered: - ReturnStatement: It represents the return value being returned. - ThrowStatement: It represents the exception being thrown. - BreakStatement/ContinueStatement: Undefined and not used. - Falling through into finally-block: Undefined and not used.
+    let token = g.b.new_register()
+    let result = g.b.new_register()
+    let message = g.b.new_register()
+    g.b.out0(BC_LDA_THE_HOLE)
+    g.b.store(message)
+    let commands = g.new_deferred_commands(token, result, message)
+    // Preserve the context in a dedicated register, so that it can be restored when the handler is entered by the stack-unwinding machinery.
+    let context = g.b.new_register()
+    g.b.move_register(Register.current_context(), context)
+    // Evaluate the try-block inside a control scope. This simulates a handler that is intercepting all control commands.
+    g.b.mark_try_begin(id, context)
+    g.enter_control(ControlScope { kind: .TryFinally, contexts: g.contexts.len(), break_label: finalization, commands: commands })
+    let checks = g.hole_checks
+    body(mut g)
+    g.hole_checks = checks
+    let _ = g.leave_control()
+    g.b.mark_try_end(id)
+    // Record fall-through and exception cases.
+    if !g.b.is_dead() { g.record_fall_through(commands) }
+    g.b.jump(BC_JUMP, finalization)
+    g.b.mark_handler(id, prediction)
+    g.record_command(commands, .Rethrow, v8.ast.kNoNode, v8.ast.kNoSourcePosition)
+    // BeginFinally
+    g.b.bind(finalization)
+    g.count_block_of(coverage, .Finally)
+    // Evaluate the finally-block.
+    finally(mut g, token, result, message)
+    // Dynamic dispatch after the finally-block.
+    g.apply_deferred_commands(commands)
+    g.count_block_of(coverage, .Continuation)
+}
+fn BytecodeGenerator.visit_try_catch(mut g: BytecodeGenerator, n: v8.ast.NodeId, try_block: v8.ast.NodeId, scope: v8.ast.ScopeId, catch_block: v8.ast.NodeId, own: v8.common.CatchPrediction) {
+    // Update catch prediction tracking. The updated catch_prediction value lasts until the end of the try_block in the AST node, and does not apply to the catch_block.
+    let outer = g.catch_prediction
+    // GetCatchPrediction
+    g.catch_prediction = if own == .Uncaught { outer } else { own }
+    let prediction = g.catch_prediction
+    g.build_try_catch(prediction, n, { mut g =>
+        g.visit(try_block)
+        g.catch_prediction = outer
+    }, { mut g, context =>
+        if scope.is_some() {
+            // Create a catch scope that binds the exception.
+            g.build_new_local_catch_context(scope)
+            g.b.store(context)
+        }
+        // If requested, clear message object as we enter the catch block.
+        if own.should_clear_exception(outer) {
+            g.b.out0(BC_LDA_THE_HOLE)
+            g.b.out0(BC_SET_PENDING_MESSAGE)
+        }
+        // Load the catch context into the accumulator.
+        g.b.load(context)
+        // Evaluate the catch-block.
+        if scope.is_some() { g.visit_in_scope(catch_block, scope) } else { g.visit_block(catch_block) }
+    })
+}
+
+// ---- dispose scopes
+
+/// SyncDisposablesScope: a register pair (value, dispose method) for each `using` variable
+pub struct SyncDisposables { variables: Vec<v8.ast.VarId>, registers: RegisterList }
+fn SyncDisposables.value(d: SyncDisposables, i: u64) -> Register { d.registers.at(2 * i) }
+fn SyncDisposables.method(d: SyncDisposables, i: u64) -> Register { d.registers.at(2 * i + 1) }
+
+/// BuildDisposeScope
+fn BytecodeGenerator.build_dispose_scope(mut g: BytecodeGenerator, scope: v8.ast.ScopeId, body: (mut BytecodeGenerator) -> ()) {
+    let mark = g.register_mark()
+    let outer_stack = g.current_disposables_stack
+    let outer_sync = g.current_sync_disposables
+    if !g.ast.scope(scope).has_await_using_declaration {
+        g.enter_sync_disposables(scope)
+        let prediction = g.catch_prediction
+        let d = g.current_sync_disposables.to_u64()
+        g.build_try_finally(prediction, v8.ast.kNoNode, body, { mut g, token, result, message => g.build_sync_dispose_resources(d, token, result, message) })
+    } else {
+        // DisposablesStackScope
+        g.current_sync_disposables = -1
+        g.current_disposables_stack = g.b.new_register()
+        g.b.call_runtime0(RT_INITIALIZE_DISPOSABLE_STACK)
+        g.b.store(g.current_disposables_stack)
+        g.catch_prediction = if g.ast.scope(g.closure_scope).is_repl_mode() { .UncaughtAsyncAwait } else { .AsyncAwait }
+        let prediction = g.catch_prediction
+        g.build_try_finally(prediction, v8.ast.kNoNode, body, { mut g, token, result, message => g.build_async_dispose_resources(token, result, message) })
+    }
+    g.current_disposables_stack = outer_stack
+    g.current_sync_disposables = outer_sync
+    g.b.release_registers(mark)
+}
+fn BytecodeGenerator.build_async_dispose_resources(mut g: BytecodeGenerator, token: Register, result: Register, message: Register) {
+    let result_register = g.b.new_register()
+    let stack_register = g.b.new_register()
+    g.b.move_register(g.current_disposables_stack, stack_register)
+    let l = g.new_loop(v8.ast.kNoNode)
+    g.enter_loop(l)
+    let mark = g.register_mark()
+    let args = g.b.new_register_list(4)
+    g.b.move_register(stack_register, args.at(0))
+    g.b.move_register(token, args.at(1))
+    g.b.move_register(result, args.at(2))
+    g.b.move_register(message, args.at(3))
+    g.b.call_runtime(RT_DISPOSE_DISPOSABLE_STACK, args)
+    g.b.release_registers(mark)
+    g.b.store(result_register)
+    g.b.out0(BC_LDA_TRUE)
+    g.b.out(BC_TEST_REFERENCE_EQUAL, [result_register.op()])
+    g.b.jump_if_true(.ConvertToBoolean, l.break_label)
+    g.b.load(result_register)
+    let prediction = g.catch_prediction
+    g.build_try_catch(prediction, v8.ast.kNoNode, { mut g => g.build_await(v8.ast.kNoSourcePosition) }, { mut g, _ =>
+        let args = g.b.new_register_list(3)
+        g.b.move_register(g.current_disposables_stack, args.at(0))
+        g.b.store(args.at(1))
+        g.b.out0(BC_LDA_THE_HOLE)
+        g.b.out0(BC_SET_PENDING_MESSAGE)
+        g.b.store(args.at(2))
+        g.b.call_runtime(RT_HANDLE_EXCEPTIONS_IN_DISPOSE_DISPOSABLE_STACK, args)
+        g.b.store(stack_register)
+    })
+    g.b.bind(l.continue_label)
+    g.leave_loop()
+    g.end_breakable(l.break_label, v8.ast.kNoNode)
+}
+/// SyncDisposablesScope::SyncDisposablesScope
+fn BytecodeGenerator.enter_sync_disposables(mut g: BytecodeGenerator, scope: v8.ast.ScopeId) {
+    let variables: Vec<v8.ast.VarId> = []
+    for v in g.ast.scope(scope).locals { if g.ast.variable(v).mode == .Using { variables.push(v) } }
+    let count = variables.len()
+    let d = SyncDisposables { variables: variables, registers: g.b.new_register_list(2 * count) }
+    g.b.out0(BC_LDA_UNDEFINED)
+    for i in 0..count {
+        g.b.store(d.value(i))
+        g.b.store(d.method(i))
+    }
+    g.current_disposables_stack = Register.invalid()
+    g.current_sync_disposables = g.sync_disposables.len().to_i64()
+    g.sync_disposables.push(d)
+}
+/// BuildSyncDisposeResources
+fn BytecodeGenerator.build_sync_dispose_resources(mut g: BytecodeGenerator, d: u64, token: Register, result: Register, message: Register) {
+    let mark = g.register_mark()
+    let suppressed_error_created = g.b.new_register()
+    g.b.out0(BC_LDA_FALSE)
+    g.b.store(suppressed_error_created)
+    let i = g.sync_disposables[d].variables.len()
+    while i > 0 {
+        i -= 1
+        let method = g.sync_disposables[d].method(i)
+        let value = g.sync_disposables[d].value(i)
+        let no_method = g.b.new_label()
+        g.b.load(method)
+        g.b.jump(BC_JUMP_IF_UNDEFINED, no_method)
+        let prediction = g.catch_prediction
+        g.build_try_catch(prediction, v8.ast.kNoNode, { mut g =>
+            let slot = g.b.feedback.add(SLOT_CALL)
+            g.b.call_property(method, RegisterList.of(value), slot)
+        }, { mut g, _ =>
+            let inner = g.register_mark()
+            let error = g.b.new_register()
+            let error_message = g.b.new_register()
+            let args = g.b.new_register_list(2)
+            let not_a_throw_completion = g.b.new_label()
+            let done = g.b.new_label()
+            g.b.store(error)
+            g.b.out0(BC_LDA_THE_HOLE)
+            g.b.out0(BC_SET_PENDING_MESSAGE)
+            g.b.store(error_message)
+            g.b.load_smi(FINALLY_RETHROW_TOKEN)
+            g.b.out(BC_TEST_REFERENCE_EQUAL, [token.op()])
+            g.b.jump_if_false(.AlreadyBoolean, not_a_throw_completion)
+            g.b.move_register(error, args.at(0))
+            g.b.move_register(result, args.at(1))
+            g.b.call_runtime(RT_NEW_SUPPRESSED_ERROR_AT_DISPOSAL, args)
+            g.b.store(result)
+            g.b.out0(BC_LDA_TRUE)
+            g.b.store(suppressed_error_created)
+            g.b.jump(BC_JUMP, done)
+            g.b.bind(not_a_throw_completion)
+            g.b.move_register(error, result)
+            g.b.move_register(error_message, message)
+            g.b.load_smi(FINALLY_RETHROW_TOKEN)
+            g.b.store(token)
+            g.b.bind(done)
+            g.b.release_registers(inner)
+        })
+        g.b.bind(no_method)
+    }
+    let no_suppressed_error = g.b.new_label()
+    g.b.load(suppressed_error_created)
+    g.b.jump_if_false(.AlreadyBoolean, no_suppressed_error)
+    g.b.call_runtime1(RT_THROW_SUPPRESSED_ERROR_AT_DISPOSAL, result)
+    g.b.bind(no_suppressed_error)
+    g.b.release_registers(mark)
+}
+
+// ---- loops
+
+/// VisitIterationBody
+fn BytecodeGenerator.visit_iteration_body(mut g: BytecodeGenerator, n: v8.ast.NodeId, body: v8.ast.NodeId, l: LoopBuilder) {
+    g.count_block(l.body_slot)
+    g.enter_control(ControlScope { kind: .Iteration, contexts: g.contexts.len(), statement: n, break_label: l.break_label, continue_label: l.continue_label })
+    g.visit(body)
+    let scope = g.leave_control()
+    // The checks that every way to the end of the body has made.
+    g.hole_checks = scope.merge & g.hole_checks
+    g.b.bind(l.continue_label)
+}
+fn BytecodeGenerator.visit_do_while(mut g: BytecodeGenerator, n: v8.ast.NodeId, cond: v8.ast.NodeId, body: v8.ast.NodeId) {
+    let l = g.new_loop(n)
+    let checks = g.hole_checks
+    if g.ast.to_boolean_is_false(cond) {
+        // Since we know that the condition is false, we don't create a loop. Therefore, we don't create a LoopScope (and thus we don't create a header and a JumpToHeader). However, we still need to iterate once through the body.
+        g.visit_iteration_body(n, body, l)
+        g.hole_checks = checks
+    } else {
+        g.enter_loop(l)
+        g.visit_iteration_body(n, body, l)
+        g.hole_checks = checks
+        if !g.ast.to_boolean_is_true(cond) {
+            g.b.set_expression_as_statement_position(g.ast, cond, true)
+            let backbranch = g.b.new_label()
+            // The test may be conditionally executed if there was a break statement inside the loop body, and therefore requires its own elision scope.
+            let has_break = !g.b.label_is_unused(l.break_label)
+            g.visit_for_test(cond, backbranch, l.break_label, .Then)
+            if has_break { g.hole_checks = checks }
+            g.b.bind(backbranch)
+        }
+        g.leave_loop()
+    }
+    g.end_breakable(l.break_label, n)
+}
+fn BytecodeGenerator.visit_while(mut g: BytecodeGenerator, n: v8.ast.NodeId, cond: v8.ast.NodeId, body: v8.ast.NodeId) {
+    let l = g.new_loop(n)
+    // If the condition is false there is no need to generate the loop.
+    if !g.ast.to_boolean_is_false(cond) {
+        g.enter_loop(l)
+        g.visit_loop_condition(cond, l)
+        let checks = g.hole_checks
+        g.visit_iteration_body(n, body, l)
+        g.hole_checks = checks
+        g.leave_loop()
+    }
+    g.end_breakable(l.break_label, n)
+}
+fn BytecodeGenerator.visit_loop_condition(mut g: BytecodeGenerator, cond: v8.ast.NodeId, l: LoopBuilder) {
+    if cond.is_none() || g.ast.to_boolean_is_true(cond) { return }
+    g.b.set_expression_as_statement_position(g.ast, cond, true)
+    let loop_body = g.b.new_label()
+    g.visit_for_test(cond, loop_body, l.break_label, .Then)
+    g.b.bind(loop_body)
+}
+fn BytecodeGenerator.visit_for(mut g: BytecodeGenerator, n: v8.ast.NodeId, init: v8.ast.NodeId, cond: v8.ast.NodeId, next: v8.ast.NodeId, body: v8.ast.NodeId) {
+    if init.is_some() { g.visit(init) }
+    let l = g.new_loop(n)
+    // If the condition is known to be false there is no need to generate body, next or condition blocks. Init block should be generated.
+    if cond.is_none() || !g.ast.to_boolean_is_false(cond) {
+        g.enter_loop(l)
+        g.visit_loop_condition(cond, l)
+        // C-style for loops' textual order differs from dominator order. The body and next blocks are in one elision scope.
+        let checks = g.hole_checks
+        g.visit_iteration_body(n, body, l)
+        if next.is_some() {
+            g.b.set_statement_position(g.ast.pos(next), true)
+            g.visit(next)
+        }
+        g.hole_checks = checks
+        g.leave_loop()
+    }
+    g.end_breakable(l.break_label, n)
+}
+/// ForInScope: which variable has the key of a for-in loop, and where the loop keeps its enum cache.
+@derive(Copy)
+pub struct ForInScope { each: v8.ast.VarId, enum_index: Register, cache_type: Register }
+fn BytecodeGenerator.visit_for_in(mut g: BytecodeGenerator, n: v8.ast.NodeId, each: v8.ast.NodeId, subject: v8.ast.NodeId, body: v8.ast.NodeId, subject_scope: v8.ast.ScopeId) {
+    // For-in over null or undefined does nothing.
+    if g.ast.is_null_literal(subject) || g.ast.is_undefined_literal(subject) { return }
+    let subject_undefined = g.b.new_label()
+    let slot = g.b.feedback.add(SLOT_FOR_IN).to_i64()
+    // Prepare the state for executing ForIn.
+    g.b.set_expression_as_statement_position(g.ast, subject, true)
+    let outer = g.enter_scope(subject_scope)
+    g.visit_for_accumulator(subject)
+    g.current_scope = outer
+    g.b.jump(BC_JUMP_IF_UNDEFINED_OR_NULL, subject_undefined)
+    let receiver = g.b.new_register()
+    g.b.out(BC_TO_OBJECT, [receiver.op()])
+    // Used as kRegTriple and kRegPair in ForInPrepare and ForInNext.
+    let triple = g.b.new_register_list(3)
+    g.b.out(BC_FOR_IN_ENUMERATE, [receiver.op()])
+    g.b.out(BC_FOR_IN_PREPARE, [triple.op(), slot])
+    // Set up loop counter
+    let index = g.b.new_register()
+    g.b.load_smi(0)
+    g.b.store(index)
+    // The loop
+    let l = g.new_loop(n)
+    g.enter_loop(l)
+    let checks = g.hole_checks
+    // Always (unconditionally) add a non-breakable position, which the ForInNext call uses.
+    g.b.set_expression_as_statement_position(g.ast, each, false)
+    g.b.jump_if_for_in_done(l.break_label, index, triple.at(2))
+    g.b.out(BC_FOR_IN_NEXT, [receiver.op(), index.op(), triple.truncate(2).op(), slot])
+    g.b.jump(BC_JUMP_IF_UNDEFINED, l.continue_label)
+    // Assign accumulator value to the 'each' target.
+    g.enter_result(.Effect)
+    // Make sure to preserve the accumulator across the PrepareAssignmentLhs call.
+    g.b.set_expression_as_statement_position(g.ast, each, true)
+    let lhs = g.prepare_assignment_lhs(each, true)
+    g.b.set_expression_position(g.ast.pos(each))
+    g.build_assignment(lhs, .Assign, false)
+    let _ = g.leave_result()
+    if g.flags.enumerated_keyed_access {
+        let each_var = v8.ast.kNoVar
+        if g.ast.is_variable_proxy(each) {
+            let v = g.ast.proxy_var(each)
+            if g.ast.variable(v).is_stack_local() {
+                each_var = v
+                g.b.set_variable_in_register(v, register(g.ast.variable(v).index))
+            }
+        }
+        g.for_ins.push(ForInScope { each: each_var, enum_index: index, cache_type: triple.at(0) })
+    }
+    g.visit_iteration_body(n, body, l)
+    g.b.out(BC_FOR_IN_STEP, [index.op()])
+    if g.flags.enumerated_keyed_access { g.for_ins.truncate(g.for_ins.len() - 1) }
+    g.hole_checks = checks
+    g.leave_loop()
+    g.end_breakable(l.break_label, n)
+    g.b.bind(subject_undefined)
+}
+/// Desugar a for-of statement into an application of the iteration protocol.
+///
+/// for (EACH of SUBJECT) BODY becomes: iterator = %GetIterator(SUBJECT); try { loop { // Make sure we are considered 'done' if .next(), .done or .value fail. done = true; value = iterator.next(); if (value.done) break; value = value.value; done = false; EACH = value; BODY } done = true } finally { %FinalizeIteration(iterator, done, iteration_continuation) }
+fn BytecodeGenerator.visit_for_of(mut g: BytecodeGenerator, n: v8.ast.NodeId, each: v8.ast.NodeId, subject: v8.ast.NodeId, body: v8.ast.NodeId, subject_scope: v8.ast.ScopeId, is_async: bool) {
+    g.enter_result(.Effect)
+    g.b.set_expression_as_statement_position(g.ast, subject, true)
+    let outer = g.enter_scope(subject_scope)
+    g.visit_for_accumulator(subject)
+    g.current_scope = outer
+    // Store the iterator in a dedicated register so that it can be closed on completion.
+    let iterator = g.build_get_iterator_record(is_async)
+    let next_result = g.b.new_register()
+    // Store the 'done' value in a register, for the finally block.
+    let done = g.b.new_register()
+    g.b.out0(BC_LDA_FALSE)
+    g.b.store(done)
+    let prediction = g.catch_prediction
+    g.build_try_finally(prediction, v8.ast.kNoNode, { mut g =>
+        let l = g.new_loop(n)
+        g.enter_loop(l)
+        // This doesn't need to be in the loop, but it is easier to have it here.
+        g.b.out0(BC_LDA_TRUE)
+        g.b.store(done)
+        // Assign accumulator value to the 'each' target.
+        let mark = g.register_mark()
+        g.b.set_expression_as_statement_position(g.ast, each, false)
+        if g.flags.for_of_optimization && !is_async {
+            // The slots of the call and of the loads that the handler makes.
+            let slot = g.b.feedback.add(SLOT_CALL).to_i64()
+            for _ in 0..3u64 { let _ = g.b.feedback.add(SLOT_LOAD_PROPERTY) }
+            g.b.out(BC_FOR_OF_NEXT, [iterator.object.op(), iterator.next.op(), slot])
+            g.b.store(next_result)
+            g.b.out0(BC_LDA_THE_HOLE)
+            g.b.out(BC_TEST_REFERENCE_EQUAL, [next_result.op()])
+            g.b.jump_if_true(.AlreadyBoolean, l.break_label)
+        } else {
+            // Call the iterator's .next() method. Break from the loop if the `done` property is truthy, otherwise load the value from the iterator result and append the argument.
+            g.build_iterator_next(iterator, next_result)
+            g.b.load_named_property(next_result, v8.ast.kDoneString, g.b.feedback.add(SLOT_LOAD_PROPERTY))
+            g.b.jump_if_true(.ConvertToBoolean, l.break_label)
+            g.b.load_named_property(next_result, v8.ast.kValueString, g.b.feedback.add(SLOT_LOAD_PROPERTY))
+            g.b.store(next_result)
+        }
+        // done = false, before the assignment to each happens, so that done is false if the assignment throws.
+        g.b.out0(BC_LDA_FALSE)
+        g.b.store(done)
+        // Assign to the 'each' target.
+        g.b.set_expression_as_statement_position(g.ast, each, true)
+        let lhs = g.prepare_assignment_lhs(each, false)
+        g.b.load(next_result)
+        g.build_assignment(lhs, .Assign, false)
+        g.b.release_registers(mark)
+        g.visit_iteration_body(n, body, l)
+        g.leave_loop()
+        g.end_breakable(l.break_label, n)
+    }, { mut g, token, _, _ => g.build_finalize_iteration(iterator, done, token) })
+    let _ = g.leave_result()
+}
