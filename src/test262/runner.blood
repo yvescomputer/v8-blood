@@ -60,7 +60,11 @@ fn run_test(parts: Vec<str>, flags: Vec<str>) -> str needs { v8.Rt } {
     let all = flags.clone()
     for w in parts[2].split(" ") { if w.len() > 0 { all.push(w.clone()) } }
     let iso = match v8.new_isolate_with_flags(all.view_of()) {
-        .Ok((i, _)) => i,
+        .Ok((i, rest)) => {
+            // An option of d8
+            for w in rest { if w == "--no-can-block" { v8.set_atomics_wait_allowed(i, false) } }
+            i
+        }
         .Err(e) => return "throw\t$e",
     }
     // --gc-interval counts from the test's first script.
@@ -68,10 +72,15 @@ fn run_test(parts: Vec<str>, flags: Vec<str>) -> str needs { v8.Rt } {
     iso.s(v8.ISO_STRESS_INTERVAL, 0)
     let native = v8.create_environment(iso)
     install_host(iso, native)
+    v8.install_module_loader(iso)
     v8.free_linear_area(iso)
     iso.s(v8.ISO_STRESS_INTERVAL, stress)
     let result = "ok"
     for i in 3..parts.len() {
+        if i + 1 == parts.len() && parts[1] == "module" {
+            result = run_module(iso, native, parts[i])
+            break
+        }
         let text = file_text(parts[i])
         if i + 1 == parts.len() && parts[1] == "strict" { text = "\"use strict\";\n$text" }
         let compiled = try v8.compile_script(iso, v8.new_string(iso, text), v8.new_script_details(v8.new_string(iso, parts[i])), false)
@@ -79,20 +88,42 @@ fn run_test(parts: Vec<str>, flags: Vec<str>) -> str needs { v8.Rt } {
             result = "early\t${taken(iso)}"
             break
         }
+        v8.set_module_origin(iso, native, v8.new_string(iso, parts[i]))
         if (try v8.run_script(iso, shared, native)) is .Err(_) {
             result = "throw\t${taken(iso)}"
             break
         }
     }
     if result == "ok" {
-        if (try v8.perform_microtask_checkpoint(iso)) is .Err(_) { result = "throw\t${taken(iso)}" } else { result = "ok\t${printed(iso, native)}" }
+        if (try v8.run_all_tasks(iso)) is .Err(_) { result = "throw\t${taken(iso)}" } else { result = "ok\t${printed(iso, native)}" }
     }
     iso.dispose()
     result
 }
+/// "ok", or how the module fails to compile, link ("resolution") or run
+fn run_module(iso: v8.Iso, native: v8.Val, path: str) -> str needs { v8.Rt } {
+    let loaded = try v8.load_module(iso, native, path, .JavaScript)
+    let .Ok(m) = loaded else {
+        let text = taken(iso)
+        // The module itself, or one that it requests
+        let details = v8.new_script_details(v8.new_string(iso, path))
+        details.origin_options = v8.ORIGIN_IS_MODULE
+        return if (try v8.compile_script(iso, v8.new_string(iso, file_text(path)), details, false)) is .Err(_) { "early\t$text" } else { "resolution\t$text" }
+    }
+    v8.set_module_origin(iso, native, v8.new_string(iso, path))
+    if (try v8.link_module(iso, m)) is .Err(_) { return "resolution\t${taken(iso)}" }
+    let evaluated = try v8.module_evaluate(iso, m)
+    let .Ok(p) = evaluated else { return "throw\t${taken(iso)}" }
+    if (try v8.run_all_tasks(iso)) is .Err(_) { return "throw\t${taken(iso)}" }
+    if v8.promise_status(p) == v8.PROMISE_REJECTED { return "throw\t${thrown_text(iso, v8.promise_result(p))}" }
+    "ok"
+}
 fn taken(iso: v8.Iso) -> str needs { v8.Rt } {
     let e = iso.root(v8.R_PENDING_EXCEPTION)
     v8.clear_exception(iso)
+    thrown_text(iso, e)
+}
+fn thrown_text(iso: v8.Iso, e: v8.Val) -> str needs { v8.Rt } {
     // Test262Error has a toString of its own.
     if v8.is_js_receiver(e) && !v8.has_type(e, v8.JS_ERROR_TYPE) {
         let r = try v8.to_string(iso, e)

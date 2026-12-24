@@ -1,0 +1,252 @@
+/// Port of V8 test/unittests/interpreter/bytecode-register-optimizer-unittest.cc and of bytecode-array-builder-unittest.cc. Every bytecode
+/// that the builder can write is in the golden files; V8's test of that calls a method for each, which this builder does not have.
+namespace v8
+
+/// The bytecodes from `from` on, as text: "Star r1", "Jump 5".
+fn listing(b: BytecodeArrayBuilder, from: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = from
+    let bytes = b.writer.bytes
+    while i < bytes.len() {
+        let scale: OperandScale = .Single
+        if bc_is_prefix(bytes[i]) {
+            scale = bc_scale_of_prefix(bytes[i])
+            i += 1
+        }
+        let code = bytes[i]
+        let text = if bc_is_short_star(code) { "Star ${Register.from_short_star(code).text()}" } else { bc_name(code).clone() }
+        if scale == .Double { text.push(".Wide") }
+        for k in 0..bc_operand_count(code) {
+            let at = i + bc_operand_offset(code, k, scale)
+            let x = 0u32
+            let size = bc_operand_size(code, k, scale)
+            for j in 0..size { x |= bytes[at + j].to_u32() << (j * 8).to_u32() }
+            let t = bc_operand_type(code, k)
+            if t == .Reg || t == .RegOut {
+                let signed = if size == 1 { x.to_u8().to_i8().to_i32() } else { x.to_u16().to_i16().to_i32() }
+                text.push(" ${Register.from_operand(signed).text()}")
+            } else { text.push(" $x") }
+        }
+        out.push(text)
+        i += bc_size(code, scale)
+    }
+    out
+}
+fn test_builder(parameters: u64, locals: u64) -> BytecodeArrayBuilder { new_bytecode_array_builder(parameters, locals, BytecodeBuilderOptions {}) }
+
+test "register optimizer: temporaries are written at a flush and before a jump" {
+    let b = test_builder(1, 1)
+    let temp = b.new_register()
+    b.store(temp)
+    assert b.writer.bytes.is_empty()
+    b.flush_registers()
+    assert listing(b, 0) == ["Star r1"]
+    let c = test_builder(1, 1)
+    c.store(c.new_register())
+    assert c.writer.bytes.is_empty()
+    c.prepare_for_bytecode(BC_JUMP)
+    assert listing(c, 0) == ["Star r1"]
+}
+test "register optimizer: a temporary that is not needed" {
+    let b = test_builder(3, 1)
+    let parameter = Register.from_parameter(1)
+    b.load(parameter)
+    let temp = b.new_register()
+    b.store(temp)
+    b.release_registers(temp.index)
+    assert b.writer.bytes.is_empty()
+    b.prepare_for_bytecode(BC_RETURN)
+    assert listing(b, 0) == ["Ldar a0"]
+}
+test "register optimizer: a released register is used" {
+    let b = test_builder(3, 1)
+    b.prepare_for_bytecode(BC_LDA_SMI)
+    let temp0 = b.new_register()
+    let temp1 = b.new_register()
+    b.store(temp1)
+    assert b.writer.bytes.is_empty()
+    b.prepare_for_bytecode(BC_LDA_SMI)
+    assert listing(b, 0) == ["Star r2"]
+    b.move_register(temp1, temp0)
+    b.release_registers(temp1.index)
+    b.load(temp0)
+    assert listing(b, 0).len() == 1
+    b.prepare_for_bytecode(BC_RETURN)
+    assert listing(b, 0) == ["Star r2", "Ldar r2"]
+}
+test "register optimizer: a released register is not written" {
+    let b = test_builder(3, 1)
+    b.prepare_for_bytecode(BC_LDA_SMI)
+    let temp0 = b.new_register()
+    let temp1 = b.new_register()
+    b.store(temp0)
+    b.store(temp1)
+    b.release_registers(temp1.index)
+    assert b.writer.bytes.is_empty()
+    b.flush_registers()
+    assert listing(b, 0) == ["Star r1"]
+}
+test "register optimizer: locals are written at once" {
+    let b = test_builder(3, 1)
+    b.load(Register.from_parameter(1))
+    assert b.writer.bytes.is_empty()
+    b.store(register(0))
+    assert listing(b, 0) == ["Mov a0 r0"]
+    b.prepare_for_bytecode(BC_RETURN)
+    assert listing(b, 0) == ["Mov a0 r0", "Ldar r0"]
+}
+test "register optimizer: inputs" {
+    let b = test_builder(3, 1)
+    let parameter = Register.from_parameter(1)
+    let temp0 = b.new_register()
+    let temp1 = b.new_register()
+    b.move_register(parameter, temp0)
+    b.move_register(parameter, temp1)
+    // A single temporary is not written for an input.
+    assert b.input_register(temp0) == parameter
+    assert b.input_register_list(RegisterList.of(temp0)) == parameter
+    assert b.writer.bytes.is_empty()
+    // A range is.
+    let c = test_builder(3, 1)
+    let t0 = c.new_register()
+    let t1 = c.new_register()
+    c.prepare_for_bytecode(BC_LDA_SMI)
+    c.store(t0)
+    c.move_register(parameter, t1)
+    assert c.writer.bytes.is_empty()
+    c.prepare_for_bytecode(BC_CALL_JS_RUNTIME)
+    assert c.input_register_list(RegisterList { first: t0.index, count: 2 }) == t0
+    assert listing(c, 0) == ["Star r1", "Mov a0 r2"]
+}
+
+test "bytecode builder: frame sizes" {
+    for locals in 0..5u64 {
+        for temps in 0..3u64 {
+            let b = test_builder(1, locals)
+            for i in 0..locals {
+                b.load_smi(0)
+                b.store(register(i.to_i32()))
+            }
+            for _ in 0..temps {
+                let temp = b.new_register()
+                b.load_smi(0)
+                b.store(temp)
+                // Ensure temporaries are used so not optimized away by the register optimizer.
+                b.out0(BC_TO_NAME)
+                b.store(temp)
+            }
+            b.out0(BC_RETURN)
+            assert b.finish() == locals + temps
+        }
+    }
+}
+test "bytecode builder: parameters" {
+    let b = test_builder(10, 0)
+    assert Register.receiver().index - b.parameter(8).index == 9
+}
+test "bytecode builder: equal constants have one entry" {
+    let b = test_builder(1, 0)
+    let foo = v8.ast.StringId { raw: 5 }
+    b.load_number(3.14)
+    b.load_number(5.2)
+    b.load_string(foo)
+    b.load_number(3.14)
+    b.load_number(f64.from_bits(0x7ff8000000000000))
+    b.load_string(foo)
+    b.load_number(5.2)
+    b.load_number(f64.from_bits(0x7ff8000000000000))
+    b.out0(BC_RETURN)
+    let _ = b.finish()
+    assert b.writer.constants.size() == 4
+}
+
+/// Ten jumps to labels that are bound in one place, `padding` bytes after the last.
+fn forward_jumps(mut b: BytecodeArrayBuilder, padding: u64) {
+    let reg = register(0)
+    let l = b.new_label()
+    let after = b.new_label()
+    b.jump(BC_JUMP_IF_NULL, after)
+    b.jump(BC_JUMP, l)
+    b.bind(after)
+    b.compare_operation(.Eq, reg, 0)
+    b.jump_if_true(.AlreadyBoolean, l)
+    b.compare_operation(.Eq, reg, 0)
+    b.jump_if_false(.AlreadyBoolean, l)
+    b.binary_operation(.Add, reg)
+    b.jump_if_true(.ConvertToBoolean, l)
+    b.binary_operation(.Add, reg)
+    b.jump_if_false(.ConvertToBoolean, l)
+    for _ in 0..padding { b.out0(BC_DEBUGGER) }
+    b.bind(l)
+}
+test "bytecode builder: forward jumps, with the distance in the constant pool if it is long" {
+    let b = test_builder(1, 1)
+    forward_jumps(mut b, 0)
+    forward_jumps(mut b, 254)
+    b.out0(BC_RETURN)
+    let _ = b.finish()
+    assert b.writer.bytes.len() == 48 + 254 + 1
+    let lines: Vec<str> = []
+    for l in listing(b, 0) { if l.starts_with("Jump") && !l.starts_with("JumpIfNull") { lines.push(l.clone()) } }
+    assert lines == ["Jump 22", "JumpIfTrue 17", "JumpIfFalse 12", "JumpIfToBooleanTrue 7", "JumpIfToBooleanFalse 2",
+        "JumpConstant 0", "JumpIfTrueConstant 1", "JumpIfFalseConstant 2", "JumpIfToBooleanTrueConstant 3", "JumpIfToBooleanFalseConstant 4"]
+    for (i, distance) in [(0u64, 276i32), (1u64, 271i32), (2u64, 266i32), (3u64, 261i32), (4u64, 256i32)] { assert b.writer.constants.at(i) is .Some(.Smi { value }) && value == distance }
+}
+test "bytecode builder: a jump with a wide operand counts from its prefix" {
+    // The short constants are used up, so that the jump has to reserve a wide one.
+    let b = test_builder(1, 1)
+    for i in 0..256u64 { let _ = b.writer.constants.insert_number(i.to_f64() + 0.5) }
+    let l = b.new_label()
+    b.jump(BC_JUMP_IF_NULL, l)
+    for _ in 0..300 { b.out0(BC_DEBUGGER) }
+    b.bind(l)
+    b.out0(BC_RETURN)
+    let _ = b.finish()
+    assert listing(b, 0)[0] == "JumpIfNull.Wide 303"
+    assert b.writer.constants.size() == 256
+}
+test "bytecode builder: backward jumps" {
+    let b = test_builder(1, 1)
+    let end = b.new_label()
+    b.jump(BC_JUMP_IF_NULL, end)
+    let header = b.new_loop_header()
+    let after = b.new_label()
+    b.jump(BC_JUMP_IF_NULL, after)
+    b.bind_loop_header(header)
+    b.jump_loop(header, 0, 0, 0)
+    b.bind(after)
+    for _ in 0..42 {
+        let also_after = b.new_label()
+        b.jump(BC_JUMP_IF_NULL, also_after)
+        b.jump_loop(header, 0, 0, 0)
+        b.bind(also_after)
+    }
+    for _ in 0..256 { b.out0(BC_DEBUGGER) }
+    b.jump_loop(header, 0, 0, 0)
+    b.bind(end)
+    b.out0(BC_RETURN)
+    let _ = b.finish()
+    let loops: Vec<str> = []
+    for l in listing(b, 0) { if l.starts_with("JumpLoop") { loops.push(l.clone()) } }
+    assert loops.len() == 44 && loops[0] == "JumpLoop 0 0 0"
+    for i in 0..42u64 { assert loops[i + 1] == "JumpLoop ${i * 6 + 6} 0 0" }
+    assert loops[43] == "JumpLoop.Wide ${42u64 * 6 + 1 + 256 + 4} 0 0"
+}
+test "bytecode builder: switches" {
+    for (size, base, wide) in [(5u64, -2i32, false), (256u64, -10i32, true)] {
+        let b = test_builder(1, 1)
+        let t = b.allocate_jump_table(size, base)
+        b.load_smi(7)
+        b.switch_on_smi(t)
+        let start = b.writer.bytes.len()
+        for i in 0..size.to_i32() {
+            b.bind_case(t, base + i)
+            b.out0(BC_DEBUGGER)
+        }
+        b.out0(BC_RETURN)
+        let _ = b.finish()
+        assert listing(b, 0)[1].starts_with(if wide { "SwitchOnSmiNoFeedback.Wide 0 256 " } else { "SwitchOnSmiNoFeedback 0 5 " })
+        let state = b.writer.jump_tables[0]
+        for i in 0..size { assert b.writer.constants.at(state.constant_pool_index + i) is .Some(.JumpTableSmi { value }) && value.to_u64() == start - state.switch_offset + i }
+    }
+}

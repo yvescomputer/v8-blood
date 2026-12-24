@@ -1,0 +1,91 @@
+/// d8's --bundle: one file that holds several scripts and modules, each after a line that says what it is.
+/// Port of SplitBundle and TryExecuteBundle of V8 src/d8/d8.cc
+namespace v8
+
+const BUNDLE_MARKER: str = "// JS_BUNDLE_"
+const BUNDLE_SCRIPT: str = "// JS_BUNDLE_SCRIPT"
+const BUNDLE_MODULE: str = "// JS_BUNDLE_MODULE:"
+const BUNDLE_ENTRYPOINT: str = "// JS_BUNDLE_MODULE_ENTRYPOINT"
+
+/// A marker line without its line break, and where the content up to the next marker is
+struct BundlePart { header: str, start: u64, end: u64 }
+
+fn starts_at(text: [u8], at: u64, s: str) -> bool { at + s.len() <= text.len() && text[at..at + s.len()] == std.bytes.of_str(s) }
+/// std::string::find: text.len() if it is not there
+fn find_text(text: [u8], from: u64, s: str) -> u64 {
+    let i = from
+    while i < text.len() {
+        if starts_at(text, i, s) { return i }
+        i += 1
+    }
+    text.len()
+}
+/// SplitBundle: none if the content is not a bundle, which begins with a marker after white space and comments.
+fn split_bundle(text: [u8]) -> Vec<BundlePart> {
+    let parts: Vec<BundlePart> = []
+    let at: u64 = 0
+    while at < text.len() && !starts_at(text, at, BUNDLE_MARKER) {
+        if text[at] == 32 || (text[at] >= 9 && text[at] <= 13) { at += 1 } else if starts_at(text, at, "//") { at = find_text(text, at, "\n") + 1 } else if starts_at(text, at, "/*") { at = find_text(text, at + 2, "*/") + 2 } else { return parts }
+    }
+    while at < text.len() && starts_at(text, at, BUNDLE_MARKER) {
+        let line_end = find_text(text, at, "\n")
+        let header_end = if line_end < text.len() && text[line_end - 1] == 13 { line_end - 1 } else { line_end }
+        let start = std.num.min(line_end + 1, text.len())
+        let end = find_text(text, start, BUNDLE_MARKER)
+        parts.push(BundlePart { header: std.text.from_utf8_lossy(text[at..header_end]), start: start, end: end })
+        at = end
+    }
+    parts
+}
+/// AddBundleModule
+fn add_bundle_module(iso: Iso, path: str, text: [u8]) -> bool needs { Rt } {
+    let k = internalize_string(iso, string_from_utf8(iso, std.bytes.of_str(path)))
+    if bundle_files(iso) == iso.undefined() { set_async_root(iso, ASYNC_ROOT_BUNDLE_FILES, new_object_hash_table(iso, 4)) }
+    if object_table_lookup(iso, bundle_files(iso), k) != iso.the_hole() {
+        write_text(1, "Error: Duplicate bundle module: $path\n")
+        return false
+    }
+    set_async_root(iso, ASYNC_ROOT_BUNDLE_FILES, object_table_put(iso, bundle_files(iso), k, string_from_utf8(iso, text)))
+    true
+}
+fn bundle_files(iso: Iso) -> Val needs { Rt } { async_root(iso, ASYNC_ROOT_BUNDLE_FILES) }
+/// The text of a module that a bundle declared, or NO_VAL
+fn bundle_module(iso: Iso, path: str) -> Val needs { Rt } {
+    if bundle_files(iso) == iso.undefined() { return NO_VAL }
+    let v = object_table_lookup(iso, bundle_files(iso), internalize_string(iso, string_from_utf8(iso, std.bytes.of_str(path))))
+    if v == iso.the_hole() { NO_VAL } else { v }
+}
+/// TryExecuteBundle: None if the content is not a bundle, otherwise whether everything in it ran without an error. Modules can be used before
+/// the place where they are declared.
+fn execute_bundle(iso: Iso, text: [u8], file: str) -> Option<bool> needs { Rt } {
+    let parts = split_bundle(text)
+    if parts.len() == 0 { return .None }
+    let directory = working_directory()
+    // Of an entrypoint its path, of a script nothing
+    let names: Vec<str> = []
+    let anonymous: u64 = 0
+    for p in parts {
+        let name = ""
+        if p.header.starts_with(BUNDLE_MODULE) { name = p.header[BUNDLE_MODULE.len()..].clone() } else if p.header.starts_with(BUNDLE_ENTRYPOINT) {
+            if p.header[BUNDLE_ENTRYPOINT.len()..].starts_with(":") { name = p.header[BUNDLE_ENTRYPOINT.len() + 1..].clone() } else {
+                name = "entrypoint_$anonymous.mjs"
+                anonymous += 1
+            }
+        } else if p.header != BUNDLE_SCRIPT { write_text(1, "Warning: Unknown bundle marker: ${p.header}\n") }
+        if name.len() > 0 {
+            name = normalize_specifier(name, directory)
+            if !add_bundle_module(iso, name, text[p.start..p.end]) { return .Some(false) }
+        }
+        names.push(name)
+    }
+    let ok = true
+    for i in 0..parts.len() {
+        let p = parts[i]
+        let ran = if p.header == BUNDLE_SCRIPT {
+            d8_execute_reporting(iso, || try d8_execute(iso, string_from_utf8(iso, text[p.start..p.end]), string_from_utf8(iso, std.bytes.of_str(file))))
+        } else if p.header.starts_with(BUNDLE_ENTRYPOINT) { d8_execute_reporting(iso, || try d8_execute_module(iso, names[i])) } else { true }
+        ok = ok && ran
+        if is_terminating(iso) { break }
+    }
+    .Some(ok)
+}

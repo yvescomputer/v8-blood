@@ -1,0 +1,344 @@
+/// Modules: what source text modules and synthetic modules have in common, and their namespace objects.
+/// Port of V8 src/objects/module.cc. Use counters and the debugger's side effect checks are left out.
+///
+/// A graph walk keeps modules in Vecs and Sets, which the collector does not see: its caller holds the module that it starts from, and
+/// that keeps the others alive through their requested modules.
+namespace v8
+
+// Module::Status
+pub const MODULE_UNLINKED: u64 = 0
+pub const MODULE_PRE_LINKING: u64 = 1
+pub const MODULE_LINKING: u64 = 2
+pub const MODULE_LINKED: u64 = 3
+pub const MODULE_EVALUATING: u64 = 4
+pub const MODULE_EVALUATING_ASYNC: u64 = 5
+pub const MODULE_EVALUATED: u64 = 6
+pub const MODULE_EVALUATED_ERROR: u64 = 7
+
+/// The header that a namespace's in-object property follows (JSModuleNamespace::kHeaderSize)
+const MODULE_NAMESPACE_INSTANCE_SIZE: u64 = JS_MODULE_NAMESPACE_SIZE + 8
+
+pub fn is_source_text_module(m: Val) -> bool needs { std.Unsafe } { has_type(m, SOURCE_TEXT_MODULE_TYPE) }
+pub fn is_module(m: Val) -> bool needs { std.Unsafe } { is_source_text_module(m) || has_type(m, SYNTHETIC_MODULE_TYPE) }
+pub fn module_status(m: Val) -> u64 needs { std.Unsafe } { m.f(MODULE_STATUS).usmi() }
+fn module_set_status(m: Val, status: u64) needs { std.Unsafe } { store_init(m, MODULE_STATUS, smi_u(status)) }
+/// Module::GetException
+pub fn module_exception(m: Val) -> Val needs { Rt } {
+    check(module_status(m) == MODULE_EVALUATED_ERROR, "the exception of a module that did not fail")
+    m.f(MODULE_EXCEPTION)
+}
+fn is_terminating_exception(iso: Iso, e: Val) -> bool needs { std.Unsafe } { e == iso.root(R_TERMINATION_EXCEPTION) }
+
+/// Module::RecordError
+fn module_record_error(iso: Iso, m: Val, error: Val) needs { Rt } {
+    if is_source_text_module(m) { store_field(iso, m, SOURCE_TEXT_MODULE_CODE, stm_shared(m)) }
+    module_set_status(m, MODULE_EVALUATED_ERROR)
+    // null stands for an exception that JavaScript cannot catch.
+    store_field(iso, m, MODULE_EXCEPTION, if is_terminating_exception(iso, error) { iso.null() } else { error })
+}
+/// Module::ResetGraph: takes back an instantiation that failed.
+fn module_reset_graph(iso: Iso, m: Val) needs { Rt } {
+    if module_status(m) != MODULE_PRE_LINKING && module_status(m) != MODULE_LINKING { return }
+    let requested = if is_source_text_module(m) { m.f(SOURCE_TEXT_MODULE_REQUESTED_MODULES) } else { NO_VAL }
+    // Module::Reset
+    store_init(m, MODULE_MODULE_NAMESPACE, iso.undefined())
+    store_init(m, MODULE_DEFERRED_MODULE_NAMESPACE, iso.undefined())
+    if requested == NO_VAL {
+        store_field(iso, m, MODULE_EXPORTS, new_object_hash_table(iso, fa_len(m.f(SYNTHETIC_MODULE_EXPORT_NAMES))))
+        return module_set_status(m, MODULE_UNLINKED)
+    }
+    let exports = new_object_hash_table(iso, fa_len(m.f(SOURCE_TEXT_MODULE_REGULAR_EXPORTS)))
+    stm_reset(iso, m)
+    store_field(iso, m, MODULE_EXPORTS, exports)
+    module_set_status(m, MODULE_UNLINKED)
+    for i in 0..fa_len(requested) {
+        let r = fa_get(requested, i)
+        // There may be undefined or a module source here.
+        if is_module(r) { module_reset_graph(iso, r) }
+    }
+    keep_alive(requested)
+}
+
+/// Module::ResolveExport: the cell of an export; NO_VAL if there is none and it need not exist.
+fn module_resolve_export(iso: Iso, m: Val, specifier: Val, name: Val, l: MessageLocation, must_resolve: bool, mut seen: ResolveSet) -> Val needs { Rt } fails { JsThrow } {
+    if is_source_text_module(m) { stm_resolve_export(iso, m, specifier, name, l, must_resolve, mut seen)? } else { synthetic_module_resolve_export(iso, m, specifier, name, l, must_resolve)? }
+}
+
+/// Module::Instantiate. `resolve` is a hook of the embedder: it gets a specifier, the import attributes, the importing module and the
+/// phase, and gives the module (for the source phase, the object that stands for it).
+pub fn module_instantiate(iso: Iso, m: Val, resolve: u64) needs { Rt } fails { JsThrow } {
+    let r = try module_instantiate_steps(iso, m, resolve)
+    if r is .Err(_) {
+        module_reset_graph(iso, m)
+        check(module_status(m) == MODULE_UNLINKED, "a module that is not reset")
+    }
+    r?
+    keep_alive(m)
+}
+fn module_instantiate_steps(iso: Iso, m: Val, resolve: u64) needs { Rt } fails { JsThrow } {
+    module_prepare_instantiate(iso, m, resolve)?
+    let w = ModuleWalk { stack: [], dfs_index: 0 }
+    module_finish_instantiate(iso, m, mut w)?
+    check(module_status(m) >= MODULE_LINKED && w.stack.len() == 0, "a module is linked")
+}
+fn module_prepare_instantiate(iso: Iso, m: Val, resolve: u64) needs { Rt } fails { JsThrow } {
+    if module_status(m) >= MODULE_PRE_LINKING { return }
+    module_set_status(m, MODULE_PRE_LINKING)
+    stack_check(iso)?
+    if is_source_text_module(m) { stm_prepare_instantiate(iso, m, resolve)? } else { synthetic_module_prepare_instantiate(iso, m) }
+}
+fn module_finish_instantiate(iso: Iso, m: Val, mut w: ModuleWalk) needs { Rt } fails { JsThrow } {
+    if module_status(m) >= MODULE_LINKING { return }
+    stack_check(iso)?
+    if is_source_text_module(m) { stm_finish_instantiate(iso, m, mut w)? } else { synthetic_module_finish_instantiate(iso, m) }
+}
+
+/// Module::Evaluate: the promise of the module's evaluation. Fails only for termination, and for the error of a synthetic module.
+pub fn module_evaluate(iso: Iso, m0: Val) -> Val needs { Rt } fails { JsThrow } {
+    let m = m0
+    check(module_status(m) == MODULE_LINKED || module_status(m) >= MODULE_EVALUATING_ASYNC, "Module::Evaluate of a module that is not linked")
+    // In the case of cyclic modules, the promise is that of the cycle root.
+    if is_source_text_module(m) && module_status(m) != MODULE_LINKED && m.f(SOURCE_TEXT_MODULE_CYCLE_ROOT) != iso.the_hole() { m = m.f(SOURCE_TEXT_MODULE_CYCLE_ROOT) }
+    let capability = m.f(MODULE_TOP_LEVEL_CAPABILITY)
+    if capability != iso.undefined() { return capability }
+    if module_status(m) == MODULE_LINKED { return if is_source_text_module(m) { stm_evaluate(iso, m)? } else { synthetic_module_evaluate(iso, m)? } }
+    // Give a promise to a module that was evaluated as a dependency.
+    capability = new_promise(iso)?
+    store_field(iso, m, MODULE_TOP_LEVEL_CAPABILITY, capability)
+    let r = if module_status(m) == MODULE_EVALUATED { try resolve_promise(iso, capability, iso.undefined()) } else if module_status(m) == MODULE_EVALUATED_ERROR { try reject_promise(iso, capability, module_exception(m)) } else { Result.Ok<(), JsThrow>(()) }
+    if r is .Err(_) { store_init(m, MODULE_TOP_LEVEL_CAPABILITY, iso.undefined()) }
+    r?
+    capability
+}
+/// Module::EvaluateModuleSync: for a module that is evaluated when something is read from its deferred namespace.
+fn module_evaluate_sync(iso: Iso, m: Val) needs { Rt } fails { JsThrow } {
+    if !module_ready_for_sync_execution(iso, m) { return type_error<()>(iso, .NotReadyForSyncExec, [])? }
+    let p = module_evaluate(iso, m)?
+    if promise_status(p) == PROMISE_REJECTED {
+        if !promise_has_handler(p) {
+            report_promise_reject(iso, p, iso.undefined(), PROMISE_HANDLER_ADDED_AFTER_REJECT)?
+            promise_set_has_handler(p)
+        }
+        return throw(iso, promise_result(p))?
+    }
+    check(promise_status(p) == PROMISE_FULFILLED, "a module that was evaluated synchronously")
+}
+
+// ---- namespaces
+
+/// Module::GetModuleNamespaceCell. The cell holds undefined until the namespace object is made.
+fn module_namespace_cell(iso: Iso, m: Val, phase: u64) -> Val needs { Rt } {
+    check(phase != IMPORT_PHASE_SOURCE, "the namespace of a module source")
+    let field = if phase == IMPORT_PHASE_EVALUATION { MODULE_MODULE_NAMESPACE } else { MODULE_DEFERRED_MODULE_NAMESPACE }
+    let c = m.f(field)
+    if c != iso.undefined() { return c }
+    c = new_cell(iso, iso.undefined())
+    store_field(iso, m, field, c)
+    c
+}
+/// Module::GetModuleNamespace
+pub fn module_namespace(iso: Iso, m: Val, phase: u64) -> Val needs { Rt } {
+    let cell = module_namespace_cell(iso, m, phase)
+    if cell.f(CELL_MAYBE_VALUE) != iso.undefined() { return cell.f(CELL_MAYBE_VALUE) }
+    // Collect the export names.
+    if is_source_text_module(m) {
+        let visited: Set<u64> = Set.new()
+        stm_fetch_star_exports(iso, m, mut visited)
+    }
+    let exports = m.f(MODULE_EXPORTS)
+    // The table keeps the names alive.
+    let names: Vec<Val> = []
+    for e in 0..hash_table_capacity(exports) {
+        let k = ht_key(exports, SHAPE_PAIRS, e)
+        if !ht_is_key(iso, k) || (phase == IMPORT_PHASE_DEFER && k == iso.root(R_THEN_STRING)) { continue }
+        names.push(k)
+    }
+    sort_names(iso, mut names)
+    let ns = new_js_object_from_map(iso, nc(iso, if phase == IMPORT_PHASE_EVALUATION { NC_JS_MODULE_NAMESPACE_MAP } else { NC_JS_DEFERRED_MODULE_NAMESPACE_MAP }))
+    store_init(ns, JS_MODULE_NAMESPACE_SIZE, iso.root(if phase == IMPORT_PHASE_DEFER { R_DEFERRED_MODULE_STRING } else { R_MODULE_STRING }))
+    store_field(iso, ns, JS_MODULE_NAMESPACE_MODULE, m)
+    store_field(iso, cell, CELL_MAYBE_VALUE, ns)
+    // The properties are accessors in dictionaries: their values can change at any time.
+    normalize_properties(iso, ns, CLEAR_INOBJECT_PROPERTIES, names.len(), false)
+    let _ = normalize_elements(iso, ns)
+    let accessor = iso.root(R_MODULE_NAMESPACE_PROPERTY_ACCESSOR)
+    let details = dictionary_details(KIND_ACCESSOR, DONT_DELETE, MUTABLE)
+    for name in names {
+        let k = key_of_name(iso, name)
+        if k.index <= MAX_ELEMENT_INDEX {
+            let d = ns.f(JS_OBJECT_ELEMENTS)
+            let r = num_set(iso, d, k.index.to_u32(), accessor, ns, details)
+            if r != d { store_field(iso, ns, JS_OBJECT_ELEMENTS, r) }
+        } else { set_normalized_property(iso, ns, name, accessor, details) }
+    }
+    keep_alive(exports)
+    check((try prevent_extensions(iso, ns, .Throw)) is .Ok(_), "a namespace can be made non-extensible")
+    // Optimize the namespace object as a prototype, for faster lookups through its prototype info.
+    optimize_as_prototype(iso, ns, true)
+    store_field(iso, get_or_create_prototype_info(iso, ns.map()), PROTOTYPE_INFO_MODULE_NAMESPACE, ns)
+    ns
+}
+/// A merge sort by code units
+fn sort_names(iso: Iso, mut names: Vec<Val>) needs { Rt } {
+    let width: u64 = 1
+    let n = names.len()
+    let from: Vec<Val> = names.clone()
+    while width < n {
+        let start: u64 = 0
+        while start < n {
+            let middle = std.num.min(start + width, n)
+            let end = std.num.min(start + 2 * width, n)
+            let i = start
+            let j = middle
+            for k in start..end {
+                if i < middle && (j >= end || string_compare(iso, from[i], from[j]) <= 0) {
+                    names[k] = from[i]
+                    i += 1
+                } else {
+                    names[k] = from[j]
+                    j += 1
+                }
+            }
+            start = end
+        }
+        from = names.clone()
+        width *= 2
+    }
+}
+/// JSModuleNamespace::HasExport
+pub fn namespace_has_export(iso: Iso, ns: Val, name: Val) -> bool needs { Rt } { object_table_lookup(iso, ns.f(JS_MODULE_NAMESPACE_MODULE).f(MODULE_EXPORTS), name) != iso.the_hole() }
+/// Where the exports of the module have the cell of the export `name`, which exists
+pub fn namespace_export_index(iso: Iso, ns: Val, name: Val) -> u64 needs { Rt } {
+    let e = object_table_find(iso, ns.f(JS_MODULE_NAMESPACE_MODULE).f(MODULE_EXPORTS), SHAPE_PAIRS, name, name_hash(iso, name))
+    check(e != NOT_FOUND, "a namespace has its exports")
+    ht_index(SHAPE_PAIRS, e) + 1
+}
+/// JSModuleNamespace::GetExport
+pub fn namespace_get_export(iso: Iso, ns: Val, name: Val) -> Val needs { Rt } fails { JsThrow } {
+    let cell = object_table_lookup(iso, ns.f(JS_MODULE_NAMESPACE_MODULE).f(MODULE_EXPORTS), name)
+    if cell == iso.the_hole() { return iso.undefined() }
+    let v = cell.f(CELL_MAYBE_VALUE)
+    if v == iso.root(R_TDZ_HOLE_VALUE) { return reference_error<Val>(iso, .AccessedUninitializedVariable, [name])? }
+    v
+}
+/// IsSymbolLikeNamespaceKey
+fn is_symbol_like_namespace_key(iso: Iso, ns: Val, name: Val) -> bool needs { std.Unsafe } { is_symbol(name) || (has_type(ns, JS_DEFERRED_MODULE_NAMESPACE_TYPE) && name == iso.root(R_THEN_STRING)) }
+/// JSDeferredModuleNamespace::TriggersEvaluation
+fn triggers_deferred_evaluation(mut l: Lookup) -> bool needs { Rt } {
+    if !has_type(l.holder, JS_DEFERRED_MODULE_NAMESPACE_TYPE) || is_symbol_like_namespace_key(l.iso, l.holder, unique_name(l.iso, l.get_name())) { return false }
+    !is_cycle_evaluated_successfully(l.holder.f(JS_MODULE_NAMESPACE_MODULE))
+}
+/// JSDeferredModuleNamespace::EvaluateModuleSync, for an access that has to evaluate the module first
+fn trigger_deferred_evaluation(mut l: Lookup) needs { Rt } fails { JsThrow } { if triggers_deferred_evaluation(mut l) { module_evaluate_sync(l.iso, l.holder.f(JS_MODULE_NAMESPACE_MODULE))? } }
+/// JSModuleNamespace::CheckGetOwnProperty: throws where [[GetOwnProperty]] of a namespace does.
+fn check_namespace_own_property(mut l: Lookup) needs { Rt } fails { JsThrow } {
+    let iso = l.iso
+    let ns = l.holder
+    let name = unique_name(iso, l.get_name())
+    if is_symbol_like_namespace_key(iso, ns, name) { return }
+    ensure_deferred_evaluation(iso, ns)?
+    let _ = namespace_get_export(iso, ns, name)?
+}
+fn ensure_deferred_evaluation(iso: Iso, ns: Val) needs { Rt } fails { JsThrow } {
+    if has_type(ns, JS_DEFERRED_MODULE_NAMESPACE_TYPE) && !is_cycle_evaluated_successfully(ns.f(JS_MODULE_NAMESPACE_MODULE)) { module_evaluate_sync(iso, ns.f(JS_MODULE_NAMESPACE_MODULE))? }
+}
+/// CheckModuleNamespaceExports: keys are names or numbers.
+fn check_namespace_exports(iso: Iso, ns: Val, keys: Val) needs { Rt } fails { JsThrow } {
+    for i in 0..fa_len(keys) {
+        let k = fa_get(keys, i)
+        if is_symbol(k) { continue }
+        let _ = namespace_get_export(iso, ns, if is_string(k) { k } else { unique_name(iso, to_string(iso, k)?) })?
+    }
+}
+/// JSModuleNamespace::DefineOwnProperty: ES #sec-module-namespace-exotic-objects-defineownproperty-p-desc
+fn namespace_define_own_property(iso: Iso, ns: Val, k: Key, d: PropertyDescriptor, f: OnFailure) -> bool needs { Rt } fails { JsThrow } {
+    // 1. If Type(P) is Symbol, return OrdinaryDefineOwnProperty(O, P, Desc).
+    if !k.is_element() && is_symbol(k.name) { return ordinary_define_own_property(iso, ns, k, d, f)? }
+    // 2. Let current be ? O.[[GetOwnProperty]](P).
+    // 3. If current is undefined, return false.
+    let ok = false
+    if own_property_descriptor(iso, ns, k)? is .Some(current) {
+        // 4. to 8.
+        ok = !((d.has_configurable() && d.configurable()) || (d.has_enumerable() && !d.enumerable()) || d.is_accessor() || (d.has_writable() && !d.writable())
+            || (d.value != NO_VAL && !same_value(d.value, current.value)))
+    }
+    if ok { true } else { failure(iso, f, .RedefineDisallowed, [k.get_name(iso)])? }
+}
+
+// ---- asking about graphs
+
+/// Module::IsSCCEvaluatedSuccessfully
+fn is_cycle_evaluated_successfully(m: Val) -> bool needs { Rt } {
+    if module_status(m) != MODULE_EVALUATED { return false }
+    if !is_source_text_module(m) { return true }
+    let root = m.f(SOURCE_TEXT_MODULE_CYCLE_ROOT)
+    is_source_text_module(root) && module_status(root) == MODULE_EVALUATED
+}
+/// Module::IsGraphAsync: whether a module of the graph has a top-level await.
+pub fn is_module_graph_async(m: Val) -> bool needs { Rt } {
+    if !is_source_text_module(m) { return false }
+    let visited: Set<u64> = Set.new()
+    let work: Vec<Val> = [m]
+    let _ = visited.insert(m.bits)
+    while work.try_pop() is .Some(x) {
+        if stm_has_toplevel_await(x) { return true }
+        let requested = x.f(SOURCE_TEXT_MODULE_REQUESTED_MODULES)
+        for i in 0..fa_len(requested) {
+            let r = fa_get(requested, i)
+            if is_source_text_module(r) && visited.insert(r.bits) { work.push(r) }
+        }
+    }
+    false
+}
+@derive(Copy, Eq)
+enum Readiness { Ready, NotReady, CheckRequestedModules }
+fn module_readiness(m: Val) -> Readiness needs { Rt } {
+    let status = module_status(m)
+    if !is_source_text_module(m) { return if status == MODULE_EVALUATING { .NotReady } else { .Ready } }
+    match status {
+        MODULE_LINKED => if stm_has_toplevel_await(m) { .NotReady } else { .CheckRequestedModules }
+        MODULE_EVALUATING => .NotReady
+        MODULE_EVALUATING_ASYNC | MODULE_EVALUATED => if module_status(m.f(SOURCE_TEXT_MODULE_CYCLE_ROOT)) >= MODULE_EVALUATED { .Ready } else { .NotReady }
+        _ => .Ready
+    }
+}
+/// Module::ReadyForSyncExecution
+fn module_ready_for_sync_execution(iso: Iso, m: Val) -> bool needs { Rt } {
+    match module_readiness(m) {
+        .Ready => return true,
+        .NotReady => return false,
+        .CheckRequestedModules => {}
+    }
+    let visited: Set<u64> = Set.new()
+    let work: Vec<Val> = [m]
+    let _ = visited.insert(m.bits)
+    while work.try_pop() is .Some(x) {
+        let requested = x.f(SOURCE_TEXT_MODULE_REQUESTED_MODULES)
+        for i in 0..fa_len(requested) {
+            let r = fa_get(requested, i)
+            // A module source
+            if !is_module(r) { continue }
+            match module_readiness(r) {
+                .Ready => {}
+                .NotReady => return false,
+                .CheckRequestedModules => if visited.insert(r.bits) { work.push(r) }
+            }
+        }
+    }
+    true
+}
+
+// ---- the maps of the namespaces
+
+/// The parts of Genesis::InitializeGlobal and InitializeIteratorFunctions that make the maps
+pub fn install_module_namespace_maps(iso: Iso, native: Val) needs { Rt } {
+    let object_map = function_initial_map(ctx_get(native, NC_OBJECT_FUNCTION))
+    for (t, slot) in [(JS_MODULE_NAMESPACE_TYPE, NC_JS_MODULE_NAMESPACE_MAP), (JS_DEFERRED_MODULE_NAMESPACE_TYPE, NC_JS_DEFERRED_MODULE_NAMESPACE_MAP)] {
+        let m = new_map(iso, object_map.map(), t, MODULE_NAMESPACE_INSTANCE_SIZE, map_elements_kind(object_map), 1)
+        store_field(iso, m, MAP_CONSTRUCTOR_OR_BACK_POINTER, ctx_get(native, NC_OBJECT_FUNCTION))
+        map_set_prototype(iso, m, iso.null(), true)
+        ensure_descriptor_slack(iso, m, 1)
+        map_append_descriptor(iso, m, data_field_descriptor(iso.root(R_TO_STRING_TAG_SYMBOL), FieldLocation { offset: JS_MODULE_NAMESPACE_SIZE / 8, in_object: true }, DONT_DELETE | DONT_ENUM | READ_ONLY))
+        ctx_set(iso, native, slot, m)
+    }
+}
