@@ -1,0 +1,61 @@
+/// Access checks: objects that scripts of another security domain cannot use.
+/// Port of Isolate::MayAccess and Isolate::ReportFailedAccessCheck of V8 src/execution/isolate.cc, and of D8AccessCheck of
+/// src/d8/d8-test.cc: the only callback for objects that are not global proxies is d8's, which has four policies.
+namespace v8
+
+/// AccessPolicy of src/d8/d8-test.cc
+pub const ACCESS_ALLOW: i32 = 0
+pub const ACCESS_DENY: i32 = 1
+pub const ACCESS_SAME_CONTEXT: i32 = 2
+pub const ACCESS_SECURITY_TOKEN: i32 = 3
+/// Where an object with a policy keeps it
+pub const ACCESS_POLICY_FIELD: u64 = API_OBJECT_DATA
+
+/// Whether the map has the bit for access checks and the current context fails them.
+@inline
+pub fn is_access_denied(iso: Iso, o: Val) -> bool needs { Rt } { map_bits1(o.map(), MAP_IS_ACCESS_CHECK_NEEDED) && !may_access(iso, o) }
+/// Isolate::MayAccess
+pub fn may_access(iso: Iso, o: Val) -> bool needs { Rt } {
+    // During bootstrapping, callback functions are not enabled yet.
+    if is_bootstrapping(iso) { return true }
+    // The native context the object was made in: JSReceiver::GetCreationContext
+    let native = map_native_context(o.map())
+    if is_js_global_proxy(o) { return map_prototype(o.map()) != iso.null() && native.is_heap() && is_native_context(native) && ctx_get(native, NC_SECURITY_TOKEN) == nc(iso, NC_SECURITY_TOKEN) }
+    let policy = o.f(ACCESS_POLICY_FIELD).smi()
+    if policy == ACCESS_ALLOW { return true }
+    if policy == ACCESS_DENY || !native.is_heap() || !is_native_context(native) { return false }
+    if policy == ACCESS_SAME_CONTEXT { native == native_context(iso) } else { ctx_get(native, NC_SECURITY_TOKEN) == nc(iso, NC_SECURITY_TOKEN) }
+}
+/// Builtins::AllowDynamicFunction: whether code from strings may be made in the realm of `target`
+pub fn allow_dynamic_function_of(iso: Iso, target: Val) -> bool needs { Rt } {
+    let entered = Val { bits: iso.g(ISO_ENTERED_CONTEXT) }
+    if entered.bits == 0 || entered == function_native_context(target) || flag(iso, FLAG_ALLOW_UNSAFE_FUNCTION_CONSTRUCTOR) { return true }
+    let saved = iso.root(R_CURRENT_CONTEXT)
+    iso.set_root(R_CURRENT_CONTEXT, entered)
+    let allowed = may_access(iso, ctx_get(function_native_context(target), NC_GLOBAL_PROXY))
+    iso.set_root(R_CURRENT_CONTEXT, saved)
+    allowed
+}
+/// The error for code that may not be made, of the context that was entered
+pub fn throw_no_access(iso: Iso) -> Val needs { Rt } fails { JsThrow } {
+    let saved = iso.root(R_CURRENT_CONTEXT)
+    iso.set_root(R_CURRENT_CONTEXT, Val { bits: iso.g(ISO_ENTERED_CONTEXT) })
+    let r = try type_error<Val>(iso, .NoAccess, [])
+    iso.set_root(R_CURRENT_CONTEXT, saved)
+    r?
+}
+/// v8::Context::Enter; returns the context to go back to.
+pub fn enter_native_context(iso: Iso, native: Val) -> u64 needs { std.Unsafe } {
+    let old = iso.g(ISO_ENTERED_CONTEXT)
+    iso.s(ISO_ENTERED_CONTEXT, native.bits)
+    old
+}
+/// Isolate::ReportFailedAccessCheck. d8 sets no callback for it.
+pub fn report_failed_access_check<T>(iso: Iso) -> T needs { Rt } fails { JsThrow } { type_error<T>(iso, .NoAccess, [])? }
+/// JSObject::GetPropertyWithFailedAccessCheck
+fn Lookup.get_without_access(mut l: Lookup) -> Val needs { Rt } fails { JsThrow } {
+    // Cross-Origin [[Get]] of Well-Known Symbols does not throw, and returns undefined.
+    let name = l.get_name()
+    if is_symbol(name) && name.u32_at(SYMBOL_FLAGS) & SYMBOL_IS_WELL_KNOWN != 0 { return l.iso.undefined() }
+    report_failed_access_check<Val>(l.iso)?
+}

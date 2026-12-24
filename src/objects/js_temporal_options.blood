@@ -1,0 +1,218 @@
+/// Options, fields and arguments of Temporal: what is read from JavaScript objects, in the order of the specification.
+/// Port of V8 src/objects/js-temporal-objects.cc and src/objects/option-utils.cc
+namespace v8
+
+// ---- numbers
+
+/// ToIntegerWithTruncation
+pub fn to_integer_with_truncation(iso: Iso, v: Val) -> f64 needs { Rt } fails { JsThrow } {
+    let n = to_number_f64(iso, v)?
+    if !n.is_finite() { temporal_range_error<u64>(iso, "Expected finite integer.")? }
+    n.trunc() + 0.0
+}
+fn to_integer_or_zero(iso: Iso, v: Val) -> f64 needs { Rt } fails { JsThrow } { if v == iso.undefined() { 0.0 } else { to_integer_with_truncation(iso, v)? } }
+fn to_positive_integer(iso: Iso, v: Val) -> f64 needs { Rt } fails { JsThrow } {
+    let n = to_integer_with_truncation(iso, v)?
+    if n <= 0.0 { temporal_range_error<u64>(iso, "Expected positive integer.")? }
+    n
+}
+/// ToIntegerIfIntegral
+fn to_integer_if_integral(iso: Iso, v: Val) -> f64 needs { Rt } fails { JsThrow } {
+    let n = to_number_f64(iso, v)?
+    if !n.is_finite() || n.trunc() != n { temporal_range_error<u64>(iso, "Expected finite integer.")? }
+    n + 0.0
+}
+fn fits_int64(x: f64) -> bool { x >= -9223372036854775808.0 && x < 9223372036854775808.0 }
+/// An integer that is known to be in the range of a date or time
+fn small_int(x: f64) -> i64 { x.to_i64() }
+
+/// GetI128FromBigInt
+pub fn bigint_to_nanoseconds(iso: Iso, b: Val) -> v8.temporal.Wide needs { Rt } fails { JsThrow } {
+    let n = bigint_len(b)
+    if n > 2 || (n == 2 && bigint_digit(b, 1) >> 63 != 0) { temporal_range_error<u64>(iso, "Nanoseconds out of range.")? }
+    let r = v8.temporal.Wide { hi: if n > 1 { bigint_digit(b, 1).to_i64() } else { 0 }, lo: if n > 0 { bigint_digit(b, 0) } else { 0 } }
+    if !v8.temporal.is_valid_instant(r) { temporal_range_error<u64>(iso, "Nanoseconds out of range.")? }
+    if bigint_sign(b) { r.neg() } else { r }
+}
+/// I128ToBigInt
+pub fn nanoseconds_to_bigint(iso: Iso, ns: v8.temporal.Wide) -> Val needs { Rt } fails { JsThrow } {
+    let m = ns.abs()
+    bigint_from_words(iso, ns.sign() < 0, [m.lo, m.hi.to_u64()])?
+}
+
+// ---- options
+
+/// GetOptionsObject. What is undefined has no options, and stays undefined.
+pub fn get_options_object(iso: Iso, options: Val) -> Val needs { Rt } fails { JsThrow } {
+    if options != iso.undefined() && !is_js_receiver(options) { type_error<u64>(iso, .InvalidArgument, [])? }
+    options
+}
+/// An option whose absence has a meaning: `options` may be undefined, but nothing else that isn't an object.
+fn check_option_holder(iso: Iso, options: Val, name: str) -> bool needs { Rt } fails { JsThrow } {
+    if options == iso.undefined() { return false }
+    if !is_js_receiver(options) { type_error<u64>(iso, .TemporalWithArg, [new_string(iso, "Option must be object:"), intern(iso, name)])? }
+    true
+}
+/// A string stands for an object that has it as its only property (see [[unit_or_options]]).
+fn get_option(iso: Iso, options: Val, name: str) -> Val needs { Rt } fails { JsThrow } {
+    if options == iso.undefined() { return options }
+    if is_string(options) { return if name == "smallestUnit" || name == "unit" || name == "direction" { options } else { iso.undefined() } }
+    get_named(iso, options, intern(iso, name))?
+}
+
+/// GetStringOption: the index of the value in `values`. Without the option, that is `fallback`, or an error if that is not an index.
+fn get_string_option(iso: Iso, options: Val, name: str, method: str, values: [str], fallback: Option<u64>) -> Option<u64> needs { Rt } fails { JsThrow } {
+    let v = get_option(iso, options, name)?
+    if v == iso.undefined() {
+        if fallback is .Some(f) { return if f < values.len() { fallback } else { .None } }
+        range_error<u64>(iso, .ValueOutOfRange, [v, intern(iso, method), intern(iso, name)])?
+    }
+    let s = to_string(iso, v)?
+    let text = string_text(iso, s)
+    for i in 0..values.len() { if values[i] == text { return .Some(i) } }
+    range_error<Option<u64>>(iso, .ValueOutOfRange, [s, intern(iso, method), intern(iso, name)])?
+}
+/// No default, but not an error either
+const UNSET: u64 = 0xffff
+
+/// ToTemporalOverflowHandleUndefined
+pub fn get_overflow(iso: Iso, options: Val, method: str) -> v8.temporal.Overflow needs { Rt } fails { JsThrow } {
+    if !check_option_holder(iso, options, "overflow")? { return .Constrain }
+    if get_string_option(iso, options, "overflow", method, ["constrain", "reject"], .Some(0))? == .Some(1) { .Reject } else { .Constrain }
+}
+pub fn get_disambiguation(iso: Iso, options: Val, method: str) -> v8.temporal.Disambiguation needs { Rt } fails { JsThrow } {
+    if !check_option_holder(iso, options, "disambiguation")? { return .Compatible }
+    let i = get_string_option(iso, options, "disambiguation", method, ["compatible", "earlier", "later", "reject"], .Some(0))? ?? 0
+    let all: [v8.temporal.Disambiguation; 4] = [.Compatible, .Earlier, .Later, .Reject]
+    all[i]
+}
+pub fn get_offset_option(iso: Iso, options: Val, fallback: v8.temporal.OffsetOption, method: str) -> v8.temporal.OffsetOption needs { Rt } fails { JsThrow } {
+    if !check_option_holder(iso, options, "offset")? { return fallback }
+    let i = get_string_option(iso, options, "offset", method, ["prefer", "use", "ignore", "reject"], .Some(if fallback is .Prefer { 0 } else { 3 }))? ?? 0
+    let all: [v8.temporal.OffsetOption; 4] = [.Prefer, .Use, .Ignore, .Reject]
+    all[i]
+}
+/// GetTemporalFractionalSecondDigitsOption
+pub fn get_fractional_digits(iso: Iso, options: Val) -> v8.temporal.Precision needs { Rt } fails { JsThrow } {
+    let v = get_option(iso, options, "fractionalSecondDigits")?
+    if v == iso.undefined() { return .Auto }
+    let name = intern(iso, "fractionalSecondDigits")
+    if !is_number(v) {
+        let s = to_string(iso, v)?
+        if string_text(iso, s) != "auto" { range_error<u64>(iso, .PropertyValueOutOfRange, [name])? }
+        return .Auto
+    }
+    let n = number_value(v)
+    if !n.is_finite() || n.floor() < 0.0 || n.floor() > 9.0 { range_error<u64>(iso, .PropertyValueOutOfRange, [name])? }
+    .Digits(n.floor().to_i64())
+}
+/// A value of `largestUnit`, `smallestUnit` or `unit`
+@derive(Copy, Eq)
+pub enum UnitOption { Unset, Auto, Of(v8.temporal.Unit) }
+
+/// GetTemporalUnitValuedOption
+pub fn get_unit(iso: Iso, options: Val, name: str, is_required: bool, method: str) -> UnitOption needs { Rt } fails { JsThrow } {
+    let names: [str; 21] = [
+        "year", "month", "week", "day", "hour", "minute", "second", "millisecond", "microsecond", "nanosecond", "auto", "years", "months", "weeks", "days"
+        "hours", "minutes", "seconds", "milliseconds", "microseconds", "nanoseconds"
+    ]
+    match get_string_option(iso, options, name, method, names, if is_required { .None } else { .Some(UNSET) })? {
+        .None => .Unset,
+        .Some(i) => if i == 10 { .Auto } else { .Of(v8.temporal.UNITS[if i > 10 { i - 11 } else { i }]) },
+    }
+}
+/// ValidateTemporalUnitValue, and what the unit is if there is one
+pub fn check_unit(iso: Iso, u: UnitOption, allows_date: bool, allows_time: bool, allows_day: bool) -> Option<v8.temporal.Unit> needs { Rt } fails { JsThrow } {
+    match u {
+        .Unset => .None,
+        .Auto => temporal_range_error<Option<v8.temporal.Unit>>(iso, "Auto unit not allowed here")?,
+        .Of(unit) => {
+            let is_fine = if unit.is_date() { allows_date || (allows_day && unit is .Day) } else { allows_time }
+            if !is_fine { temporal_range_error<u64>(iso, "Found date unit, expect time unit")? }
+            .Some(unit)
+        }
+    }
+}
+/// GetRoundingIncrementOption
+pub fn get_rounding_increment(iso: Iso, options: Val) -> i64 needs { Rt } fails { JsThrow } {
+    let v = get_option(iso, options, "roundingIncrement")?
+    if v == iso.undefined() { return 1 }
+    let n = to_integer_with_truncation(iso, v)?
+    if n < 1.0 || n > 1e9 { temporal_range_error<u64>(iso, "Integer out of range.")? }
+    n.to_i64()
+}
+const ROUNDING_MODES: [v8.temporal.RoundingMode; 9] = [.Ceil, .Floor, .Expand, .Trunc, .HalfCeil, .HalfFloor, .HalfExpand, .HalfTrunc, .HalfEven]
+const ROUND_TRUNC: u64 = 3
+const ROUND_HALF_EXPAND: u64 = 6
+/// GetRoundingModeOption
+pub fn get_rounding_mode(iso: Iso, options: Val, fallback: u64, method: str) -> v8.temporal.RoundingMode needs { Rt } fails { JsThrow } {
+    let names: [str; 9] = ["ceil", "floor", "expand", "trunc", "halfCeil", "halfFloor", "halfExpand", "halfTrunc", "halfEven"]
+    ROUNDING_MODES[get_string_option(iso, options, "roundingMode", method, names, .Some(fallback))? ?? fallback]
+}
+/// GetTemporalShowCalendarNameOption
+pub fn get_show_calendar(iso: Iso, options: Val, method: str) -> v8.temporal.ShowCalendar needs { Rt } fails { JsThrow } {
+    let i = get_string_option(iso, options, "calendarName", method, ["auto", "always", "never", "critical"], .Some(0))? ?? 0
+    let all: [v8.temporal.ShowCalendar; 4] = [.Auto, .Always, .Never, .Critical]
+    all[i]
+}
+/// The options with which times become strings: how many digits, and how to round to them
+pub struct TimeText { digits: v8.temporal.Precision, mode: v8.temporal.RoundingMode, smallest: UnitOption }
+
+/// ToSecondsStringPrecisionRecord: the precision, and the increment and unit to round to
+pub fn seconds_precision(digits: v8.temporal.Precision, smallest: Option<v8.temporal.Unit>) -> (v8.temporal.Precision, i64, v8.temporal.Unit) {
+    if smallest is .Some(unit) {
+        return match unit {
+            .Minute => (.Minute, 1, .Minute),
+            .Second => (.Digits(0), 1, .Second),
+            .Millisecond => (.Digits(3), 1, .Millisecond),
+            .Microsecond => (.Digits(6), 1, .Microsecond),
+            _ => (.Digits(9), 1, .Nanosecond),
+        }
+    }
+    match digits {
+        .Digits(n) => {
+            if n == 0 { return (digits, 1, .Second) }
+            let increment: i64 = 1
+            for _i in 0..(9 - n) % 3 { increment *= 10 }
+            (digits, increment, if n <= 3 { .Millisecond } else if n <= 6 { .Microsecond } else { .Nanosecond })
+        }
+        _ => (.Auto, 1, .Nanosecond),
+    }
+}
+
+/// How two times or dates are compared: GetDifferenceSettings. `smallest_default` is also the smallest unit that is possible for dates.
+pub fn get_difference_settings(iso: Iso, options0: Val, allows_date: bool, allows_time: bool, smallest_default: v8.temporal.Unit, largest_default: v8.temporal.Unit, is_since: bool, method: str)
+    -> v8.temporal.Rounding needs { Rt } fails { JsThrow } {
+    let options = get_options_object(iso, options0)?
+    let largest0 = get_unit(iso, options, "largestUnit", false, method)?
+    let increment = get_rounding_increment(iso, options)?
+    let mode = get_rounding_mode(iso, options, ROUND_TRUNC, method)?
+    let smallest0 = get_unit(iso, options, "smallestUnit", false, method)?
+    let largest = check_difference_unit(iso, if largest0 is .Auto { .Unset } else { largest0 }, allows_date, allows_time, smallest_default)?
+    let smallest = check_difference_unit(iso, smallest0, allows_date, allows_time, smallest_default)? ?? smallest_default
+    let l = largest ?? largest_default.larger(smallest)
+    if l.larger(smallest) != l { temporal_range_error<u64>(iso, "smallestUnit was larger than largestunit in DifferenceeSettings")? }
+    if smallest.maximum_increment() is .Some(maximum) { temporal_result<()>(iso, try v8.temporal.validate_increment(increment, maximum, false))? }
+    v8.temporal.Rounding { largest: l, increment, smallest, mode: if is_since { mode.negate() } else { mode } }
+}
+fn check_difference_unit(iso: Iso, u: UnitOption, allows_date: bool, allows_time: bool, smallest_default: v8.temporal.Unit) -> Option<v8.temporal.Unit> needs { Rt } fails { JsThrow } {
+    match u {
+        .Unset => .None,
+        .Auto => temporal_range_error<Option<v8.temporal.Unit>>(iso, "Auto unit not allowed here")?,
+        .Of(unit) => {
+            if unit.is_date() && !allows_date { temporal_range_error<u64>(iso, "Unit was not part of the time unit group.")? }
+            if !unit.is_date() && !allows_time { temporal_range_error<u64>(iso, "Unit was not part of the date unit group.")? }
+            // Months and years have neither weeks nor days.
+            if smallest_default is .Month && (unit is .Week | .Day) { temporal_range_error<u64>(iso, "Weeks and days are not allowed in this operation.")? }
+            .Some(unit)
+        }
+    }
+}
+
+/// The argument of `round`, `total` and `getTimeZoneTransition`: a string stands for an object without a prototype and with only the property that
+/// has to be there. V8 makes that object; nobody sees it.
+pub fn unit_or_options(iso: Iso, v: Val, missing: str, no_object: str) -> Val needs { Rt } fails { JsThrow } {
+    if v == iso.undefined() { temporal_type_error<u64>(iso, missing)? }
+    if !is_string(v) && !is_js_receiver(v) { temporal_type_error<u64>(iso, no_object)? }
+    v
+}

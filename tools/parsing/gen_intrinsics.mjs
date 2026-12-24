@@ -16,15 +16,26 @@ for (const line of lines) {
   else if (/^#endif/.test(line)) stack.pop();
   else if ((m = /^#define (FOR_EACH_\w+)\(F(?:, I)?\)(.*)$/.exec(line)) && stack.every(Boolean)) macros[m[1]] = m[2];
 }
-const found = new Map();
-(function expand(name) {
+function expand(name, found) {
   if (!(name in macros)) throw new Error('no macro ' + name);
   for (const m of macros[name].matchAll(/\b(FOR_EACH_\w+)\(F, [FI]\)|\bIF_WASM\((FOR_EACH_\w+), F, I\)|\b([FI])\((\w+),\s*(-?\d+)/g)) {
-    if (m[1] ?? m[2]) { expand(m[1] ?? m[2]); continue; }
+    if (m[1] ?? m[2]) { expand(m[1] ?? m[2], found); continue; }
     found.set(m[4], +m[5]);
     if (m[3] === 'I') found.set('_' + m[4], +m[5]);
   }
-})('FOR_EACH_INTRINSIC_IMPL');
+  return found;
+}
+const found = expand('FOR_EACH_INTRINSIC_IMPL', new Map());
+// IsEnabledForFuzzingImpl of src/runtime/runtime.cc
+const impl = /^bool IsEnabledForFuzzingImpl[^]*?^}/m.exec(fs.readFileSync(`${v8}/src/runtime/runtime.cc`, 'utf8'))[0];
+const cases = t => [...t.matchAll(/case Runtime::k(\w+):/g)].map(m => m[1].replace(/^Inline/, '_'));
+const [, differential, rest] = /switch \(id\) {([^]*?)default:([^]*)/.exec(impl);
+// The functions that depend on flags of their own are off, but for %LeakHole and %IsSmi.
+const denied = new Set(cases(rest.slice(0, rest.indexOf('// The default case'))));
+denied.delete('IsSmi');
+denied.delete('LeakHole');
+const fuzzing = [...expand('FOR_EACH_INTRINSIC_TEST', expand('FOR_EACH_INTRINSIC_WASM_TEST', new Map([['ArrayBufferDetach', 0], ['ArrayBufferSetDetachKey', 0]]))).keys()].filter(n => !denied.has(n)).sort();
+const allowed = cases(differential).filter(n => found.has(n)).sort();
 const items = [...found].sort(([a], [b]) => (a < b ? -1 : 1));
 let o = `/// Port of V8 src/runtime/runtime.h, src/runtime/runtime.cc: the names of the runtime functions
 ///
@@ -50,6 +61,25 @@ const kArgumentCounts: [i32; ${items.length}] = [
 `;
 for (let i = 0; i < items.length; i += 30) o += '    ' + items.slice(i, i + 30).map(([, c]) => c + ',').join(' ') + '\n';
 o += ']\n';
+const list = names => `[\n${names.map(n => `    "${n}",`).join('\n')}\n]\n`;
+o += `
+fn has_name(names: [str], name: str) -> bool {
+    let low: u64 = 0
+    let high: u64 = names.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if names[mid] < name { low = mid + 1 } else { high = mid }
+    }
+    low < names.len() && names[low] == name
+}
+/// \`Runtime::IsEnabledForFuzzing\`
+pub fn is_enabled_for_fuzzing(name: str, differential: bool, hole_fuzzing: bool) -> bool {
+    if differential { return has_name(kDifferentialFuzzingNames, name) }
+    if name == "LeakHole" { return hole_fuzzing }
+    has_name(kFuzzingNames, name)
+}
+const kDifferentialFuzzingNames: [str; ${allowed.length}] = ${list(allowed)}
+const kFuzzingNames: [str; ${fuzzing.length}] = ${list(fuzzing)}`;
 fs.mkdirSync(`${out}/src/runtime`, { recursive: true });
 fs.writeFileSync(`${out}/src/runtime/intrinsic_names.blood`, o);
 console.log('intrinsics', items.length);
