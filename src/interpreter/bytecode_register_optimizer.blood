@@ -1,0 +1,332 @@
+/// Removes the register transfers that the generator's one-expression-at-a-time code leaves behind: registers known to hold the same
+/// value form equivalence sets, and a transfer is written only when somebody needs it. Also the register allocator, whose events the optimizer follows.
+/// Port of V8 src/interpreter/bytecode-register-optimizer.h, src/interpreter/bytecode-register-optimizer.cc, src/interpreter/bytecode-register-allocator.h
+///
+/// Both work on the array builder, because the transfers they keep go right into its output.
+namespace v8
+
+// BytecodeGenerator::TypeHint: a value is one of the kinds whose bits are set.
+pub const HINT_BOOLEAN: u8 = 1
+pub const HINT_INTERNALIZED_STRING: u8 = 2
+pub const HINT_STRING: u8 = 6
+pub const HINT_ANY: u8 = 7
+pub const HINT_UNKNOWN: u8 = 255
+/// BytecodeGenerator::IsSameOrSubTypeHint
+pub fn is_same_or_sub_type_hint(hint1: u8, hint2: u8) -> bool { hint1 == hint1 | hint2 }
+/// BytecodeGenerator::IsStringTypeHint
+pub fn is_string_type_hint(hint: u8) -> bool { is_same_or_sub_type_hint(HINT_STRING, hint) }
+
+/// BytecodeRegisterOptimizer::RegisterInfo. `next` and `prev` are indices into the table and link the equivalence set.
+@derive(Copy)
+struct RegisterInfo {
+    reg: Register
+    set_id: u32
+    materialized: bool
+    allocated: bool
+    needs_flush: bool = false
+    type_hint: u8 = 7
+    variable: v8.ast.VarId = v8.ast.VarId { raw: 0xFFFFFFFF }
+    /// VariableHintMode::kDefinitelyHasVariable
+    has_variable_for_sure: bool = true
+    next: u64
+    prev: u64
+}
+
+pub struct RegisterOptimizer {
+    enabled: bool
+    infos: Vec<RegisterInfo> = []
+    /// The table index of register 0.
+    offset: i32
+    accumulator: u64
+    temporary_base: i32
+    max_register: i32
+    needing_flush: Vec<u64> = []
+    last_set_id: u32 = 0
+    flush_required: bool = false
+}
+
+fn new_register_optimizer(enabled: bool, fixed_registers: u64, parameter_count: u64) -> RegisterOptimizer {
+    // There is at least one parameter, which is the JS receiver.
+    v8.base.check(parameter_count != 0, "parameter_count != 0")
+    let offset = -Register.from_parameter(parameter_count - 1).index
+    // The accumulator is addressed like the parameters, and must be in the table.
+    if offset < -REGISTER_ACCUMULATOR { offset = -REGISTER_ACCUMULATOR }
+    let o = RegisterOptimizer {
+        enabled: enabled, offset: offset, accumulator: (REGISTER_ACCUMULATOR + offset).to_u64(), temporary_base: fixed_registers.to_i32(), max_register: fixed_registers.to_i32() - 1,
+    }
+    for i in 0..(offset + fixed_registers.to_i32()).to_u64() { o.add_info(true) }
+    o
+}
+fn RegisterOptimizer.next_set_id(mut o: RegisterOptimizer) -> u32 {
+    o.last_set_id += 1
+    o.last_set_id
+}
+fn RegisterOptimizer.add_info(mut o: RegisterOptimizer, allocated: bool) {
+    let i = o.infos.len()
+    let id = o.next_set_id()
+    o.infos.push(RegisterInfo { reg: register(i.to_i32() - o.offset), set_id: id, materialized: true, allocated: allocated, next: i, prev: i })
+}
+@inline(always)
+fn RegisterOptimizer.info_index(o: RegisterOptimizer, r: Register) -> u64 { (r.index + o.offset).to_u64() }
+/// GrowRegisterMap
+fn RegisterOptimizer.grow(mut o: RegisterOptimizer, r: Register) {
+    let i = o.info_index(r)
+    while o.infos.len() <= i { o.add_info(false) }
+}
+
+/// RegisterInfo::AddToEquivalenceSetOf
+fn RegisterOptimizer.add_to_set_of(mut o: RegisterOptimizer, i: u64, set: u64) {
+    // Fix old list
+    o.unlink(i)
+    // Add to new list.
+    let next = o.infos[set].next
+    o.infos[i].next = next
+    o.infos[i].prev = set
+    o.infos[set].next = i
+    o.infos[next].prev = i
+    let s = o.infos[set]
+    o.infos[i].set_id = s.set_id
+    o.infos[i].materialized = false
+    o.infos[i].variable = s.variable
+    o.infos[i].has_variable_for_sure = s.has_variable_for_sure
+    o.infos[i].type_hint = s.type_hint
+}
+fn RegisterOptimizer.unlink(mut o: RegisterOptimizer, i: u64) {
+    let n = o.infos[i]
+    o.infos[n.next].prev = n.prev
+    o.infos[n.prev].next = n.next
+}
+/// RegisterInfo::MoveToNewEquivalenceSet
+fn RegisterOptimizer.move_to_new_set(mut o: RegisterOptimizer, i: u64, materialized: bool, reset_variable: bool) {
+    o.unlink(i)
+    let id = o.next_set_id()
+    o.infos[i].next = i
+    o.infos[i].prev = i
+    o.infos[i].set_id = id
+    o.infos[i].materialized = materialized
+    o.flush_variable_hint(i, reset_variable)
+    o.infos[i].type_hint = HINT_ANY
+}
+/// RegisterInfo::flush_variable_hint
+fn RegisterOptimizer.flush_variable_hint(mut o: RegisterOptimizer, i: u64, reset: bool) {
+    if reset {
+        o.infos[i].variable = v8.ast.kNoVar
+        o.infos[i].has_variable_for_sure = true
+    } else if o.infos[i].variable.is_some() { o.infos[i].has_variable_for_sure = false }
+}
+const NO_INFO: u64 = 0xffff_ffff_ffff
+/// RegisterInfo::GetMaterializedEquivalent, and GetMaterializedEquivalentOtherThan for an `other` that is not NO_INFO.
+fn RegisterOptimizer.materialized_equivalent(o: RegisterOptimizer, start: u64, other: u64) -> u64 {
+    let i = start
+    loop {
+        if o.infos[i].materialized && i != other { return i }
+        i = o.infos[i].next
+        if i == start { return NO_INFO }
+    }
+}
+/// RegisterInfo::GetEquivalentToMaterialize
+fn RegisterOptimizer.equivalent_to_materialize(o: RegisterOptimizer, start: u64) -> u64 {
+    let best = NO_INFO
+    let i = o.infos[start].next
+    while i != start {
+        if o.infos[i].materialized { return NO_INFO }
+        if o.infos[i].allocated && (best == NO_INFO || i < best) { best = i }
+        i = o.infos[i].next
+    }
+    best
+}
+/// RegisterInfo::MarkTemporariesAsUnmaterialized
+fn RegisterOptimizer.unmaterialize_temporaries(mut o: RegisterOptimizer, start: u64) {
+    let i = o.infos[start].next
+    while i != start {
+        if o.infos[i].reg.index >= o.temporary_base { o.infos[i].materialized = false }
+        i = o.infos[i].next
+    }
+}
+/// PushToRegistersNeedingFlush
+fn RegisterOptimizer.push_needing_flush(mut o: RegisterOptimizer, i: u64) {
+    o.flush_required = true
+    if !o.infos[i].needs_flush {
+        o.infos[i].needs_flush = true
+        o.needing_flush.push(i)
+    }
+}
+
+/// OutputRegisterTransfer
+fn BytecodeArrayBuilder.output_register_transfer(mut b: BytecodeArrayBuilder, input: u64, output: u64) {
+    let from = b.opt.infos[input].reg
+    let to = b.opt.infos[output].reg
+    if input == b.opt.accumulator { b.output_star_raw(to) } else if output == b.opt.accumulator { b.output_ldar_raw(from) } else { b.output_mov_raw(from, to) }
+    if output != b.opt.accumulator && to.index > b.opt.max_register { b.opt.max_register = to.index }
+    b.opt.infos[output].materialized = true
+}
+/// CreateMaterializedEquivalent
+fn BytecodeArrayBuilder.create_materialized_equivalent(mut b: BytecodeArrayBuilder, i: u64) {
+    let other = b.opt.equivalent_to_materialize(i)
+    if other != NO_INFO { b.output_register_transfer(i, other) }
+}
+/// Materialize
+fn BytecodeArrayBuilder.materialize(mut b: BytecodeArrayBuilder, i: u64) {
+    if !b.opt.infos[i].materialized { b.output_register_transfer(b.opt.materialized_equivalent(i, NO_INFO), i) }
+}
+/// BytecodeRegisterOptimizer::Flush
+pub fn BytecodeArrayBuilder.flush_registers(mut b: BytecodeArrayBuilder) {
+    if !b.opt.flush_required { return }
+    // Materialize all live registers and break equivalences.
+    for k in 0..b.opt.needing_flush.len() {
+        let i = b.opt.needing_flush[k]
+        if !b.opt.infos[i].needs_flush { continue }
+        b.opt.infos[i].needs_flush = false
+        b.opt.flush_variable_hint(i, false)
+        b.opt.infos[i].type_hint = HINT_ANY
+        let m = if b.opt.infos[i].materialized { i } else { b.opt.materialized_equivalent(i, NO_INFO) }
+        if m == NO_INFO {
+            // Equivalence class containing only unallocated registers.
+            b.opt.move_to_new_set(i, false, false)
+            continue
+        }
+        // Walk equivalents of materialized registers, materializing each equivalent register as necessary and placing in their own equivalence set.
+        while b.opt.infos[m].next != m {
+            let e = b.opt.infos[m].next
+            if b.opt.infos[e].allocated && !b.opt.infos[e].materialized { b.output_register_transfer(m, e) }
+            b.opt.move_to_new_set(e, true, false)
+            b.opt.infos[e].needs_flush = false
+        }
+    }
+    b.opt.needing_flush.clear()
+    b.opt.flush_required = false
+}
+/// RegisterTransfer: what DoLdar, DoStar and DoMov do.
+fn BytecodeArrayBuilder.register_transfer(mut b: BytecodeArrayBuilder, input: u64, output: u64) {
+    let observable = output != b.opt.accumulator && b.opt.infos[output].reg.index < b.opt.temporary_base
+    let same_set = b.opt.infos[output].set_id == b.opt.infos[input].set_id
+    if same_set && (!observable || b.opt.infos[output].materialized) { return }
+    // Materialize an alternate in the equivalence set that |output_info| is leaving.
+    if b.opt.infos[output].materialized { b.create_materialized_equivalent(output) }
+    // Add |output_info| to new equivalence set.
+    if !same_set {
+        b.opt.push_needing_flush(output)
+        b.opt.add_to_set_of(output, input)
+    }
+    if observable {
+        // Force store to be emitted when register is observable.
+        b.opt.infos[output].materialized = false
+        b.output_register_transfer(b.opt.materialized_equivalent(input, NO_INFO), output)
+    }
+    // If |input_info| is observable, then the temporaries of its set need not be kept.
+    if input != b.opt.accumulator && b.opt.infos[input].reg.index < b.opt.temporary_base { b.opt.unmaterialize_temporaries(input) }
+}
+/// BytecodeRegisterOptimizer::PrepareOutputRegister
+fn BytecodeArrayBuilder.prepare_output(mut b: BytecodeArrayBuilder, i: u64) {
+    if b.opt.infos[i].materialized { b.create_materialized_equivalent(i) }
+    b.opt.move_to_new_set(i, true, true)
+    let r = b.opt.infos[i].reg.index
+    if r > b.opt.max_register && i != b.opt.accumulator { b.opt.max_register = r }
+}
+/// BytecodeRegisterOptimizer::PrepareForBytecode
+fn BytecodeArrayBuilder.prepare_for_bytecode(mut b: BytecodeArrayBuilder, bytecode: u8) {
+    if !b.opt.enabled { return }
+    // All state must be flushed before emitting - a jump bytecode (as the register equivalents at the jump target aren't known) - a switch bytecode (as the
+    // register equivalents at the switch targets aren't known) - a call to the debugger (as it can manipulate locals and parameters), - a generator suspend
+    // (as this involves saving all registers), - a generator register restore, - and ForOfNext, whose handler reads them.
+    if bc_is_jump(bytecode) || bc_is_switch(bytecode) || bytecode == BC_DEBUGGER || bytecode == BC_SUSPEND_GENERATOR || bytecode == BC_RESUME_GENERATOR || bytecode == BC_FOR_OF_NEXT { b.flush_registers() }
+    // Materialize the accumulator if it is read by the bytecode. The accumulator is special and no other register can be materialized in it's place.
+    if bc_reads_accumulator(bytecode) { b.materialize(b.opt.accumulator) }
+    // Materialize an equivalent to the accumulator if it will be clobbered when the bytecode is dispatched.
+    if bc_writes_or_clobbers_accumulator(bytecode) { b.prepare_output(b.opt.accumulator) }
+}
+/// BytecodeRegisterOptimizer::GetInputRegister
+fn BytecodeArrayBuilder.input_register(mut b: BytecodeArrayBuilder, r: Register) -> Register {
+    let i = b.opt.info_index(r)
+    if b.opt.infos[i].materialized { return r }
+    // GetMaterializedEquivalentNotAccumulator
+    let m = b.opt.materialized_equivalent(i, b.opt.accumulator)
+    if m != NO_INFO { return b.opt.infos[m].reg }
+    b.materialize(i)
+    r
+}
+/// BytecodeRegisterOptimizer::GetInputRegisterList
+fn BytecodeArrayBuilder.input_register_list(mut b: BytecodeArrayBuilder, l: RegisterList) -> Register {
+    if l.count == 1 { return b.input_register(l.first_register()) }
+    for i in 0..l.count { b.materialize(b.opt.info_index(l.at(i))) }
+    l.first_register()
+}
+
+// ---- what the generator knows about registers
+
+/// BytecodeRegisterOptimizer::SetVariableInRegister
+pub fn BytecodeArrayBuilder.set_variable_in_register(mut b: BytecodeArrayBuilder, v: v8.ast.VarId, r: Register) {
+    if !b.opt.enabled { return }
+    let start = b.opt.info_index(r)
+    let i = start
+    loop {
+        b.opt.push_needing_flush(i)
+        b.opt.infos[i].variable = v
+        b.opt.infos[i].has_variable_for_sure = true
+        i = b.opt.infos[i].next
+        if i == start { break }
+    }
+}
+/// BytecodeRegisterOptimizer::IsVariableInRegister
+pub fn BytecodeArrayBuilder.is_variable_in_register(b: BytecodeArrayBuilder, v: v8.ast.VarId, r: Register) -> bool {
+    if !b.opt.enabled { return false }
+    let info = b.opt.infos[b.opt.info_index(r)]
+    info.has_variable_for_sure && info.variable == v
+}
+/// BytecodeRegisterOptimizer::GetPotentialVariableInAccumulator
+pub fn BytecodeArrayBuilder.potential_variable_in_accumulator(b: BytecodeArrayBuilder) -> v8.ast.VarId { if b.opt.enabled { b.opt.infos[b.opt.accumulator].variable } else { v8.ast.kNoVar } }
+/// BytecodeRegisterOptimizer::GetTypeHint
+pub fn BytecodeArrayBuilder.type_hint(b: BytecodeArrayBuilder, r: Register) -> u8 { if b.opt.enabled { b.opt.infos[b.opt.info_index(r)].type_hint } else { HINT_ANY } }
+/// BytecodeRegisterOptimizer::SetTypeHintForAccumulator
+pub fn BytecodeArrayBuilder.set_type_hint_for_accumulator(mut b: BytecodeArrayBuilder, hint: u8) { if b.opt.enabled { b.opt.infos[b.opt.accumulator].type_hint = hint } }
+/// BytecodeRegisterOptimizer::ResetTypeHintForAccumulator
+fn BytecodeArrayBuilder.reset_type_hint_for_accumulator(mut b: BytecodeArrayBuilder) { b.set_type_hint_for_accumulator(HINT_ANY) }
+
+// ---- the register allocator, with the optimizer as its observer
+
+pub struct RegisterAllocator { pub next: i32, pub max: i32 }
+fn RegisterAllocator.advance(mut a: RegisterAllocator, count: u64) {
+    a.next += count.to_i32()
+    if a.next > a.max { a.max = a.next }
+}
+/// AllocateRegister
+fn RegisterOptimizer.allocate(mut o: RegisterOptimizer, r: Register) {
+    o.grow(r)
+    let i = o.info_index(r)
+    o.infos[i].allocated = true
+    if !o.infos[i].materialized { o.move_to_new_set(i, true, true) }
+}
+/// BytecodeRegisterAllocator::NewRegister
+pub fn BytecodeArrayBuilder.new_register(mut b: BytecodeArrayBuilder) -> Register {
+    let r = register(b.allocator.next)
+    b.allocator.advance(1)
+    if b.opt.enabled { b.opt.allocate(r) }
+    r
+}
+/// BytecodeRegisterAllocator::NewRegisterList
+pub fn BytecodeArrayBuilder.new_register_list(mut b: BytecodeArrayBuilder, count: u64) -> RegisterList {
+    let l = RegisterList { first: b.allocator.next, count: count }
+    b.allocator.advance(count)
+    if b.opt.enabled { for i in 0..count { b.opt.allocate(l.at(i)) } }
+    l
+}
+/// BytecodeRegisterAllocator::NewGrowableRegisterList. No other registers may be allocated between growing it.
+pub fn BytecodeArrayBuilder.new_growable_register_list(b: BytecodeArrayBuilder) -> RegisterList { RegisterList { first: b.allocator.next, count: 0 } }
+/// BytecodeRegisterAllocator::GrowRegisterList
+pub fn BytecodeArrayBuilder.grow_register_list(mut b: BytecodeArrayBuilder, mut l: RegisterList) -> Register {
+    let r = b.new_register()
+    l.count += 1
+    // If the following check fails then a register was allocated (and not freed) between the creation of the RegisterList and this call.
+    v8.base.check(r == l.last_register(), "reg.index() == reg_list->last_register().index()")
+    r
+}
+/// BytecodeRegisterAllocator::ReleaseRegisters
+pub fn BytecodeArrayBuilder.release_registers(mut b: BytecodeArrayBuilder, index: i32) {
+    if b.opt.enabled { for i in index..b.allocator.next { b.opt.infos[b.opt.info_index(register(i))].allocated = false } }
+    b.allocator.next = index
+}
+/// BytecodeRegisterAllocator::ReleaseRegister
+pub fn BytecodeArrayBuilder.release_register(mut b: BytecodeArrayBuilder, r: Register) {
+    v8.base.check(b.allocator.next - 1 == r.index, "next_register_index_ - 1 == reg.index()")
+    b.release_registers(r.index)
+}

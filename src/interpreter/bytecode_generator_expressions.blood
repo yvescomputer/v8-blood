@@ -1,0 +1,864 @@
+/// Bytecode for calls, operators, comparisons and logical expressions, and the ways to visit an expression.
+/// Port of V8 src/interpreter/bytecode-generator.cc (expressions)
+namespace v8
+
+// ---- visiting
+
+/// VisitForAccumulatorValue
+fn BytecodeGenerator.visit_for_accumulator(mut g: BytecodeGenerator, n: v8.ast.NodeId) { let _ = g.visit_for_hint(n) }
+/// VisitForAccumulatorValue, with the type hint it answers
+fn BytecodeGenerator.visit_for_hint(mut g: BytecodeGenerator, n: v8.ast.NodeId) -> u8 { g.visit_for_value_of_kind(n, .Value) }
+/// VisitForAccumulatorValueAsPropertyKey
+fn BytecodeGenerator.visit_for_property_key(mut g: BytecodeGenerator, n: v8.ast.NodeId) { let _ = g.visit_for_value_of_kind(n, .ValueAsPropertyKey) }
+/// VisitForAccumulatorValueImpl
+fn BytecodeGenerator.visit_for_value_of_kind(mut g: BytecodeGenerator, n: v8.ast.NodeId, kind: ResultKind) -> u8 {
+    g.enter_result(kind)
+    g.visit(n)
+    // Record the type hint for the result of current expression in accumulator.
+    let hint = g.result().hint
+    if hint != HINT_UNKNOWN { g.b.set_type_hint_for_accumulator(hint) }
+    let _ = g.leave_result()
+    hint
+}
+/// VisitForEffect
+fn BytecodeGenerator.visit_for_effect(mut g: BytecodeGenerator, n: v8.ast.NodeId) {
+    g.enter_result(.Effect)
+    g.visit(n)
+    let _ = g.leave_result()
+}
+/// VisitForRegisterValue(expr)
+fn BytecodeGenerator.visit_for_new_register(mut g: BytecodeGenerator, n: v8.ast.NodeId) -> Register {
+    g.visit_for_accumulator(n)
+    let r = g.b.new_register()
+    g.b.store(r)
+    r
+}
+/// VisitForRegisterValue(expr, destination)
+fn BytecodeGenerator.visit_for_register(mut g: BytecodeGenerator, n: v8.ast.NodeId, out: Register) {
+    g.enter_result(.Value)
+    g.visit(n)
+    g.b.store(out)
+    let _ = g.leave_result()
+}
+/// VisitInHoleCheckElisionScopeForAccumulatorValue
+fn BytecodeGenerator.visit_in_elision_scope(mut g: BytecodeGenerator, n: v8.ast.NodeId) {
+    let checks = g.hole_checks
+    g.visit_for_accumulator(n)
+    g.hole_checks = checks
+}
+/// VisitAndPushIntoRegisterList
+fn BytecodeGenerator.visit_and_push(mut g: BytecodeGenerator, n: v8.ast.NodeId, mut l: RegisterList) {
+    g.enter_result(.Value)
+    g.visit(n)
+    let _ = g.leave_result()
+    // Grow the register list after visiting the expression to avoid reserving the register across the expression evaluation, which could cause memory leaks for deep expressions due to dead objects being kept alive by pointers in registers.
+    let destination = g.b.grow_register_list(mut l)
+    g.b.store(destination)
+}
+/// BuildPushUndefinedIntoRegisterList
+fn BytecodeGenerator.push_undefined(mut g: BytecodeGenerator, mut l: RegisterList) {
+    let r = g.b.grow_register_list(mut l)
+    g.b.out0(BC_LDA_UNDEFINED)
+    g.b.store(r)
+}
+/// BuildTest
+fn BytecodeGenerator.build_test(mut g: BytecodeGenerator, mode: ToBooleanMode, then_label: BytecodeLabel, else_label: BytecodeLabel, fallthrough: TestFallthrough) {
+    match fallthrough {
+        .Then => g.b.jump_if_false(mode, else_label)
+        .Else => g.b.jump_if_true(mode, then_label)
+        .None => {
+            g.b.jump_if_true(mode, then_label)
+            g.b.jump(BC_JUMP, else_label)
+        }
+    }
+}
+/// VisitForTest
+fn BytecodeGenerator.visit_for_test(mut g: BytecodeGenerator, n: v8.ast.NodeId, then_label: BytecodeLabel, else_label: BytecodeLabel, fallthrough: TestFallthrough) {
+    g.results.push(ResultScope { kind: .Test, registers: g.register_mark(), then_label: then_label, else_label: else_label, fallthrough: fallthrough })
+    g.visit(n)
+    // To make sure that all temporary registers are returned before generating jumps below, we ensure that the result scope is deleted before doing so. Dead registers might be materialized otherwise.
+    let r = g.leave_result()
+    // Labels and fallthrough might have been mutated, so update based on TestResultScope.
+    if !r.consumed { g.build_test(boolean_mode_of_hint(r.hint), r.then_label, r.else_label, r.fallthrough) }
+}
+
+/// The expression half of the visitor
+fn BytecodeGenerator.visit_expression(mut g: BytecodeGenerator, n: v8.ast.NodeId) {
+    match g.ast.kind(n) {
+        .Literal { value } => g.visit_literal(value, n)
+        .RegExpLiteral { pattern, flags } => g.visit_reg_exp_literal(pattern, flags)
+        .ObjectLiteral { index } => g.visit_object_literal(n, index.to_u64())
+        .ArrayLiteral { index } => g.visit_array_literal(n, index.to_u64())
+        .Assignment { op, target, value } => g.visit_assignment(n, op, target, value)
+        .CompoundAssignment { op, target, value, binary } => g.visit_compound_assignment(n, op, target, value, binary)
+        .Await { expression } => g.visit_await(n, expression)
+        .BinaryOperation { op, left, right } => {
+            match op {
+                .Comma => {
+                    g.visit_for_effect(left)
+                    g.b.set_expression_as_statement_position(g.ast, right, true)
+                    g.visit(right)
+                }
+                .Or | .And | .Nullish => g.visit_logical(n, op, left, right)
+                _ => g.visit_arithmetic(n, op, left, right)
+            }
+        }
+        .NaryOperation { op, first, rest } => {
+            match op {
+                .Comma => {
+                    g.visit_for_effect(first)
+                    let count = rest.len.to_u64() / 2
+                    for i in 0..count {
+                        let e = g.ast.node_at(rest, 2 * i)
+                        g.b.set_expression_as_statement_position(g.ast, e, true)
+                        if i + 1 < count { g.visit_for_effect(e) } else { g.visit(e) }
+                    }
+                }
+                .Or | .And | .Nullish => g.visit_nary_logical(n, op, first, rest)
+                _ => g.visit_nary_arithmetic(op, first, rest)
+            }
+        }
+        .Call { expression, arguments } => g.visit_call(n, expression, arguments)
+        .SuperCallForwardArgs { expression } => g.visit_super_call_forward_args(n, expression)
+        .CallNew { expression, arguments } => g.visit_call_new(n, expression, arguments)
+        .CallRuntime { name, arguments } => {
+            // TODO(rmcilroy): support multiple return values.
+            let args = g.b.new_growable_register_list()
+            g.visit_arguments(arguments, mut args)
+            let text = g.ast.strings.to_str(name)
+            let id = runtime_function_id(text)
+            if id == NOT_FOUND { return v8.base.fatal<()>("no runtime function %${text}") }
+            g.b.call_runtime(id, args)
+        }
+        .ClassLiteral { .. } => g.visit_class_literal(n, Register.invalid())
+        .CompareOperation { op, left, right } => g.visit_compare(n, op, left, right)
+        .Conditional { condition, then_expression, else_expression } => g.visit_conditional(n, condition, then_expression, else_expression)
+        .ConditionalChain { entries, else_expression } => g.visit_conditional_chain(n, entries, else_expression)
+        .CountOperation { op, is_prefix, expression } => g.visit_count_operation(n, op, is_prefix, expression)
+        .FunctionLiteral { .. } => g.visit_function_literal(n)
+        .GetTemplateObject { .. } => g.visit_get_template_object(n)
+        .ImportCallExpression { specifier, phase, options } => {
+            let args = g.b.new_register_list(if options.is_some() { 4 } else { 3 })
+            g.b.move_register(Register.function_closure(), args.at(0))
+            g.visit_for_register(specifier, args.at(1))
+            g.b.load_smi(match phase { .Source => 0i32, .Defer => 1, .Evaluation => 2 })
+            g.b.store(args.at(2))
+            if options.is_some() { g.visit_for_register(options, args.at(3)) }
+            g.b.call_runtime(RT_DYNAMIC_IMPORT_CALL, args)
+        }
+        .NativeFunctionLiteral { .. } => g.visit_native_function_literal(n)
+        .OptionalChain { expression } => g.build_optional_chain({ mut g => g.visit_for_accumulator(expression) }, { mut g => g.b.out0(BC_LDA_UNDEFINED) })
+        .Property { .. } => g.visit_property(n)
+        .Spread { expression, .. } => g.visit(expression)
+        .TemplateLiteral { string_parts, substitutions } => g.visit_template_literal(n, string_parts, substitutions)
+        .ThisExpression => g.build_this_variable_load()
+        .Throw { exception } => {
+            let _ = g.allocate_coverage(n, .Continuation)
+            g.visit_for_accumulator(exception)
+            g.b.set_expression_position(g.ast.pos(n))
+            g.b.out0(BC_THROW)
+        }
+        .UnaryOperation { op, expression } => g.visit_unary(n, op, expression)
+        .VariableProxy { var, .. } => {
+            g.b.set_expression_position(g.ast.pos(n))
+            g.build_variable_load(var, g.ast.has_flag(n, v8.ast.kNodeNeedsHoleCheck), false)
+        }
+        .Yield { expression, on_abrupt_resume } => g.visit_yield(n, expression, on_abrupt_resume)
+        .YieldStar { expression } => g.visit_yield_star(n, expression)
+        // SuperCallReference, SuperPropertyReference, EmptyParentheses, FailureExpression
+        _ => v8.base.fatal<()>("no bytecode for this kind of node")
+    }
+}
+
+// ---- calls
+
+/// VisitArguments
+fn BytecodeGenerator.visit_arguments(mut g: BytecodeGenerator, arguments: v8.ast.NodeList, mut l: RegisterList) {
+    // Visit arguments and place in a contiguous register list, ensuring that the arguments are always consecutive.
+    g.b.update_max_arguments(arguments.len.to_u64())
+    for i in 0..arguments.len.to_u64() { g.visit_and_push(g.ast.node_at(arguments, i), mut l) }
+}
+fn BytecodeGenerator.call_slot(mut g: BytecodeGenerator) -> u64 { g.b.feedback.add(SLOT_CALL) }
+fn BytecodeGenerator.visit_call(mut g: BytecodeGenerator, n: v8.ast.NodeId, callee_expression: v8.ast.NodeId, arguments: v8.ast.NodeList) {
+    let call_type = g.ast.call_type(n)
+    if call_type == .SuperCall { return g.visit_call_super(n, callee_expression, arguments) }
+    // We compile the call differently depending on the presence of spreads and their positions.
+    //
+    // If there is only one spread and it is the final argument, there is a special CallWithSpread bytecode.
+    //
+    // If there is a non-final spread, we rewrite calls like callee(1, ...x, 2) to %reflect_apply(callee, receiver, [1, ...x, 2])
+    let has_final_spread = g.ast.has_flag(n, v8.ast.kNodeHasFinalSpread)
+    let has_non_final_spread = g.ast.has_flag(n, v8.ast.kNodeHasNonFinalSpread)
+    let no_spread = !has_final_spread && !has_non_final_spread
+    let possibly_eval = g.ast.is_possibly_eval(n)
+    // eval with a final spread needs the array to know its first argument.
+    let use_reflect_apply = has_non_final_spread || has_final_spread && possibly_eval && arguments.len > 0
+    // Grow the args list as we visit receiver / arguments to avoid allocating all the registers up-front. Otherwise these registers are unavailable during receiver / argument visiting and we can end up with memory leaks due to registers keeping objects alive.
+    let args = g.b.new_growable_register_list()
+    // The callee is the first register in args for ease of calling %reflect_apply if we have a non-final spread. For all other cases it is popped from args when emitting the call below.
+    let callee = g.b.grow_register_list(mut args)
+    let implicit_undefined_receiver = false
+    // TODO(petermarshall): We have a lot of call bytecodes that are very similar, see if we can reduce the number by adding a separate argument which specifies the call type (e.g., property, spread, tailcall, etc.).
+
+    // Prepare the callee and the receiver to the function call. This depends on the semantics of the underlying call type.
+    match call_type {
+        .NamedPropertyCall | .KeyedPropertyCall | .PrivateCall => {
+            let p = g.property_parts(callee_expression)
+            g.visit_and_push(p.object, mut args)
+            // VisitPropertyLoadForRegister
+            g.enter_result(.Value)
+            g.visit_property_load(args.last_register(), p)
+            g.b.store(callee)
+            let _ = g.leave_result()
+        }
+        .GlobalCall => {
+            // Receiver is undefined for global calls.
+            if no_spread { implicit_undefined_receiver = true } else { g.push_undefined(mut args) }
+            // Load callee as a global variable.
+            g.build_variable_load_for_accumulator(g.ast.proxy_var(callee_expression), g.ast.has_flag(callee_expression, v8.ast.kNodeNeedsHoleCheck), false)
+            g.b.store(callee)
+        }
+        .WithCall => {
+            let receiver = g.b.grow_register_list(mut args)
+            let mark = g.register_mark()
+            let name = g.b.new_register()
+            // Call %LoadLookupSlotForCall to get the callee and receiver.
+            let pair = g.b.new_register_list(2)
+            g.b.load_string(g.ast.variable(g.ast.proxy_var(callee_expression)).name)
+            g.b.store(name)
+            g.b.call_runtime_for_pair(RT_LOAD_LOOKUP_SLOT_FOR_CALL, RegisterList.of(name), pair)
+            g.b.move_register(pair.at(0), callee)
+            g.b.move_register(pair.at(1), receiver)
+            g.b.release_registers(mark)
+        }
+        .OtherCall => {
+            // Receiver is undefined for other calls.
+            if no_spread { implicit_undefined_receiver = true } else { g.push_undefined(mut args) }
+            g.visit_for_register(callee_expression, callee)
+        }
+        .NamedSuperPropertyCall | .KeyedSuperPropertyCall => {
+            let receiver = g.b.grow_register_list(mut args)
+            g.visit_super_property_load(g.property_parts(callee_expression), receiver)
+            g.b.store(callee)
+        }
+        .NamedOptionalChainPropertyCall | .KeyedOptionalChainPropertyCall | .PrivateOptionalChainCall => {
+            let .OptionalChain { expression } = g.ast.kind(callee_expression) else { return v8.base.fatal<()>("not an optional chain") }
+            let p = g.property_parts(expression)
+            g.build_optional_chain({ mut g =>
+                g.visit_and_push(p.object, mut args)
+                g.visit_property_load(args.last_register(), p)
+            }, { mut g =>
+                // Receiver could be null or undefined here, so make sure it is undefined.
+                g.b.out0(BC_LDA_UNDEFINED)
+                // args->last_register() after the receiver was pushed
+                g.b.store(register(callee.index + 1))
+            })
+            g.b.store(callee)
+        }
+        .SuperCall => v8.base.fatal<()>("handled above")
+    }
+    if g.ast.has_flag(n, v8.ast.kNodeOptionalChainLink) {
+        let right_range = g.allocate_coverage(n, .Right)
+        g.b.load(callee)
+        g.b.jump(BC_JUMP_IF_UNDEFINED_OR_NULL, g.null_label)
+        g.count_block(right_range)
+    }
+    let first_argument: u64 = 2
+    if use_reflect_apply {
+        g.build_arguments_array(arguments)
+        let array = g.b.grow_register_list(mut args)
+        g.b.store(array)
+    } else {
+        // Evaluate all arguments to the function call and store in sequential args registers.
+        args = args.pop_left()
+        g.visit_arguments(arguments, mut args)
+        first_argument = if implicit_undefined_receiver { 0 } else { 1 }
+    }
+    // Resolve callee for a potential direct eval call. This block will mutate a copy of the callee register before the call.
+    if possibly_eval && arguments.len > 0 { g.build_resolve_eval(n, callee, args.at(first_argument), use_reflect_apply) }
+    g.b.set_expression_position(g.ast.pos(n))
+    if use_reflect_apply { g.b.call_js_runtime(NC_REFLECT_APPLY, args) } else if has_final_spread {
+        let slot = g.call_slot()
+        g.b.call_with(BC_CALL_WITH_SPREAD, callee, args, slot)
+    } else if call_type == .NamedPropertyCall || call_type == .KeyedPropertyCall {
+        let slot = g.call_slot()
+        g.b.call_property(callee, args, slot)
+    } else if implicit_undefined_receiver {
+        let slot = g.call_slot()
+        g.b.call_undefined_receiver(callee, args, slot)
+    } else {
+        let slot = g.call_slot()
+        g.b.call_with(BC_CALL_ANY_RECEIVER, callee, args, slot)
+    }
+}
+/// The call of %ResolvePossiblyDirectEval: the callee becomes the function to call, for a direct eval the compiled code.
+fn BytecodeGenerator.build_resolve_eval(mut g: BytecodeGenerator, n: v8.ast.NodeId, callee: Register, first_argument: Register, is_array: bool) {
+    let mark = g.register_mark()
+    // Set up arguments and call ResolvePossiblyDirectEval.
+    let args = g.b.new_register_list(6)
+    g.b.move_register(first_argument, args.at(1))
+    let with_context = g.current_scope
+    let skips = false
+    let s = g.ast.scopes[with_context.ix()]
+    if !s.needs_context() {
+        skips = s.private_name_lookup_skips_outer_class
+        with_context = g.ast.outer_scope_with_context(with_context)
+    } else if s.is_class() { skips = s.is_parsing_heritage }
+    if with_context.is_some() && g.ast.is_outer_scope_up_to_closure_scope_of(with_context, g.current_scope) { g.eval_calls.push((n, with_context)) }
+    g.b.move_register(callee, args.at(0))
+    g.b.move_register(Register.function_closure(), args.at(2))
+    g.b.load_smi(encode_resolve_eval_flags(g.language_mode(), skips, is_array).to_i32())
+    g.b.store(args.at(3))
+    g.b.load_smi(g.ast.eval_scope_info_index(n).to_i32())
+    g.b.store(args.at(4))
+    g.b.load_smi(g.ast.pos(n))
+    g.b.store(args.at(5))
+    g.b.call_runtime(RT_RESOLVE_POSSIBLY_DIRECT_EVAL, args)
+    g.b.store(callee)
+    g.b.release_registers(mark)
+}
+fn BytecodeGenerator.can_omit_super_constructor(g: BytecodeGenerator) -> bool { g.flags.omit_default_ctors && g.kind.is_derived_constructor() }
+fn BytecodeGenerator.visit_call_super(mut g: BytecodeGenerator, n: v8.ast.NodeId, callee: v8.ast.NodeId, arguments: v8.ast.NodeList) {
+    let .SuperCallReference { new_target_var, this_function_var } = g.ast.kind(callee) else { return v8.base.fatal<()>("not a super call") }
+    let mark = g.register_mark()
+    let has_final_spread = g.ast.has_flag(n, v8.ast.kNodeHasFinalSpread)
+    // Prepare the constructor to the super call.
+    let this_function = g.visit_for_new_register(this_function_var)
+    // This register will initially hold the constructor, then the instance.
+    let instance = g.b.new_register()
+    let done = g.b.new_label()
+    g.b.load(this_function)
+    g.b.out(BC_GET_SUPER_CONSTRUCTOR, [instance.op()])
+    let inner = g.register_mark()
+    if g.ast.has_flag(n, v8.ast.kNodeHasNonFinalSpread) {
+        let construct_args = RegisterList.of(instance)
+        // Now pass that array to %reflect_construct.
+        g.build_arguments_array(arguments)
+        let array = g.b.grow_register_list(mut construct_args)
+        g.b.store(array)
+        let new_target = g.b.grow_register_list(mut construct_args)
+        g.visit_for_register(new_target_var, new_target)
+        if g.can_omit_super_constructor() { g.build_super_call_optimization(instance, new_target, done) }
+        g.b.out(BC_THROW_IF_NOT_SUPER_CONSTRUCTOR, [instance.op()])
+        g.b.call_js_runtime(NC_REFLECT_CONSTRUCT, construct_args)
+    } else {
+        let args = g.b.new_growable_register_list()
+        g.visit_arguments(arguments, mut args)
+        // The new target is loaded into the accumulator from the {new.target} variable.
+        let new_target = g.b.new_register()
+        g.visit_for_register(new_target_var, new_target)
+        if g.can_omit_super_constructor() { g.build_super_call_optimization(instance, new_target, done) }
+        g.b.out(BC_THROW_IF_NOT_SUPER_CONSTRUCTOR, [instance.op()])
+        g.b.load(new_target)
+        g.b.set_expression_position(g.ast.pos(n))
+        let slot = g.call_slot()
+        g.b.call_with(if has_final_spread { BC_CONSTRUCT_WITH_SPREAD } else { BC_CONSTRUCT }, instance, args, slot)
+    }
+    g.b.release_registers(inner)
+    g.b.store(instance)
+    g.b.bind(done)
+    g.build_instance_initialization_after_super_call(this_function, instance)
+    g.b.load(instance)
+    g.b.release_registers(mark)
+}
+/// BuildInstanceInitializationAfterSuperCall
+fn BytecodeGenerator.build_instance_initialization_after_super_call(mut g: BytecodeGenerator, this_function: Register, instance: Register) {
+    // Explicit calls to the super constructor using super() perform an implicit binding assignment to the 'this' variable.
+    //
+    // Default constructors don't need have to do the assignment because 'this' isn't accessed in default constructors.
+    if !g.kind.is_default_constructor() {
+        let s = g.ast.receiver_scope(g.closure_scope)
+        g.b.load(instance)
+        let receiver = g.ast.scope(s).receiver
+        g.build_variable_assignment(receiver, .Init, true, false)
+    }
+    // The constructor scope always needs ScopeInfo, so we are certain that the first constructor scope found in the outer scope chain is the scope that we are looking for for this super() call. Note that this doesn't necessarily mean that the constructor scope is the scope for the current function.
+    let constructor_scope = g.ast.constructor_scope(g.closure_scope)
+    if g.ast.scope(constructor_scope).class_scope_has_private_brand {
+        let class_scope = g.ast.scope(constructor_scope).outer
+        let brand = g.ast.scope(class_scope).brand
+        g.build_private_brand_initialization(instance, brand)
+    }
+    // The derived constructor has the correct bit set always, so we don't emit code to load and call the initializer if not required.
+    //
+    // For the arrow function or eval case, we always emit code to load and call the initializer. It checks if the initializer is there at run time.
+    if g.ast.function(g.literal).requires_instance_members_initializer || !g.kind.is_derived_constructor() { g.build_instance_member_initialization(this_function, instance) }
+}
+/// BuildSuperCallOptimization
+fn BytecodeGenerator.build_super_call_optimization(mut g: BytecodeGenerator, constructor_then_instance: Register, new_target: Register, done: BytecodeLabel) {
+    let output = g.b.new_register_list(2)
+    g.b.out(BC_FIND_NON_DEFAULT_CONSTRUCTOR_OR_CONSTRUCT, [constructor_then_instance.op(), new_target.op(), output.op()])
+    g.b.move_register(output.at(1), constructor_then_instance)
+    g.b.load(output.at(0))
+    g.b.jump_if_true(.AlreadyBoolean, done)
+}
+fn BytecodeGenerator.visit_super_call_forward_args(mut g: BytecodeGenerator, n: v8.ast.NodeId, callee: v8.ast.NodeId) {
+    let .SuperCallReference { new_target_var, this_function_var } = g.ast.kind(callee) else { return v8.base.fatal<()>("not a super call") }
+    let mark = g.register_mark()
+    let this_function = g.visit_for_new_register(this_function_var)
+    // This register initially holds the constructor, then the instance.
+    let new_target = g.visit_for_new_register(new_target_var)
+    let instance = g.b.new_register()
+    let done = g.b.new_label()
+    // BuildGetAndCheckSuperConstructor
+    g.b.load(this_function)
+    g.b.out(BC_GET_SUPER_CONSTRUCTOR, [instance.op()])
+    if g.can_omit_super_constructor() { g.build_super_call_optimization(instance, new_target, done) }
+    g.b.out(BC_THROW_IF_NOT_SUPER_CONSTRUCTOR, [instance.op()])
+    g.b.load(new_target)
+    g.b.set_expression_position(g.ast.pos(n))
+    let slot = g.call_slot()
+    g.b.out(BC_CONSTRUCT_FORWARD_ALL_ARGS, [instance.op(), slot.to_i64()])
+    g.b.store(instance)
+    g.b.bind(done)
+    g.build_instance_initialization_after_super_call(this_function, instance)
+    g.b.load(instance)
+    g.b.release_registers(mark)
+}
+fn BytecodeGenerator.visit_call_new(mut g: BytecodeGenerator, n: v8.ast.NodeId, expression: v8.ast.NodeId, arguments: v8.ast.NodeList) {
+    let args = g.b.new_growable_register_list()
+    // Load the constructor. It's in the first register in args for ease of calling %reflect_construct if we have a non-final spread. For all other cases we pop it before emitting the construct below.
+    g.visit_and_push(expression, mut args)
+    // We compile the new differently depending on the presence of spreads and their positions.
+    if g.ast.has_flag(n, v8.ast.kNodeHasNonFinalSpread) {
+        g.build_arguments_array(arguments)
+        g.b.set_expression_position(g.ast.pos(n))
+        let array = g.b.grow_register_list(mut args)
+        g.b.store(array)
+        return g.b.call_js_runtime(NC_REFLECT_CONSTRUCT, args)
+    }
+    let constructor = args.first_register()
+    args = args.pop_left()
+    g.visit_arguments(arguments, mut args)
+    // The accumulator holds new target which is the same as the constructor for CallNew.
+    g.b.set_expression_position(g.ast.pos(n))
+    g.b.load(constructor)
+    let slot = g.call_slot()
+    g.b.call_with(if g.ast.has_flag(n, v8.ast.kNodeHasFinalSpread) { BC_CONSTRUCT_WITH_SPREAD } else { BC_CONSTRUCT }, constructor, args, slot)
+}
+
+// ---- unary operators
+
+/// VisitForTypeOfValue
+fn BytecodeGenerator.visit_for_typeof_value(mut g: BytecodeGenerator, n: v8.ast.NodeId) {
+    // Typeof does not throw a reference error on global variables, hence we perform a non-contextual load in case the operand is a variable proxy.
+    if g.ast.is_variable_proxy(n) { g.build_variable_load_for_accumulator(g.ast.proxy_var(n), g.ast.has_flag(n, v8.ast.kNodeNeedsHoleCheck), true) } else { g.visit_for_accumulator(n) }
+}
+fn BytecodeGenerator.visit_unary(mut g: BytecodeGenerator, n: v8.ast.NodeId, op: v8.parsing.Token, expression: v8.ast.NodeId) {
+    match op {
+        .Not => g.visit_not(expression)
+        .TypeOf => {
+            g.visit_for_typeof_value(expression)
+            let slot = g.b.feedback.add(SLOT_TYPE_OF)
+            g.b.out(BC_TYPE_OF, [slot.to_i64()])
+            g.set_result_hint(HINT_INTERNALIZED_STRING)
+        }
+        .Void => {
+            g.visit_for_effect(expression)
+            g.b.out0(BC_LDA_UNDEFINED)
+        }
+        .Delete => g.visit_delete(expression)
+        _ => {
+            g.visit_for_accumulator(expression)
+            g.b.set_expression_position(g.ast.pos(n))
+            g.b.unary_operation(op)
+        }
+    }
+}
+fn BytecodeGenerator.visit_not(mut g: BytecodeGenerator, expression: v8.ast.NodeId) {
+    if g.is_effect() { return g.visit_for_effect(expression) }
+    if g.is_test() {
+        g.invert_control_flow()
+        return g.visit_in_same_test(expression)
+    }
+    // Shortcut repeated nots, to capture the `!!foo` pattern for converting expressions to booleans.
+    if g.ast.kind(expression) is .UnaryOperation { op: .Not, expression: inner } {
+        let hint = g.visit_for_hint(inner)
+        g.b.to_boolean(boolean_mode_of_hint(hint))
+    } else {
+        let hint = g.visit_for_hint(expression)
+        g.b.logical_not(boolean_mode_of_hint(hint))
+    }
+    // Always returns a boolean value.
+    g.set_result_hint(HINT_BOOLEAN)
+}
+/// The end of `delete object[key]`
+fn BytecodeGenerator.build_delete(mut g: BytecodeGenerator, object: Register) { g.b.out(if g.language_mode() == .Strict { BC_DELETE_PROPERTY_STRICT } else { BC_DELETE_PROPERTY_SLOPPY }, [object.op()]) }
+fn BytecodeGenerator.visit_delete(mut g: BytecodeGenerator, n: v8.ast.NodeId) {
+    match g.ast.kind(n) {
+        // Delete of an object property is allowed both in sloppy and strict modes.
+        .Property { obj, key } => {
+            if g.ast.is_super_property_reference(obj) {
+                // Delete of super access is not allowed.
+                g.build_this_variable_load()
+                g.visit_for_effect(key)
+                return g.b.call_runtime0(RT_THROW_UNSUPPORTED_SUPER_ERROR)
+            }
+            let object = g.visit_for_new_register(obj)
+            g.visit_for_accumulator(key)
+            g.build_delete(object)
+        }
+        .OptionalChain { expression } => {
+            if g.ast.kind(expression) is .Property { obj, key } {
+                let is_link = g.ast.has_flag(expression, v8.ast.kNodeOptionalChainLink)
+                let done = g.b.new_label()
+                let outer = g.null_label
+                let null_label = g.b.new_label()
+                g.null_label = null_label
+                g.visit_for_accumulator(obj)
+                if is_link {
+                    let right_range = g.allocate_coverage(expression, .Right)
+                    g.b.jump(BC_JUMP_IF_UNDEFINED_OR_NULL, null_label)
+                    g.count_block(right_range)
+                }
+                let object = g.b.new_register()
+                g.b.store(object)
+                if is_link { g.visit_in_elision_scope(key) } else { g.visit_for_accumulator(key) }
+                g.build_delete(object)
+                g.b.jump(BC_JUMP, done)
+                g.b.bind(null_label)
+                g.b.out0(BC_LDA_TRUE)
+                g.b.bind(done)
+                g.null_label = outer
+            } else {
+                g.visit_for_effect(n)
+                g.b.out0(BC_LDA_TRUE)
+            }
+        }
+        .VariableProxy { var, .. } => {
+            if g.ast.has_flag(n, v8.ast.kNodeIsNewTarget) {
+                g.visit_for_effect(n)
+                return g.b.out0(BC_LDA_TRUE)
+            }
+            // Delete of an unqualified identifier is allowed in sloppy mode but is not allowed in strict mode.
+            match g.ast.variable(var).location {
+                // Deleting local var/let/const, context variables, and arguments does not have any effect.
+                .Parameter | .Local | .Context | .ReplGlobal => g.b.out0(BC_LDA_FALSE)
+                // TODO(adamk): Falling through to the runtime results in correct behavior, but does unnecessary context-walking (since scope analysis has already proven that the variable doesn't exist in any non-global scope). Consider adding a DeleteGlobal bytecode that knows how to deal with ScriptContexts as well as global object properties.
+                .Unallocated | .Lookup => {
+                    let name = g.b.new_register()
+                    g.b.load_string(g.ast.variable(var).name)
+                    g.b.store(name)
+                    g.b.call_runtime1(RT_DELETE_LOOKUP_SLOT, name)
+                }
+                // Imports and exports in modules are always strict mode.
+                .Module => v8.base.fatal<()>("delete of a module variable")
+            }
+        }
+        _ => {
+            // Delete of an unresolvable reference, new.target, and this returns true.
+            g.visit_for_effect(n)
+            g.b.out0(BC_LDA_TRUE)
+        }
+    }
+}
+
+// ---- comparisons
+
+/// BuildLiteralCompareNil
+fn BytecodeGenerator.build_literal_compare_nil(mut g: BytecodeGenerator, op: v8.parsing.Token, nil_is_undefined: bool) {
+    if !g.is_test() { return g.b.compare_nil(op, nil_is_undefined) }
+    let r = g.result()
+    match r.fallthrough {
+        .Then => g.b.jump_if_not_nil(r.else_label, op, nil_is_undefined)
+        .Else => g.b.jump_if_nil(r.then_label, op, nil_is_undefined)
+        .None => {
+            g.b.jump_if_nil(r.then_label, op, nil_is_undefined)
+            g.b.jump(BC_JUMP, r.else_label)
+        }
+    }
+    g.set_consumed()
+}
+/// IsLocalVariableWithInternalizedStringHint
+fn BytecodeGenerator.has_internalized_string_hint(g: BytecodeGenerator, n: v8.ast.NodeId) -> bool {
+    let var = g.ast.variable(g.ast.proxy_var(n))
+    var.is_stack_local() && g.b.type_hint(register(var.index)) == HINT_INTERNALIZED_STRING
+}
+/// IsLiteralCompareTypeof: the operand of typeof, a TestTypeOfFlags::LiteralFlag and whether to negate the test
+fn BytecodeGenerator.literal_compare_typeof(g: BytecodeGenerator, op: v8.parsing.Token, left: v8.ast.NodeId, right: v8.ast.NodeId) -> Option<(v8.ast.NodeId, u8, bool)> {
+    for (typeof_side, literal_side, is_left) in [(left, right, true), (right, left, false)] {
+        let .UnaryOperation { op: .TypeOf, expression } = g.ast.kind(typeof_side) else { continue }
+        let s = g.ast.string_literal(literal_side)
+        if s.is_none() { continue }
+        if op.is_equality_op() { return .Some((expression, typeof_flag_for_literal(s), false)) }
+        // `typeof x > "u"` and `typeof x < "u"` come from minifiers.
+        if (op == .GreaterThan || op == .LessThan) && g.ast.strings.length(s) == 1 && g.ast.strings.char_at(s, 0) == 'u' { return .Some((expression, TYPEOF_UNDEFINED, (op == .LessThan) == is_left)) }
+        return .None
+    }
+    .None
+}
+fn BytecodeGenerator.visit_compare(mut g: BytecodeGenerator, n: v8.ast.NodeId, op: v8.parsing.Token, left: v8.ast.NodeId, right: v8.ast.NodeId) {
+    let position = g.ast.pos(n)
+    if g.literal_compare_typeof(op, left, right) is .Some((expression, flag, negate)) {
+        // Emit a fast literal comparion for expressions of the form: typeof(x) === 'string'.
+        g.visit_for_typeof_value(expression)
+        g.b.set_expression_position(position)
+        // V8 checks for kOther: typeof never answers such a string.
+        if flag == TYPEOF_OTHER { g.b.out0(BC_LDA_FALSE) } else {
+            g.b.out(BC_TEST_TYPE_OF, [flag.to_i64()])
+            if negate { if g.is_test() { g.invert_control_flow() } else { g.b.logical_not(.AlreadyBoolean) } }
+        }
+        return g.set_result_hint(HINT_BOOLEAN)
+    }
+    if g.ast.literal_strict_compare_boolean(op, left, right) is .Some((expression, literal)) {
+        g.visit_for_accumulator(expression)
+        g.b.set_expression_position(position)
+        // BuildLiteralStrictCompareBoolean
+        let result = g.b.new_register()
+        g.b.store(result)
+        g.b.load_boolean(g.ast.to_boolean_is_true(literal))
+        g.b.out(BC_TEST_REFERENCE_EQUAL, [result.op()])
+        return g.set_result_hint(HINT_BOOLEAN)
+    }
+    let undefined_side = g.ast.literal_compare_undefined(op, left, right)
+    let nil_side = if undefined_side.is_some() { undefined_side } else { g.ast.literal_compare_null(op, left, right) }
+    if nil_side.is_some() {
+        g.visit_for_accumulator(nil_side)
+        g.b.set_expression_position(position)
+        g.build_literal_compare_nil(op, undefined_side.is_some())
+        return g.set_result_hint(HINT_BOOLEAN)
+    }
+    if g.ast.literal_compare_equal_variable(op, left, right) is .Some((proxy, literal)) {
+        if g.has_internalized_string_hint(proxy) {
+            g.b.load_string(g.ast.string_literal(literal))
+            g.b.out(BC_TEST_REFERENCE_EQUAL, [register(g.ast.variable(g.ast.proxy_var(proxy)).index).op()])
+            return g.set_result_hint(HINT_BOOLEAN)
+        }
+    }
+    if op == .In && g.ast.is_private_name(left) {
+        let v = g.ast.proxy_var(left)
+        if g.ast.variable(v).mode.is_private_method_or_accessor() { return g.build_private_method_in(v, right) }
+        // For private_name in object from debug evaluate, the name is not known to the class scopes.
+        if g.ast.variable(v).mode == .Dynamic { return g.build_private_debug_dynamic_in(v, right) }
+    }
+    let lhs = g.visit_for_new_register(left)
+    g.visit_for_accumulator(right)
+    g.b.set_expression_position(position)
+    let slot: u64 = 0
+    if op == .In { slot = g.b.feedback.add(SLOT_HAS_KEYED) } else if op == .InstanceOf { slot = g.b.feedback.add(SLOT_INSTANCE_OF) }
+    g.b.compare_operation(op, lhs, slot)
+    // Always returns a boolean value.
+    g.set_result_hint(HINT_BOOLEAN)
+}
+
+// ---- arithmetic
+
+fn BytecodeGenerator.visit_arithmetic(mut g: BytecodeGenerator, n: v8.ast.NodeId, op: v8.parsing.Token, left: v8.ast.NodeId, right: v8.ast.NodeId) {
+    let position = g.ast.pos(n)
+    // `"a" + b` as a property key: the sum is internalized and cached.
+    let internalize = op == .Add && g.result().kind == .ValueAsPropertyKey && g.flags.cache_property_key_string_adds
+    let lhs_is_constant = internalize && g.ast.is_string_literal(left)
+    let rhs_is_constant = internalize && !lhs_is_constant && g.ast.is_string_literal(right)
+    if g.ast.smi_literal_operation(op, left, right) is .Some((expression, value)) {
+        let hint = g.visit_for_hint(expression)
+        g.b.set_expression_position(position)
+        g.b.binary_operation_smi(op, value)
+        if op == .Add && is_string_type_hint(hint) { g.set_result_hint(HINT_STRING) }
+        return
+    }
+    let lhs_hint = g.visit_for_hint(left)
+    let lhs = g.b.new_register()
+    g.b.store(lhs)
+    let rhs_hint = g.visit_for_hint(right)
+    if op == .Add && (is_string_type_hint(lhs_hint) || is_string_type_hint(rhs_hint)) { g.set_result_hint(HINT_STRING) }
+    if lhs_is_constant || rhs_is_constant {
+        let slot = g.b.feedback.add(SLOT_STRING_ADD_AND_INTERNALIZE)
+        g.b.set_expression_position(position)
+        // AddStringConstantAndInternalizeVariant
+        g.b.out(BC_ADD_STRING_CONSTANT_INTERNALIZE, [lhs.op(), slot.to_i64(), if lhs_is_constant { 0i64 } else { 1 }])
+    } else {
+        g.b.set_expression_position(position)
+        g.b.binary_operation(op, lhs)
+    }
+}
+fn BytecodeGenerator.visit_nary_arithmetic(mut g: BytecodeGenerator, op: v8.parsing.Token, first: v8.ast.NodeId, rest: v8.ast.NodeList) {
+    // TODO(leszeks): Add support for lhs smi in commutative ops.
+    let hint = g.visit_for_hint(first)
+    for i in 0..rest.len.to_u64() / 2 {
+        let mark = g.register_mark()
+        let e = g.ast.node_at(rest, 2 * i)
+        let position = g.ast.list_at(rest, 2 * i + 1).to_i32()
+        if g.ast.literal(e) is .Some(.Smi { value }) {
+            g.b.set_expression_position(position)
+            g.b.binary_operation_smi(op, value)
+        } else {
+            let lhs = g.b.new_register()
+            g.b.store(lhs)
+            if is_string_type_hint(g.visit_for_hint(e)) { hint = HINT_STRING }
+            g.b.set_expression_position(position)
+            g.b.binary_operation(op, lhs)
+        }
+        g.b.release_registers(mark)
+    }
+    // If any operand of an ADD is a String, a String is produced.
+    if is_string_type_hint(hint) && op == .Add { g.set_result_hint(HINT_STRING) }
+}
+fn BytecodeGenerator.visit_template_literal(mut g: BytecodeGenerator, n: v8.ast.NodeId, parts: v8.ast.NodeList, substitutions: v8.ast.NodeList) {
+    // Generate string concatenation
+    // TODO(caitp): Don't generate feedback slot if it's not used --- introduce a simple, concise, reusable lazy generation of feedback slots.
+    let last_part = g.b.new_register()
+    let last_part_valid = false
+    g.b.set_expression_position(g.ast.pos(n))
+    let count = substitutions.len.to_u64()
+    for i in 0..count {
+        if i != 0 {
+            g.b.store(last_part)
+            last_part_valid = true
+        }
+        let part = v8.ast.StringId { raw: g.ast.list_at(parts, i) }
+        if g.ast.strings.length(part) != 0 {
+            g.b.load_string(part)
+            if last_part_valid { g.b.binary_operation(.Add, last_part) }
+            g.b.store(last_part)
+            last_part_valid = true
+        }
+        let hint = g.visit_for_hint(g.ast.node_at(substitutions, i))
+        if !is_string_type_hint(hint) { g.b.out0(BC_TO_STRING) }
+        if last_part_valid { g.b.binary_operation(.Add, last_part) }
+        last_part_valid = false
+    }
+    let last = v8.ast.StringId { raw: g.ast.list_at(parts, count) }
+    if g.ast.strings.length(last) != 0 {
+        g.b.store(last_part)
+        g.b.load_string(last)
+        g.b.binary_operation(.Add, last_part)
+    }
+}
+
+// ---- logical operators
+
+/// IsNullOrUndefinedLiteral
+fn v8.ast.Ast.is_nil_literal(a: v8.ast.Ast, n: v8.ast.NodeId) -> bool { a.is_null_literal(n) || a.is_undefined_literal(n) }
+/// VisitLogicalTestSubExpression
+fn BytecodeGenerator.visit_logical_test_part(mut g: BytecodeGenerator, op: v8.parsing.Token, n: v8.ast.NodeId, then_label: BytecodeLabel, else_label: BytecodeLabel, coverage: i32) {
+    let next = g.b.new_label()
+    match op {
+        .Or => g.visit_for_test(n, then_label, next, .Else)
+        .And => g.visit_for_test(n, next, else_label, .Then)
+        _ => {
+            // VisitForNullishTest: nullish short circuits on undefined or null, otherwise we fall back to BuildTest with no fallthrough.
+            // TODO(joshualitt): We should do this in a TestResultScope.
+            let mode = boolean_mode_of_hint(g.visit_for_hint(n))
+            // Skip the nullish shortcircuit if we already have a boolean.
+            if mode != .AlreadyBoolean { g.b.jump(BC_JUMP_IF_UNDEFINED_OR_NULL, next) }
+            g.build_test(mode, then_label, else_label, .None)
+        }
+    }
+    g.b.bind(next)
+    g.count_block(coverage)
+}
+/// VisitLogicalOrSubExpression, VisitLogicalAndSubExpression, VisitNullishSubExpression: answers whether the rest never runs.
+fn BytecodeGenerator.visit_logical_part(mut g: BytecodeGenerator, op: v8.parsing.Token, n: v8.ast.NodeId, end: BytecodeLabel, coverage: i32) -> bool {
+    let ends = match op { .Or => g.ast.to_boolean_is_true(n), .And => g.ast.to_boolean_is_false(n), _ => g.ast.is_literal_but_not_null_or_undefined(n) }
+    if ends {
+        g.visit_for_accumulator(n)
+        g.b.bind(end)
+        return true
+    }
+    match op {
+        .Or => {
+            if !g.ast.to_boolean_is_false(n) {
+                let hint = g.visit_for_hint(n)
+                g.b.jump_if_true(boolean_mode_of_hint(hint), end)
+            }
+        }
+        .And => {
+            if !g.ast.to_boolean_is_true(n) {
+                let hint = g.visit_for_hint(n)
+                g.b.jump_if_false(boolean_mode_of_hint(hint), end)
+            }
+        }
+        _ => {
+            if !g.ast.is_nil_literal(n) {
+                g.visit_for_accumulator(n)
+                let is_null_or_undefined = g.b.new_label()
+                g.b.jump(BC_JUMP_IF_UNDEFINED_OR_NULL, is_null_or_undefined)
+                g.b.jump(BC_JUMP, end)
+                g.b.bind(is_null_or_undefined)
+            }
+        }
+    }
+    g.count_block(coverage)
+    false
+}
+/// For a test: jumps if the first part decides alone. Answers whether it did.
+fn BytecodeGenerator.test_decided_by_first(mut g: BytecodeGenerator, op: v8.parsing.Token, first: v8.ast.NodeId) -> bool {
+    let r = g.result()
+    match op {
+        .Or => {
+            if !g.ast.to_boolean_is_true(first) { return false }
+            g.b.jump(BC_JUMP, r.then_label)
+        }
+        .And => {
+            if !g.ast.to_boolean_is_false(first) { return false }
+            g.b.jump(BC_JUMP, r.else_label)
+        }
+        _ => {
+            if !g.ast.is_literal_but_not_null_or_undefined(first) || !g.ast.to_boolean_is_true(first) { return false }
+            g.b.jump(BC_JUMP, r.then_label)
+        }
+    }
+    true
+}
+/// VisitLogicalOrExpression, VisitLogicalAndExpression, VisitNullishExpression
+fn BytecodeGenerator.visit_logical(mut g: BytecodeGenerator, n: v8.ast.NodeId, op: v8.parsing.Token, left: v8.ast.NodeId, right: v8.ast.NodeId) {
+    let coverage = g.allocate_coverage(n, .Right)
+    if g.is_test() {
+        let r = g.result()
+        if !g.test_decided_by_first(op, left) {
+            let both = match op {
+                .Or => g.ast.to_boolean_is_false(left) && g.ast.to_boolean_is_false(right)
+                .And => g.ast.to_boolean_is_true(left) && g.ast.to_boolean_is_true(right)
+                _ => g.ast.is_nil_literal(left) && g.ast.is_nil_literal(right)
+            }
+            if both {
+                g.count_block(coverage)
+                g.b.jump(BC_JUMP, if op == .And { r.then_label } else { r.else_label })
+            } else {
+                // VisitLogicalTest
+                g.visit_logical_test_part(op, left, r.then_label, r.else_label, coverage)
+                // The last test has the same then, else and fallthrough as the parent test.
+                let checks = g.hole_checks
+                g.visit_for_test(right, r.then_label, r.else_label, r.fallthrough)
+                g.hole_checks = checks
+            }
+        }
+        return g.set_consumed()
+    }
+    let end = g.b.new_label()
+    if g.visit_logical_part(op, left, end, coverage) { return }
+    g.visit_in_elision_scope(right)
+    g.b.bind(end)
+}
+/// VisitNaryLogicalOrExpression, VisitNaryLogicalAndExpression, VisitNaryNullishExpression
+fn BytecodeGenerator.visit_nary_logical(mut g: BytecodeGenerator, n: v8.ast.NodeId, op: v8.parsing.Token, first: v8.ast.NodeId, rest: v8.ast.NodeList) {
+    let count = rest.len.to_u64() / 2
+    let slots: Vec<i32> = []
+    for i in 0..count { slots.push(g.allocate_coverage_at(n, .Right, i)) }
+    if g.is_test() {
+        let r = g.result()
+        if !g.test_decided_by_first(op, first) {
+            // VisitNaryLogicalTest
+            g.visit_logical_test_part(op, first, r.then_label, r.else_label, slots[0])
+            let checks = g.hole_checks
+            for i in 0..count - 1 { g.visit_logical_test_part(op, g.ast.node_at(rest, 2 * i), r.then_label, r.else_label, slots[i + 1]) }
+            // The last test has the same then, else and fallthrough as the parent test.
+            g.visit_for_test(g.ast.node_at(rest, 2 * (count - 1)), r.then_label, r.else_label, r.fallthrough)
+            g.hole_checks = checks
+        }
+        return g.set_consumed()
+    }
+    let end = g.b.new_label()
+    if g.visit_logical_part(op, first, end, slots[0]) { return }
+    let checks = g.hole_checks
+    for i in 0..count - 1 {
+        if g.visit_logical_part(op, g.ast.node_at(rest, 2 * i), end, slots[i + 1]) {
+            g.hole_checks = checks
+            return
+        }
+    }
+    // We have to visit the last value even if it's true, because we need its actual value.
+    g.visit_for_accumulator(g.ast.node_at(rest, 2 * (count - 1)))
+    g.b.bind(end)
+    g.hole_checks = checks
+}

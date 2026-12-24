@@ -1,0 +1,137 @@
+/// The constant pool of a function while its bytecode is generated. Nothing here touches the heap: strings, scopes and the constants
+/// that wait for their value are descriptions, which `constants_to_fixed_array` turns into objects.
+/// Port of V8 src/interpreter/constant-array-builder.h, src/interpreter/constant-array-builder.cc
+///
+/// The pool has three slices, for indices that fit one, two and four bytes. A forward jump reserves an entry in a slice, so that its
+/// distance can go there if it does not fit the operand.
+namespace v8
+
+/// SINGLETON_CONSTANT_ENTRY_TYPES
+@derive(Copy, Eq) @repr(u8)
+pub enum SingletonConstant {
+    AsyncIteratorSymbol, ClassFieldsSymbol, DisposeSymbol, EmptyObjectBoilerplateDescription, EmptyArrayBoilerplateDescription, EmptyFixedArray,
+    IteratorSymbol, InterpreterTrampolineSymbol, NaN,
+}
+/// ConstantArrayBuilder::Entry
+@derive(Copy)
+pub enum ConstantEntry {
+    Smi { value: i32 }
+    /// The bits of the number.
+    HeapNumber { bits: u64 }
+    RawString { id: v8.ast.StringId }
+    ConsString { index: u32 }
+    /// The literal: each has its entry, as V8 compares the addresses of the digits.
+    BigInt { literal: v8.ast.NodeId }
+    Scope { id: v8.ast.ScopeId }
+    Singleton { which: SingletonConstant }
+    /// Set when the function is finalized.
+    Deferred
+    JumpTableSmi { value: i32 }
+    UninitializedJumpTableSmi
+}
+
+@derive(Copy, Eq, Hash)
+enum ConstantKey { Smi { value: i32 }, Number { bits: u64 }, String { id: u32 }, Cons { index: u32 }, BigInt { node: u32 }, Scope { id: u32 }, Singleton { which: u8 } }
+
+/// ConstantArraySlice
+pub struct ConstantSlice { pub start: u64, pub capacity: u64, pub reserved: u64, pub entries: Vec<ConstantEntry> }
+pub fn ConstantSlice.available(s: ConstantSlice) -> u64 { s.capacity - s.reserved - s.entries.len() }
+
+pub const CONSTANTS_8_BIT_CAPACITY: u64 = 256
+pub const CONSTANTS_16_BIT_CAPACITY: u64 = 65536 - 256
+pub const CONSTANTS_32_BIT_CAPACITY: u64 = 0x1_0000_0000 - 65536
+
+pub struct ConstantArrayBuilder { pub slices: Vec<ConstantSlice>, index: Map<ConstantKey, u64> }
+pub fn new_constant_array_builder() -> ConstantArrayBuilder {
+    ConstantArrayBuilder {
+        slices: [
+            ConstantSlice { start: 0, capacity: CONSTANTS_8_BIT_CAPACITY, reserved: 0, entries: [] },
+            ConstantSlice { start: 256, capacity: CONSTANTS_16_BIT_CAPACITY, reserved: 0, entries: [] },
+            ConstantSlice { start: 65536, capacity: CONSTANTS_32_BIT_CAPACITY, reserved: 0, entries: [] },
+        ],
+        index: Map.new(),
+    }
+}
+/// ConstantArrayBuilder::size, with the gap that an incomplete slice leaves.
+pub fn ConstantArrayBuilder.size(c: ConstantArrayBuilder) -> u64 {
+    if c.slices[2].entries.len() > 0 { return 65536 + c.slices[2].entries.len() }
+    if c.slices[1].entries.len() > 0 { return 256 + c.slices[1].entries.len() }
+    c.slices[0].entries.len()
+}
+fn constant_slice_of_index(i: u64) -> u64 { if i < 256 { 0 } else if i < 65536 { 1 } else { 2 } }
+/// The entry at a pool index; None in a gap.
+pub fn ConstantArrayBuilder.at(c: ConstantArrayBuilder, i: u64) -> Option<ConstantEntry> {
+    let s = constant_slice_of_index(i)
+    c.slices[s].entries.get_cloned(i - c.slices[s].start)
+}
+fn ConstantArrayBuilder.set_at(mut c: ConstantArrayBuilder, i: u64, e: ConstantEntry) {
+    let s = constant_slice_of_index(i)
+    let at = i - c.slices[s].start
+    c.slices[s].entries[at] = e
+}
+
+/// ConstantArrayBuilder::AllocateIndexArray
+fn ConstantArrayBuilder.allocate(mut c: ConstantArrayBuilder, e: ConstantEntry, count: u64) -> u64 {
+    for s in 0..3u64 {
+        if c.slices[s].available() < count { continue }
+        let at = c.slices[s].start + c.slices[s].entries.len()
+        for _ in 0..count { c.slices[s].entries.push(e) }
+        return at
+    }
+    v8.base.fatal<u64>("the constant pool is full")
+}
+fn ConstantArrayBuilder.lookup_or_insert(mut c: ConstantArrayBuilder, key: ConstantKey, e: ConstantEntry) -> u64 {
+    if c.index.lookup(key) is .Some(i) { return i }
+    let i = c.allocate(e, 1)
+    c.index.insert(key, i)
+    i
+}
+pub fn ConstantArrayBuilder.insert_smi(mut c: ConstantArrayBuilder, value: i32) -> u64 { c.lookup_or_insert(.Smi { value }, .Smi { value }) }
+pub fn ConstantArrayBuilder.insert_number(mut c: ConstantArrayBuilder, x: f64) -> u64 {
+    if x != x { return c.insert_singleton(.NaN) }
+    let bits = x.to_bits()
+    c.lookup_or_insert(.Number { bits }, .HeapNumber { bits })
+}
+pub fn ConstantArrayBuilder.insert_string(mut c: ConstantArrayBuilder, id: v8.ast.StringId) -> u64 { c.lookup_or_insert(.String { id: id.raw }, .RawString { id }) }
+pub fn ConstantArrayBuilder.insert_cons_string(mut c: ConstantArrayBuilder, index: u32) -> u64 { c.lookup_or_insert(.Cons { index }, .ConsString { index }) }
+pub fn ConstantArrayBuilder.insert_bigint(mut c: ConstantArrayBuilder, literal: v8.ast.NodeId) -> u64 { c.lookup_or_insert(.BigInt { node: literal.raw }, .BigInt { literal }) }
+pub fn ConstantArrayBuilder.insert_scope(mut c: ConstantArrayBuilder, id: v8.ast.ScopeId) -> u64 { c.lookup_or_insert(.Scope { id: id.raw }, .Scope { id }) }
+fn SingletonConstant.number(s: SingletonConstant) -> u8 {
+    match s {
+        .AsyncIteratorSymbol => 0, .ClassFieldsSymbol => 1, .DisposeSymbol => 2, .EmptyObjectBoilerplateDescription => 3, .EmptyArrayBoilerplateDescription => 4,
+        .EmptyFixedArray => 5, .IteratorSymbol => 6, .InterpreterTrampolineSymbol => 7, .NaN => 8,
+    }
+}
+pub fn ConstantArrayBuilder.insert_singleton(mut c: ConstantArrayBuilder, which: SingletonConstant) -> u64 { c.lookup_or_insert(.Singleton { which: which.number() }, .Singleton { which }) }
+/// ConstantArrayBuilder::InsertDeferred
+pub fn ConstantArrayBuilder.insert_deferred(mut c: ConstantArrayBuilder) -> u64 { c.allocate(.Deferred, 1) }
+/// ConstantArrayBuilder::InsertJumpTable
+pub fn ConstantArrayBuilder.insert_jump_table(mut c: ConstantArrayBuilder, size: u64) -> u64 { c.allocate(.UninitializedJumpTableSmi, size) }
+/// ConstantArrayBuilder::SetJumpTableSmi. Allow others to reuse these Smis, but insert using emplace to avoid overwriting existing values in the Smi map
+/// (which may have a smaller operand size).
+pub fn ConstantArrayBuilder.set_jump_table_smi(mut c: ConstantArrayBuilder, i: u64, value: i32) {
+    if c.index.lookup(.Smi { value }) is .None { c.index.insert(.Smi { value }, i) }
+    c.set_at(i, .JumpTableSmi { value })
+}
+
+/// ConstantArrayBuilder::CreateReservedEntry: in the first slice of at least that scale with room. Answers the operand scale of its indices.
+pub fn ConstantArrayBuilder.create_reserved_entry(mut c: ConstantArrayBuilder, minimum: OperandScale) -> OperandScale {
+    for s in minimum.index()..3u64 {
+        if c.slices[s].available() == 0 { continue }
+        c.slices[s].reserved += 1
+        return match s { 0 => .Single, 1 => .Double, _ => .Quadruple }
+    }
+    v8.base.fatal<OperandScale>("the constant pool is full")
+}
+/// ConstantArrayBuilder::DiscardReservedEntry
+pub fn ConstantArrayBuilder.discard_reserved_entry(mut c: ConstantArrayBuilder, scale: OperandScale) { c.slices[scale.index()].reserved -= 1 }
+/// ConstantArrayBuilder::CommitReservedEntry
+pub fn ConstantArrayBuilder.commit_reserved_entry(mut c: ConstantArrayBuilder, scale: OperandScale, value: i32) -> u64 {
+    c.discard_reserved_entry(scale)
+    if c.index.lookup(.Smi { value }) is .Some(i) && constant_slice_of_index(i) <= scale.index() { return i }
+    // The object is already in the constant array, but may have an index too big for the reserved operand size. So, duplicate the entry with the smaller operand size.
+    let i = c.allocate(.Smi { value }, 1)
+    c.index.insert(.Smi { value }, i)
+    v8.base.check(constant_slice_of_index(i) <= scale.index(), "index <= slice->max_index()")
+    i
+}

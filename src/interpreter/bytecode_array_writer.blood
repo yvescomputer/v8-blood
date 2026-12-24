@@ -1,0 +1,223 @@
+/// Writes bytecodes into the final byte stream: patches jumps, drops dead code and loads that the next bytecode overwrites, and
+/// records source positions.
+/// Port of V8 src/interpreter/bytecode-array-writer.h, src/interpreter/bytecode-array-writer.cc
+namespace v8
+
+pub struct BytecodeArrayWriter {
+    pub bytes: Vec<u8>
+    pub constants: ConstantArrayBuilder
+    pub positions: v8.codegen.SourcePositionTableBuilder
+    pub labels: Vec<LabelState> = []
+    /// The offsets of loop headers.
+    pub loop_headers: Vec<u64> = []
+    pub jump_tables: Vec<JumpTableState> = []
+    pub unbound_jumps: i64 = 0
+    last_bytecode: u8 = 255
+    last_offset: u64 = 0
+    last_had_source: bool = false
+    pub elide_noneffectful: bool
+    exit_seen_in_block: bool = false
+}
+/// What stands for V8's kIllegal in `last_bytecode`.
+const NO_LAST_BYTECODE: u8 = 255
+const JUMP_PLACEHOLDER: u32 = 0x7f7f_7f7f
+
+pub fn new_bytecode_array_writer(omit_source_positions: bool, elide_noneffectful: bool) -> BytecodeArrayWriter {
+    BytecodeArrayWriter {
+        bytes: Vec.with_capacity(512), constants: new_constant_array_builder(), positions: v8.codegen.SourcePositionTableBuilder.new(omit_source_positions),
+        elide_noneffectful: elide_noneffectful,
+    }
+}
+/// BytecodeArrayWriter::RemainderOfBlockIsDead
+pub fn BytecodeArrayWriter.remainder_of_block_is_dead(w: BytecodeArrayWriter) -> bool { w.exit_seen_in_block }
+
+/// What Write, WriteJump, WriteJumpLoop and WriteSwitch start with. False for dead code.
+fn BytecodeArrayWriter.start(mut w: BytecodeArrayWriter, n: BytecodeNode) -> bool {
+    // Don't emit dead code.
+    if w.exit_seen_in_block { return false }
+    // UpdateExitSeenInBlock
+    match n.bytecode {
+        BC_RETURN | BC_THROW | BC_RE_THROW | BC_ABORT | BC_JUMP | BC_JUMP_LOOP | BC_JUMP_CONSTANT | BC_SUSPEND_GENERATOR => { w.exit_seen_in_block = true }
+        _ => {}
+    }
+    w.maybe_elide_last(n.bytecode, n.source.is_valid())
+    // UpdateSourcePositionTable
+    if n.source.is_valid() { w.positions.add_position(w.bytes.len().to_i32(), v8.codegen.SourcePosition.at(n.source.position), n.source.is_statement(), n.source.breakable) }
+    true
+}
+/// BytecodeArrayWriter::MaybeElideLastBytecode
+fn BytecodeArrayWriter.maybe_elide_last(mut w: BytecodeArrayWriter, next: u8, has_source_info: bool) {
+    if !w.elide_noneffectful { return }
+    let has_source = has_source_info
+    // If the last bytecode loaded the accumulator without any external effect, and the next bytecode clobbers this load without reading the
+    // accumulator, then the previous bytecode can be elided as it has no effect. Both source positions cannot be kept, so then nothing is elided.
+    if w.last_bytecode != NO_LAST_BYTECODE && bc_is_accumulator_load_without_effects(w.last_bytecode) && bc_accumulator_use(next) == ACC_USE_WRITE && (!w.last_had_source || !has_source_info) {
+        v8.base.check(w.bytes.len() > w.last_offset, "bytecodes()->size() > last_bytecode_offset_")
+        w.bytes.truncate(w.last_offset)
+        // If the last bytecode had source info we will transfer the source info to this bytecode.
+        if w.last_had_source { has_source = true }
+    }
+    w.last_bytecode = next
+    w.last_had_source = has_source
+    w.last_offset = w.bytes.len()
+}
+fn BytecodeArrayWriter.invalidate_last(mut w: BytecodeArrayWriter) { w.last_bytecode = NO_LAST_BYTECODE }
+/// BytecodeArrayWriter::StartBasicBlock
+fn BytecodeArrayWriter.start_basic_block(mut w: BytecodeArrayWriter) {
+    w.invalidate_last()
+    w.exit_seen_in_block = false
+}
+
+/// BytecodeArrayWriter::EmitBytecode
+fn BytecodeArrayWriter.emit(mut w: BytecodeArrayWriter, n: BytecodeNode) {
+    if n.scale != .Single { w.bytes.push(bc_prefix(n.scale)) }
+    w.bytes.push(n.bytecode)
+    for i in 0..bc_operand_count(n.bytecode) {
+        let x = n.operands[i]
+        let size = bc_operand_size(n.bytecode, i, n.scale)
+        w.bytes.push(x.to_u8())
+        if size >= 2 { w.bytes.push((x >> 8).to_u8()) }
+        if size == 4 {
+            w.bytes.push((x >> 16).to_u8())
+            w.bytes.push((x >> 24).to_u8())
+        }
+    }
+}
+
+/// BytecodeArrayWriter::Write
+pub fn BytecodeArrayWriter.write(mut w: BytecodeArrayWriter, n: BytecodeNode) {
+    if !w.start(n) { return }
+    w.emit(n)
+}
+/// BytecodeArrayWriter::WriteJump
+pub fn BytecodeArrayWriter.write_jump(mut w: BytecodeArrayWriter, n: BytecodeNode, label: BytecodeLabel) {
+    v8.base.check(bc_is_forward_jump(n.bytecode), "Bytecodes::IsForwardJump(node->bytecode())")
+    let l = label.id.to_u64()
+    v8.base.check(!w.labels[l].bound, "!label->is_bound()")
+    w.labels[l].used = true
+    if !w.start(n) { return }
+    // The label has not yet been bound so this is a forward reference that will be patched when the label is bound. We create a reservation in the
+    // constant pool so the jump can be patched when the label is bound. The reservation means the maximum size of the operand for the constant is known and the jump can be emitted into the bytecode stream with space for the operand.
+    w.unbound_jumps += 1
+    w.labels[l].jumps.push(w.bytes.len())
+    let node = n
+    let scale = w.constants.create_reserved_entry(node.scale)
+    node.set_operand(0, match scale { .Single => JUMP_PLACEHOLDER & 0xff, .Double => JUMP_PLACEHOLDER & 0xffff, .Quadruple => JUMP_PLACEHOLDER })
+    w.emit(node)
+}
+/// BytecodeArrayWriter::WriteJumpLoop and EmitJumpLoop
+pub fn BytecodeArrayWriter.write_jump_loop(mut w: BytecodeArrayWriter, n: BytecodeNode, header: BytecodeLoopHeader) {
+    if !w.start(n) { return }
+    let delta = (w.bytes.len() - w.loop_headers[header.id.to_u64()]).to_u32()
+    // If this will emit a wide prefix, we need to account for it: the jump is relative to the prefix.
+    if n.scale != .Single || scale_for_unsigned_operand(delta) != .Single { delta += 1 }
+    let node = n
+    node.set_operand(0, delta)
+    w.emit(node)
+}
+/// BytecodeArrayWriter::WriteSwitch and EmitSwitch
+pub fn BytecodeArrayWriter.write_switch(mut w: BytecodeArrayWriter, n: BytecodeNode, table: BytecodeJumpTable) {
+    v8.base.check(!w.exit_seen_in_block, "!exit_seen_in_block_")
+    let _ = w.start(n)
+    v8.base.check(n.bytecode != BC_SWITCH_ON_GENERATOR_STATE || w.bytes.is_empty(), "SwitchOnGeneratorState is the first bytecode")
+    let t = table.id.to_u64()
+    w.jump_tables[t].switch_offset = w.bytes.len() + (if n.scale == .Single { 0u64 } else { 1 })
+    w.jump_tables[t].scale = n.scale
+    w.emit(n)
+}
+
+/// BytecodeArrayWriter::BindLabel, for every jump to the label.
+pub fn BytecodeArrayWriter.bind_label(mut w: BytecodeArrayWriter, label: BytecodeLabel) {
+    let l = label.id.to_u64()
+    let jumps = std.mem.take(mut w.labels[l].jumps)
+    for from in jumps { w.patch_jump(w.bytes.len(), from) }
+    w.start_basic_block()
+}
+/// BytecodeArrayWriter::BindLoopHeader
+pub fn BytecodeArrayWriter.bind_loop_header(mut w: BytecodeArrayWriter, header: BytecodeLoopHeader) {
+    w.loop_headers[header.id.to_u64()] = w.bytes.len()
+    // Don't start a basic block when the entire loop is dead.
+    if w.exit_seen_in_block { return }
+    w.start_basic_block()
+}
+/// BytecodeArrayWriter::BindJumpTableEntry
+pub fn BytecodeArrayWriter.bind_jump_table_entry(mut w: BytecodeArrayWriter, table: BytecodeJumpTable, case_value: i32) {
+    let t = w.jump_tables[table.id.to_u64()]
+    v8.base.check(case_value >= t.case_value_base && case_value < t.case_value_base + t.size.to_i32(), "a case of the jump table")
+    let relative_jump = w.bytes.len() - t.switch_offset
+    w.constants.set_jump_table_smi(t.constant_pool_index + (case_value - t.case_value_base).to_u64(), relative_jump.to_i32())
+    w.start_basic_block()
+}
+/// BytecodeArrayWriter::BindHandlerTarget. Answers the offset for the handler table.
+pub fn BytecodeArrayWriter.bind_handler_target(mut w: BytecodeArrayWriter) -> u32 {
+    w.start_basic_block()
+    w.bytes.len().to_u32()
+}
+/// BytecodeArrayWriter::BindTryRegionStart and BindTryRegionEnd. Answers the offset for the handler table.
+pub fn BytecodeArrayWriter.bind_try_region(mut w: BytecodeArrayWriter) -> u32 {
+    // Try blocks don't have to be in a separate basic block, but the elider must not cross their borders.
+    w.invalidate_last()
+    w.bytes.len().to_u32()
+}
+/// BytecodeArrayWriter::SetFunctionEntrySourcePosition
+pub fn BytecodeArrayWriter.set_function_entry_source_position(mut w: BytecodeArrayWriter, position: i32) {
+    w.positions.add_position(v8.codegen.FUNCTION_ENTRY_BYTECODE_OFFSET, v8.codegen.SourcePosition.at(position), false, true)
+}
+
+/// GetJumpWithConstantOperand
+fn jump_with_constant_operand(b: u8) -> u8 {
+    match b {
+        BC_JUMP => BC_JUMP_CONSTANT,
+        BC_JUMP_IF_TRUE => BC_JUMP_IF_TRUE_CONSTANT,
+        BC_JUMP_IF_FALSE => BC_JUMP_IF_FALSE_CONSTANT,
+        BC_JUMP_IF_TO_BOOLEAN_TRUE => BC_JUMP_IF_TO_BOOLEAN_TRUE_CONSTANT,
+        BC_JUMP_IF_TO_BOOLEAN_FALSE => BC_JUMP_IF_TO_BOOLEAN_FALSE_CONSTANT,
+        BC_JUMP_IF_NULL => BC_JUMP_IF_NULL_CONSTANT,
+        BC_JUMP_IF_NOT_NULL => BC_JUMP_IF_NOT_NULL_CONSTANT,
+        BC_JUMP_IF_UNDEFINED => BC_JUMP_IF_UNDEFINED_CONSTANT,
+        BC_JUMP_IF_NOT_UNDEFINED => BC_JUMP_IF_NOT_UNDEFINED_CONSTANT,
+        BC_JUMP_IF_UNDEFINED_OR_NULL => BC_JUMP_IF_UNDEFINED_OR_NULL_CONSTANT,
+        BC_JUMP_IF_JS_RECEIVER => BC_JUMP_IF_JS_RECEIVER_CONSTANT,
+        BC_JUMP_IF_FOR_IN_DONE => BC_JUMP_IF_FOR_IN_DONE_CONSTANT,
+        _ => v8.base.fatal<u8>("not a forward jump"),
+    }
+}
+/// BytecodeArrayWriter::PatchJump, with PatchJumpWith8BitOperand, PatchJumpWith16BitOperand and PatchJumpWith32BitOperand.
+fn BytecodeArrayWriter.patch_jump(mut w: BytecodeArrayWriter, target: u64, from: u64) {
+    let delta = (target - from).to_u32()
+    let at = from
+    let scale: OperandScale = .Single
+    if bc_is_prefix(w.bytes[from]) {
+        // If a prefix scaling bytecode is emitted the target offset is one less than the case of no prefix scaling bytecode.
+        delta -= 1
+        scale = bc_scale_of_prefix(w.bytes[from])
+        at = from + 1
+    }
+    let jump = w.bytes[at]
+    v8.base.check(bc_is_jump_immediate(jump) && delta > 0, "an unpatched jump")
+    let operand = delta
+    if scale == .Quadruple || scale_for_unsigned_operand(delta) <= scale {
+        // The jump fits within the range of the operand, so cancel the reservation and jump directly.
+        w.constants.discard_reserved_entry(scale)
+    } else {
+        // The jump does not fit within the range of the operand, so commit reservation putting the offset into the constant pool, and update the jump instruction and operand.
+        operand = w.constants.commit_reserved_entry(scale, delta.to_i32()).to_u32()
+        w.bytes[at] = jump_with_constant_operand(jump)
+    }
+    for i in 0..scale.bytes() {
+        v8.base.check(w.bytes[at + 1 + i] == 0x7f, "k8BitJumpPlaceholder")
+        w.bytes[at + 1 + i] = (operand >> (i * 8).to_u32()).to_u8()
+    }
+    w.unbound_jumps -= 1
+}
+/// BytecodeArrayWriter::PatchJumpTableSize
+pub fn BytecodeArrayWriter.patch_jump_table_size(mut w: BytecodeArrayWriter, table: BytecodeJumpTable, size: u64) {
+    let i = table.id.to_u64()
+    let t = w.jump_tables[i]
+    v8.base.check(size < t.size && w.bytes[t.switch_offset] == BC_SWITCH_ON_GENERATOR_STATE, "a generator's jump table that shrinks")
+    let at = t.switch_offset + bc_operand_offset(BC_SWITCH_ON_GENERATOR_STATE, 2, t.scale)
+    for k in 0..t.scale.bytes() { w.bytes[at + k] = (size >> (k * 8)).to_u8() }
+    // Clear the unused constant pool entries.
+    for k in size..t.size { w.constants.set_jump_table_smi(t.constant_pool_index + k, 0) }
+    w.jump_tables[i].size = size
+}

@@ -1,0 +1,821 @@
+/// Bytecode for function, class, object, array, template and other literals, and for conditional expressions.
+/// Port of V8 src/interpreter/bytecode-generator.cc (literals and conditionals)
+namespace v8
+
+/// AggregateLiteral::Flags and ObjectLiteral::Flags
+const LITERAL_IS_SHALLOW: u8 = 1
+const LITERAL_NEEDS_INITIAL_ALLOCATION_SITE: u8 = 4
+const LITERAL_FAST_ELEMENTS: u8 = 8
+const LITERAL_HAS_NULL_PROTOTYPE: u8 = 16
+/// ConstructorBuiltins::kMaximumClonedShallowArrayElements, kMaximumClonedShallowObjectProperties
+const MAX_CLONED_SHALLOW_ARRAY_ELEMENTS: u32 = 16378
+const MAX_CLONED_SHALLOW_OBJECT_PROPERTIES: u32 = 2730
+/// DefineKeyedOwnPropertyFlag::kSetFunctionName, DefineKeyedOwnPropertyInLiteralFlag::kSetFunctionName
+pub const DEFINE_KEYED_SET_FUNCTION_NAME: i64 = 1
+
+fn BytecodeGenerator.visit_literal(mut g: BytecodeGenerator, value: v8.ast.LiteralValue, n: v8.ast.NodeId) {
+    if g.is_effect() { return }
+    match value {
+        .Smi { value } => g.b.load_smi(value)
+        .HeapNumber { .. } => g.b.load_number(value.as_number())
+        .Undefined => g.b.out0(BC_LDA_UNDEFINED)
+        .Boolean { value } => {
+            g.b.load_boolean(value)
+            g.set_result_hint(HINT_BOOLEAN)
+        }
+        .Null => g.b.out0(BC_LDA_NULL)
+        .TheHole => g.b.out0(BC_LDA_THE_HOLE)
+        .String { value } => {
+            g.b.load_string(value)
+            g.set_result_hint(HINT_INTERNALIZED_STRING)
+        }
+        .ConsString { index } => {
+            let entry = g.b.writer.constants.insert_cons_string(index)
+            g.b.load_constant(entry)
+        }
+        .BigInt { .. } => {
+            let entry = g.b.writer.constants.insert_bigint(n)
+            g.b.load_constant(entry)
+        }
+    }
+}
+
+// ---- functions
+
+fn BytecodeGenerator.visit_function_literal(mut g: BytecodeGenerator, n: v8.ast.NodeId) {
+    let entry = g.b.deferred_entry()
+    let slot = g.new_closure_slot(n)
+    g.b.out(BC_CREATE_CLOSURE, [entry.to_i64(), slot.to_i64(), encode_create_closure_flags(g.ast.scope(g.closure_scope).is_function()).to_i64()])
+    g.function_literals.push(DeferredConstant { node: n, entry: entry })
+    g.add_to_eager_literals_if_eager(n)
+}
+/// AddToEagerLiteralsIfEager
+fn BytecodeGenerator.add_to_eager_literals_if_eager(mut g: BytecodeGenerator, n: v8.ast.NodeId) { if g.ast.should_eager_compile(n) { g.eager_inner_literals.push(n) } }
+fn BytecodeGenerator.visit_native_function_literal(mut g: BytecodeGenerator, n: v8.ast.NodeId) {
+    let entry = g.b.deferred_entry()
+    let slot = g.b.feedback.add_closure(DONT_ADAPT_ARGUMENTS)
+    g.b.out(BC_CREATE_CLOSURE, [entry.to_i64(), slot.to_i64(), encode_create_closure_flags(false).to_i64()])
+    g.native_function_literals.push(DeferredConstant { node: n, entry: entry })
+}
+
+// ---- classes
+
+/// AccessorTable: pairs of indices of a getter and a setter, or NO_ACCESSOR, in the order of their first keys
+struct AccessorTable { keys: Vec<v8.ast.NodeId>, getters: Vec<u32>, setters: Vec<u32> }
+const NO_ACCESSOR: u32 = 0xffff_ffff
+fn new_accessor_table() -> AccessorTable { AccessorTable { keys: [], getters: [], setters: [] } }
+/// LookupOrInsert
+fn AccessorTable.index_of(mut t: AccessorTable, a: v8.ast.Ast, key: v8.ast.NodeId) -> u64 {
+    for i in 0..t.keys.len() { if a.literal_match(t.keys[i], key) { return i } }
+    t.keys.push(key)
+    t.getters.push(NO_ACCESSOR)
+    t.setters.push(NO_ACCESSOR)
+    t.keys.len() - 1
+}
+/// Literal::Match
+fn v8.ast.Ast.literal_match(a: v8.ast.Ast, x: v8.ast.NodeId, y: v8.ast.NodeId) -> bool {
+    if a.as_array_index(x) is .Some(i) { return if a.as_array_index(y) is .Some(j) { i == j } else { false } }
+    let s = a.string_literal(x)
+    if s.is_some() { return s == a.string_literal(y) }
+    if !a.is_number_literal(x) || !a.is_number_literal(y) { return false }
+    let .Some(p) = a.literal(x) else { return false }
+    let .Some(q) = a.literal(y) else { return false }
+    p.as_number() == q.as_number()
+}
+/// VisitLiteralAccessor
+fn BytecodeGenerator.visit_literal_accessor(mut g: BytecodeGenerator, value: v8.ast.NodeId, out: Register) {
+    if value.is_none() {
+        g.b.out0(BC_LDA_NULL)
+        g.b.store(out)
+    } else { g.visit_for_register(value, out) }
+}
+/// BuildLoadPropertyKey
+fn BytecodeGenerator.build_load_property_key(mut g: BytecodeGenerator, key: v8.ast.NodeId, out: Register) {
+    let name = g.ast.string_literal(key)
+    if name.is_some() { g.b.load_string(name) } else {
+        g.visit_for_accumulator(key)
+        g.b.out0(BC_TO_NAME)
+    }
+    g.b.store(out)
+}
+/// Makes a private symbol called `name` in a register of its own and stores it in `v`.
+fn BytecodeGenerator.build_private_symbol(mut g: BytecodeGenerator, id: u64, name: v8.ast.StringId, r: Register, v: v8.ast.VarId) {
+    g.b.load_string(name)
+    g.b.store(r)
+    g.b.call_runtime1(id, r)
+    // This leaves the accumulator alone for a brand: V8 releases its register before the store.
+    if id == RT_CREATE_PRIVATE_BRAND_SYMBOL { g.b.release_register(r) }
+    g.build_variable_assignment(v, .Init, false, false)
+}
+fn BytecodeGenerator.build_class_literal(mut g: BytecodeGenerator, index: u64, name: Register) {
+    let c = g.ast.classes[index]
+    let boilerplate_entry = g.b.deferred_entry()
+    g.class_literals.push(DeferredConstant { node: v8.ast.NodeId { raw: index.to_u32() }, entry: boilerplate_entry })
+    g.visit_declarations(c.scope)
+    let constructor = g.b.new_register()
+    // Create the class brand symbol and store it on the context during class evaluation. This will be stored in the instance later in the constructor. We do this early so that invalid access to private methods or accessors in computed property keys throw.
+    let brand = g.ast.scope(c.scope).brand
+    let class_variable = g.ast.scope(c.scope).class_variable
+    if brand.is_some() {
+        let r = g.b.new_register()
+        let class_name = if class_variable.is_some() { g.ast.variable(class_variable).name } else { v8.ast.kAnonymousString }
+        g.build_private_symbol(RT_CREATE_PRIVATE_BRAND_SYMBOL, class_name, r, brand)
+    }
+    let accessors = new_accessor_table()
+    for i in 0..c.private_members.len.to_u64() {
+        let at = g.ast.list_at(c.private_members, i)
+        let p = g.ast.class_properties[at.to_u64()]
+        let mark = g.register_mark()
+        match p.kind {
+            .Field => {
+                // Initialize the private field variables early. Create the private name symbols for fields during class evaluation and store them on the context. These will be used as keys later during instance or static initialization.
+                let private_name = g.b.new_register()
+                g.visit_for_register(p.key, private_name)
+                g.build_private_symbol(RT_CREATE_PRIVATE_NAME_SYMBOL, g.ast.string_literal(p.key), private_name, g.ast.proxy_var(p.private_or_computed_name_proxy))
+            }
+            .Method => {
+                // We can initialize the private methods and accessors later so that the home objects can be assigned right after the creation of the closures, and those are guarded by the brand checks.
+                g.visit_for_accumulator(p.value)
+                g.build_variable_assignment(g.ast.proxy_var(p.private_or_computed_name_proxy), .Init, false, false)
+            }
+            // Collect private accessors into a table to merge the creation of those closures later.
+            .Getter => {
+                let k = accessors.index_of(g.ast, p.key)
+                accessors.getters[k] = at
+            }
+            .Setter => {
+                let k = accessors.index_of(g.ast, p.key)
+                accessors.setters[k] = at
+            }
+            .AutoAccessor => {
+                let r = g.b.new_register()
+                let storage = g.ast.proxy_var(p.accessor_storage_name_proxy)
+                let storage_name = g.ast.variable(storage).name
+                g.build_private_symbol(RT_CREATE_PRIVATE_NAME_SYMBOL, storage_name, r, storage)
+                let k = accessors.index_of(g.ast, p.key)
+                accessors.getters[k] = at
+                accessors.setters[k] = at
+            }
+        }
+        g.b.release_registers(mark)
+    }
+    for i in 0..accessors.keys.len() {
+        let mark = g.register_mark()
+        let pair = g.b.new_register_list(2)
+        let getter = accessors.getters[i]
+        let setter = accessors.setters[i]
+        let one = g.ast.class_properties[(if getter != NO_ACCESSOR { getter } else { setter }).to_u64()]
+        if one.kind == .AutoAccessor {
+            g.visit_for_register(one.generated_getter, pair.at(0))
+            g.visit_for_register(one.generated_setter, pair.at(1))
+        } else {
+            g.visit_literal_accessor(g.class_member_value(getter), pair.at(0))
+            g.visit_literal_accessor(g.class_member_value(setter), pair.at(1))
+        }
+        g.b.call_runtime(RT_CREATE_PRIVATE_ACCESSORS, pair)
+        g.build_variable_assignment(g.ast.proxy_var(one.private_or_computed_name_proxy), .Init, false, false)
+        g.b.release_registers(mark)
+    }
+    g.build_define_class(c, constructor, boilerplate_entry)
+    // Assign to the home object variable. Accumulator already contains the prototype.
+    if c.home_object.is_some() { g.build_variable_assignment(c.home_object, .Init, false, false) }
+    if c.static_home_object.is_some() {
+        g.b.load(constructor)
+        g.build_variable_assignment(c.static_home_object, .Init, false, false)
+    }
+    // Assign to class variable.
+    if class_variable.is_some() && g.ast.variable(class_variable).is_used {
+        g.b.load(constructor)
+        g.build_variable_assignment(class_variable, .Init, false, false)
+    }
+    // Create the closure of the instance members initializer and store it on the class constructor.
+    if c.instance_members_initializer_function.is_some() {
+        g.visit_for_accumulator(c.instance_members_initializer_function)
+        let slot = g.add_store_slot()
+        let symbol = g.b.singleton_entry(.ClassFieldsSymbol)
+        g.b.out(BC_SET_NAMED_PROPERTY, [constructor.op(), symbol, slot.to_i64()])
+        g.b.load(constructor)
+    }
+    if c.static_initializer.is_some() {
+        // TODO(gsathya): This can be optimized away to be a part of the class boilerplate in the future. The name argument can be passed to the DefineClass runtime function and have it set there.
+        if name.is_valid() {
+            let mark = g.register_mark()
+            let args = g.b.new_register_list(2)
+            g.b.move_register(constructor, args.at(0))
+            g.b.move_register(name, args.at(1))
+            g.b.call_runtime(RT_SET_FUNCTION_NAME, args)
+            g.b.release_registers(mark)
+        }
+        let mark = g.register_mark()
+        let args = g.b.new_register_list(1)
+        let initializer = g.visit_for_new_register(c.static_initializer)
+        g.b.move_register(constructor, args.at(0))
+        let slot = g.b.feedback.add(SLOT_CALL)
+        g.b.call_property(initializer, args, slot)
+        g.b.release_registers(mark)
+    }
+    g.b.load(constructor)
+}
+fn BytecodeGenerator.class_member_value(g: BytecodeGenerator, at: u32) -> v8.ast.NodeId { if at == NO_ACCESSOR { v8.ast.kNoNode } else { g.ast.class_properties[at.to_u64()].value } }
+/// The call of %DefineClass with the boilerplate, the constructor, the super class and all dynamic keys and values.
+fn BytecodeGenerator.build_define_class(mut g: BytecodeGenerator, c: v8.ast.ClassLiteralData, constructor: Register, boilerplate_entry: u64) {
+    let mark = g.register_mark()
+    let args = g.b.new_growable_register_list()
+    let boilerplate = g.b.grow_register_list(mut args)
+    let constructor_in_args = g.b.grow_register_list(mut args)
+    let super_class = g.b.grow_register_list(mut args)
+    if c.extends.is_none() { g.b.out0(BC_LDA_THE_HOLE) } else {
+        // ClassScope::HeritageParsingScope: an eval there does not see the private names of the class.
+        g.ast.scopes[c.scope.ix()].is_parsing_heritage = true
+        g.visit_for_accumulator(c.extends)
+        g.ast.scopes[c.scope.ix()].is_parsing_heritage = false
+    }
+    g.b.store(super_class)
+    g.visit_function_literal(c.constructor)
+    g.b.store(constructor)
+    g.b.move_register(constructor, constructor_in_args)
+    g.b.load_constant(boilerplate_entry)
+    g.b.store(boilerplate)
+    // Create computed names and method values nodes to store into the literal.
+    for i in 0..c.public_members.len.to_u64() {
+        let p = g.ast.class_properties[g.ast.list_at(c.public_members, i).to_u64()]
+        if p.is_computed_name {
+            let key = g.b.grow_register_list(mut args)
+            g.b.set_expression_as_statement_position(g.ast, p.key, true)
+            g.build_load_property_key(p.key, key)
+            if p.is_static {
+                // The static initializer sets a computed name too late for this check.
+                let done = g.b.new_label()
+                g.b.load_string(v8.ast.kPrototypeString)
+                g.b.compare_operation(.EqStrict, key, 0)
+                g.b.jump_if_false(.AlreadyBoolean, done)
+                g.b.call_runtime0(RT_THROW_STATIC_PROTOTYPE_ERROR)
+                g.b.bind(done)
+            }
+            if p.kind == .Field {
+                // Initialize field's name variable with the computed name.
+                g.b.load(key)
+                g.build_variable_assignment(g.ast.proxy_var(p.private_or_computed_name_proxy), .Init, false, false)
+            }
+        }
+        // We don't compute field's value here, but instead do it in the initializer function.
+        if p.kind == .Field { continue }
+        if p.kind == .AutoAccessor {
+            let inner = g.register_mark()
+            let r = g.b.new_register()
+            let storage = g.ast.proxy_var(p.accessor_storage_name_proxy)
+            let storage_name = g.ast.variable(storage).name
+            g.build_private_symbol(RT_CREATE_PRIVATE_NAME_SYMBOL, storage_name, r, storage)
+            g.b.release_registers(inner)
+            let getter = g.b.grow_register_list(mut args)
+            let setter = g.b.grow_register_list(mut args)
+            g.visit_for_register(p.generated_getter, getter)
+            g.visit_for_register(p.generated_setter, setter)
+            continue
+        }
+        let value = g.b.grow_register_list(mut args)
+        g.visit_for_register(p.value, value)
+    }
+    g.b.call_runtime(RT_DEFINE_CLASS, args)
+    g.b.release_registers(mark)
+}
+/// VisitClassLiteral. `name` has the name to set before the static initializer runs, or is invalid.
+fn BytecodeGenerator.visit_class_literal(mut g: BytecodeGenerator, n: v8.ast.NodeId, name: Register) {
+    let .ClassLiteral { index } = g.ast.kind(n) else { return v8.base.fatal<()>("not a class literal") }
+    let scope = g.ast.classes[index.to_u64()].scope
+    let outer = g.enter_scope(scope)
+    if g.ast.scope(scope).needs_context() {
+        // Make sure to associate the source position for the class after the block context is created. Otherwise we have a mismatch between the scope and the context, where we already are in a block context for the class, but not yet in the class scope.
+        let position = g.b.maybe_pop_source_position(g.ast.scope(scope).start_position)
+        g.build_new_local_block_context(scope)
+        g.enter_context(scope, Register.invalid())
+        if position.is_valid() { g.b.latest_source = position }
+        g.build_class_literal(index.to_u64(), name)
+        g.leave_context()
+    } else { g.build_class_literal(index.to_u64(), name) }
+    g.current_scope = outer
+}
+/// Whether naming the value needs the name before it is evaluated: a class with a static initializer, which can see its own name.
+fn BytecodeGenerator.is_class_with_static_initializer(g: BytecodeGenerator, n: v8.ast.NodeId) -> bool {
+    match g.ast.kind(n) { .ClassLiteral { index } => g.ast.classes[index.to_u64()].static_initializer.is_some(), _ => false }
+}
+/// BuildClassProperty: defines one field, given its index in `class_properties`.
+fn BytecodeGenerator.build_class_property(mut g: BytecodeGenerator, at: u32) {
+    let p = g.ast.class_properties[at.to_u64()]
+    let mark = g.register_mark()
+    let key = Register.invalid()
+    g.b.set_expression_position(g.ast.pos(p.key))
+    let is_literal_store = g.ast.is_property_name(p.key) && !p.is_computed_name && !p.is_private && p.kind != .AutoAccessor
+    if !is_literal_store {
+        key = g.b.new_register()
+        if p.kind == .AutoAccessor {
+            g.build_variable_load(g.ast.proxy_var(p.accessor_storage_name_proxy), false, false)
+            g.b.store(key)
+        } else if p.is_computed_name || p.is_private {
+            g.build_variable_load(g.ast.proxy_var(p.private_or_computed_name_proxy), false, false)
+            g.b.store(key)
+        } else { g.visit_for_register(p.key, key) }
+    }
+    g.b.set_expression_as_statement_position(g.ast, p.value, true)
+    if is_literal_store {
+        g.visit_for_accumulator(p.value)
+        let slot = g.b.feedback.add(SLOT_DEFINE_NAMED_OWN)
+        g.b.store_named(BC_DEFINE_NAMED_OWN_PROPERTY, Register.receiver(), g.ast.string_literal(p.key), slot)
+    } else {
+        let flags: i64 = 0
+        if g.ast.needs_set_function_name(p.is_computed_name, p.value) && g.is_class_with_static_initializer(p.value) { g.visit_class_literal(p.value, key) } else {
+            // Static class fields require the name property to be set on the class, meaning we can't wait until the kDefineKeyedOwnProperty call later to set the name.
+            if g.ast.needs_set_function_name(p.is_computed_name, p.value) { flags = DEFINE_KEYED_SET_FUNCTION_NAME }
+            g.visit_for_accumulator(p.value)
+        }
+        let slot = g.b.feedback.add(SLOT_DEFINE_KEYED_OWN)
+        g.b.out(BC_DEFINE_KEYED_OWN_PROPERTY, [Register.receiver().op(), key.op(), flags, slot.to_i64()])
+    }
+    g.b.release_registers(mark)
+}
+/// BuildPrivateBrandInitialization
+fn BytecodeGenerator.build_private_brand_initialization(mut g: BytecodeGenerator, receiver: Register, brand: v8.ast.VarId) {
+    g.build_variable_load(brand, false, false)
+    let depth = g.context_depth(g.ast.variable(brand).scope)
+    let top = g.contexts.len().to_i64() - 1
+    if depth <= top {
+        let r = g.b.new_register()
+        let slot = g.b.feedback.add(SLOT_DEFINE_KEYED_OWN)
+        g.b.store(r)
+        g.b.load(g.contexts[(top - depth).to_u64()].register)
+        g.b.out(BC_DEFINE_KEYED_OWN_PROPERTY, [receiver.op(), r.op(), 0, slot.to_i64()])
+    } else {
+        // We are in the slow case where super() is called from a nested arrow function or an eval(), so the class scope context isn't tracked in a context register in the stack, and we have to walk the context chain from the runtime to find it.
+        let args = g.b.new_register_list(4)
+        g.b.store(args.at(1))
+        g.b.move_register(receiver, args.at(0))
+        g.b.move_register(g.context_register(), args.at(2))
+        g.b.load_smi(depth.to_i32())
+        g.b.store(args.at(3))
+        g.b.call_runtime(RT_ADD_PRIVATE_BRAND, args)
+    }
+}
+/// BuildInstanceMemberInitialization
+fn BytecodeGenerator.build_instance_member_initialization(mut g: BytecodeGenerator, constructor: Register, instance: Register) {
+    let args = g.b.new_register_list(1)
+    let initializer = g.b.new_register()
+    let slot = g.b.feedback.add(SLOT_LOAD_PROPERTY)
+    let done = g.b.new_label()
+    g.b.load_symbol_property(constructor, .ClassFieldsSymbol, slot)
+    // TODO(gsathya): This jump can be elided for the base constructor and derived constructor. This is only required when called from an arrow function.
+    let may_be_undefined = !g.kind.is_class_constructor()
+    if may_be_undefined { g.b.jump(BC_JUMP_IF_UNDEFINED, done) }
+    g.b.store(initializer)
+    g.b.move_register(instance, args.at(0))
+    let call_slot = g.b.feedback.add(SLOT_CALL)
+    g.b.call_property(initializer, args, call_slot)
+    if may_be_undefined { g.b.bind(done) }
+}
+
+// ---- conditional expressions
+
+/// VisitInSameTestExecutionScope
+fn BytecodeGenerator.visit_in_same_test(mut g: BytecodeGenerator, n: v8.ast.NodeId) {
+    let mark = g.register_mark()
+    g.visit(n)
+    g.b.release_registers(mark)
+    let r = g.result()
+    if !r.consumed {
+        g.build_test(boolean_mode_of_hint(r.hint), r.then_label, r.else_label, r.fallthrough)
+        g.set_consumed()
+    }
+}
+/// Visits an arm of a conditional for what the conditional is visited for.
+fn BytecodeGenerator.visit_arm(mut g: BytecodeGenerator, n: v8.ast.NodeId, is_tail: bool) {
+    if g.is_test() {
+        let r = g.result()
+        g.visit_for_test(n, r.then_label, r.else_label, if is_tail { r.fallthrough } else { .None })
+    } else { g.visit_for_accumulator(n) }
+}
+fn BytecodeGenerator.visit_conditional(mut g: BytecodeGenerator, n: v8.ast.NodeId, condition: v8.ast.NodeId, then_expression: v8.ast.NodeId, else_expression: v8.ast.NodeId) {
+    let c = g.new_conditional(n)
+    if g.ast.to_boolean_is_true(condition) || g.ast.to_boolean_is_false(condition) {
+        // Generate only the block that the condition selects.
+        let taken = then_expression
+        if g.ast.to_boolean_is_true(condition) { g.begin_then(c) } else {
+            g.begin_else(c)
+            taken = else_expression
+        }
+        if g.is_test() { g.visit_in_same_test(taken) } else { g.visit_for_accumulator(taken) }
+    } else {
+        g.visit_for_test(condition, c.then_label, c.else_label, .Then)
+        let checks = g.hole_checks
+        g.begin_then(c)
+        g.visit_arm(then_expression, false)
+        let merged = g.hole_checks
+        g.hole_checks = checks
+        if !g.is_test() { g.b.jump(BC_JUMP, c.end_label) }
+        g.begin_else(c)
+        g.visit_arm(else_expression, true)
+        g.hole_checks = merged & g.hole_checks
+        if g.is_test() { g.set_consumed() }
+    }
+    g.end_conditional(c)
+}
+/// VisitConditionalChain and ConditionalChainControlFlowBuilder
+fn BytecodeGenerator.visit_conditional_chain(mut g: BytecodeGenerator, n: v8.ast.NodeId, entries: v8.ast.NodeList, else_expression: v8.ast.NodeId) {
+    let count = entries.len.to_u64() / 3
+    let end = g.b.new_label()
+    let then_slots: Vec<i32> = []
+    let else_slots: Vec<i32> = []
+    for i in 0..count {
+        then_slots.push(g.allocate_coverage_at(n, .Then, i))
+        else_slots.push(g.allocate_coverage_at(n, .Else, i))
+    }
+    let is_test = g.is_test()
+    let merged: u64 = 0xffff_ffff_ffff_ffff
+    let visit_else = true
+    for i in 0..count {
+        let condition = g.ast.node_at(entries, 3 * i)
+        let then_expression = g.ast.node_at(entries, 3 * i + 1)
+        let is_true = g.ast.to_boolean_is_true(condition)
+        let is_false = g.ast.to_boolean_is_false(condition)
+        let then_label = g.b.new_label()
+        let else_label = g.b.new_label()
+        let checks = g.hole_checks
+        if is_true {
+            // Generate then block unconditionally as always true.
+            visit_else = false
+            g.b.bind(then_label)
+            g.count_block(then_slots[i])
+            g.visit_arm(then_expression, true)
+            merged &= g.hole_checks
+            g.hole_checks = checks
+            break
+        }
+        if !is_false {
+            g.visit_for_test(condition, then_label, else_label, .Then)
+            checks = g.hole_checks
+            g.b.bind(then_label)
+            g.count_block(then_slots[i])
+            g.visit_arm(then_expression, false)
+            merged &= g.hole_checks
+            g.hole_checks = checks
+            if !is_test { g.b.jump(BC_JUMP, end) }
+        }
+        g.b.bind(else_label)
+        g.count_block(else_slots[i])
+        merged &= g.hole_checks
+    }
+    if visit_else { g.visit_arm(else_expression, true) }
+    g.hole_checks = merged
+    if is_test { g.set_consumed() }
+    g.b.bind(end)
+}
+
+// ---- objects
+
+fn BytecodeGenerator.visit_reg_exp_literal(mut g: BytecodeGenerator, pattern: v8.ast.StringId, flags: u32) {
+    let slot = g.b.feedback.add(SLOT_LITERAL)
+    let entry = g.b.string_entry(pattern)
+    g.b.out(BC_CREATE_REG_EXP_LITERAL, [entry, slot.to_i64(), flags.to_i64()])
+}
+/// ObjectLiteralBoilerplateBuilder::ComputeFlags
+pub fn object_literal_flags(l: v8.ast.ObjectLiteralData) -> u8 {
+    let flags: u8 = 0
+    if l.depth == .Shallow { flags |= LITERAL_IS_SHALLOW }
+    if l.needs_initial_allocation_site { flags |= LITERAL_NEEDS_INITIAL_ALLOCATION_SITE }
+    if l.fast_elements { flags |= LITERAL_FAST_ELEMENTS }
+    if l.has_null_prototype { flags |= LITERAL_HAS_NULL_PROTOTYPE }
+    flags
+}
+/// ArrayLiteralBoilerplateBuilder::ComputeFlags
+pub fn array_literal_flags(l: v8.ast.ArrayLiteralData) -> u8 { (if l.depth == .Shallow { LITERAL_IS_SHALLOW } else { 0u8 }) | (if l.needs_initial_allocation_site { LITERAL_NEEDS_INITIAL_ALLOCATION_SITE } else { 0u8 }) }
+
+/// `literal.__proto__ = value`, for `__proto__: value` in a literal
+fn BytecodeGenerator.build_set_prototype(mut g: BytecodeGenerator, mut context: MultipleEntryContext, literal: Register, value: v8.ast.NodeId) {
+    // __proto__:null is handled by CreateObjectLiteral.
+    if g.ast.is_null_literal(value) { return }
+    let args = g.b.new_register_list(2)
+    g.b.move_register(literal, args.at(0))
+    g.set_entered(mut context, false)
+    g.b.set_expression_position(g.ast.pos(value))
+    g.visit_for_register(value, args.at(1))
+    g.b.call_runtime(RT_INTERNAL_SET_PROTOTYPE, args)
+}
+fn BytecodeGenerator.visit_object_literal(mut g: BytecodeGenerator, n: v8.ast.NodeId, index: u64) {
+    g.ast.init_depth_and_flags(n)
+    let l = g.ast.object_literals[index]
+    // Fast path for the empty object literal which doesn't need an AllocationSite.
+    let count = l.properties.len.to_u64()
+    if count == 0 { return g.b.out0(BC_CREATE_EMPTY_OBJECT_LITERAL) }
+    let context = g.new_multiple_entry_context(if l.home_object.is_some() { g.ast.variable(l.home_object).scope } else { v8.ast.kNoScope })
+    // Deep-copy the literal boilerplate.
+    let flags = encode_literal_flags(object_literal_flags(l), l.fast_elements && l.depth == .Shallow && l.boilerplate_properties <= MAX_CLONED_SHALLOW_OBJECT_PROPERTIES)
+    let literal = g.b.new_register()
+    let i: u64 = 0
+    let clone = g.ast.object_property(l, 0).kind == .Spread
+    // Create literal object.
+    if clone {
+        let mark = g.register_mark()
+        let source = g.ast.object_property(l, 0).value
+        let from = g.visit_for_new_register(source)
+        let slot = g.b.feedback.add(SLOT_CLONE_OBJECT)
+        g.b.out(BC_CLONE_OBJECT, [from.op(), flags.to_i64(), slot.to_i64()])
+        g.b.store(literal)
+        i = 1
+        g.b.release_registers(mark)
+    } else {
+        // If constant properties is an empty fixed array, use a cached empty fixed array to ensure it's only added to the constant pool once.
+        let entry: i64 = 0
+        if l.boilerplate_properties == 0 { entry = g.b.singleton_entry(.EmptyObjectBoilerplateDescription) } else {
+            let deferred = g.b.deferred_entry()
+            g.object_literals.push(DeferredConstant { node: n, entry: deferred })
+            entry = deferred.to_i64()
+        }
+        let slot = g.b.feedback.add(SLOT_LITERAL)
+        g.b.out(BC_CREATE_OBJECT_LITERAL, [entry, slot.to_i64(), flags.to_i64()])
+        g.b.store(literal)
+    }
+    // Store computed values into the literal.
+    let accessors = new_accessor_table()
+    while i < count {
+        let p = g.ast.object_properties[g.ast.list_at(l.properties, i).to_u64()]
+        if p.is_computed_name { break }
+        i += 1
+        if !clone && p.kind != .Prototype && g.ast.is_compile_time_property(p) { continue }
+        let mark = g.register_mark()
+        match p.kind {
+            .Spread => v8.base.fatal<()>("a spread property has a computed name")
+            // MATERIALIZED_LITERAL needs a store like COMPUTED does; so does CONSTANT after a spread.
+            .Constant | .MaterializedLiteral | .Computed => {
+                // It is safe to use [[Put]] here because the boilerplate already contains computed properties with an uninitialized value.
+                let name = g.ast.string_literal(p.key)
+                let key = Register.invalid()
+                if name.is_none() {
+                    key = g.b.new_register()
+                    g.b.set_expression_position(g.ast.pos(p.key))
+                    g.visit_for_register(p.key, key)
+                }
+                g.set_entered(mut context, g.ast.is_concise_method_definition(p.value))
+                g.b.set_expression_position(g.ast.pos(p.value))
+                if p.emit_store {
+                    g.visit_for_accumulator(p.value)
+                    if name.is_some() {
+                        let slot = g.b.feedback.add(SLOT_DEFINE_NAMED_OWN)
+                        g.b.store_named(BC_DEFINE_NAMED_OWN_PROPERTY_IN_LITERAL, literal, name, slot)
+                    } else {
+                        let slot = g.b.feedback.add(SLOT_DEFINE_KEYED_OWN)
+                        g.b.out(BC_DEFINE_KEYED_OWN_PROPERTY, [literal.op(), key.op(), 0, slot.to_i64()])
+                    }
+                } else { g.visit_for_effect(p.value) }
+            }
+            .Prototype => g.build_set_prototype(mut context, literal, p.value)
+            .Getter => {
+                if p.emit_store {
+                    let k = accessors.index_of(g.ast, p.key)
+                    accessors.getters[k] = p.value.raw
+                }
+            }
+            .Setter => {
+                if p.emit_store {
+                    let k = accessors.index_of(g.ast, p.key)
+                    accessors.setters[k] = p.value.raw
+                }
+            }
+        }
+        g.b.release_registers(mark)
+    }
+    // Define accessors, using only a single call to the runtime for each pair of corresponding getters and setters.
+    g.set_entered(mut context, true)
+    for k in 0..accessors.keys.len() {
+        let mark = g.register_mark()
+        let args = g.b.new_register_list(5)
+        g.b.move_register(literal, args.at(0))
+        g.visit_for_register(accessors.keys[k], args.at(1))
+        g.visit_literal_accessor(v8.ast.NodeId { raw: accessors.getters[k] }, args.at(2))
+        g.visit_literal_accessor(v8.ast.NodeId { raw: accessors.setters[k] }, args.at(3))
+        // NONE
+        g.b.load_smi(0)
+        g.b.store(args.at(4))
+        g.b.call_runtime(RT_DEFINE_ACCESSOR_PROPERTY_UNCHECKED, args)
+        g.b.release_registers(mark)
+    }
+    // Object literals have two parts. The "static" part on the left contains no computed property names, and so we can compute its map ahead of time; see Runtime_CreateObjectLiteralBoilerplate. The second "dynamic" part starts with the first computed property name and continues with all properties to its right. All the code from above initializes the static component of the literal, and arranges for the map of the result to reflect the static order in which the keys appear. For the dynamic properties, we compile them into a series of "SetOwnProperty" runtime calls. This will preserve insertion order.
+    while i < count {
+        let p = g.ast.object_properties[g.ast.list_at(l.properties, i).to_u64()]
+        i += 1
+        let mark = g.register_mark()
+        g.build_dynamic_property(mut context, literal, p)
+        g.b.release_registers(mark)
+    }
+    if l.home_object.is_some() {
+        g.set_entered(mut context, true)
+        g.b.load(literal)
+        g.build_variable_assignment(l.home_object, .Init, false, false)
+    }
+    // Make sure to exit the scope before materialising the value into the accumulator to prevent the context scope from clobbering it.
+    g.set_entered(mut context, false)
+    g.b.load(literal)
+}
+/// ObjectLiteral::Property::IsCompileTimeValue
+fn v8.ast.Ast.is_compile_time_property(a: v8.ast.Ast, p: v8.ast.ObjectProperty) -> bool { p.kind == .Constant || p.kind == .MaterializedLiteral && a.is_compile_time_value(p.value) }
+/// One property behind the first computed name
+fn BytecodeGenerator.build_dynamic_property(mut g: BytecodeGenerator, mut context: MultipleEntryContext, literal: Register, p: v8.ast.ObjectProperty) {
+    let in_scope = g.ast.is_concise_method_definition(p.value) || g.ast.is_accessor_function_definition(p.value)
+    match p.kind {
+        .Prototype => g.build_set_prototype(mut context, literal, p.value)
+        .Constant | .Computed | .MaterializedLiteral => {
+            // Computed keys don't belong to the object literal scope (even if they're syntactically inside it).
+            if p.is_computed_name { g.set_entered(mut context, false) }
+            let key = g.b.new_register()
+            g.build_load_property_key(p.key, key)
+            g.set_entered(mut context, in_scope)
+            g.b.set_expression_position(g.ast.pos(p.value))
+            let flags: i64 = 0
+            if g.ast.needs_set_function_name(p.is_computed_name, p.value) && g.is_class_with_static_initializer(p.value) { g.visit_class_literal(p.value, key) } else {
+                if g.ast.needs_set_function_name(p.is_computed_name, p.value) { flags = DEFINE_KEYED_SET_FUNCTION_NAME }
+                g.visit_for_accumulator(p.value)
+            }
+            let slot = g.b.feedback.add(SLOT_DEFINE_KEYED_OWN_PROPERTY_IN_LITERAL)
+            g.b.out(BC_DEFINE_KEYED_OWN_PROPERTY_IN_LITERAL, [literal.op(), key.op(), flags, slot.to_i64()])
+        }
+        .Getter | .Setter => {
+            // Computed keys don't belong to the object literal scope (even if they're syntactically inside it).
+            if p.is_computed_name { g.set_entered(mut context, false) }
+            let args = g.b.new_register_list(4)
+            g.b.move_register(literal, args.at(0))
+            g.build_load_property_key(p.key, args.at(1))
+            g.set_entered(mut context, true)
+            g.b.set_expression_position(g.ast.pos(p.value))
+            g.visit_for_register(p.value, args.at(2))
+            g.b.load_smi(0)
+            g.b.store(args.at(3))
+            g.b.call_runtime(if p.kind == .Getter { RT_DEFINE_GETTER_PROPERTY_UNCHECKED } else { RT_DEFINE_SETTER_PROPERTY_UNCHECKED }, args)
+        }
+        .Spread => {
+            // TODO(olivf, chrome:1204540) This can be slower than the Babel translation. Should we compile this to a copying loop in bytecode?
+            let args = g.b.new_register_list(2)
+            g.b.move_register(literal, args.at(0))
+            g.b.set_expression_position(g.ast.pos(p.value))
+            g.set_entered(mut context, false)
+            g.visit_for_register(p.value, args.at(1))
+            g.b.call_runtime(RT_INLINE_COPY_DATA_PROPERTIES, args)
+        }
+    }
+}
+
+// ---- arrays
+
+/// SharedFeedbackSlot: made when it is first needed
+struct SharedSlot { kind: u32, slot: i64 = -1 }
+fn BytecodeGenerator.shared_slot(mut g: BytecodeGenerator, mut s: SharedSlot) -> i64 {
+    if s.slot < 0 { s.slot = g.b.feedback.add(s.kind).to_i64() }
+    s.slot
+}
+/// BuildFillArrayWithIterator
+fn BytecodeGenerator.build_fill_array_with_iterator(mut g: BytecodeGenerator, iterator: IteratorRecord, array: Register, index: Register, value: Register, value_slot: u64, element_slot: i64) {
+    let l = g.new_loop(v8.ast.kNoNode)
+    g.enter_loop(l)
+    // Call the iterator's .next() method. Break from the loop if the `done` property is truthy, otherwise load the value from the iterator result and append the argument.
+    g.build_iterator_next(iterator, value)
+    let done_slot = g.b.feedback.add(SLOT_LOAD_PROPERTY)
+    g.b.load_named_property(value, v8.ast.kDoneString, done_slot)
+    g.b.jump_if_true(.ConvertToBoolean, l.break_label)
+    // value value
+    g.b.load_named_property(value, v8.ast.kValueString, value_slot)
+    g.b.out(BC_STA_IN_ARRAY_LITERAL, [array.op(), index.op(), element_slot])
+    g.build_increment(index)
+    g.b.bind(l.continue_label)
+    g.leave_loop()
+    g.end_breakable(l.break_label, v8.ast.kNoNode)
+}
+/// `index++` where index is an integer register
+fn BytecodeGenerator.build_increment(mut g: BytecodeGenerator, index: Register) {
+    g.b.load(index)
+    g.b.unary_operation(.Inc)
+    g.b.store(index)
+}
+fn BytecodeGenerator.visit_array_literal(mut g: BytecodeGenerator, n: v8.ast.NodeId, index: u64) {
+    g.ast.init_depth_and_flags(n)
+    g.build_create_array_literal(g.ast.array_literals[index])
+}
+/// BuildCreateArrayLiteral for the arguments of a call: V8 passes no ArrayLiteral.
+fn BytecodeGenerator.build_arguments_array(mut g: BytecodeGenerator, elements: v8.ast.NodeList) {
+    let first_spread: i32 = -1
+    for i in 0..elements.len.to_u64() {
+        if g.ast.kind(g.ast.node_at(elements, i)) is .Spread { .. } {
+            first_spread = i.to_i32()
+            break
+        }
+    }
+    let l = v8.ast.ArrayLiteralData { values: elements, first_spread_index: first_spread }
+    if first_spread != 0 {
+        let index = g.ast.array_literals.len()
+        g.ast.array_literals.push(l)
+        let n = g.ast.add(v8.ast.kNoSourcePosition, .ArrayLiteral { index: index.to_u32() })
+        g.ast.init_depth_and_flags(n)
+        l = g.ast.array_literals[index]
+    }
+    g.build_create_array_literal(l)
+}
+fn BytecodeGenerator.build_create_array_literal(mut g: BytecodeGenerator, l: v8.ast.ArrayLiteralData) {
+    let mark = g.register_mark()
+    let array = g.b.new_register()
+    let index = g.b.new_register()
+    let element_slot = SharedSlot { kind: SLOT_STORE_IN_ARRAY_LITERAL }
+    let end = l.values.len.to_u64()
+    let current: u64 = 0
+    // A leading spread makes the array from the iterable; the length of the array is then where to go on.
+    if l.first_spread_index == 0 {
+        let .Spread { expression, .. } = g.ast.kind(g.ast.node_at(l.values, 0)) else { return v8.base.fatal<()>("not a spread") }
+        g.visit_for_accumulator(g.ast.node_at(l.values, 0))
+        g.b.set_expression_position(g.ast.pos(expression))
+        g.b.out0(BC_CREATE_ARRAY_FROM_ITERABLE)
+        g.b.store(array)
+        current = 1
+        if current != end {
+            let slot = g.b.feedback.add(SLOT_LOAD_PROPERTY)
+            g.b.load_named_property(array, v8.ast.kLengthString, slot)
+            g.b.store(index)
+        }
+    } else {
+        // There are some elements before the first (if any) spread, and we can use a boilerplate when creating the initial array from those elements.
+        if end == 0 {
+            // Empty array literal fast-path.
+            let slot = g.b.feedback.add(SLOT_LITERAL)
+            g.b.out(BC_CREATE_EMPTY_ARRAY_LITERAL, [slot.to_i64()])
+        } else {
+            // Create array literal from boilerplate.
+            let entry = g.b.deferred_entry()
+            g.array_literals.push(DeferredArray { literal: l, entry: entry })
+            let slot = g.b.feedback.add(SLOT_LITERAL)
+            let flags = encode_literal_flags(array_literal_flags(l), l.depth <= .Shallow && l.values.len <= MAX_CLONED_SHALLOW_ARRAY_ELEMENTS)
+            g.b.out(BC_CREATE_ARRAY_LITERAL, [entry.to_i64(), slot.to_i64(), flags.to_i64()])
+        }
+        g.b.store(array)
+        let first_spread_or_end = if l.first_spread_index > 0 { l.first_spread_index.to_u64() } else { end }
+        // Insert the missing non-constant elements, up until the first spread index, into the initial array (the remaining elements will be inserted below).
+        if l.is_simple { current = end } else {
+            while current < first_spread_or_end {
+                let e = g.ast.node_at(l.values, current)
+                current += 1
+                if g.ast.is_compile_time_value(e) { continue }
+                g.b.load_smi(current.to_i32() - 1)
+                g.b.store(index)
+                g.visit_for_accumulator(e)
+                let slot = g.shared_slot(mut element_slot)
+                g.b.out(BC_STA_IN_ARRAY_LITERAL, [array.op(), index.op(), slot])
+            }
+        }
+        if current != end {
+            // If there are remaining elements, prepare the index register to store the next element, which comes from the first spread.
+            g.b.load_smi(current.to_i32())
+            g.b.store(index)
+        }
+    }
+    // Now build insertions for the remaining elements from current to end.
+    let length_slot = SharedSlot { kind: SLOT_SET_NAMED_STRICT }
+    while current < end {
+        let e = g.ast.node_at(l.values, current)
+        current += 1
+        if g.ast.kind(e) is .Spread { expression, .. } {
+            let inner = g.register_mark()
+            g.b.set_expression_position(g.ast.pos(expression))
+            g.visit_for_accumulator(expression)
+            g.b.set_expression_position(g.ast.pos(expression))
+            let iterator = g.build_get_iterator_record(false)
+            let value = g.b.new_register()
+            let value_slot = g.b.feedback.add(SLOT_LOAD_PROPERTY)
+            // V8 makes a slot for .done here and then another one that it uses.
+            let _ = g.b.feedback.add(SLOT_LOAD_PROPERTY)
+            let slot = g.shared_slot(mut element_slot)
+            g.build_fill_array_with_iterator(iterator, array, index, value, value_slot, slot)
+            g.b.release_registers(inner)
+        } else if !g.ast.is_the_hole_literal(e) {
+            // literal[index++] = subexpr
+            g.visit_for_accumulator(e)
+            let slot = g.shared_slot(mut element_slot)
+            g.b.out(BC_STA_IN_ARRAY_LITERAL, [array.op(), index.op(), slot])
+            g.b.load(index)
+            // Only increase the index if we are not the last element.
+            if current != end {
+                g.b.unary_operation(.Inc)
+                g.b.store(index)
+            }
+        } else {
+            // literal.length = ++index
+            // length_slot is only used when there are holes.
+            g.build_increment(index)
+            let slot = g.shared_slot(mut length_slot)
+            g.b.store_named(BC_SET_NAMED_PROPERTY, array, v8.ast.kLengthString, slot.to_u64())
+        }
+    }
+    g.b.load(array)
+    g.b.release_registers(mark)
+}
+
+// ---- templates
+
+fn BytecodeGenerator.visit_get_template_object(mut g: BytecodeGenerator, n: v8.ast.NodeId) {
+    g.b.set_expression_position(g.ast.pos(n))
+    let entry = g.b.deferred_entry()
+    g.template_objects.push(DeferredConstant { node: n, entry: entry })
+    let slot = g.b.feedback.add(SLOT_LITERAL)
+    g.b.out(BC_GET_TEMPLATE_OBJECT, [entry.to_i64(), slot.to_i64()])
+}

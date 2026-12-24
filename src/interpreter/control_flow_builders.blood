@@ -1,0 +1,114 @@
+/// The labels and coverage counters that loops, switches, conditionals and try statements need.
+/// Port of V8 src/interpreter/control-flow-builders.h, src/interpreter/control-flow-builders.cc, src/interpreter/block-coverage-builder.h
+///
+/// V8's builders finish their work in destructors; here `end_*` does it.
+namespace v8
+
+/// BlockCoverageBuilder::kNoCoverageArraySlot
+pub const NO_COVERAGE_SLOT: i32 = -1
+
+fn BytecodeGenerator.add_coverage_slot(mut g: BytecodeGenerator, r: v8.ast.SourceRange) -> i32 {
+    if r.is_empty() { return NO_COVERAGE_SLOT }
+    g.coverage_slots.push(r)
+    g.coverage_slots.len().to_i32() - 1
+}
+/// AllocateBlockCoverageSlotIfEnabled
+pub fn BytecodeGenerator.allocate_coverage(mut g: BytecodeGenerator, n: v8.ast.NodeId, kind: v8.ast.SourceRangeKind) -> i32 {
+    if !g.block_coverage || n.is_none() { return NO_COVERAGE_SLOT }
+    let .Some(i) = g.ast.source_ranges.find(n) else { return NO_COVERAGE_SLOT }
+    let r = g.ast.source_ranges.ranges[i].range(kind)
+    g.add_coverage_slot(r)
+}
+/// AllocateNaryBlockCoverageSlotIfEnabled and AllocateConditionalChainBlockCoverageSlotIfEnabled
+pub fn BytecodeGenerator.allocate_coverage_at(mut g: BytecodeGenerator, n: v8.ast.NodeId, kind: v8.ast.SourceRangeKind, index: u64) -> i32 {
+    if !g.block_coverage { return NO_COVERAGE_SLOT }
+    let .Some(i) = g.ast.source_ranges.find(n) else { return NO_COVERAGE_SLOT }
+    let r = g.ast.source_ranges.ranges[i].ranges.range_at(kind, index)
+    g.add_coverage_slot(r)
+}
+/// BuildIncrementBlockCoverageCounterIfEnabled with a slot
+pub fn BytecodeGenerator.count_block(mut g: BytecodeGenerator, slot: i32) { if slot != NO_COVERAGE_SLOT { g.b.out(BC_INC_BLOCK_COUNTER, [slot.to_i64()]) } }
+/// BuildIncrementBlockCoverageCounterIfEnabled with a node
+pub fn BytecodeGenerator.count_block_of(mut g: BytecodeGenerator, n: v8.ast.NodeId, kind: v8.ast.SourceRangeKind) {
+    let slot = g.allocate_coverage(n, kind)
+    g.count_block(slot)
+}
+/// BlockCoverageBuilder::IncrementBlockCounter for a clause of a switch statement
+fn BytecodeGenerator.count_case(mut g: BytecodeGenerator, clause: u32) {
+    if !g.block_coverage { return }
+    let .Some(i) = g.ast.source_ranges.find_case_clause(clause) else { return }
+    let r = g.ast.source_ranges.ranges[i].range(.Body)
+    let slot = g.add_coverage_slot(r)
+    g.count_block(slot)
+}
+
+/// ~BreakableControlFlowBuilder. `node` is kNoNode where V8 builds one without coverage.
+pub fn BytecodeGenerator.end_breakable(mut g: BytecodeGenerator, break_label: BytecodeLabel, node: v8.ast.NodeId) {
+    g.b.bind(break_label)
+    g.count_block_of(node, .Continuation)
+}
+
+/// LoopBuilder
+@derive(Copy)
+pub struct LoopBuilder {
+    pub node: v8.ast.NodeId
+    pub break_label: BytecodeLabel
+    pub continue_label: BytecodeLabel
+    end_label: BytecodeLabel
+    header: BytecodeLoopHeader
+    body_slot: i32
+    position: i32
+}
+pub fn BytecodeGenerator.new_loop(mut g: BytecodeGenerator, node: v8.ast.NodeId) -> LoopBuilder {
+    LoopBuilder {
+        node: node, break_label: g.b.new_label(), continue_label: g.b.new_label(), end_label: g.b.new_label(), header: g.b.new_loop_header(),
+        body_slot: g.allocate_coverage(node, .Body), position: if node.is_none() { v8.ast.kNoSourcePosition } else { g.ast.pos(node) },
+    }
+}
+/// LoopScope: binds the header.
+pub fn BytecodeGenerator.enter_loop(mut g: BytecodeGenerator, l: LoopBuilder) {
+    g.b.bind_loop_header(l.header)
+    g.loops.push(l)
+}
+/// ~LoopScope with LoopBuilder::JumpToHeader. A loop that begins where its parent begins jumps to the end of the parent, which then jumps back.
+pub fn BytecodeGenerator.leave_loop(mut g: BytecodeGenerator) {
+    let .Some(l) = g.loops.try_pop() else { return v8.base.fatal<()>("no loop") }
+    let depth = g.loops.len()
+    g.b.bind(l.end_label)
+    if depth > 0 {
+        let parent = g.loops[depth - 1]
+        if g.b.writer.loop_headers[l.header.id.to_u64()] == g.b.writer.loop_headers[parent.header.id.to_u64()] { return g.b.jump(BC_JUMP, parent.end_label) }
+    }
+    let slot = g.b.feedback.add(SLOT_JUMP_LOOP)
+    g.b.jump_loop(l.header, if depth < MAX_OSR_URGENCY - 1 { depth } else { MAX_OSR_URGENCY - 1 }, l.position, slot)
+}
+/// FeedbackVector::kMaxOsrUrgency
+const MAX_OSR_URGENCY: u64 = 6
+
+/// ConditionalControlFlowBuilder
+@derive(Copy)
+pub struct ConditionalBuilder { node: v8.ast.NodeId, end_label: BytecodeLabel, pub then_label: BytecodeLabel, pub else_label: BytecodeLabel, then_slot: i32, else_slot: i32 }
+pub fn BytecodeGenerator.new_conditional(mut g: BytecodeGenerator, node: v8.ast.NodeId) -> ConditionalBuilder {
+    ConditionalBuilder { node: node, end_label: g.b.new_label(), then_label: g.b.new_label(), else_label: g.b.new_label(), then_slot: g.allocate_coverage(node, .Then), else_slot: g.allocate_coverage(node, .Else) }
+}
+pub fn BytecodeGenerator.begin_then(mut g: BytecodeGenerator, c: ConditionalBuilder) {
+    g.b.bind(c.then_label)
+    g.count_block(c.then_slot)
+}
+pub fn BytecodeGenerator.begin_else(mut g: BytecodeGenerator, c: ConditionalBuilder) {
+    g.b.bind(c.else_label)
+    g.count_block(c.else_slot)
+}
+pub fn BytecodeGenerator.end_conditional(mut g: BytecodeGenerator, c: ConditionalBuilder) {
+    if !g.b.label_is_bound(c.else_label) { g.b.bind(c.else_label) }
+    g.b.bind(c.end_label)
+    if g.ast.kind(c.node) is .IfStatement { .. } { g.count_block_of(c.node, .Continuation) }
+}
+
+/// SwitchBuilder
+pub struct SwitchBuilder { cases: Vec<BytecodeLabel>, pub default_label: BytecodeLabel, pub fall_through: BytecodeLabel, pub break_label: BytecodeLabel, pub table: Option<BytecodeJumpTable> }
+pub fn BytecodeGenerator.new_switch(mut g: BytecodeGenerator, cases: u64, table: Option<BytecodeJumpTable>) -> SwitchBuilder {
+    let labels: Vec<BytecodeLabel> = []
+    for _ in 0..cases { labels.push(g.b.new_label()) }
+    SwitchBuilder { cases: labels, default_label: g.b.new_label(), fall_through: g.b.new_label(), break_label: g.b.new_label(), table: table }
+}
