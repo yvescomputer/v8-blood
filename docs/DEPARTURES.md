@@ -6,7 +6,7 @@
   instead (Oilpan's `StickyUnmark` scheme, `heap/cppgc-internal`): a minor GC starts from roots plus remembered old objects.
 - One reserved region per isolate; page metadata and mark bitmaps live in side tables indexed by page number.
 - The remembered set records whole old objects (one bit in a side table plus a list), not slots.
-- Ephemerons are iterated to a fixpoint without V8's linear fallback. The list of dirty finalization registries is strong.
+- Ephemerons are iterated to a fixpoint without V8's linear fallback.
 - Marking and sweeping run on the calling thread, stop-the-world. No concurrent or incremental marking, no black allocation.
 - No pointer compression, sandbox, external pointer tables, read-only heap sharing or shared heap.
 
@@ -29,8 +29,8 @@
 - Optimized code: dependent code marks a flag in the Code object. There is no JS dispatch table (the slot is 0), no
   bytecode flushing and no bytecode wrapper object. LoadHandler has a fixed size.
 - Accessors of the runtime (`length` of arrays and so on) are AccessorInfo objects that name a function by a Smi id.
-- Lookups know no interceptors and no Wasm objects. Access checks compare security tokens; a denied access or an access
-  check callback traps as unimplemented, and so do ShadowRealm's wrapped functions and module namespaces.
+- Lookups know no interceptors and no Wasm objects. Access checks compare security tokens; the only access
+  check callback is the one of d8's tests.
 - `Object.assign` and spread use the general path (`copy_data_properties`), not FastAssign.
 - A failed store to a private member always throws. Context lookup traps where debug-evaluate's block lists would be used.
 - Error objects do not capture stack traces before there are frames.
@@ -109,6 +109,21 @@ Behaviour that is left out or done elsewhere:
 - Flags belong to an isolate, not to the process, and are not frozen. There is no `--help`, no flag hash, no `ResolveContradictionsWhenFuzzing` and no check of
   `DEFINE_REQUIREMENT`. `--stack-size` limits the native stack only. Values are those of a release build for x64 on Linux.
 - The bytecode decoder prints a constant that is not a string or a number as `<TYPE>`.
+
+## Promises, collections, buffers, modules
+- Microtasks: one loop in Blood stands for the CSA builtin RunMicrotasks and the C++ entry around it. A queue that belongs to a context
+  is found in a list on the side, not in the native context, and is never freed.
+- The collector cannot post a task. The cleanup task of finalization registries is posted before the next task is added and right after
+  a task ran, before its microtasks, which gives the order that V8 has with a platform that posts during the collection.
+- A minor collection keeps what survived one collection; V8 needs two. With --handle-weak-ref-weakly-in-minor-gc d8's minor
+  collection is a full one.
+- There is one thread: Atomics works with plain loads and stores, `Atomics.wait` can only time out, and there are no workers.
+- Builtins that V8 has twice (C++ and Torque, or fast and slow path with the same result) are here once.
+- Closures that promise builtins make (V8's Torque contexts) are builtin functions whose context holds the same slots.
+- Base64 and hex are decoded by the portable loops of simdutf, which V8 takes from third_party.
+- d8's module loader keeps one map per realm from type and path to module. WebAssembly modules, code caches and `--bundle-reprl` are
+  left out.
+- Everything that is only there for a debugger (the async event delegate, side effect checks, `await` prediction) is left out.
 
 ## RegExp
 Representation:

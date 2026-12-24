@@ -1,0 +1,406 @@
+/// Code coverage: how often each function, or each block of it, ran.
+/// Port of V8 src/debug/debug-coverage.h, src/debug/debug-coverage.cc, CoverageInfo of src/objects/debug-objects.h and
+/// src/builtins/internal-coverage.tq
+///
+/// The counters of a function are found by the unique id of its SharedFunctionInfo; V8 has them in its DebugInfo, which only the debugger
+/// needs otherwise. The binary modes can only be selected with the inspector and are not here.
+namespace v8
+
+/// debug::CoverageMode of the isolate
+pub const ISO_CODE_COVERAGE_MODE: u64 = 1456
+/// The address of a RootList with the CoverageInfos, or 0
+const ISO_COVERAGE_INFOS: u64 = 1464
+pub const COVERAGE_BEST_EFFORT: u64 = 0
+pub const COVERAGE_PRECISE_COUNT: u64 = 1
+pub const COVERAGE_BLOCK_COUNT: u64 = 2
+
+pub fn is_best_effort_code_coverage(iso: Iso) -> bool needs { std.Unsafe } { iso.g(ISO_CODE_COVERAGE_MODE) == COVERAGE_BEST_EFFORT }
+pub fn is_block_code_coverage(iso: Iso) -> bool needs { std.Unsafe } { iso.g(ISO_CODE_COVERAGE_MODE) == COVERAGE_BLOCK_COUNT }
+
+// ---- CoverageInfo: a ByteArray with a CoverageInfoSlot of three 32-bit words for each block: start, end and count
+
+const COVERAGE_SLOT_SIZE: u64 = 12
+
+/// SharedFunctionInfo::GetDebugInfo()->coverage_info(), or undefined
+fn coverage_info_of(iso: Iso, shared: Val) -> Val needs { Rt } {
+    let list = iso.g(ISO_COVERAGE_INFOS)
+    if list == 0 { return iso.undefined() }
+    let table = root_list_at(list).get(0)
+    let id = shared.u32_at(SHARED_FUNCTION_INFO_UNIQUE_ID).to_u64()
+    if id < fa_len(table) && has_type(fa_get(table, id), BYTE_ARRAY_TYPE) { fa_get(table, id) } else { iso.undefined() }
+}
+/// Debug::InstallCoverageInfo, unless the function has one already
+@overflow(wrap)
+pub fn install_coverage_info(iso: Iso, shared: Val, blocks: [v8.ast.SourceRange]) needs { Rt } {
+    if coverage_info_of(iso, shared) != iso.undefined() { return }
+    if iso.g(ISO_COVERAGE_INFOS) == 0 {
+        let list = RootList.new(iso)
+        let _ = list.push(iso.empty_fixed_array())
+        iso.s(ISO_COVERAGE_INFOS, list.address())
+    }
+    let info = new_byte_array(iso, blocks.len() * COVERAGE_SLOT_SIZE)
+    for i in 0..blocks.len() {
+        info.set_u32(coverage_slot(i), blocks[i].start.to_u32())
+        info.set_u32(coverage_slot(i) + 4, blocks[i].end.to_u32())
+        info.set_u32(coverage_slot(i) + 8, 0)
+    }
+    let list = root_list_at(iso.g(ISO_COVERAGE_INFOS))
+    list.set(0, fa_set_and_grow(iso, list.get(0), shared.u32_at(SHARED_FUNCTION_INFO_UNIQUE_ID).to_u64(), info))
+}
+fn coverage_slot(i: u64) -> u64 { FIXED_ARRAY_BASE_SIZE + i * COVERAGE_SLOT_SIZE }
+fn coverage_slot_count(info: Val) -> u64 needs { std.Unsafe } { byte_array_len(info) / COVERAGE_SLOT_SIZE }
+/// Debug::RemoveAllCoverageInfos
+fn remove_all_coverage_infos(iso: Iso) needs { Rt } { if iso.g(ISO_COVERAGE_INFOS) != 0 { root_list_at(iso.g(ISO_COVERAGE_INFOS)).set(0, iso.empty_fixed_array()) } }
+/// Builtin IncBlockCounter. A function can count without a CoverageInfo: they are deleted when best-effort coverage is selected again.
+@cold
+pub fn increment_block_counter(iso: Iso, f: Val, slot: u64) needs { Rt } {
+    let info = coverage_info_of(iso, function_shared(f))
+    if info == iso.undefined() { return }
+    check(slot < coverage_slot_count(info), "a slot of the CoverageInfo")
+    let count = info.u32_at(coverage_slot(slot) + 8)
+    info.set_u32(coverage_slot(slot) + 8, count.wrapping_add(1))
+}
+
+// ---- blocks
+
+@derive(Copy)
+pub struct CoverageBlock { pub start: i32, pub end: i32, pub count: u32 }
+pub struct CoverageFunction { pub start: i32, pub end: i32, pub count: u32, pub blocks: Vec<CoverageBlock> }
+pub struct CoverageScript { pub script: Val, pub functions: Vec<CoverageFunction> }
+
+/// HasNonEmptySourceRange
+fn CoverageFunction.has_source_range(f: CoverageFunction) -> bool { f.start < f.end && f.start >= 0 }
+/// CompareCoverageBlock: by the nesting of the blocks
+fn compare_blocks(a: CoverageBlock, b: CoverageBlock) -> Ordering { if a.start == b.start { b.end.cmp(a.end) } else { a.start.cmp(b.start) } }
+
+/// CoverageBlockIterator: a pass over the blocks of a function, which knows the blocks around the current one, and can delete blocks.
+struct BlockPass {
+    blocks: Vec<CoverageBlock>
+    nesting: Vec<CoverageBlock> = []
+    /// Indices plus one of the current block and of the last one that was kept
+    read: u64 = 0
+    write: u64 = 0
+    ended: bool = false
+    deleted: bool = false
+}
+fn new_pass(mut f: CoverageFunction) -> BlockPass {
+    BlockPass { blocks: std.mem.replace(mut f.blocks, []), nesting: [CoverageBlock { start: f.start, end: f.end, count: f.count }] }
+}
+fn BlockPass.has_next(p: BlockPass) -> bool { p.read < p.blocks.len() }
+fn BlockPass.next(mut p: BlockPass) -> bool {
+    if !p.has_next() {
+        if !p.ended { p.write_current() }
+        p.ended = true
+        return false
+    }
+    // If a block has been deleted, subsequent iteration moves trailing blocks to their updated position within the array.
+    p.write_current()
+    if p.read != 0 && !p.deleted { p.nesting.push(p.block()) }
+    p.deleted = false
+    p.read += 1
+    let start = p.block().start
+    while p.nesting.len() > 1 && p.parent().end <= start { let _ = p.nesting.try_pop() }
+    true
+}
+fn BlockPass.write_current(mut p: BlockPass) {
+    if p.deleted || p.read == 0 { return }
+    p.blocks[p.write] = p.block()
+    p.write += 1
+}
+fn BlockPass.block(p: BlockPass) -> CoverageBlock { p.blocks[p.read - 1] }
+fn BlockPass.parent(p: BlockPass) -> CoverageBlock { p.nesting[p.nesting.len() - 1] }
+fn BlockPass.has_sibling_or_child(p: BlockPass) -> bool { p.has_next() && p.blocks[p.read].start < p.parent().end }
+/// Ends the pass and gives the function what is left of its blocks.
+fn BlockPass.finish(move p: BlockPass, mut f: CoverageFunction) {
+    while p.next() {}
+    let blocks = move p.blocks
+    blocks.truncate(p.write)
+    f.blocks = move blocks
+}
+
+/// RewriteFunctionScopeCounter: the counter of the whole function is more reliable than the FeedbackVector's, which is imprecise for generators.
+fn rewrite_function_scope_counter(mut f: CoverageFunction) {
+    let p = new_pass(mut f)
+    if p.next() {
+        let b = p.block()
+        if b.start == v8.ast.kFunctionLiteralSourcePosition && b.end == v8.ast.kFunctionLiteralSourcePosition {
+            f.count = b.count
+            p.deleted = true
+        }
+    }
+    p.finish(mut f)
+}
+/// FilterAliasedSingletons: singleton ranges split existing full ranges and should never expand into a full range (crbug.com/v8/8237).
+fn filter_aliased_singletons(mut f: CoverageFunction) {
+    let p = new_pass(mut f)
+    // Advance once since we reference the previous block later.
+    let _ = p.next()
+    while p.next() { if p.block().end == v8.ast.kNoSourcePosition && p.block().start == p.blocks[p.read - 2].start { p.deleted = true } }
+    p.finish(mut f)
+}
+/// RewritePositionSingletonsToRanges: a position is a range up to the next sibling or the end of the parent.
+fn rewrite_position_singletons(mut f: CoverageFunction) {
+    let p = new_pass(mut f)
+    while p.next() {
+        let b = p.block()
+        if b.start >= f.end { p.deleted = true } else if b.end == v8.ast.kNoSourcePosition {
+            // Functions are special-cased because we never want the closing brace to be uncovered (crbug.com/v8/6661).
+            p.blocks[p.read - 1].end = if p.has_sibling_or_child() { p.blocks[p.read].start } else if p.nesting.len() == 1 { p.parent().end - 1 } else { p.parent().end }
+        }
+    }
+    p.finish(mut f)
+}
+/// MergeConsecutiveRanges
+fn merge_consecutive_ranges(mut f: CoverageFunction) {
+    let p = new_pass(mut f)
+    while p.next() {
+        let b = p.block()
+        if p.has_sibling_or_child() && p.blocks[p.read].start == b.end && p.blocks[p.read].count == b.count {
+            // Best-effort: this pass may miss mergeable siblings in the presence of child blocks.
+            p.blocks[p.read].start = b.start
+            p.deleted = true
+        }
+    }
+    p.finish(mut f)
+}
+/// MergeDuplicateRanges
+fn merge_duplicate_ranges(mut f: CoverageFunction) {
+    let p = new_pass(mut f)
+    while p.next() && p.has_next() {
+        let b = p.block()
+        let next = p.blocks[p.read]
+        if b.start != next.start || b.end != next.end { continue }
+        p.blocks[p.read].count = std.num.max(b.count, next.count)
+        p.deleted = true
+    }
+    p.finish(mut f)
+}
+/// MergeNestedRanges, FilterUncoveredRanges and FilterEmptyRanges
+fn delete_blocks(mut f: CoverageFunction, useless: (CoverageBlock, CoverageBlock) -> bool) {
+    let p = new_pass(mut f)
+    while p.next() { if useless(p.block(), p.parent()) { p.deleted = true } }
+    p.finish(mut f)
+}
+/// CollectBlockCoverage: takes the counts of the function's blocks, and sets them to zero.
+@overflow(wrap)
+fn collect_block_coverage(mut f: CoverageFunction, info: Val) needs { Rt } {
+    if f.has_source_range() {
+        for i in 0..coverage_slot_count(info) {
+            let at = coverage_slot(i)
+            f.blocks.push(CoverageBlock { start: info.u32_at(at).to_i32(), end: info.u32_at(at + 4).to_i32(), count: info.u32_at(at + 8) })
+        }
+        std.slice.sort_by(mut f.blocks, compare_blocks)
+        rewrite_function_scope_counter(mut f)
+        if f.blocks.len() != 0 {
+            filter_aliased_singletons(mut f)
+            rewrite_position_singletons(mut f)
+            // It's necessary to merge duplicate ranges prior to merging nested ones in order to avoid invalid transformations (crbug.com/827530).
+            merge_consecutive_ranges(mut f)
+            std.slice.sort_by(mut f.blocks, compare_blocks)
+            merge_duplicate_ranges(mut f)
+            delete_blocks(mut f, |b, parent| b.count == parent.count)
+            merge_consecutive_ranges(mut f)
+            delete_blocks(mut f, |b, parent| b.count == 0 && parent.count == 0)
+            delete_blocks(mut f, |b, _| b.start == b.end)
+        }
+    }
+    for i in 0..coverage_slot_count(info) { info.set_u32(coverage_slot(i) + 8, 0) }
+}
+
+// ---- functions
+
+/// SharedFunctionInfo::IsSubjectToDebugging
+fn is_subject_to_debugging(shared: Val) -> bool needs { std.Unsafe } { has_type(shared.f(SHARED_FUNCTION_INFO_SCRIPT), SCRIPT_TYPE) && script_is_user_javascript(shared.f(SHARED_FUNCTION_INFO_SCRIPT)) }
+/// FeedbackVector::AddToVectorsForProfilingTools: as long as coverage is precise, no feedback vector dies.
+pub fn add_to_vectors_for_profiling_tools(iso: Iso, vector: Val) needs { Rt } {
+    if !is_subject_to_debugging(vector.f(FEEDBACK_VECTOR_SHARED_FUNCTION_INFO)) { return }
+    iso.set_root(R_FEEDBACK_VECTORS_FOR_PROFILING_TOOLS, array_list_add(iso, iso.root(R_FEEDBACK_VECTORS_FOR_PROFILING_TOOLS), vector))
+}
+/// SharedToCounterMap::Add
+fn add_count(mut counts: Map<u64, u32>, shared: Val, count: u32) { let _ = counts.insert(shared.bits, (counts.get(shared.bits) ?? 0).saturating_add(count)) }
+/// CollectAndMaybeResetCounts
+fn collect_counts(iso: Iso) -> Map<u64, u32> needs { Rt } {
+    let counts: Map<u64, u32> = Map.new()
+    if !is_best_effort_code_coverage(iso) {
+        let list = iso.root(R_FEEDBACK_VECTORS_FOR_PROFILING_TOOLS)
+        for i in 0..al_len(list) {
+            let v = al_get(list, i)
+            add_count(mut counts, v.f(FEEDBACK_VECTOR_SHARED_FUNCTION_INFO), v.u32_at(FEEDBACK_VECTOR_INVOCATION_COUNT))
+            v.set_u32(FEEDBACK_VECTOR_INVOCATION_COUNT, 0)
+        }
+        return counts
+    }
+    free_linear_area(iso)
+    walk_objects(iso, |f| {
+        if is_js_function(f) && is_subject_to_debugging(function_shared(f)) {
+            let cell = function_feedback_cell(f)
+            let v = cell.f(FEEDBACK_CELL_VALUE)
+            if has_type(v, FEEDBACK_VECTOR_TYPE) { add_count(mut counts, function_shared(f), v.u32_at(FEEDBACK_VECTOR_INVOCATION_COUNT)) } else if has_type(v, CLOSURE_FEEDBACK_CELL_ARRAY_TYPE) {
+                // Without a feedback vector the function was executed at least once if some of its budget is gone.
+                let ran = sfi_is_compiled(function_shared(f)) && cell.u32_at(FEEDBACK_CELL_INTERRUPT_BUDGET) < interrupt_budget_for(iso, f)
+                add_count(mut counts, function_shared(f), if ran { 1 } else { 0 })
+            }
+        }
+    })
+    // Functions on the stack may not have used any of their budget yet.
+    let fp = iso.g(ISO_FRAME)
+    while fp != 0 {
+        let s = function_shared(frame_function(fp))
+        if is_subject_to_debugging(s) && (counts.get(s.bits) ?? 0) == 0 { add_count(mut counts, s, 1) }
+        fp = ld(fp)
+    }
+    counts
+}
+/// SharedFunctionInfoAndCount: `shared` is the index in a RootList.
+@derive(Copy)
+struct FunctionCount { shared: u64, count: u32, start: i32, end: i32, top_level: bool }
+/// By the start; the function with the higher end first, then the one of the script, then the one that ran more often.
+fn compare_functions(a: FunctionCount, b: FunctionCount) -> Ordering {
+    if a.start != b.start { return a.start.cmp(b.start) }
+    if a.end != b.end { return b.end.cmp(a.end) }
+    if a.top_level != b.top_level { return if a.top_level { .Less } else { .Greater } }
+    b.count.cmp(a.count)
+}
+/// StartPosition: with the word `function`
+fn coverage_start_position(iso: Iso, shared: Val) -> i32 needs { std.Unsafe } {
+    let offset = shared.u16_at(SHARED_FUNCTION_INFO_FUNCTION_TOKEN_OFFSET)
+    let start = sfi_start_position(iso, shared)
+    if offset == FUNCTION_TOKEN_OUT_OF_RANGE { start } else { start - offset.to_i32() }
+}
+/// Coverage::CollectPrecise and CollectBestEffort: the scripts that have coverage are put into `scripts` too, to keep them alive.
+pub fn collect_coverage(iso: Iso, scripts: RootList) -> Vec<CoverageScript> needs { Rt } {
+    let counts = collect_counts(iso)
+    let block_mode = is_block_code_coverage(iso)
+    let out: Vec<CoverageScript> = []
+    let infos = RootList.new(iso)
+    let list = iso.root(R_SCRIPT_LIST)
+    for i in 0..al_len(list) {
+        let w = wal_get(list, i)
+        if !w.is_weak() || !script_is_user_javascript(w.val()) { continue }
+        let _ = scripts.push(w.val())
+    }
+    for i in 0..scripts.len() {
+        let script = scripts.get(i)
+        infos.truncate(0)
+        let sorted: Vec<FunctionCount> = []
+        let shared_infos = script.f(SCRIPT_INFOS)
+        for k in 0..fa_len(shared_infos) {
+            let w = wfa_get(shared_infos, k)
+            if !w.is_weak() || !has_type(w.val(), SHARED_FUNCTION_INFO_TYPE) { continue }
+            let s = w.val()
+            sorted.push(FunctionCount {
+                shared: infos.push(s), count: counts.get(s.bits) ?? 0, start: coverage_start_position(iso, s), end: sfi_end_position(iso, s), top_level: sfi_flags(s) & SFI_TOP_LEVEL != 0,
+            })
+        }
+        std.slice.sort_by(mut sorted, compare_functions)
+        let functions = nested_functions(iso, infos, sorted, block_mode)
+        // Without functions the script has no coverage.
+        if functions.len() != 0 { out.push(CoverageScript { script, functions: move functions }) }
+    }
+    infos.release(iso)
+    out
+}
+/// The functions of a script that are interesting: they or the functions around them ran, or they have blocks.
+fn nested_functions(iso: Iso, infos: RootList, sorted: [FunctionCount], block_mode: bool) -> Vec<CoverageFunction> needs { Rt } {
+    let functions: Vec<CoverageFunction> = []
+    let nesting: Vec<u64> = []
+    for v in sorted {
+        // Find the correct outer function based on start position.
+        while nesting.len() != 0 && functions[nesting[nesting.len() - 1]].end <= v.start { let _ = nesting.try_pop() }
+        let count = if v.count != 0 && is_best_effort_code_coverage(iso) { 1 } else { v.count }
+        let f = CoverageFunction { start: v.start, end: v.end, count, blocks: [] }
+        let info = coverage_info_of(iso, infos.get(v.shared))
+        if block_mode && info != iso.undefined() { collect_block_coverage(mut f, info) }
+        let parent_is_covered = nesting.len() != 0 && functions[nesting[nesting.len() - 1]].count != 0
+        if f.has_source_range() && (count != 0 || parent_is_covered || f.blocks.len() != 0) {
+            nesting.push(functions.len())
+            functions.push(move f)
+        }
+    }
+    functions
+}
+/// Coverage::SelectMode
+pub fn select_coverage_mode(iso: Iso, mode: u64) needs { Rt } {
+    if mode != iso.g(ISO_CODE_COVERAGE_MODE) { collect_source_positions_for_all(iso) }
+    if mode == COVERAGE_BEST_EFFORT {
+        // Any following coverage recording will be at function granularity.
+        remove_all_coverage_infos(iso)
+        iso.set_root(R_FEEDBACK_VECTORS_FOR_PROFILING_TOOLS, iso.undefined())
+        iso.s(ISO_CODE_COVERAGE_MODE, mode)
+        return
+    }
+    let functions = RootList.new(iso)
+    let vectors = RootList.new(iso)
+    free_linear_area(iso)
+    walk_objects(iso, |o| {
+        if is_js_function(o) {
+            if has_type(function_feedback_cell(o).f(FEEDBACK_CELL_VALUE), CLOSURE_FEEDBACK_CELL_ARRAY_TYPE) { let _ = functions.push(o) }
+        } else if has_type(o, FEEDBACK_VECTOR_TYPE) {
+            o.set_u32(FEEDBACK_VECTOR_INVOCATION_COUNT, 0)
+            let _ = vectors.push(o)
+        }
+    })
+    // MaybeInitializeVectorListFromHeap: root all feedback vectors to avoid early collection.
+    if iso.root(R_FEEDBACK_VECTORS_FOR_PROFILING_TOOLS) == iso.undefined() {
+        iso.set_root(R_FEEDBACK_VECTORS_FOR_PROFILING_TOOLS, iso.root(R_EMPTY_ARRAY_LIST))
+        for i in 0..vectors.len() { add_to_vectors_for_profiling_tools(iso, vectors.get(i)) }
+    }
+    iso.s(ISO_CODE_COVERAGE_MODE, mode)
+    for i in 0..functions.len() { if sfi_is_compiled(function_shared(functions.get(i))) { let _ = ensure_feedback_vector(iso, functions.get(i)) } }
+    functions.release(iso)
+    vectors.release(iso)
+}
+/// Isolate::CollectSourcePositionsForAllBytecodeArrays: the coverage mode changes the bytecode, which later must be what it was.
+fn collect_source_positions_for_all(iso: Iso) needs { Rt } {
+    let infos = RootList.new(iso)
+    free_linear_area(iso)
+    walk_objects(iso, |o| { if has_type(o, SHARED_FUNCTION_INFO_TYPE) && sfi_is_compiled(o) && has_type(sfi_data(o), BYTECODE_ARRAY_TYPE) && is_subject_to_debugging(o) { let _ = infos.push(o) } })
+    for i in 0..infos.len() { ensure_source_positions(iso, infos.get(i)) }
+    infos.release(iso)
+}
+
+// ---- runtime functions for tests
+
+pub fn install_coverage_runtime(iso: Iso) needs { Rt } {
+    let e = entry_id()
+    set_runtime_function(iso, RT_DEBUG_COLLECT_COVERAGE, Sys.runtime_entry(e, |i, move _a| runtime_debug_collect_coverage(i)))
+    set_runtime_function(iso, RT_DEBUG_TOGGLE_PRECISE_COVERAGE, Sys.runtime_entry(e, |i, move a| toggle_coverage(i, a, COVERAGE_PRECISE_COUNT)))
+    set_runtime_function(iso, RT_DEBUG_TOGGLE_BLOCK_COVERAGE, Sys.runtime_entry(e, |i, move a| toggle_coverage(i, a, COVERAGE_BLOCK_COUNT)))
+}
+fn toggle_coverage(iso: Iso, a: RuntimeArgs, mode: u64) -> Val needs { Rt } {
+    select_coverage_mode(iso, if a.arg(0) == iso.boolean(true) { mode } else { COVERAGE_BEST_EFFORT })
+    iso.undefined()
+}
+/// Runtime_DebugCollectCoverage: an array with an array of ranges for each script
+fn runtime_debug_collect_coverage(iso: Iso) -> Val needs { Rt } {
+    let scripts = RootList.new(iso)
+    let coverage = collect_coverage(iso, scripts)
+    let out = new_fixed_array(iso, coverage.len())
+    let source_name = intern(iso, "script")
+    for i in 0..coverage.len() {
+        let ranges = iso.empty_fixed_array()
+        let n: u64 = 0
+        for f in coverage[i].functions {
+            ranges = fa_set_and_grow(iso, ranges, n, range_object(iso, CoverageBlock { start: f.start, end: f.end, count: f.count }))
+            n += 1
+            for b in f.blocks {
+                ranges = fa_set_and_grow(iso, ranges, n, range_object(iso, b))
+                n += 1
+            }
+        }
+        let a = new_js_array_with_elements(iso, ranges, PACKED_ELEMENTS, n)
+        add_property(iso, a, source_name, coverage[i].script.f(SCRIPT_SOURCE), NONE)
+        fa_set(iso, out, i, a)
+    }
+    scripts.release(iso)
+    new_js_array_with_elements(iso, out, PACKED_ELEMENTS, coverage.len())
+}
+/// MakeRangeObject
+fn range_object(iso: Iso, b: CoverageBlock) -> Val needs { Rt } {
+    let m = map_transition_to_prototype(iso, ensure_initial_map(iso, ctx_get(native_context(iso), NC_OBJECT_FUNCTION)), iso.null())
+    let o = new_js_object_from_map(iso, m)
+    add_property(iso, o, intern(iso, "start"), smi(b.start), NONE)
+    add_property(iso, o, intern(iso, "end"), smi(b.end), NONE)
+    add_property(iso, o, intern(iso, "count"), new_number(iso, b.count.to_f64()), NONE)
+    o
+}

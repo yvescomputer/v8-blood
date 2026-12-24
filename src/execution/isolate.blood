@@ -86,6 +86,8 @@ pub const ISO_SECOND_RESULT: u64 = 736
 /// The number of the builtin Object.prototype.toString, which messages look for.
 pub const ISO_OBJECT_TO_STRING_BUILTIN: u64 = 744
 pub const ISO_FREE_LIST: u64 = 1024
+/// After the free lists. The native context that the embedder or a microtask entered last. What keeps it alive is whoever entered it.
+pub const ISO_ENTERED_CONTEXT: u64 = 1440
 /// Entries of the runtime functions, by their RT_* number.
 pub const ISO_RUNTIME: u64 = 0x600
 pub const ISO_ROOTS: u64 = 0x2000
@@ -185,14 +187,12 @@ pub fn enter_thread(iso: Iso) needs { Rt } {
     // The main thread's stack size is the rlimit; it can be unlimited. Use at most 4 MB and leave a quarter of a small stack.
     let usable = if size / 4 * 3 > 0x40_0000 { 0x40_0000 } else { size / 4 * 3 }
     let limit = base + size - usable
-    // --stack-size, when it is given, is the size of the register stack, where the frames of JS functions are. Native frames of
+    // --stack-size is the size of the register stack, where the frames of JS functions are. Native frames of
     // the parser and the builtins are a multiple of V8's, so the native stack gets NATIVE_STACK_FACTOR times as much.
     // StackGuard::ThreadLocal::Initialize: as V8 counts it, from here on.
     let wanted = flag_int(iso, FLAG_STACK_SIZE).to_u64() * 1024
-    if wanted != FLAG_DEFAULTS[FLAG_STACK_SIZE] * 1024 {
-        limit = std.num.max(limit, current_sp(iso) - wanted * NATIVE_STACK_FACTOR)
-        if wanted < REGISTER_STACK_BYTES - REGISTER_STACK_RESERVE { iso.s(ISO_REGISTERS_LIMIT, iso.g(ISO_REGISTERS_BASE) - wanted) }
-    }
+    if wanted != FLAG_DEFAULTS[FLAG_STACK_SIZE] * 1024 { limit = std.num.max(limit, current_sp(iso) - wanted * NATIVE_STACK_FACTOR) }
+    if wanted < REGISTER_STACK_BYTES - REGISTER_STACK_RESERVE { iso.s(ISO_REGISTERS_LIMIT, iso.g(ISO_REGISTERS_BASE) - wanted) }
     iso.s(ISO_STACK_LIMIT, limit)
 }
 
@@ -229,10 +229,15 @@ pub fn throw_stack_overflow(iso: Iso) needs { Rt } fails { JsThrow } {
     throw(iso, e)?
 }
 
-/// Isolate::Throw. Sets the pending exception and fails.
+/// Isolate::Throw. Sets the pending exception and fails. The message tells where the innermost function is.
 @cold
-pub fn throw(iso: Iso, exception: Val) needs { Rt } fails { JsThrow } {
-    if exception != iso.root(R_TERMINATION_EXCEPTION) && iso.g(ISO_BOOTSTRAPPING) == 0 { iso.set_root(R_PENDING_MESSAGE, new_message(iso, exception)) }
+pub fn throw(iso: Iso, exception: Val) needs { Rt } fails { JsThrow } { throw_from(iso, exception, compute_location(iso))? }
+/// Isolate::ThrowInternal with a location, which may be missing
+@cold
+pub fn throw_from(iso: Iso, exception: Val, l: MessageLocation) needs { Rt } fails { JsThrow } {
+    if exception != iso.root(R_TERMINATION_EXCEPTION) && iso.g(ISO_BOOTSTRAPPING) == 0 {
+        iso.set_root(R_PENDING_MESSAGE, if l.script == NO_VAL { new_message(iso, exception) } else { message_at(iso, exception, l) })
+    }
     iso.set_root(R_PENDING_EXCEPTION, exception)
     fail JsThrow {}
 }
