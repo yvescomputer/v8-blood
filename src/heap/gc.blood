@@ -275,54 +275,80 @@ pub fn trim_tail(iso: Iso, v: Val, old_size: u64, new_size: u64) needs { Rt } {
 
 // ---- memory outside the heap that heap objects own
 
-/// Registers `bytes` at `store` (from allocate_backing_store) as owned by `owner`, and by whoever else registers it.
+// What is in front of a backing store. Isolates can share a store, so its count of references changes atomically.
+const STORE_HEADER: u64 = 32
+/// BackingStore::byte_length, the size that is in use
+pub const STORE_LENGTH: u64 = 8
+const STORE_REFS: u64 = 16
+/// BackingStore::is_shared and is_resizable_by_js
+pub const STORE_FLAGS: u64 = 24
+pub const STORE_MAX_LENGTH: u64 = 32
+pub const STORE_IS_SHARED: u64 = 1
+pub const STORE_IS_RESIZABLE: u64 = 2
+
+// An entry of ISO_BACKING_STORES: the owner, the store, and the bytes that count for it in this isolate
+const STORE_ENTRY: u64 = 3
+
+/// Registers `store` (from allocate_backing_store) as owned by `owner`, and by whoever else registers it.
 pub fn register_backing_store(iso: Iso, owner: Val, store: u64) needs { Rt } {
     let list = iso.addr + ISO_BACKING_STORES
-    st(store - 16, ld(store - 16) + 1)
+    let bytes = ld(store - STORE_LENGTH)
+    hold_backing_store(iso, store)
     rv_push(list, owner.bits)
     rv_push(list, store)
-    iso.s(ISO_EXTERNAL_BYTES, iso.g(ISO_EXTERNAL_BYTES) + ld(store - 8))
+    rv_push(list, bytes)
+    iso.s(ISO_EXTERNAL_BYTES, iso.g(ISO_EXTERNAL_BYTES) + bytes)
 }
 
-/// Zeroed memory with a reference count (0 until registered) and its size in front. 0 if there is none left.
+/// Zeroed memory with a header, whose count of references is 0 until it is registered. 0 if there is none left.
 pub fn allocate_backing_store(bytes: u64) -> u64 needs { Rt } {
-    let p = Sys.calloc(1, bytes + 16)
+    let p = Sys.calloc(1, bytes + STORE_HEADER)
     if p == 0 { return 0 }
-    st(p + 8, bytes)
-    p + 16
+    let store = p + STORE_HEADER
+    st(store - STORE_LENGTH, bytes)
+    st(store - STORE_MAX_LENGTH, bytes)
+    store
+}
+/// Copies a std::shared_ptr<BackingStore>, and drops one.
+pub fn hold_backing_store(iso: Iso, store: u64) needs { Rt } { let _ = atomic_count(iso, store - STORE_REFS, 1) }
+pub fn release_backing_store(iso: Iso, store: u64) needs { Rt } {
+    if atomic_count(iso, store - STORE_REFS, -1) != 0 { return }
+    if ld(store - STORE_FLAGS) & STORE_IS_SHARED != 0 { futex_forget_store(iso, store) }
+    Sys.free(store - STORE_HEADER)
 }
 
-/// ArrayBufferSweeper::Detach: `owner` gives the store up without freeing it.
+/// ArrayBufferSweeper::Detach: `owner` gives the store up.
 pub fn detach_backing_store(iso: Iso, owner: Val, store: u64) needs { Rt } {
     let list = iso.addr + ISO_BACKING_STORES
     let i: u64 = 0
     while i < rv_len(list) {
         if rv_get(list, i) == owner.bits && rv_get(list, i + 1) == store {
             remove_store_entry(iso, i)
-            st(store - 16, ld(store - 16) - 1)
-            return
+            return release_backing_store(iso, store)
         }
-        i += 2
+        i += STORE_ENTRY
     }
 }
 
-/// Heap::ResizeArrayBufferExtension: sets the size that counts for `store`, for all that registered it.
-pub fn resize_backing_store(iso: Iso, store: u64, bytes: u64) needs { Rt } {
-    let refs = ld(store - 16)
-    iso.s(ISO_EXTERNAL_BYTES, iso.g(ISO_EXTERNAL_BYTES) + bytes * refs - ld(store - 8) * refs)
-    st(store - 8, bytes)
+/// Heap::ResizeArrayBufferExtension: what counts for `store` in this isolate is its new size.
+pub fn resize_backing_store(iso: Iso, store: u64) needs { Rt } {
+    let list = iso.addr + ISO_BACKING_STORES
+    let bytes = ld(store - STORE_LENGTH)
+    let i: u64 = 0
+    while i < rv_len(list) {
+        if rv_get(list, i + 1) == store {
+            iso.s(ISO_EXTERNAL_BYTES, iso.g(ISO_EXTERNAL_BYTES) - rv_get(list, i + 2) + bytes)
+            rv_set(list, i + 2, bytes)
+        }
+        i += STORE_ENTRY
+    }
 }
-pub fn free_backing_store(store: u64) needs { Rt } { Sys.free(store - 16) }
 
 fn remove_store_entry(iso: Iso, i: u64) needs { Rt } {
     let list = iso.addr + ISO_BACKING_STORES
-    iso.s(ISO_EXTERNAL_BYTES, iso.g(ISO_EXTERNAL_BYTES) - ld(rv_get(list, i + 1) - 8))
-    let s = rv_pop(list)
-    let o = rv_pop(list)
-    if i < rv_len(list) {
-        rv_set(list, i, o)
-        rv_set(list, i + 1, s)
-    }
+    iso.s(ISO_EXTERNAL_BYTES, iso.g(ISO_EXTERNAL_BYTES) - rv_get(list, i + 2))
+    let last: [u64; 3] = [rv_pop(list), rv_pop(list), rv_pop(list)]
+    if i < rv_len(list) { for j in 0..STORE_ENTRY { rv_set(list, i + j, last[2 - j]) } }
 }
 
 fn sweep_backing_stores(iso: Iso) needs { Rt } {
@@ -330,13 +356,11 @@ fn sweep_backing_stores(iso: Iso) needs { Rt } {
     let i: u64 = 0
     while i < rv_len(list) {
         if is_marked(iso, Val { bits: rv_get(list, i) }) {
-            i += 2
+            i += STORE_ENTRY
         } else {
             let store = rv_get(list, i + 1)
             remove_store_entry(iso, i)
-            let refs = ld(store - 16) - 1
-            st(store - 16, refs)
-            if refs == 0 { free_backing_store(store) }
+            release_backing_store(iso, store)
         }
     }
 }
@@ -345,11 +369,9 @@ fn sweep_backing_stores(iso: Iso) needs { Rt } {
 pub fn free_heap(iso: Iso) needs { Rt } {
     let stores = iso.addr + ISO_BACKING_STORES
     while rv_len(stores) > 0 {
-        let store = rv_pop(stores)
-        let _ = rv_pop(stores)
-        let refs = ld(store - 16) - 1
-        st(store - 16, refs)
-        if refs == 0 { free_backing_store(store) }
+        let store = rv_get(stores, rv_len(stores) - 2)
+        remove_store_entry(iso, rv_len(stores) - STORE_ENTRY)
+        release_backing_store(iso, store)
     }
     let lists = iso.addr + ISO_ROOT_LISTS
     for i in 0..rv_len(lists) {

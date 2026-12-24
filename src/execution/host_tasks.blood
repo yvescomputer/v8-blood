@@ -1,5 +1,5 @@
 /// The foreground task runner of an isolate: what V8 leaves to the platform of the embedder.
-/// Port of the parts of V8 src/libplatform/default-foreground-task-runner.cc that one thread needs
+/// Port of the parts of V8 src/libplatform/default-foreground-task-runner.cc that one thread needs; task_runner.blood has the rest.
 ///
 /// A task is an entry `Sys.runtime_entry(e, |i, move a| ..)`, which gets the task's data. The embedder pumps the tasks with
 /// `run_foreground_task`; the engine posts Atomics.waitAsync's results and the cleanup of finalization registries here.
@@ -21,13 +21,9 @@ pub fn monotonic_nanoseconds(iso: Iso) -> f64 needs { Rt } {
     let _ = Sys.clock_gettime(CLOCK_MONOTONIC, mut t)
     t[0].to_f64() * 1e9 + t[1].to_f64()
 }
-/// Sleeps for that long, or less if a signal comes.
-pub fn sleep_nanoseconds(iso: Iso, ns: f64) needs { Rt } {
-    if ns <= 0.0 { return }
-    let n = std.num.min(ns, 1e17).to_u64()
-    let t: [i64; 2] = [(n / 1_000_000_000).to_i64(), (n % 1_000_000_000).to_i64()]
-    let _ = Sys.nanosleep(t, 0)
-}
+/// platform::MessageLoopBehavior: what `run_foreground_task` does if no task can run now
+@derive(Copy, Eq)
+pub enum WhenIdle { Return, WaitForDelayedTask, WaitForWork }
 
 fn new_task(iso: Iso, entry: u64, data: Val, due: f64) -> Val needs { Rt } {
     let t = new_fixed_array(iso, TASK_LENGTH)
@@ -85,15 +81,18 @@ fn move_expired_tasks(iso: Iso) needs { Rt } {
         append_task(iso, t)
     }
 }
-/// platform::PumpMessageLoop: runs the next task and then the microtasks. False if there is none. With `wait` it sleeps until the
-/// next delayed task is due, so false then means that no task is left at all. Fails on termination only.
-pub fn run_foreground_task(iso: Iso, wait: bool) -> bool needs { Rt } fails { JsThrow } {
+/// platform::PumpMessageLoop: runs the next task and then the microtasks. False if there is none. WaitForDelayedTask sleeps until the next
+/// delayed task is due, so false then means that no task is left at all; WaitForWork sleeps until there is a task, which another thread
+/// may have to post. Fails on termination only.
+pub fn run_foreground_task(iso: Iso, idle: WhenIdle) -> bool needs { Rt } fails { JsThrow } {
     post_finalization_registry_cleanup_task(iso)
+    take_posted_tasks(iso)
     move_expired_tasks(iso)
     while async_root(iso, ASYNC_ROOT_TASKS) == iso.undefined() {
         let delayed = async_root(iso, ASYNC_ROOT_DELAYED_TASKS)
-        if !wait || delayed == iso.undefined() { return false }
-        sleep_nanoseconds(iso, number_value(fa_get(delayed, TASK_DUE)) - monotonic_nanoseconds(iso))
+        if idle == .Return || (idle == .WaitForDelayedTask && delayed == iso.undefined()) { return false }
+        wait_for_posted_task(iso, if delayed == iso.undefined() { std.f64.INFINITY } else { number_value(fa_get(delayed, TASK_DUE)) })
+        take_posted_tasks(iso)
         move_expired_tasks(iso)
     }
     let t = async_root(iso, ASYNC_ROOT_TASKS)
@@ -108,5 +107,5 @@ pub fn run_foreground_task(iso: Iso, wait: bool) -> bool needs { Rt } fails { Js
 /// Runs the microtasks and then every task there is, and the ones they post, also the delayed ones.
 pub fn run_all_tasks(iso: Iso) needs { Rt } fails { JsThrow } {
     perform_microtask_checkpoint(iso)?
-    while run_foreground_task(iso, true)? {}
+    while run_foreground_task(iso, .WaitForDelayedTask)? {}
 }

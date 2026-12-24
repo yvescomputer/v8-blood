@@ -1,6 +1,4 @@
 /// The builtins of Atomics. Port of V8 src/builtins/builtins-sharedarraybuffer-gen.cc and src/builtins/builtins-sharedarraybuffer.cc
-///
-/// One thread runs JavaScript in an isolate and no buffer is shared between isolates, so plain loads and stores are atomic here.
 namespace v8
 
 enum AtomicOp { Add, Sub, And, Or, Xor, Exchange }
@@ -68,7 +66,7 @@ fn atomics_store(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
     let v = atomics_value(iso, array, a.arg(iso, 2))?
     let p = atomics_address(iso, array, i, true, "Atomics.store")?
     let kind = map_elements_kind(array.map())
-    typed_store_bits(p, 1 << elements_kind_shift(kind), typed_bits_of_value(kind, v))
+    let _ = atomic_exchange(iso, p, 1 << elements_kind_shift(kind), typed_bits_of_value(kind, v))
     v
 }
 /// AtomicBinopBuiltinCommon and AtomicsExchange
@@ -81,16 +79,27 @@ fn atomics_modify(iso: Iso, a: Args, op: AtomicOp, method: str) -> Val needs { R
     let kind = map_elements_kind(array.map())
     let size = 1 << elements_kind_shift(kind)
     let x = typed_bits_of_value(kind, v)
-    let old = typed_load_bits(p, size)
-    typed_store_bits(p, size, match op {
-        .Add => old + x,
-        .Sub => old - x,
-        .And => old & x,
-        .Or => old | x,
-        .Xor => old ^ x,
-        .Exchange => x,
-    })
+    let old = match op {
+        .Add => atomic_add(iso, p, size, x),
+        .Sub => atomic_add(iso, p, size, 0 - x),
+        .Exchange => atomic_exchange(iso, p, size, x),
+        _ => atomic_bitwise(iso, p, size, x, op),
+    }
     typed_value_of_bits(iso, kind, old)
+}
+/// What ATOMIC_BINOP_CASE does for the operations that need the old value: tries until nobody else wrote in the meantime.
+fn atomic_bitwise(iso: Iso, p: u64, size: u64, x: u64, op: AtomicOp) -> u64 needs { Rt } {
+    let old = typed_load_bits(p, size)
+    loop {
+        let new = match op {
+            .And => old & x,
+            .Or => old | x,
+            _ => old ^ x,
+        }
+        let seen = atomic_compare_exchange(iso, p, size, old, new)
+        if seen == old { return old }
+        old = seen
+    }
 }
 /// AtomicsCompareExchange
 fn atomics_compare_exchange(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
@@ -101,9 +110,7 @@ fn atomics_compare_exchange(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThr
     let p = atomics_address(iso, array, i, true, "Atomics.compareExchange")?
     let kind = map_elements_kind(array.map())
     let size = 1 << elements_kind_shift(kind)
-    let old = typed_load_bits(p, size)
-    let unused = 64 - size * 8
-    if (typed_bits_of_value(kind, expected) << unused) >> unused == old { typed_store_bits(p, size, typed_bits_of_value(kind, replacement)) }
+    let old = atomic_compare_exchange(iso, p, size, typed_bits_of_value(kind, expected), typed_bits_of_value(kind, replacement))
     typed_value_of_bits(iso, kind, old)
 }
 /// ES #sec-atomics.islockfree
@@ -149,8 +156,8 @@ fn atomics_wait(iso: Iso, a: Args, is_async: bool) -> Val needs { Rt } fails { J
     }
     if !is_async && !atomics_wait_allowed(iso) { return type_error<Val>(iso, .AtomicsOperationNotAllowed, [new_string(iso, "Atomics.wait")])? }
     let p = waitable_address(array, i)
-    let equal = typed_load_bits(p, 1 << elements_kind_shift(kind)) == expected
-    if is_async { futex_wait_async(iso, view_buffer(array), p, equal, timeout)? } else { futex_wait_sync(iso, equal, timeout) }
+    let size = 1 << elements_kind_shift(kind)
+    if is_async { futex_wait_async(iso, view_buffer(array), p, size, expected, timeout)? } else { futex_wait_sync(iso, p, size, expected, timeout)? }
 }
 /// Isolate::allow_atomics_wait
 pub fn atomics_wait_allowed(iso: Iso) -> bool needs { Rt } { async_root(iso, ASYNC_ROOT_ATOMICS_WAIT_FORBIDDEN) == iso.undefined() }

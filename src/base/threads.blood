@@ -1,0 +1,58 @@
+/// Threads, mutexes, condition variables, and atomic operations on memory that threads share.
+/// Port of the parts of V8 src/base/platform/mutex.h, condition-variable.cc, platform-posix.cc (Thread) and src/base/atomicops.h
+///
+/// Everything here is an address in memory from `shared_block`, because a Blood value has one owner. A mutex and a condition variable of
+/// zeros are ready to use, as with PTHREAD_MUTEX_INITIALIZER on Linux.
+namespace v8
+
+pub const MUTEX_SIZE: u64 = 64
+pub const CONDITION_SIZE: u64 = 64
+
+/// Zeroed memory that lives until `Sys.free`
+pub fn shared_block(bytes: u64) -> u64 needs { Rt } {
+    let p = Sys.calloc(1, bytes)
+    if p == 0 { fatal<u64>("out of memory") } else { p }
+}
+pub fn lock_mutex(m: u64) needs { Rt } { check(Sys.pthread_mutex_lock(m) == 0, "pthread_mutex_lock") }
+pub fn unlock_mutex(m: u64) needs { Rt } { check(Sys.pthread_mutex_unlock(m) == 0, "pthread_mutex_unlock") }
+pub fn notify_one(c: u64) needs { Rt } { let _ = Sys.pthread_cond_signal(c) }
+pub fn notify_all(c: u64) needs { Rt } { let _ = Sys.pthread_cond_broadcast(c) }
+/// ConditionVariable::Wait. It can wake without a reason.
+pub fn wait_condition(c: u64, m: u64) needs { Rt } { check(Sys.pthread_cond_wait(c, m) == 0, "pthread_cond_wait") }
+/// ConditionVariable::WaitFor, with the end in nanoseconds of the monotonic clock
+pub fn wait_condition_until(c: u64, m: u64, end_ns: f64) needs { Rt } {
+    let ns = std.num.max(end_ns, 0.0)
+    let seconds = (ns / 1e9).trunc()
+    let t: [i64; 2] = [std.num.min(seconds, 4e9).to_i64(), std.num.min(ns - seconds * 1e9, 999_999_999.0).to_i64()]
+    let r = Sys.pthread_cond_clockwait(c, m, 1, t)
+    // ETIMEDOUT
+    check(r == 0 || r == 110, "pthread_cond_clockwait")
+}
+
+/// Thread::Start: runs a function that C can call, `entry(arg)`, on a new thread with `stack` bytes of stack. None if there can't be one.
+pub fn start_thread(entry: u64, arg: u64, stack: u64) -> Option<u64> needs { Rt } {
+    let block = shared_block(128)
+    let attr = block + 8
+    check(Sys.pthread_attr_init(attr) == 0, "pthread_attr_init")
+    check(Sys.pthread_attr_setstacksize(attr, stack) == 0, "pthread_attr_setstacksize")
+    let r = Sys.pthread_create(block, attr, entry, arg)
+    let _ = Sys.pthread_attr_destroy(attr)
+    let thread = ld(block)
+    Sys.free(block)
+    if r == 0 { .Some(thread) } else { .None }
+}
+/// Thread::Join
+pub fn join_thread(thread: u64) needs { Rt } { check(Sys.pthread_join(thread, 0) == 0, "pthread_join") }
+
+// ---- atomic operations, on 1, 2, 4 or 8 bytes. Loads need nothing special on x64; a store is an exchange.
+
+@inline(always)
+fn atomic_stub(iso: Iso, op: u64, size: u64) -> u64 needs { std.Unsafe } { iso.g(ISO_STUBS) + ATOMIC_STUBS_OFFSET + (op * 4 + size.trailing_zeros()) * v8.codegen.x64.ATOMIC_STUB_BYTES }
+/// The old value, extended with zeros, as for the others
+pub fn atomic_exchange(iso: Iso, p: u64, size: u64, x: u64) -> u64 needs { Rt } { Sys.call3(atomic_stub(iso, v8.codegen.x64.ATOMIC_EXCHANGE, size), p, x, 0) }
+/// Writes `x` if the memory has `expected`, of which only the low `size` bytes count.
+pub fn atomic_compare_exchange(iso: Iso, p: u64, size: u64, expected: u64, x: u64) -> u64 needs { Rt } { Sys.call3(atomic_stub(iso, v8.codegen.x64.ATOMIC_COMPARE_EXCHANGE, size), p, expected, x) }
+pub fn atomic_add(iso: Iso, p: u64, size: u64, x: u64) -> u64 needs { Rt } { Sys.call3(atomic_stub(iso, v8.codegen.x64.ATOMIC_ADD, size), p, x, 0) }
+/// Adds a negative number too: the new value of a count of 8 bytes
+@overflow(wrap)
+pub fn atomic_count(iso: Iso, p: u64, by: i64) -> u64 needs { Rt } { atomic_add(iso, p, 8, by.to_u64()) + by.to_u64() }

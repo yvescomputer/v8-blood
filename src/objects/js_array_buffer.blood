@@ -38,11 +38,12 @@ fn allocate_buffer_memory(iso: Iso, bytes: u64, max: u64) -> u64 needs { Rt } {
         p = allocate_within_limit(iso, max)
         if p == 0 { return 0 }
     }
-    st(p - 8, bytes)
+    st(p - STORE_LENGTH, bytes)
+    st(p - STORE_MAX_LENGTH, max)
     p
 }
 /// BackingStore::byte_length
-fn backing_store_length(p: u64) -> u64 needs { std.Unsafe } { ld(p - 8) }
+pub fn backing_store_length(p: u64) -> u64 needs { std.Unsafe } { ld(p - STORE_LENGTH) }
 
 // ---- array buffers
 
@@ -69,7 +70,17 @@ priv fn setup_array_buffer(iso: Iso, b: Val, shared: bool, resizable: bool, stor
     // Growable shared buffers read their length from the backing store.
     b.set_u64(JS_ARRAY_BUFFER_RAW_BYTE_LENGTH, if shared && resizable { 0 } else { length })
     b.set_u64(JS_ARRAY_BUFFER_RAW_MAX_BYTE_LENGTH, if resizable { max } else { length })
-    if store != 0 { register_backing_store(iso, b, store) }
+    if store != 0 {
+        st(store - STORE_FLAGS, (if shared { STORE_IS_SHARED } else { 0 }) | (if resizable { STORE_IS_RESIZABLE } else { 0 }))
+        register_backing_store(iso, b, store)
+    }
+}
+/// Factory::NewJSArrayBuffer and NewJSSharedArrayBuffer: a buffer on memory that is there already, 0 for none
+pub fn new_buffer_on_store(iso: Iso, store: u64, shared: bool) -> Val needs { Rt } {
+    let b = new_buffer_object(iso, shared)
+    let resizable = store != 0 && ld(store - STORE_FLAGS) & STORE_IS_RESIZABLE != 0
+    setup_array_buffer(iso, b, shared, resizable, store, if store == 0 { 0 } else { ld(store - STORE_MAX_LENGTH) }, NO_VIEW)
+    b
 }
 fn new_buffer_object(iso: Iso, shared: bool) -> Val needs { Rt } {
     let b = new_js_object(iso, ctx_get(native_context(iso), if shared { NC_SHARED_ARRAY_BUFFER_FUN } else { NC_ARRAY_BUFFER_FUN }))
@@ -124,10 +135,10 @@ pub fn array_buffer_move_store(iso: Iso, b: Val) -> Val needs { Rt } fails { JsT
     setup_array_buffer(iso, to, false, false, 0, 0, NO_VIEW)
     let store = b.u64_at(JS_ARRAY_BUFFER_BACKING_STORE)
     // Hold the memory while neither buffer owns it.
-    if store != 0 { st(store - 16, ld(store - 16) + 1) }
+    if store != 0 { hold_backing_store(iso, store) }
     array_buffer_detach(iso, b, .None)?
     setup_array_buffer(iso, to, false, false, store, 0, NO_VIEW)
-    if store != 0 { st(store - 16, ld(store - 16) - 1) }
+    if store != 0 { release_backing_store(iso, store) }
     to
 }
 /// JSArrayBuffer::DetachKey, for the check whether there is one
@@ -135,10 +146,7 @@ pub fn array_buffer_detach_key(iso: Iso, b: Val) -> Val needs { std.Unsafe } { i
 /// JSArrayBuffer::DetachInternal
 fn detach_internal(iso: Iso, b: Val) needs { Rt } {
     let store = b.u64_at(JS_ARRAY_BUFFER_BACKING_STORE)
-    if store != 0 {
-        detach_backing_store(iso, b, store)
-        if ld(store - 16) == 0 { free_backing_store(store) }
-    }
+    if store != 0 { detach_backing_store(iso, b, store) }
     set_buffer_flag(b, BUFFER_WAS_DETACHED, true)
     // V8 does the two steps below after updating the views, which a debugger could see. Nothing here can run between them.
     b.set_u64(JS_ARRAY_BUFFER_BACKING_STORE, 0)
@@ -182,14 +190,25 @@ pub fn array_buffer_resize(iso: Iso, b: Val, length: u64) -> bool needs { Rt } {
     let shared = buffer_flag(b, BUFFER_IS_SHARED)
     let store = b.u64_at(JS_ARRAY_BUFFER_BACKING_STORE)
     let old = backing_store_length(store)
-    if length > b.u64_at(JS_ARRAY_BUFFER_RAW_MAX_BYTE_LENGTH) || (shared && length < old) { return false }
-    if length < old {
-        // Zero the memory, so that if the buffer is grown later its contents are zero already.
-        let _ = Sys.fill(store + length, 0, old - length)
-        // Typed arrays in optimized code may go out of bounds. Trigger deopts through the protector.
-        if is_protector_intact(iso, R_ARRAY_BUFFER_DETACHING_PROTECTOR) { invalidate_protector(iso, R_ARRAY_BUFFER_DETACHING_PROTECTOR) }
+    if length > b.u64_at(JS_ARRAY_BUFFER_RAW_MAX_BYTE_LENGTH) { return false }
+    if shared {
+        // BackingStore::GrowInPlace: other threads can grow it at the same time.
+        loop {
+            if length < old { return false }
+            let seen = if length == old { old } else { atomic_compare_exchange(iso, store - STORE_LENGTH, 8, old, length) }
+            if seen == old { break }
+            old = seen
+        }
+    } else {
+        if length < old {
+            // Zero the memory, so that if the buffer is grown later its contents are zero already.
+            let _ = Sys.fill(store + length, 0, old - length)
+            // Typed arrays in optimized code may go out of bounds. Trigger deopts through the protector.
+            if is_protector_intact(iso, R_ARRAY_BUFFER_DETACHING_PROTECTOR) { invalidate_protector(iso, R_ARRAY_BUFFER_DETACHING_PROTECTOR) }
+        }
+        st(store - STORE_LENGTH, length)
     }
-    resize_backing_store(iso, store, length)
+    resize_backing_store(iso, store)
     if !shared { b.set_u64(JS_ARRAY_BUFFER_RAW_BYTE_LENGTH, length) }
     true
 }

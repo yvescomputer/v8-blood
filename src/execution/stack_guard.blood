@@ -1,6 +1,6 @@
 /// Requests that running JavaScript answers at its next loop back edge or function entry.
-/// Port of V8 src/execution/stack-guard.h, src/execution/stack-guard.cc, for one thread. The other interrupts belong to compilers,
-/// WebAssembly and shared heaps, which there are none of.
+/// Port of V8 src/execution/stack-guard.h, src/execution/stack-guard.cc. The other interrupts belong to compilers, WebAssembly and
+/// shared heaps, which there are none of.
 namespace v8
 
 /// 0, or the InterruptFlags of the requests together with the limit of the register stack. As long as there are requests, ISO_REGISTERS_LIMIT is
@@ -13,22 +13,44 @@ pub const INTERRUPT_GC_REQUEST: u64 = 2
 const INTERRUPT_FLAGS: u64 = 7
 const INTERRUPT_LIMIT: u64 = 0xffff_ffff_ffff_0000
 
-/// StackGuard::RequestInterrupt. With INTERRUPT_TERMINATE_EXECUTION it is v8::Isolate::TerminateExecution.
-pub fn request_interrupt(iso: Iso, flag: u64) needs { std.Unsafe } {
+/// ExecutionAccess: who changes the two slots of the requests holds this, since any thread can ask for an interrupt.
+fn lock_interrupts(iso: Iso) needs { Rt } { while atomic_exchange(iso, iso.addr + ISO_INTERRUPT_LOCK, 8, 1) != 0 {} }
+fn unlock_interrupts(iso: Iso) needs { Rt } { let _ = atomic_exchange(iso, iso.addr + ISO_INTERRUPT_LOCK, 8, 0) }
+
+/// StackGuard::RequestInterrupt, from any thread. With INTERRUPT_TERMINATE_EXECUTION it is v8::Isolate::TerminateExecution.
+pub fn request_interrupt(iso: Iso, flag: u64) needs { Rt } {
+    lock_interrupts(iso)
     let old = iso.g(ISO_INTERRUPT_REQUESTS)
     let limit = if old == 0 { iso.g(ISO_REGISTERS_LIMIT) } else { old }
     iso.s(ISO_INTERRUPT_REQUESTS, limit | flag)
     iso.s(ISO_REGISTERS_LIMIT, INTERRUPT_LIMIT)
+    unlock_interrupts(iso)
+    // If this isolate is waiting in a futex, wake it up.
+    futex_interrupt(iso)
 }
 /// StackGuard::ClearInterrupt
-pub fn clear_interrupt(iso: Iso, flag: u64) needs { std.Unsafe } {
+pub fn clear_interrupt(iso: Iso, flag: u64) needs { Rt } {
+    lock_interrupts(iso)
     let old = iso.g(ISO_INTERRUPT_REQUESTS)
-    if old == 0 { return }
-    let left = old & ~flag
-    if left & INTERRUPT_FLAGS != 0 { iso.s(ISO_INTERRUPT_REQUESTS, left) } else {
-        iso.s(ISO_REGISTERS_LIMIT, left)
+    if old != 0 {
+        let left = old & ~flag
+        if left & INTERRUPT_FLAGS != 0 { iso.s(ISO_INTERRUPT_REQUESTS, left) } else {
+            iso.s(ISO_REGISTERS_LIMIT, left)
+            iso.s(ISO_INTERRUPT_REQUESTS, 0)
+        }
+    }
+    unlock_interrupts(iso)
+}
+/// StackGuard::FetchAndClearInterrupts
+fn take_interrupts(iso: Iso) -> u64 needs { Rt } {
+    lock_interrupts(iso)
+    let old = iso.g(ISO_INTERRUPT_REQUESTS)
+    if old != 0 {
+        iso.s(ISO_REGISTERS_LIMIT, old & ~INTERRUPT_FLAGS)
         iso.s(ISO_INTERRUPT_REQUESTS, 0)
     }
+    unlock_interrupts(iso)
+    old & INTERRUPT_FLAGS
 }
 /// StackGuard::CheckInterrupt
 pub fn has_interrupt(iso: Iso, flag: u64) -> bool needs { std.Unsafe } { iso.g(ISO_INTERRUPT_REQUESTS) & flag != 0 }
@@ -37,8 +59,7 @@ pub fn has_interrupt(iso: Iso, flag: u64) -> bool needs { std.Unsafe } { iso.g(I
 pub fn handle_interrupts(iso: Iso) needs { Rt } fails { JsThrow } { if iso.g(ISO_INTERRUPT_REQUESTS) != 0 { run_interrupts(iso)? } }
 @inline(never)
 fn run_interrupts(iso: Iso) needs { Rt } fails { JsThrow } {
-    let requests = iso.g(ISO_INTERRUPT_REQUESTS)
-    clear_interrupt(iso, INTERRUPT_FLAGS)
+    let requests = take_interrupts(iso)
     if requests & INTERRUPT_TERMINATE_EXECUTION != 0 { terminate_execution(iso)? }
     if requests & INTERRUPT_GC_REQUEST != 0 { collect_garbage(iso, GC_FULL) }
 }
@@ -46,17 +67,22 @@ fn run_interrupts(iso: Iso) needs { Rt } fails { JsThrow } {
 // ---- the register stack
 
 /// Where the register stack ends, whether there are requests or not.
-fn real_registers_limit(iso: Iso) -> u64 needs { std.Unsafe } {
+fn real_registers_limit(iso: Iso) -> u64 needs { Rt } {
+    lock_interrupts(iso)
     let requests = iso.g(ISO_INTERRUPT_REQUESTS)
-    if requests == 0 { iso.g(ISO_REGISTERS_LIMIT) } else { requests & ~INTERRUPT_FLAGS }
+    let limit = if requests == 0 { iso.g(ISO_REGISTERS_LIMIT) } else { requests & ~INTERRUPT_FLAGS }
+    unlock_interrupts(iso)
+    limit
 }
-fn set_real_registers_limit(iso: Iso, limit: u64) needs { std.Unsafe } {
+fn set_real_registers_limit(iso: Iso, limit: u64) needs { Rt } {
+    lock_interrupts(iso)
     let requests = iso.g(ISO_INTERRUPT_REQUESTS)
     if requests == 0 { iso.s(ISO_REGISTERS_LIMIT, limit) } else { iso.s(ISO_INTERRUPT_REQUESTS, limit | requests & INTERRUPT_FLAGS) }
+    unlock_interrupts(iso)
 }
 /// Whether the register stack cannot grow down to `lowest`. Native code that does not enter a JavaScript function asks this.
 @inline(always)
-fn registers_overflow(iso: Iso, lowest: u64) -> bool needs { std.Unsafe } { lowest < iso.g(ISO_REGISTERS_LIMIT) && lowest < real_registers_limit(iso) }
+fn registers_overflow(iso: Iso, lowest: u64) -> bool needs { Rt } { lowest < iso.g(ISO_REGISTERS_LIMIT) && lowest < real_registers_limit(iso) }
 /// The slow path of the check at a function's entry, taken if `lowest` is below ISO_REGISTERS_LIMIT: Runtime_StackGuardWithGap
 @cold
 fn entry_stack_guard(iso: Iso, lowest: u64) needs { Rt } fails { JsThrow } {

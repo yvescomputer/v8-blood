@@ -1,0 +1,123 @@
+/// What isolates that run on different threads share: the state of the process, and a way to post tasks to each other.
+/// Port of the parts of V8 src/libplatform/default-foreground-task-runner.cc that other threads use
+///
+/// V8 has process-wide variables. Blood has none, so an isolate has the address of the state of its process, and a new isolate that is to
+/// share memory with another one gets it with `join_process`.
+namespace v8
+
+pub const ISO_PROCESS: u64 = 1496
+pub const ISO_TASK_RUNNER: u64 = 1504
+/// Guards ISO_INTERRUPT_REQUESTS and ISO_REGISTERS_LIMIT: ExecutionAccess
+pub const ISO_INTERRUPT_LOCK: u64 = 1512
+/// Isolate::futex_wait_list_node
+pub const ISO_FUTEX_NODE: u64 = 1520
+
+/// FutexWaitList: its mutex and all its nodes
+pub const PROCESS_FUTEX_MUTEX: u64 = 0
+pub const PROCESS_WAITERS: u64 = MUTEX_SIZE
+pub const PROCESS_WAITERS_TAIL: u64 = MUTEX_SIZE + 8
+/// For the embedder
+pub const PROCESS_EMBEDDER: u64 = MUTEX_SIZE + 16
+const PROCESS_REFS: u64 = MUTEX_SIZE + 24
+const PROCESS_SIZE: u64 = MUTEX_SIZE + 32
+
+const RUNNER_MUTEX: u64 = 0
+const RUNNER_CONDITION: u64 = MUTEX_SIZE
+const RUNNER_TASKS: u64 = 128
+const RUNNER_TASKS_TAIL: u64 = 136
+const RUNNER_REFS: u64 = 144
+/// DefaultForegroundTaskRunner::terminated_
+const RUNNER_TERMINATED: u64 = 152
+/// FutexWaitList::isolate_promises_to_resolve_ of the runner's isolate; the mutex of the futexes guards it.
+pub const RUNNER_TO_RESOLVE: u64 = 160
+pub const RUNNER_TO_RESOLVE_TAIL: u64 = 168
+const RUNNER_SIZE: u64 = 176
+
+// A task of another thread
+const POSTED_NEXT: u64 = 0
+const POSTED_ENTRY: u64 = 8
+const POSTED_DATA: u64 = 16
+const POSTED_SIZE: u64 = 24
+
+/// For a new isolate: a process and a task runner of its own
+fn init_thread_state(iso: Iso) needs { Rt } {
+    iso.s(ISO_PROCESS, shared_block(PROCESS_SIZE))
+    st(iso.g(ISO_PROCESS) + PROCESS_REFS, 1)
+    iso.s(ISO_TASK_RUNNER, shared_block(RUNNER_SIZE))
+    st(iso.g(ISO_TASK_RUNNER) + RUNNER_REFS, 1)
+    iso.s(ISO_FUTEX_NODE, new_futex_node(iso))
+}
+fn free_thread_state(iso: Iso) needs { Rt } {
+    futex_isolate_deinit(iso)
+    Sys.free(iso.g(ISO_FUTEX_NODE))
+    let runner = iso.g(ISO_TASK_RUNNER)
+    // Terminate: tasks that are left are dropped.
+    lock_mutex(runner)
+    st(runner + RUNNER_TERMINATED, 1)
+    let t = ld(runner + RUNNER_TASKS)
+    st(runner + RUNNER_TASKS, 0)
+    unlock_mutex(runner)
+    while t != 0 {
+        let next = ld(t + POSTED_NEXT)
+        Sys.free(t)
+        t = next
+    }
+    release_task_runner(iso, runner)
+    leave_process(iso)
+}
+fn leave_process(iso: Iso) needs { Rt } { if atomic_count(iso, iso.g(ISO_PROCESS) + PROCESS_REFS, -1) == 0 { Sys.free(iso.g(ISO_PROCESS)) } }
+/// Makes a new isolate, which has not run anything yet, one of the process that `process` is the state of. Somebody has to hold that.
+pub fn join_process(iso: Iso, process: u64) needs { Rt } {
+    leave_process(iso)
+    let _ = atomic_count(iso, process + PROCESS_REFS, 1)
+    iso.s(ISO_PROCESS, process)
+}
+
+/// Copies a std::shared_ptr<TaskRunner>, and drops one.
+pub fn hold_task_runner(iso: Iso, runner: u64) -> u64 needs { Rt } {
+    let _ = atomic_count(iso, runner + RUNNER_REFS, 1)
+    runner
+}
+pub fn release_task_runner(iso: Iso, runner: u64) needs { Rt } { if atomic_count(iso, runner + RUNNER_REFS, -1) == 0 { Sys.free(runner) } }
+
+/// TaskRunner::PostTask from any thread. The task is an entry of `Sys.runtime_entry`, and gets `data` as a number, so that is an address or a
+/// small integer. False if the isolate is gone.
+pub fn post_task_to(runner: u64, entry: u64, data: u64) -> bool needs { Rt } {
+    let t = shared_block(POSTED_SIZE)
+    st(t + POSTED_ENTRY, entry)
+    st(t + POSTED_DATA, data)
+    lock_mutex(runner)
+    let gone = ld(runner + RUNNER_TERMINATED) != 0
+    if !gone {
+        let tail = ld(runner + RUNNER_TASKS_TAIL)
+        if ld(runner + RUNNER_TASKS) == 0 { st(runner + RUNNER_TASKS, t) } else { st(tail + POSTED_NEXT, t) }
+        st(runner + RUNNER_TASKS_TAIL, t)
+        notify_one(runner + RUNNER_CONDITION)
+    }
+    unlock_mutex(runner)
+    if gone { Sys.free(t) }
+    !gone
+}
+/// Moves the tasks that other threads posted into the isolate's own queue, in their order.
+fn take_posted_tasks(iso: Iso) needs { Rt } {
+    let runner = iso.g(ISO_TASK_RUNNER)
+    // Mostly there is nothing. Who posts later is seen the next time.
+    if ld(runner + RUNNER_TASKS) == 0 { return }
+    lock_mutex(runner)
+    let t = ld(runner + RUNNER_TASKS)
+    st(runner + RUNNER_TASKS, 0)
+    unlock_mutex(runner)
+    while t != 0 {
+        post_task(iso, ld(t + POSTED_ENTRY), number_from_u64(iso, ld(t + POSTED_DATA)))
+        let next = ld(t + POSTED_NEXT)
+        Sys.free(t)
+        t = next
+    }
+}
+/// DefaultForegroundTaskRunner::WaitForTaskLocked: sleeps until another thread posts something, or until `end_ns` of the monotonic clock.
+fn wait_for_posted_task(iso: Iso, end_ns: f64) needs { Rt } {
+    let runner = iso.g(ISO_TASK_RUNNER)
+    lock_mutex(runner)
+    if ld(runner + RUNNER_TASKS) == 0 { if end_ns == std.f64.INFINITY { wait_condition(runner + RUNNER_CONDITION, runner) } else { wait_condition_until(runner + RUNNER_CONDITION, runner, end_ns) } }
+    unlock_mutex(runner)
+}
