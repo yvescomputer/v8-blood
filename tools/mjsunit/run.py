@@ -22,7 +22,7 @@ SKIPPED_FOLDERS = {'wasm/': 'WebAssembly', 'wasm-': 'WebAssembly', 'asm/': 'WebA
 
 
 # Tests of the optimizing compilers run like all others, with natives such as %OptimizeFunctionOnNextCall that do nothing. Some also ask
-# which tier a function or a regular expression has reached; if such a test fails, it is counted apart, as `tiers`.
+# which tier a function or a regular expression has reached; if an assertion of such a test fails, it is counted apart, as `tiers`.
 ASKS_FOR_TIER = re.compile(r'\b(isOptimized|isUnoptimized|isMaglevved|isTurboFanned|isBaseline|isInterpreted|topFrameIs\w+|assertOptimized)\b'
                            r'|%(GetOptimizationStatus|ActiveTierIs\w+|CurrentFrameIsTurbofan|IsTurboFanFunction|Regexp\w+|RegExp\w+Code)\b')
 
@@ -85,7 +85,8 @@ def run(name, path, args):
         return name, 'timeout', '', cmd
     out = p.stdout.decode('utf-8', 'replace')
     if p.returncode == 0:
-        return name, 'pass', '', cmd
+        # mjsunit.js ends a test early that needs optimized code, because this engine says that it is in lite mode.
+        return name, 'skipped-itself' if 'in Lite mode, skipping test.' in out else 'pass', '', cmd
     return name, 'crash' if p.returncode < 0 or 'blood trap' in out or 'blood crash' in out else 'fail', out, cmd
 
 
@@ -144,13 +145,13 @@ def main():
         may_fail = {n: f for n, _, f in todo}
         path_of = {n: p for n, p, _ in todo}
         for name, status, out, cmd in ex.map(lambda t: run(t[0], t[1], args), todo):
-            if status != 'pass' and may_fail[name]:
+            if status not in ('pass', 'skipped-itself') and may_fail[name]:
                 status = 'expected'
-            if status not in ('pass', 'expected') and ASKS_FOR_TIER.search(open(path_of[name], encoding='utf-8', errors='replace').read()):
+            if status == 'fail' and ASKS_FOR_TIER.search(open(path_of[name], encoding='utf-8', errors='replace').read()):
                 status = 'tiers'
             count[status] += 1
             results[name] = status
-            if status not in ('pass', 'expected'):
+            if status not in ('pass', 'expected', 'skipped-itself'):
                 groups['timeout' if status == 'timeout' else 'asks for a tier: ' * (status == 'tiers') + reason(out)].append(name)
                 if args.v:
                     print('----', name, status, ' '.join(cmd), sep='\n')
