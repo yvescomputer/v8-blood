@@ -1,0 +1,249 @@
+/// Port of V8 src/bigint/tostring.cc
+namespace v8.bigint
+
+/// The bits a character of each radix can hold, rounded up, times 32.
+priv const MAX_BITS_PER_CHAR: [u64; 37] = [
+    0, 0, 32, 51, 64, 75, 83, 90, 96, 102, 107, 111, 115, 119, 122, 126, 128, 131, 134, 136, 139, 141, 143, 145, 147, 149, 151, 153,
+    154, 156, 158, 159, 160, 162, 163, 165, 166,
+]
+priv const BITS_PER_CHAR_TABLE_MULTIPLIER: u64 = 32
+priv const CONVERSION_CHARS: [u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz"
+
+@inline
+priv fn is_power_of_two(x: u64) -> bool { x > 0 && (x & (x - 1)) == 0 }
+
+/// The characters a normalized, nonempty `x` needs at most.
+pub fn to_string_result_length(x: [u64], radix: u64, negative: bool) -> u64 {
+    let bits = bit_length(x)
+    let n = if is_power_of_two(radix) {
+        div_ceil(bits, radix.trailing_zeros())
+    } else {
+        // Pessimistically, characters hold the fewest bits possible.
+        div_ceil(bits * BITS_PER_CHAR_TABLE_MULTIPLIER, MAX_BITS_PER_CHAR[radix] - 1)
+    }
+    n + (if negative { 1u64 } else { 0u64 })
+}
+
+/// Writes text from right to left: `out[at..]` is done.
+priv struct ToStringFormatter { out: Vec<u8>, at: u64, radix: u64, chunk_chars: u64, chunk_divisor: u64 }
+
+@inline
+priv fn ToStringFormatter.put(mut f: ToStringFormatter, c: u8) {
+    f.at -= 1
+    f.out[f.at] = c
+}
+
+/// Writes the most significant digit, without leading zeros.
+priv fn ToStringFormatter.basecase_last(mut f: ToStringFormatter, digit: u64) {
+    let d = digit
+    while d != 0 {
+        f.put(CONVERSION_CHARS[d % f.radix])
+        d = d / f.radix
+    }
+}
+
+/// Writes another digit, with all its zeros.
+priv fn ToStringFormatter.basecase_middle(mut f: ToStringFormatter, digit: u64) {
+    let d = digit
+    if f.radix == 10 {
+        for _i in 0..f.chunk_chars {
+            let q = d / 10
+            f.put('0' + (d - q * 10).to_u8())
+            d = q
+        }
+        return
+    }
+    for _i in 0..f.chunk_chars {
+        f.put(CONVERSION_CHARS[d % f.radix])
+        d = d / f.radix
+    }
+}
+
+/// Repeatedly divides by the largest power of the radix that fits a digit. O(n^2).
+priv fn ToStringFormatter.classic(mut f: ToStringFormatter, x: [u64]) {
+    let rest = x.to_vec()
+    let n = rest.len()
+    while n > 1 {
+        let chunk = divide_single_assign(mut rest[0..n], f.chunk_divisor)
+        f.basecase_middle(chunk)
+        n = normalized(rest[0..n]).len()
+    }
+    f.basecase_last(rest[0])
+}
+
+priv fn ToStringFormatter.base_power_of_two(mut f: ToStringFormatter, x: [u64]) {
+    let bits_per_char = f.radix.trailing_zeros()
+    let char_mask = f.radix - 1
+    let bits = bit_length(x)
+    let i: u64 = 0
+    while i < bits {
+        let digit = i / DIGIT_BITS
+        let shift = i % DIGIT_BITS
+        let v = x[digit] >> shift
+        if shift + bits_per_char > DIGIT_BITS && digit + 1 < x.len() { v = v | (x[digit + 1] << (DIGIT_BITS - shift)) }
+        f.put(CONVERSION_CHARS[v & char_mask])
+        i += bits_per_char
+    }
+}
+
+/// One level of the divide-and-conquer conversion, which cuts numbers in half by dividing by
+/// `divisor`, a power of the radix that is the square of the next lower level's:
+///
+///                 1234567890123
+///                  %100000000               level 2
+///              12345       67890123
+///             %10000        %10000          level 1
+///            1    2345    6789   0123
+///           %100  %100    %100   %100       level 0
+///
+/// Divisors are shifted to be bit-normalized, and their inverses are computed once.
+priv struct RecursionLevel {
+    /// The characters each half of this level generates.
+    char_count: u64
+    shift: u64
+    divisor: Vec<u64>
+    /// Empty on the top level, which waits for the dividend's length to compute no more than needed.
+    inverse: Vec<u64>
+}
+
+priv fn RecursionLevel.compute_inverse(mut l: RecursionLevel, mut p: Processor, inverse_len: u64) {
+    let inv = Vec.filled(inverse_len + 1, 0u64)
+    invert(mut p, mut inv, l.divisor[l.divisor.len() - inverse_len..])
+    inv.truncate(inverse_len)
+    l.inverse = move inv
+}
+
+/// Levels up to the one whose divisor's square exceeds a number of `target_bit_length` bits.
+priv fn create_levels(mut p: Processor, base_divisor: u64, base_char_count: u64, target_bit_length: u64) -> Vec<RecursionLevel> {
+    let r: Vec<RecursionLevel> = []
+    let level = RecursionLevel { char_count: base_char_count, shift: 0, divisor: [base_divisor], inverse: [] }
+    while true {
+        let next: Option<Vec<u64>> = .None
+        // Bit lengths only approximate the comparison; squaring usually loses a bit.
+        if bit_length(level.divisor) * 2 - 1 <= target_bit_length {
+            let square = Vec.filled(level.divisor.len() * 2, 0u64)
+            multiply_impl(mut p, mut square, level.divisor, level.divisor)
+            if p.interrupted { return r }
+            square.truncate(normalized(square).len())
+            next = .Some(move square)
+        }
+        level.shift = msd(level.divisor).leading_zeros()
+        let shifted = Vec.filled(level.divisor.len(), 0u64)
+        left_shift_small(mut shifted, level.divisor, level.shift)
+        level.divisor = move shifted
+        let char_count = level.char_count
+        match next {
+            .None => {
+                r.push(move level)
+                return r
+            }
+            .Some(divisor) => {
+                level.compute_inverse(mut p, level.divisor.len())
+                if p.interrupted { return r }
+                r.push(move level)
+                level = RecursionLevel { char_count: char_count * 2, shift: 0, divisor, inverse: [] }
+            }
+        }
+    }
+    r
+}
+
+/// Writes zeros until the output is `count` characters away from `right`.
+priv fn ToStringFormatter.fill_with_zeros(mut f: ToStringFormatter, right: u64, count: u64) {
+    let end = right - count
+    assert f.at >= end
+    while f.at > end { f.put('0') }
+}
+
+/// Writes `chunk`, using the first `depth` levels. All but the leftmost chunk of a level (`last`)
+/// write exactly the characters the level is responsible for.
+priv fn ToStringFormatter.process_level(mut f: ToStringFormatter, mut p: Processor, mut levels: Vec<RecursionLevel>, depth: u64, chunk0: [u64], last: bool) {
+    let right = f.at
+    let count = if depth == 0 { f.chunk_chars } else { levels[depth - 1].char_count * 2 }
+    let chunk = normalized(chunk0)
+    // Step 0: one digit is the base case.
+    if chunk.len() <= 1 {
+        if chunk.len() == 1 { f.basecase_last(chunk[0]) }
+        if !last { f.fill_with_zeros(right, count) }
+        return
+    }
+    let l = depth - 1
+    let n = levels[l].divisor.len()
+    let shift = levels[l].shift
+    // Steps 1 and 2: a chunk smaller than the divisor is all right half.
+    let shifted: Vec<u64> = []
+    let smaller = chunk.len() < n
+    if !smaller {
+        shifted = Vec.filled(chunk.len() + (if shift > msd(chunk).leading_zeros() { 1u64 } else { 0u64 }), 0u64)
+        left_shift_small(mut shifted, chunk, shift)
+        smaller = compare(shifted, levels[l].divisor) < 0
+    }
+    if smaller {
+        f.process_level(mut p, mut levels, l, chunk, last)
+        if p.interrupted { return }
+        if !last { f.fill_with_zeros(right, count) }
+        return
+    }
+    // Steps 3 and 4: divide.
+    let r = Vec.filled(n, 0u64)
+    let q = Vec.filled(shifted.len() - n + 1, 0u64)
+    let inverse_len = shifted.len() - n
+    if n == 1 {
+        r[0] = divide_single(mut q, shifted, levels[l].divisor[0])
+    } else if inverse_len == 0 {
+        divide_schoolbook(mut p, mut q, mut r, shifted, levels[l].divisor)
+    } else {
+        if levels[l].inverse.len() == 0 { levels[l].compute_inverse(mut p, inverse_len) }
+        if p.interrupted { return }
+        let scratch: Vec<u64> = []
+        let inverse = levels[l].inverse.view_of()
+        divide_barrett_with_inverse(mut p, mut q, mut r, shifted, levels[l].divisor, inverse[inverse.len() - inverse_len..], mut scratch)
+    }
+    if p.interrupted { return }
+    right_shift_small_assign(mut r, shift)
+    // Step 5: recurse, from right to left.
+    let half = levels[l].char_count
+    f.process_level(mut p, mut levels, l, r, false)
+    if p.interrupted { return }
+    assert f.at == right - half
+    f.process_level(mut p, mut levels, l, q, last)
+}
+
+/// The largest power of `radix` that fits a digit, and its exponent.
+priv fn chunk_of_radix(radix: u64) -> (u64, u64) {
+    let chars = DIGIT_BITS * BITS_PER_CHAR_TABLE_MULTIPLIER / MAX_BITS_PER_CHAR[radix]
+    let r: u64 = 1
+    for _i in 0..chars { r *= radix }
+    (chars, r)
+}
+
+/// Appends `x`, normalized, in `radix` to `out`.
+pub fn Processor.to_string(mut p: Processor, mut out: std.bytes.Bytes, x: [u64], radix: u64, negative: bool) -> Status {
+    to_string_impl(mut p, mut out, x, radix, negative, x.len() >= TO_STRING_FAST_THRESHOLD)
+}
+
+/// `Processor.to_string` with a choice of the algorithm, for tests.
+pub fn to_string_impl(mut p: Processor, mut out: std.bytes.Bytes, x: [u64], radix: u64, negative: bool, fast: bool) -> Status {
+    assert radix >= 2 && radix <= 36 && is_normalized(x)
+    if x.len() == 0 {
+        out.push_byte('0')
+        return .Ok
+    }
+    let size = to_string_result_length(x, radix, false)
+    let (chunk_chars, chunk_divisor) = if is_power_of_two(radix) { (0u64, 0u64) } else { chunk_of_radix(radix) }
+    let f = ToStringFormatter { out: Vec.filled(size, 0u8), at: size, radix, chunk_chars, chunk_divisor }
+    if is_power_of_two(radix) {
+        f.base_power_of_two(x)
+    } else if fast {
+        let levels = create_levels(mut p, chunk_divisor, chunk_chars, bit_length(x))
+        if !p.interrupted { f.process_level(mut p, mut levels, levels.len(), x, true) }
+    } else {
+        f.classic(x)
+    }
+    let status = get_and_clear_status(mut p)
+    if status == .Interrupted { return status }
+    while f.out[f.at] == '0' { f.at += 1 }
+    if negative { out.push_byte('-') }
+    out.push_bytes(f.out[f.at..])
+    status
+}

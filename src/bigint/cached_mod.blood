@@ -1,0 +1,117 @@
+/// Port of V8 src/bigint/bigint-internal.cc, src/bigint/bigint-inl.h (Processor::CachedMod)
+///
+/// Repeated remainders by the same divisor, as cryptographic code does them, with a cached inverse
+/// or, for divisors just below a power of the digit base, a cached folding factor.
+namespace v8.bigint
+
+/// Prepares `cached_mod` for a normalized divisor of 2 to `MAX_CACHED_MOD_DIVISOR_SIZE` digits.
+pub fn Processor.cached_mod_make_inverse(mut p: Processor, b: [u64]) -> Status {
+    let n = b.len()
+    assert n >= 2 && n <= MAX_CACHED_MOD_DIVISOR_SIZE && msd(b) != 0
+    p.cached_divisor = b.to_vec()
+    p.cached_inverse = Vec.filled(n + 1, 0u64)
+    p.cached_mod_fold_factor = 0
+    // If 2^(64 * n) == q * b + c for a small q and a single digit c, then c is the factor to fold
+    // the dividend's high half by. The cap on q limits the corrective subtractions.
+    let t = Vec.filled(n + 1, 0u64)
+    t[n] = 1
+    let q = Vec.filled(2, 0u64)
+    let r = Vec.filled(n, 0u64)
+    divide_schoolbook(mut p, mut q, mut r, t, b)
+    if q[1] == 0 && q[0] <= 4 && normalized(r).len() == 1 {
+        p.cached_mod_fold_factor = r[0]
+        return get_and_clear_status(mut p)
+    }
+    // Divide 2^(2n) by b. The lone top bit is avoided by subtracting b << n first, approximated by
+    // a bitwise negation, and adding 1 << n back to the result.
+    let a = Vec.filled(2 * n, ~0u64)
+    for i in 0..n { a[n + i] = ~b[i] }
+    let inv = Vec.filled(n + 1, 0u64)
+    let none: Vec<u64> = []
+    divide_schoolbook(mut p, mut inv, mut none, a, b)
+    add_digit(mut inv[n..], 1)
+    // One more makes a corrective step less likely.
+    if inv[0] != ~0u64 || inv[n] != ~0u64 { add_digit(mut inv, 1) }
+    p.cached_inverse = move inv
+    get_and_clear_status(mut p)
+}
+
+/// Computes the product's columns from `start` on. The skipped ones would carry in, so the result
+/// can be too small by up to `2 * 2^(64 * (start + 1))`.
+priv fn multiply_special_high(mut z: [u64], x: [u64], y: [u64], start: u64) {
+    if x.len() < y.len() { return multiply_special_high(mut z, y, x, start) }
+    let lo: u64 = 0
+    let mid: u64 = 0
+    let hi: u64 = 0
+    let last = x.len() + y.len() - 2
+    for i in start..last + 1 {
+        let from = i - std.num.min(i, y.len() - 1)
+        let to = std.num.min(i, x.len() - 1)
+        for j in from..to + 1 {
+            let w = x[j].mul_wide(y[i - j])
+            let (s0, c0) = lo.carrying_add(w.lo, false)
+            let (s1, c1) = mid.carrying_add(w.hi, c0)
+            lo = s0
+            mid = s1
+            hi += bit(c1)
+        }
+        z[i] = lo
+        lo = mid
+        mid = hi
+        hi = 0
+    }
+    z[last + 1] = lo
+}
+
+/// Computes the low `z.len()` digits of `x * y`.
+priv fn multiply_special_low(mut z: [u64], x: [u64], y: [u64]) {
+    z.fill(0)
+    for j in 0..std.num.min(y.len(), z.len()) {
+        let count = std.num.min(x.len(), z.len() - j)
+        let carry = add_multiplied(mut z[j..j + count], x[0..count], y[j])
+        if j + count < z.len() { z[j + count] = carry }
+    }
+}
+
+/// `r = a % b` for the cached divisor `b` of `n` digits; `a` has `n` to `2 * n` digits, and `r` `n`.
+pub fn Processor.cached_mod(mut p: Processor, mut r: [u64], a: [u64]) {
+    let n = p.cached_divisor.len()
+    assert n >= 2 && a.len() >= n && a.len() <= 2 * n && r.len() == n
+    if p.cached_mod_fold_factor != 0 { return cached_mod_fold(mut r, a, p.cached_divisor, p.cached_mod_fold_factor) }
+    let inv_len = n + 1
+    resize(mut p.scratch_u, a.len() + inv_len)
+    resize(mut p.scratch_b, n + 1)
+    // The estimated quotient: at most 1 too small, given the two extra columns.
+    multiply_special_high(mut p.scratch_u, a, p.cached_inverse, 2 * n - 2)
+    // The remainder, in n + 1 digits.
+    multiply_special_low(mut p.scratch_b, p.cached_divisor, p.scratch_u[2 * n..])
+    let borrow = subtract_and_return_borrow(mut r, a, p.scratch_b[0..n])
+    let an: u64 = if a.len() > n { a[n] } else { 0 }
+    let r_high = an.wrapping_sub(p.scratch_b[n]).wrapping_sub(borrow)
+    if (r_high >> 63) != 0 {
+        while r_high != 0 { r_high = r_high.wrapping_add(inplace_add_and_return_carry(mut r, p.cached_divisor)) }
+    } else {
+        while r_high != 0 || greater_than_or_equal(r, p.cached_divisor) {
+            r_high = r_high.wrapping_sub(inplace_sub_and_return_borrow(mut r, p.cached_divisor))
+        }
+    }
+}
+
+/// Since `2^(64 * n) == c (mod b)`, `a_low + a_high * 2^(64 * n)` is congruent to
+/// `a_low + a_high * c`.
+priv fn cached_mod_fold(mut r: [u64], a: [u64], b: [u64], c: u64) {
+    let n = b.len()
+    copy(mut r, a[0..n])
+    let high = a[n..]
+    let carry: u64 = 0
+    if high.len() > 0 {
+        let top = add_multiplied(mut r[0..high.len()], high, c)
+        carry = if high.len() < n { add_and_return_overflow(mut r[high.len()..], [top]) } else { top }
+    }
+    // Fold the carry digit the same way.
+    let w = carry.mul_wide(c)
+    carry = add_and_return_overflow(mut r, [w.lo, w.hi])
+    while carry != 0 || (r[n - 1] >= b[n - 1] && greater_than_or_equal(r, b)) {
+        carry -= inplace_sub_and_return_borrow(mut r, b)
+    }
+}

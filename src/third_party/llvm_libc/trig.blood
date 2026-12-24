@@ -1,0 +1,278 @@
+/// Port of LLVM libc src/__support/math/sin.h, cos.h, tan.h, sincos_eval.h, range_reduction_double_common.h, range_reduction_double_nofma.h
+///
+/// Correctly rounded: the fast paths compute in double-double and know their error; if the rounding
+/// is in doubt, 128-bit arithmetic decides.
+namespace v8.third_party.llvm_libc
+
+/// Inputs below 2^16 have a simpler range reduction.
+priv const FAST_PASS_EXPONENT: i32 = 16
+
+/// k and u with x = k * pi/128 + u and |u| < pi/256, for |x| < 2^16.
+@inline
+priv fn range_reduction_small(x: f64) -> (u64, DoubleDouble) {
+    // -pi/128 in three parts, of which the first two have 32 bits, so that their products are exact.
+    let prod_hi = x * 40.74366543152521
+    let kd = nearest_integer(prod_hi)
+    let y_hi = kd * -0.024543692605220713 + x
+    let u_hi = kd * -9.495469541099947e-13 + y_hi
+    let u0 = y_hi - u_hi
+    let u1 = kd * -9.495469541099947e-13 + u0
+    (kd.to_i64().to_u64(), DoubleDouble { hi: u_hi, lo: kd * -3.159791013743673e-23 + u1 })
+}
+
+priv const PI_OVER_128: Dyadic = Dyadic { neg: false, exponent: -133, hi: 0xc90f_daa2_2168_c234, lo: 0xc4c6_628b_80dc_1cd1 }
+
+/// u of `range_reduction_small` with 128 bits.
+priv fn range_reduction_small_accurate(x: f64) -> Dyadic {
+    let kd = nearest_integer(x * 40.74366543152521)
+    let xf = dyadic(x)
+    let p_hi = quick_mul(xf, dyadic(ONE_TWENTY_EIGHT_OVER_PI[12]))
+    let p_mid = quick_mul(xf, dyadic(ONE_TWENTY_EIGHT_OVER_PI[13]))
+    let p_lo = quick_mul(xf, dyadic(ONE_TWENTY_EIGHT_OVER_PI[14]))
+    let s_hi = quick_add(p_hi, dyadic(-kd))
+    let s_lo = quick_add(p_mid, p_lo)
+    quick_mul(quick_add(s_hi, s_lo), PI_OVER_128)
+}
+
+/// Payne and Hanek's range reduction for |x| >= 2^16.
+@derive(Copy)
+priv struct LargeRangeReduction {
+    /// The row of ONE_TWENTY_EIGHT_OVER_PI.
+    idx: u64
+    /// x * 2^(-16 * (idx - 3))
+    x_reduced: f64
+    /// Parts of x * 128/pi mod 1.
+    y_hi: f64
+    y_lo: f64
+    y_mid: DoubleDouble
+}
+
+priv fn LargeRangeReduction.none() -> LargeRangeReduction {
+    LargeRangeReduction { idx: 0, x_reduced: 0.0, y_hi: 0.0, y_lo: 0.0, y_mid: DoubleDouble { hi: 0.0, lo: 0.0 } }
+}
+
+/// k and u of a finite `x`; keeps what `large_accurate` needs.
+priv fn range_reduction_large(x: f64, mut r: LargeRangeReduction) -> (u64, DoubleDouble) {
+    let bits = x.to_bits()
+    let x_e_m62 = biased_exponent(bits) - (EXP_BIAS + 62)
+    let idx = ((x_e_m62 >> 4) + 3).to_u64()
+    // 2^62 <= |x_reduced| < 2^78
+    let reduced = f64.from_bits((bits & ~INF_BITS) | (((x_e_m62 & 15) + EXP_BIAS + 62).to_u64() << 52))
+    let s = split_by(reduced, SPLIT_27)
+    let ph = exact_mult_split(s, reduced, ONE_TWENTY_EIGHT_OVER_PI[4 * idx], SPLIT_28)
+    let pm = exact_mult_split(s, reduced, ONE_TWENTY_EIGHT_OVER_PI[4 * idx + 1], SPLIT_28)
+    let pl = exact_mult_split(s, reduced, ONE_TWENTY_EIGHT_OVER_PI[4 * idx + 2], SPLIT_28)
+    let sum_hi = ph.lo + pm.hi
+    let kd = nearest_integer(sum_hi)
+    let y_hi = (ph.lo - kd) + pm.hi
+    let y_mid = exact_add(pm.lo, pl.hi)
+    let y_lo = pl.lo
+    let y_l = reduced * ONE_TWENTY_EIGHT_OVER_PI[4 * idx + 3] + y_lo
+    let y = exact_add(y_hi, y_mid.hi)
+    y.lo += y_mid.lo + y_l
+    r = LargeRangeReduction { idx, x_reduced: reduced, y_hi, y_lo, y_mid }
+    // pi/128
+    (kd.to_i64().to_u64(), quick_mult_by(y, DoubleDouble { lo: 9.567553118338697e-19, hi: 0.02454369260617026 }, SPLIT_28))
+}
+
+priv fn large_accurate(r: LargeRangeReduction) -> Dyadic {
+    let y_lo_0 = dyadic(r.x_reduced * ONE_TWENTY_EIGHT_OVER_PI[4 * r.idx + 3])
+    let y_lo_1 = quick_add(dyadic(r.y_lo), y_lo_0)
+    let y_mid = quick_add(dyadic(r.y_mid.lo), y_lo_1)
+    let y_hi = quick_add(dyadic(r.y_hi), dyadic(r.y_mid.hi))
+    quick_mul(quick_add(y_hi, y_mid), PI_OVER_128)
+}
+
+/// sin(u), cos(u) and an error bound, for |u| < pi/256.
+@inline
+priv fn sincos_eval(u: DoubleDouble) -> (DoubleDouble, DoubleDouble, f64) {
+    // sin(u) ~ u - u^3/3! + u^5/5! - u^7/7!, without terms below ulp(u^3)
+    let sq = u.hi * u.hi
+    let p1 = 0.008333333333333333 - sq * 0.0001984126984126984
+    let q1 = sq * 0.041666666666666664 - 0.5
+    let cube = sq * u.hi
+    let p2 = sq * p1 - 0.16666666666666666
+    let q2 = sq * q1 + 1.0
+    let u_lo_q2 = u.lo * q2
+    let sin_lo = cube * p2 + u_lo_q2
+    // cos(u) ~ 1 - u^2/2 + u^4/4! - u^6/6! + u^8/8!
+    let neg_half = -0.5 * u.hi
+    let sq_neg_half = exact_mult(u.hi, neg_half)
+    let v = exact_add(1.0, sq_neg_half.hi)
+    v.lo += sq_neg_half.lo
+    let r1 = sq * 2.48015873015873e-05 - 0.001388888888888889
+    let s1 = sq * 0.16666666666666666 - 1.0
+    let fourth = sq * sq
+    let hi_lo = u.hi * u.lo
+    let r2 = sq * r1 + 0.041666666666666664
+    let s2 = hi_lo * s1 + v.lo
+    let cos_lo = fourth * r2 + s2
+    (exact_add(u.hi, sin_lo), exact_add(v.hi, cos_lo), cube.abs() * 4.440892098500626e-16 + 1.9721522630525295e-31)
+}
+
+/// sin(k * pi/128)
+priv fn sin_k_accurate(k: u64) -> Dyadic {
+    let r = dyadic_at(SIN_K_PI_OVER_128_F128, if (k & 64) != 0 { 64 - (k & 63) } else { k & 63 })
+    if (k & 128) != 0 { r.neg = true }
+    r
+}
+
+priv fn reduce_accurate(x: f64, large: LargeRangeReduction) -> Dyadic {
+    if biased_exponent(x.to_bits()) < EXP_BIAS + FAST_PASS_EXPONENT { range_reduction_small_accurate(x) } else { large_accurate(large) }
+}
+
+/// sin(k * pi/128 + u), where `shift` 64 turns it into the cosine.
+@cold
+priv fn sincos_accurate(x: f64, k: u64, shift: u64, large: LargeRangeReduction) -> f64 {
+    let u = reduce_accurate(x, large)
+    let sq = quick_mul(u, u)
+    let sin_u = quick_mul(u, dyadic_polyeval(sq, SIN_COEFFS))
+    let cos_u = dyadic_polyeval(sq, COS_COEFFS)
+    dyadic_to_f64(quick_add(quick_mul(sin_k_accurate(k.wrapping_add(shift)), cos_u), quick_mul(sin_k_accurate(k.wrapping_add(shift + 64)), sin_u)))
+}
+
+/// The part that sine and cosine share, after range reduction.
+@inline
+priv fn sincos_finish(x: f64, k: u64, y: DoubleDouble, shift: u64, large: LargeRangeReduction) -> f64 {
+    let (sin_y, cos_y, err) = sincos_eval(y)
+    let sin_k = dd_at(SIN_K_PI_OVER_128, k.wrapping_add(shift) & 255)
+    let cos_k = dd_at(SIN_K_PI_OVER_128, k.wrapping_add(shift + 64) & 255)
+    let sin_k_cos_y = quick_mult(cos_y, sin_k)
+    let cos_k_sin_y = quick_mult(sin_y, cos_k)
+    let rr = exact_add(sin_k_cos_y.hi, cos_k_sin_y.hi)
+    rr.lo += if shift == 0 { sin_k_cos_y.lo + cos_k_sin_y.lo } else { cos_k_sin_y.lo + sin_k_cos_y.lo }
+    // Ziv's rounding test.
+    let upper = rr.hi + (rr.lo + err)
+    let lower = rr.hi + (rr.lo - err)
+    if upper == lower { return upper }
+    sincos_accurate(x, k, shift, large)
+}
+
+pub fn sin(x: f64) -> f64 {
+    let x_e = biased_exponent(x.to_bits())
+    let large = LargeRangeReduction.none()
+    if x_e < EXP_BIAS + FAST_PASS_EXPONENT {
+        if x_e < EXP_BIAS - 4 {
+            if x_e < EXP_BIAS - 26 { return x }
+            // sin(x) ~ x + a1 * x^3 + a2 * x^5 + a3 * x^7 + a4 * x^9
+            let sq = x * x
+            let c0 = sq * 0.008333333333320677 + -0.16666666666666666
+            let c1 = sq * 2.7549179097726733e-06 + -0.00019841269299313875
+            let x4 = sq * sq
+            let x3 = x * sq
+            let r_lo = (x4 * c1 + c0) * x3
+            let err = sq * 2.220446049250313e-16 + 3.3881317890172014e-21
+            let upper = x + (x * err + r_lo)
+            let lower = x + (r_lo - x * err)
+            if upper == lower { return upper }
+            let (k, _u) = range_reduction_small(x)
+            return sincos_accurate(x, k, 0, large)
+        }
+        let (k, y) = range_reduction_small(x)
+        return sincos_finish(x, k, y, 0, large)
+    }
+    if x_e > 2 * EXP_BIAS { return std.f64.NAN }
+    let (k, y) = range_reduction_large(x, mut large)
+    sincos_finish(x, k, y, 0, large)
+}
+
+pub fn cos(x: f64) -> f64 {
+    let x_e = biased_exponent(x.to_bits())
+    let large = LargeRangeReduction.none()
+    if x_e < EXP_BIAS + FAST_PASS_EXPONENT {
+        if x_e < EXP_BIAS - 4 {
+            if x_e < EXP_BIAS - 27 { return 1.0 }
+            // cos(x) ~ 1 + a1 * x^2 + a2 * x^4 + a3 * x^6 + a4 * x^8
+            let sq = x * x
+            let c0 = sq * 0.041666666666661425 + -0.5
+            let c1 = sq * 2.479925520961421e-05 + -0.0013888888826265567
+            let x4 = sq * sq
+            let r_lo = (x4 * c1 + c0) * sq
+            let err = sq * 4.440892098500626e-16 + 1.6940658945086007e-21
+            let upper = 1.0 + (r_lo + err)
+            let lower = 1.0 + (r_lo - err)
+            if upper == lower { return upper }
+            let (k, _u) = range_reduction_small(x)
+            return sincos_accurate(x, k, 64, large)
+        }
+        let (k, y) = range_reduction_small(x)
+        return sincos_finish(x, k, y, 64, large)
+    }
+    if x_e > 2 * EXP_BIAS { return std.f64.NAN }
+    let (k, y) = range_reduction_large(x, mut large)
+    sincos_finish(x, k, y, 64, large)
+}
+
+/// tan(u) and an error bound, for |u| < pi/256.
+@inline
+priv fn tan_eval(u: DoubleDouble) -> (DoubleDouble, f64) {
+    // tan(u) ~ u + u^3/3 + 2*u^5/15 + 17*u^7/315 + 62*u^9/2835
+    let sq = u.hi * u.hi
+    let p1 = sq * 0.021869488536155203 + 0.05396825396825397
+    let p2 = sq * 0.13333333333333333 + 0.3333333333333333
+    let q1 = sq * 0.6666666666666666 + 1.0
+    let cube = sq * u.hi
+    let fourth = sq * sq
+    let p3 = fourth * p1 + p2
+    let q2 = sq * q1 + 1.0
+    let tan_lo = cube * p3 + u.lo * q2
+    (exact_add(u.hi, tan_lo), cube.abs() * 4.440892098500626e-16 + 1.9721522630525295e-31)
+}
+
+/// `a / b`, given that `q` is close to `1 / b`.
+priv fn newton_raphson_div(a: Dyadic, b: Dyadic, q: f64) -> Dyadic {
+    let q0 = dyadic(q)
+    let two = dyadic(2.0)
+    let minus_b = dyadic_neg(b)
+    let q1 = quick_mul(q0, quick_add(two, quick_mul(minus_b, q0)))
+    let q2 = quick_mul(q1, quick_add(two, quick_mul(minus_b, q1)))
+    quick_mul(a, q2)
+}
+
+pub fn tan(x: f64) -> f64 {
+    let x_e = biased_exponent(x.to_bits())
+    let large = LargeRangeReduction.none()
+    let k: u64 = 0
+    let y = DoubleDouble { lo: 0.0, hi: x }
+    if x_e < EXP_BIAS + FAST_PASS_EXPONENT {
+        if x_e < EXP_BIAS - 7 {
+            if x_e < EXP_BIAS - 27 { return x }
+        } else {
+            let (k1, y1) = range_reduction_small(x)
+            k = k1
+            y = y1
+        }
+    } else {
+        if x_e > 2 * EXP_BIAS { return std.f64.NAN }
+        let (k1, y1) = range_reduction_large(x, mut large)
+        k = k1
+        y = y1
+    }
+    let (tan_y, err) = tan_eval(y)
+    // tan(x) = (sin(k*pi/128) + tan(y) * cos(k*pi/128)) / (cos(k*pi/128) - tan(y) * sin(k*pi/128))
+    let msin_k = dd_at(SIN_K_PI_OVER_128, k.wrapping_add(128) & 255)
+    let cos_k = dd_at(SIN_K_PI_OVER_128, k.wrapping_add(64) & 255)
+    let cos_k_tan_y = quick_mult(tan_y, cos_k)
+    let msin_k_tan_y = quick_mult(tan_y, msin_k)
+    let num = exact_add_any(cos_k_tan_y.hi, -msin_k.hi)
+    let den = exact_add_any(msin_k_tan_y.hi, cos_k.hi)
+    num.lo += cos_k_tan_y.lo - msin_k.lo
+    den.lo += msin_k_tan_y.lo + cos_k.lo
+    let r = dd_div(num, den)
+    // |1 / den| < 2^(1 + floor(-log2(den)))
+    let den_inv = (1024u64 << 53).wrapping_sub(den.hi.to_bits() & INF_BITS)
+    let tan_err = err * (f64.from_bits(den_inv) * r.hi.abs() + 1.0)
+    let upper = r.hi + (r.lo + tan_err)
+    let lower = r.hi + (r.lo - tan_err)
+    if upper == lower { return upper }
+    tan_accurate(x, k, den.hi, large)
+}
+
+@cold
+priv fn tan_accurate(x: f64, k: u64, den_hi: f64, large: LargeRangeReduction) -> f64 {
+    let u = reduce_accurate(x, large)
+    let tan_u = quick_mul(u, dyadic_polyeval(quick_mul(u, u), TAN_COEFFS))
+    let num = quick_add(sin_k_accurate(k), quick_mul(sin_k_accurate(k.wrapping_add(64)), tan_u))
+    let den = quick_add(sin_k_accurate(k.wrapping_add(64)), quick_mul(sin_k_accurate(k.wrapping_add(128)), tan_u))
+    dyadic_to_f64(newton_raphson_div(num, den, 1.0 / den_hi))
+}

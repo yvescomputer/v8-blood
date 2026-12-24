@@ -1,0 +1,166 @@
+/// Port of V8 src/numbers/conversions-inl.h, src/numbers/conversions.h (the numeric conversions)
+///
+/// Functions of `Tagged<Object>` take the double here; Smi callers use the integer directly.
+namespace v8.numbers
+
+pub const MAX_SAFE_INTEGER: f64 = 9007199254740991.0
+pub const MIN_SAFE_INTEGER: f64 = -9007199254740991.0
+priv const TWO_POW_52: f64 = 4503599627370496.0
+
+/// `x` clamped to the i32 range and truncated; NaN gives the smallest i32.
+pub fn fast_d2i_checked(x: f64) -> i32 {
+    if x.is_nan() { return std.i32.MIN }
+    x.to_i32()
+}
+
+/// Rounds to nearest rather than towards zero; 0x80000000 for large numbers.
+@overflow(wrap)
+pub fn fast_d2ui(x0: f64) -> u32 {
+    let negative = x0 < 0.0
+    let x = if negative { -x0 } else { x0 }
+    if x < TWO_POW_52 {
+        let result = (x + TWO_POW_52).to_bits().to_u32()
+        return if negative { ~result + 1 } else { result }
+    }
+    0x8000_0000
+}
+
+@inline
+pub fn is_minus_zero(x: f64) -> bool { x.to_bits() == 0x8000_0000_0000_0000 }
+
+/// Whether `x` is an i32 value other than -0.
+@inline
+pub fn is_int32_double(x: f64) -> bool {
+    x >= -2147483648.0 && x <= 2147483647.0 && !is_minus_zero(x) && x.to_i32().to_f64() == x
+}
+
+/// Smis have 32-bit payloads without pointer compression.
+@inline
+pub fn is_smi_double(x: f64) -> bool { is_int32_double(x) }
+
+@inline
+pub fn double_to_smi_integer(x: f64) -> Option<i32> { if is_smi_double(x) { .Some(x.to_i32()) } else { .None } }
+
+@inline
+pub fn is_uint32_double(x: f64) -> bool {
+    !is_minus_zero(x) && x >= 0.0 && x <= 4294967295.0 && x.to_u32().to_f64() == x
+}
+
+/// The u32 equal to `x`, if there is one. -0 gives 0.
+@inline
+pub fn double_to_uint32_if_equal_to_self(x: f64) -> Option<u32> {
+    let bits = (x + TWO_POW_52).to_bits()
+    if (bits >> 32) != 0x4330_0000 { return .None }
+    let v = bits.to_u32()
+    if v.to_f64() == x { .Some(v) } else { .None }
+}
+
+/// ToIntegerOrInfinity: truncates, and maps NaN and -0 to +0.
+@inline
+pub fn double_to_integer(x: f64) -> f64 {
+    if x.is_nan() { return 0.0 }
+    x.trunc() + 0.0
+}
+
+/// ToInt32: the value modulo 2^32.
+@inline
+pub fn double_to_int32(x: f64) -> i32 {
+    if x <= 2147483647.0 && x >= -2147483648.0 { return x.to_i32() }
+    double_to_int32_slow(x)
+}
+
+@overflow(wrap)
+priv fn double_to_int32_slow(x: f64) -> i32 {
+    let d = v8.base.numbers.Double.of(x)
+    let exponent = d.exponent()
+    let bits: u64 = 0
+    if exponent < 0 {
+        if exponent <= -v8.base.numbers.SIGNIFICAND_SIZE { return 0 }
+        bits = d.significand() >> (-exponent).to_u64()
+    } else {
+        if exponent > 31 { return 0 }
+        bits = d.significand() << exponent.to_u64()
+    }
+    let v = bits.to_u32()
+    (if d.sign() < 0 { ~v + 1 } else { v }).to_i32()
+}
+
+/// ToUint32
+@inline
+pub fn double_to_uint32(x: f64) -> u32 { double_to_int32(x).to_u32() }
+
+/// Web IDL's conversion to a 64-bit integer: the value modulo 2^64.
+@overflow(wrap)
+pub fn double_to_web_idl_int64(x: f64) -> i64 {
+    if x <= MAX_SAFE_INTEGER && x >= MIN_SAFE_INTEGER { return x.to_i64() }
+    let d = v8.base.numbers.Double.of(x)
+    let exponent = d.exponent()
+    let bits: u64 = 0
+    if exponent < 0 {
+        if exponent <= -v8.base.numbers.SIGNIFICAND_SIZE { return 0 }
+        bits = d.significand() >> (-exponent).to_u64()
+    } else {
+        if exponent > 63 { return 0 }
+        bits = d.significand() << exponent.to_u64()
+    }
+    (if d.sign() < 0 { ~bits + 1 } else { bits }).to_i64()
+}
+
+pub fn double_to_web_idl_uint64(x: f64) -> u64 { double_to_web_idl_int64(x).to_u64() }
+
+/// Math.fround: nearest, ties to even, overflowing to infinity.
+@inline
+pub fn double_to_float32(x: f64) -> f32 { x.to_f32() }
+
+/// The bits of the nearest binary16, ties to even.
+@overflow(wrap)
+pub fn double_to_float16(value: f64) -> u16 {
+    let bits = value.to_bits()
+    let sign = bits & 0x8000_0000_0000_0000
+    let x = bits ^ sign
+    let out: u64 = 0
+    if x >= 0x40F0_0000_0000_0000 {
+        // 2^16 and above: infinity or NaN.
+        out = if x > 0x7FF0_0000_0000_0000 { 0x7E00 } else { 0x7C00 }
+    } else if x < 0x3F10_0000_0000_0000 {
+        // Below 2^-14, a denormal: adding a magic value lines the 10 bits up at the bottom.
+        let magic: u64 = 0x3F10_0000_0000_0000 + (42u64 << 52)
+        out = (std.f64.from_bits(x) + std.f64.from_bits(magic)).to_bits() - magic
+    } else {
+        // Rebias, then round half up, plus one if the result would be odd.
+        let mant_odd = (x >> 42) & 1
+        out = (x - (1008u64 << 52) + ((1u64 << 41) - 1) + mant_odd) >> 42
+    }
+    (out | (sign >> 48)).to_u16()
+}
+
+/// The value of a binary16.
+pub fn float16_to_double(bits: u16) -> f64 {
+    let b = bits.to_u64()
+    let sign = (b & 0x8000) << 48
+    let exp = (b >> 10) & 0x1F
+    let mantissa = b & 0x3FF
+    if exp == 0x1F { return std.f64.from_bits(sign | 0x7FF0_0000_0000_0000 | (mantissa << 42)) }
+    if exp == 0 {
+        let v = mantissa.to_f64() * 5.9604644775390625e-8
+        return if sign != 0 { -v } else { v }
+    }
+    std.f64.from_bits(sign | ((exp + 1008) << 52) | (mantissa << 42))
+}
+
+/// `value` as a u32, with negative numbers and NaN going to 0 and large ones clamped.
+pub fn positive_number_to_uint32(value: f64) -> u32 { if value >= 1.0 { value.to_u32() } else { 0 } }
+
+/// Truncated and clamped; NaN gives 0.
+pub fn number_to_int64(value: f64) -> i64 { if value.is_nan() { 0 } else { value.to_i64() } }
+
+pub fn positive_number_to_uint64(value: f64) -> u64 { if value >= 1.0 { value.to_u64() } else { 0 } }
+
+/// The truncated size, if `value` is in range.
+pub fn try_number_to_size(value: f64) -> Option<u64> {
+    if value >= 0.0 && value < 18446744073709551616.0 { .Some(value.to_u64()) } else { .None }
+}
+
+/// The remainder JavaScript's `%` gives: the sign of `x`, exact.
+@inline
+pub fn modulo(x: f64, y: f64) -> f64 { x % y }

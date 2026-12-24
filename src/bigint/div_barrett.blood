@@ -1,0 +1,191 @@
+/// Port of V8 src/bigint/div-barrett.cc
+///
+/// Division by multiplication with the inverse, after Curtis Bright's "Barrett division" and
+/// Brent and Zimmermann, "Modern Computer Arithmetic".
+namespace v8.bigint
+
+@inline
+priv fn is_bit_normalized(x: [u64]) -> bool { (msd(x) >> 63) == 1 }
+
+/// `z = ` the fractional part of `1 / v`, by division.
+priv fn invert_basecase(mut p: Processor, mut z: [u64], v: [u64]) {
+    let n = v.len()
+    let x = Vec.filled(2 * n, 0u64)
+    let borrow = false
+    for i in 0..n {
+        let (s, c) = 0u64.borrowing_sub(v[i], borrow)
+        x[n + i] = s
+        borrow = c
+    }
+    let none: Vec<u64> = []
+    // The top digits of x are zero for a v close to a power of two.
+    let dividend = normalized(x)
+    if n == 1 {
+        let _r = divide_single(mut z, dividend, v[0])
+    } else if n < BURNIKEL_THRESHOLD {
+        divide_schoolbook(mut p, mut z, mut none, dividend, v)
+    } else {
+        divide_burnikel_ziegler(mut p, mut z, mut none, dividend, v)
+    }
+}
+
+/// `1 / v` by Newton iteration (algorithm 4.2): `v.len()` digits in `z`, below an implicit top digit
+/// 1. The result can be one too much, or in a corner case one too little.
+priv fn invert_newton(mut p: Processor, mut z: [u64], v: [u64]) {
+    let vn = v.len()
+    let basecase_precision = std.num.min(NEWTON_INVERSION_THRESHOLD - 1, div_ceil(vn, 2))
+    assert vn >= 3 && vn > basecase_precision && is_bit_normalized(v)
+    // (1) The precision, in fraction bits, needed at each step.
+    let k = vn * DIGIT_BITS
+    let target_fraction_bits: Vec<u64> = []
+    while k > basecase_precision * DIGIT_BITS {
+        target_fraction_bits.push(k)
+        k = div_ceil(k, 2)
+    }
+    // (2) Initial approximation.
+    let initial_digits = div_ceil(k + 1, DIGIT_BITS)
+    invert_basecase(mut p, mut z[0..initial_digits + 1], v[vn - initial_digits..])
+    if p.interrupted { return }
+    z[initial_digits] = z[initial_digits] + 1
+    let z_len = initial_digits + 1
+    let scratch: Vec<u64> = []
+    let u_storage: Vec<u64> = []
+    // (3) Double the precision.
+    while true {
+        // (3b) s = z^2, whose top digit is unused.
+        let s_len = 2 * z_len - 1
+        resize(mut scratch, 2 * z_len)
+        multiply_impl(mut p, mut scratch, z[0..z_len], z[0..z_len])
+        if p.interrupted { return }
+        // (3c) t = v, truncated to at least 2k + 3 fraction bits.
+        let t_len = std.num.min(vn, div_ceil(2 * k + 3, DIGIT_BITS))
+        // (3d) u = t * s, truncated to at least 2k + 1 fraction bits and an integer digit.
+        let fraction_digits = div_ceil(2 * k + 1, DIGIT_BITS)
+        resize(mut u_storage, s_len + t_len)
+        multiply_impl(mut p, mut u_storage, scratch[0..s_len], v[vn - t_len..])
+        if p.interrupted { return }
+        let u = u_storage[u_storage.len() - (1 + fraction_digits)..]
+        // (3e) w = 2 * z, padded to u's fraction bits.
+        resize(mut scratch, u.len())
+        let padding = u.len() - z_len
+        for i in 0..padding { scratch[i] = 0 }
+        left_shift_small(mut scratch[padding..], z[0..z_len], 1)
+        // (3f) z = w - u
+        if u.len() > vn {
+            // The last iteration: keep vn fraction digits, and look at the integer digit.
+            let from = u.len() - vn - 1
+            let borrow = subtract_and_return_borrow(mut z[0..vn], scratch[from..from + vn], u[from..from + vn])
+            let integer_part = msd(scratch).wrapping_sub(msd(u)).wrapping_sub(borrow)
+            assert integer_part == 1 || integer_part == 2
+            // 2.0 can't be expressed with an implicit 1, so return 1.9999...
+            if integer_part == 2 { for i in 0..vn { z[i] = ~0u64 } }
+            return
+        }
+        z_len = u.len()
+        let borrow = subtract_and_return_borrow(mut z[0..z_len], scratch, u)
+        assert borrow == 0
+        k = target_fraction_bits.pop() ?? unreachable("Newton iteration ran out of steps")
+    }
+}
+
+/// `z = 1 / v`, shifted by `2 * v.len()` digits: `v.len()` digits below an implicit top digit 1.
+/// `z` needs one more digit for temporary use.
+priv fn invert(mut p: Processor, mut z: [u64], v: [u64]) {
+    let vn = v.len()
+    assert z.len() > vn && vn >= 1 && is_bit_normalized(v)
+    if vn >= NEWTON_INVERSION_THRESHOLD { return invert_newton(mut p, mut z, v) }
+    if vn == 1 {
+        let (q, _r) = digit_div(~v[0], ~0u64, v[0])
+        z[0] = q
+        z[1] = 0
+        return
+    }
+    invert_basecase(mut p, mut z, v)
+    if p.interrupted { return }
+    if z[vn] == 1 {
+        for i in 0..vn { z[i] = ~0u64 }
+        z[vn] = 0
+    }
+}
+
+/// Algorithm 3.5: `q = a / b` and `r = a % b`, where `inv` is the inverse of `b`'s top digits, as
+/// many as `a` has more than `b`; at most as many as `b` has.
+priv fn divide_barrett_with_inverse(mut p: Processor, mut q: [u64], mut r: [u64], a: [u64], b: [u64], inv: [u64], mut scratch: Vec<u64>) {
+    let n = b.len()
+    let i_len = inv.len()
+    assert a.len() == n + i_len && i_len > 0 && i_len <= n && q.len() > i_len && r.len() >= n
+    // (1), (2) q = a1 * inv without the low digits; the implicit top digit adds a1 itself.
+    let a1 = a[n..]
+    resize(mut scratch, 2 * i_len)
+    multiply_impl(mut p, mut scratch, a1, inv)
+    if p.interrupted { return }
+    add(mut q[0..i_len + 1], scratch[i_len..], a1)
+    for i in i_len + 1..q.len() { q[i] = 0 }
+    // (3) r = a - b * q
+    resize(mut scratch, a.len() + 1)
+    multiply_impl(mut p, mut scratch, b, q[0..i_len + 1])
+    if p.interrupted { return }
+    let borrow = subtract_and_return_borrow(mut r[0..n], a[0..n], scratch[0..n])
+    for i in n..r.len() { r[i] = 0 }
+    let r_high = a[n].wrapping_sub(scratch[n]).wrapping_sub(borrow)
+    // The approximate quotient is off by a very small constant at most.
+    let steps: u64 = 0
+    if (r_high >> 63) == 1 {
+        while true {
+            r_high = r_high.wrapping_add(inplace_add_and_return_carry(mut r, b))
+            steps += 1
+            assert steps <= 5
+            if r_high == 0 { break }
+        }
+        subtract_digit(mut q, steps)
+    } else {
+        while r_high != 0 || greater_than_or_equal(r, b) {
+            r_high = r_high.wrapping_sub(inplace_sub_and_return_borrow(mut r, b))
+            steps += 1
+            assert steps <= 5
+        }
+        add_digit(mut q, steps)
+    }
+}
+
+/// `q = a / b` and `r = a % b` for `a.len() > b.len()`. `q` needs an extra digit.
+priv fn divide_barrett(mut p: Processor, mut q: [u64], mut r: [u64], a0: [u64], b0: [u64]) {
+    let n = b0.len()
+    assert a0.len() > n && q.len() > a0.len() - n && r.len() >= n
+    let shift = msd(b0).leading_zeros()
+    let b = Vec.filled(n, 0u64)
+    left_shift_small(mut b, b0, shift)
+    let a = Vec.filled(a0.len() + (if shift > msd(a0).leading_zeros() { 1u64 } else { 0u64 }), 0u64)
+    left_shift_small(mut a, a0, shift)
+    let i_len = std.num.min(a.len(), 2 * n) - n
+    let inv = Vec.filled(i_len + 1, 0u64)
+    invert(mut p, mut inv, b[n - i_len..])
+    if p.interrupted { return }
+    let scratch: Vec<u64> = []
+    if a.len() <= 2 * n {
+        divide_barrett_with_inverse(mut p, mut q, mut r, a, b, inv[0..i_len], mut scratch)
+        if p.interrupted { return }
+        right_shift_small_assign(mut r, shift)
+        return
+    }
+    // As in Burnikel-Ziegler division, divide chunk by chunk.
+    let t = div_ceil(a.len(), n)
+    let z = Vec.filled(2 * n, 0u64)
+    copy(mut z, part(a, n * (t - 2), 2 * n))
+    let qi = Vec.filled(n + 1, 0u64)
+    let ri = Vec.filled(n, 0u64)
+    divide_barrett_with_inverse(mut p, mut qi, mut ri, z, b, inv[0..i_len], mut scratch)
+    if p.interrupted { return }
+    copy(mut q[n * (t - 2)..], normalized(qi))
+    let i = t - 2
+    while i > 0 {
+        i -= 1
+        copy(mut z[n..2 * n], ri)
+        copy(mut z[0..n], part(a, n * i, n))
+        divide_barrett_with_inverse(mut p, mut qi, mut ri, z, b, inv[0..i_len], mut scratch)
+        if p.interrupted { return }
+        assert qi[n] == 0
+        copy(mut q[n * i..n * (i + 1)], qi[0..n])
+    }
+    right_shift_small(mut r, ri, shift)
+}

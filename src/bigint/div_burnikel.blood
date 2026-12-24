@@ -1,0 +1,122 @@
+/// Port of V8 src/bigint/div-burnikel.cc
+///
+/// Burnikel-Ziegler division, after their paper "Fast Recursive Division" (1998), with its variable
+/// names.
+namespace v8.bigint
+
+/// Compares `(a_high, a)` with `b` like `compare`.
+priv fn special_compare(a_high: u64, a0: [u64], b0: [u64]) -> i32 {
+    let b = normalized(b0)
+    if a_high == 0 { return compare_no_normalize(normalized(a0), b) }
+    if a0.len() + 1 != b.len() { return if a0.len() + 1 < b.len() { -1 } else { 1 } }
+    let top = b[b.len() - 1]
+    if a_high != top { return if a_high > top { 1 } else { -1 } }
+    compare_no_normalize(a0, b[0..a0.len()])
+}
+
+priv fn bz_divide_basecase(mut p: Processor, mut q: [u64], mut r: [u64], a0: [u64], b0: [u64]) {
+    let a = normalized(a0)
+    let b = normalized(b0)
+    let cmp = compare_no_normalize(a, b)
+    if cmp <= 0 {
+        clear(mut q)
+        if cmp == 0 {
+            clear(mut r)
+            q[0] = 1
+        } else {
+            copy(mut r, a)
+        }
+        return
+    }
+    if b.len() == 1 {
+        r[0] = divide_single(mut q, a, b[0])
+        add_work_estimate(mut p, a.len())
+        return
+    }
+    divide_schoolbook(mut p, mut q, mut r, a, b)
+}
+
+/// Algorithm 2: `(a1a2, a3) / b`, where `b` has two thirds of the dividend's size. `d` is scratch.
+priv fn bz_d3n2n(mut p: Processor, mut q: [u64], mut r: [u64], a1a2: [u64], a3: [u64], b: [u64], mut d: Vec<u64>) {
+    let n = b.len() / 2
+    assert (b.len() & 1) == 0 && a1a2.len() == 2 * n && a3.len() == n && q.len() == n && r.len() == 2 * n
+    let a1 = a1a2[n..2 * n]
+    let b1 = b[n..2 * n]
+    let b2 = b[0..n]
+    let r1_high: u64 = 0
+    if compare(a1, b1) < 0 {
+        // 3a. qhat = (a1, a2) / b1, with the remainder in r's upper half.
+        bz_d2n1n(mut p, mut q, mut r[n..2 * n], a1a2, b1, mut d)
+        if p.interrupted { return }
+    } else {
+        // 3b. qhat = 2^(64 * n) - 1 and r1 = (a1, a2) - (b1, 0) + (0, b1); a1 - b1 is one digit.
+        q.fill(~0u64)
+        subtract(mut r[n..2 * n], normalized(a1), normalized(b1))
+        let t = normalized(r[n..2 * n])
+        assert t.len() <= 1
+        r1_high = if t.len() > 0 { t[0] } else { 0 }
+        r1_high += add_and_return_carry(mut r[n..2 * n], a1a2[0..n], b1)
+    }
+    // 4. d = qhat * b2
+    multiply_impl(mut p, mut d[0..2 * n], q, b2)
+    if p.interrupted { return }
+    // 5. and 6. r = (r1, a3) - d, correcting the quotient until that isn't negative.
+    copy(mut r[0..n], a3)
+    while special_compare(r1_high, r, d[0..2 * n]) < 0 {
+        r1_high += inplace_add_and_return_carry(mut r, b)
+        subtract_digit(mut q, 1)
+    }
+    let borrow = inplace_sub_and_return_borrow(mut r, d[0..2 * n])
+    assert borrow == r1_high
+}
+
+/// Algorithm 1: `a / b`, where `a` has twice the size of `b`.
+priv fn bz_d2n1n(mut p: Processor, mut q: [u64], mut r: [u64], a: [u64], b: [u64], mut d: Vec<u64>) {
+    let n = b.len()
+    if (n & 1) == 1 || n < BURNIKEL_THRESHOLD { return bz_divide_basecase(mut p, mut q, mut r, a, b) }
+    let half = n / 2
+    let r1 = Vec.filled(n, 0u64)
+    bz_d3n2n(mut p, mut q[half..n], mut r1, a[n..2 * n], a[half..n], b, mut d)
+    if p.interrupted { return }
+    bz_d3n2n(mut p, mut q[0..half], mut r, r1, a[0..half], b, mut d)
+}
+
+/// Algorithm 3: `q = a / b` and `r = a % b` for any sizes with `a.len() >= b.len()`. `r` can be empty.
+priv fn divide_burnikel_ziegler(mut p: Processor, mut q: [u64], mut r: [u64], a0: [u64], b0: [u64]) {
+    assert a0.len() >= b0.len() && q.len() > a0.len() - b0.len()
+    let s = b0.len()
+    // 1. to 3. m = min { 2^k | 2^k * threshold > s }, j = ceil(s / m), n = j * m
+    let m = 1u64 << (64 - (s / BURNIKEL_THRESHOLD).leading_zeros())
+    let n = div_ceil(s, m) * m
+    let sigma = msd(b0).leading_zeros()
+    let digit_shift = n - s
+    // 4. Normalize b, and shift a by the same amount. The top bit of a must stay clear.
+    let b = Vec.filled(n, 0u64)
+    left_shift_small(mut b[digit_shift..], b0, sigma)
+    let extra_digit: u64 = if msd(a0).leading_zeros() < sigma + 1 { 1 } else { 0 }
+    let a_len = a0.len() + digit_shift + extra_digit
+    let a = Vec.filled(a_len, 0u64)
+    left_shift_small(mut a[digit_shift..], a0, sigma)
+    // 5. to 7. Split a into t blocks, and start with the two at the top.
+    let t = std.num.max(div_ceil(a_len, n), 2)
+    let z = Vec.filled(2 * n, 0u64)
+    copy(mut z, part(a, n * (t - 2), 2 * n))
+    let ri = Vec.filled(n, 0u64)
+    let qi = Vec.filled(n, 0u64)
+    let d = Vec.filled(if n >= BURNIKEL_THRESHOLD { n } else { 0 }, 0u64)
+    // 8. One block at a time. The first quotient block goes through a temporary, as q can have
+    // less space than a block at its top.
+    bz_d2n1n(mut p, mut qi, mut ri, z, b, mut d)
+    if p.interrupted { return }
+    copy(mut q[n * (t - 2)..], normalized(qi))
+    let i = t - 2
+    while i > 0 {
+        i -= 1
+        copy(mut z[n..2 * n], ri)
+        copy(mut z[0..n], part(a, n * i, n))
+        bz_d2n1n(mut p, mut q[i * n..(i + 1) * n], mut ri, z, b, mut d)
+        if p.interrupted { return }
+    }
+    // 9. Undo the shift of the remainder.
+    if r.len() != 0 { right_shift_small(mut r, normalized(ri[digit_shift..]), sigma) }
+}

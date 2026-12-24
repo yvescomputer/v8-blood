@@ -1,0 +1,211 @@
+/// Port of V8 src/bigint/bigint-inl.h (bitwise operations, shifts, asIntN and asUintN)
+///
+/// Negative numbers behave as two's complement of infinite width: `-x == ~(x - 1)`. The suffixes
+/// give the signs of `x` and `y`; for `pos_neg`, `y` is the magnitude of the negative operand.
+namespace v8.bigint
+
+/// Walks digits `x - 1` from the least significant one.
+@inline(always)
+priv fn next_minus_one(x: [u64], i: u64, mut borrow: bool) -> u64 {
+    let d: u64 = if i < x.len() { x[i] } else { 0 }
+    let (s, c) = d.borrowing_sub(0, borrow)
+    borrow = c
+    s
+}
+
+pub fn bitwise_and_pos_pos(mut z: [u64], x: [u64], y: [u64]) {
+    let pairs = std.num.min(x.len(), y.len())
+    for i in 0..pairs { z[i] = x[i] & y[i] }
+    for i in pairs..z.len() { z[i] = 0 }
+}
+
+/// `(-x) & (-y) == -(((x - 1) | (y - 1)) + 1)`
+pub fn bitwise_and_neg_neg(mut z: [u64], x: [u64], y: [u64]) {
+    let n = std.num.max(x.len(), y.len())
+    let bx = true
+    let by = true
+    for i in 0..n { z[i] = next_minus_one(x, i, mut bx) | next_minus_one(y, i, mut by) }
+    for i in n..z.len() { z[i] = 0 }
+    add_digit(mut z, 1)
+}
+
+/// `x & (-y) == x & ~(y - 1)`
+pub fn bitwise_and_pos_neg(mut z: [u64], x: [u64], y: [u64]) {
+    let pairs = std.num.min(x.len(), y.len())
+    let borrow = true
+    for i in 0..pairs { z[i] = x[i] & ~next_minus_one(y, i, mut borrow) }
+    for i in pairs..x.len() { z[i] = x[i] }
+    for i in x.len()..z.len() { z[i] = 0 }
+}
+
+pub fn bitwise_or_pos_pos(mut z: [u64], x: [u64], y: [u64]) {
+    if x.len() < y.len() { return bitwise_or_pos_pos(mut z, y, x) }
+    for i in 0..y.len() { z[i] = x[i] | y[i] }
+    for i in y.len()..x.len() { z[i] = x[i] }
+    for i in x.len()..z.len() { z[i] = 0 }
+}
+
+/// `(-x) | (-y) == -(((x - 1) & (y - 1)) + 1)`
+pub fn bitwise_or_neg_neg(mut z: [u64], x: [u64], y: [u64]) {
+    let pairs = std.num.min(x.len(), y.len())
+    let bx = true
+    let by = true
+    for i in 0..pairs { z[i] = next_minus_one(x, i, mut bx) & next_minus_one(y, i, mut by) }
+    for i in pairs..z.len() { z[i] = 0 }
+    add_digit(mut z, 1)
+}
+
+/// `x | (-y) == -(((y - 1) & ~x) + 1)`
+pub fn bitwise_or_pos_neg(mut z: [u64], x: [u64], y: [u64]) {
+    let borrow = true
+    for i in 0..y.len() {
+        let above: u64 = if i < x.len() { ~x[i] } else { ~0u64 }
+        z[i] = next_minus_one(y, i, mut borrow) & above
+    }
+    for i in y.len()..z.len() { z[i] = 0 }
+    add_digit(mut z, 1)
+}
+
+pub fn bitwise_xor_pos_pos(mut z: [u64], x: [u64], y: [u64]) {
+    if x.len() < y.len() { return bitwise_xor_pos_pos(mut z, y, x) }
+    for i in 0..y.len() { z[i] = x[i] ^ y[i] }
+    for i in y.len()..x.len() { z[i] = x[i] }
+    for i in x.len()..z.len() { z[i] = 0 }
+}
+
+/// `(-x) ^ (-y) == (x - 1) ^ (y - 1)`
+pub fn bitwise_xor_neg_neg(mut z: [u64], x: [u64], y: [u64]) {
+    let n = std.num.max(x.len(), y.len())
+    let bx = true
+    let by = true
+    for i in 0..n { z[i] = next_minus_one(x, i, mut bx) ^ next_minus_one(y, i, mut by) }
+    for i in n..z.len() { z[i] = 0 }
+}
+
+/// `x ^ (-y) == -((x ^ (y - 1)) + 1)`
+pub fn bitwise_xor_pos_neg(mut z: [u64], x: [u64], y: [u64]) {
+    let n = std.num.max(x.len(), y.len())
+    let borrow = true
+    for i in 0..n {
+        let d: u64 = if i < x.len() { x[i] } else { 0 }
+        z[i] = d ^ next_minus_one(y, i, mut borrow)
+    }
+    for i in n..z.len() { z[i] = 0 }
+    add_digit(mut z, 1)
+}
+
+/// `z = x << shift`; `z` needs `x.len() + shift / 64` digits, and one more if bits carry over.
+pub fn left_shift(mut z: [u64], x: [u64], shift: u64) {
+    let digit_shift = shift / DIGIT_BITS
+    for i in 0..digit_shift { z[i] = 0 }
+    left_shift_small(mut z[digit_shift..], x, shift % DIGIT_BITS)
+}
+
+/// What a right shift needs: the result's digits, and whether to round a negative number down.
+@derive(Copy, Eq)
+pub struct RightShiftPlan { length: u64, must_round_down: bool }
+
+pub fn right_shift_result_length(x: [u64], x_negative: bool, shift: u64) -> RightShiftPlan {
+    let digit_shift = shift / DIGIT_BITS
+    let bits_shift = shift % DIGIT_BITS
+    if x.len() <= digit_shift { return RightShiftPlan { length: 0, must_round_down: false } }
+    let length = x.len() - digit_shift
+    // A negative number rounds down if any set bit is shifted out: -5n >> 1n is -3n.
+    let must_round_down = false
+    if x_negative {
+        must_round_down = (x[digit_shift] & ((1u64 << bits_shift) - 1)) != 0
+        for i in 0..digit_shift { must_round_down = must_round_down || x[i] != 0 }
+    }
+    // Rounding can only overflow into a new digit if no bits were freed up.
+    if must_round_down && bits_shift == 0 && msd(x) == ~0u64 { length += 1 }
+    RightShiftPlan { length, must_round_down }
+}
+
+/// `z = x >> shift`, for a plan from `right_shift_result_length` of positive length.
+pub fn right_shift(mut z: [u64], x: [u64], shift: u64, plan: RightShiftPlan) {
+    right_shift_small(mut z, x[shift / DIGIT_BITS..], shift % DIGIT_BITS)
+    if plan.must_round_down { add_digit(mut z, 1) }
+}
+
+/// `z = ` the low `n` bits of `x`.
+priv fn truncate_to_n_bits(mut z: [u64], x: [u64], n: u64) {
+    let last = div_ceil(n, DIGIT_BITS) - 1
+    let bits = n % DIGIT_BITS
+    for i in 0..last { z[i] = x[i] }
+    let top = x[last]
+    if bits != 0 { top = top & ((1u64 << bits) - 1) }
+    z[last] = top
+    for i in last + 1..z.len() { z[i] = 0 }
+}
+
+/// `z = 2^n - ` the low `n` bits of `x`.
+priv fn truncate_and_sub_from_power_of_two(mut z: [u64], x: [u64], n: u64) {
+    let last = div_ceil(n, DIGIT_BITS) - 1
+    let bits = n % DIGIT_BITS
+    let borrow = false
+    for i in 0..last {
+        let d: u64 = if i < x.len() { x[i] } else { 0 }
+        let (s, c) = 0u64.borrowing_sub(d, borrow)
+        z[i] = s
+        borrow = c
+    }
+    let top: u64 = if last < x.len() { x[last] } else { 0 }
+    let (s, _c) = 0u64.borrowing_sub(top, borrow)
+    z[last] = if bits == 0 { s } else { s & ((1u64 << bits) - 1) }
+    for i in last + 1..z.len() { z[i] = 0 }
+}
+
+/// `z = BigInt.asIntN(n, x)`; returns whether the result is negative. Call only if
+/// `as_int_n_result_length` gives a length.
+pub fn as_int_n(mut z: [u64], x: [u64], x_negative: bool, n: u64) -> bool {
+    let needed = div_ceil(n, DIGIT_BITS)
+    let top = x[needed - 1]
+    let sign_bit = 1u64 << ((n - 1) % DIGIT_BITS)
+    if (top & sign_bit) == 0 {
+        truncate_to_n_bits(mut z, x, n)
+        return x_negative
+    }
+    // Bit n - 1 is set: the result is the truncated magnitude minus 2^n, with the sign flipped.
+    truncate_and_sub_from_power_of_two(mut z, x, n)
+    if !x_negative { return true }
+    // Except that a negative input giving the smallest n-bit integer stays negative.
+    if (top & (sign_bit - 1)) != 0 { return false }
+    for i in 0..needed - 1 {
+        if x[i] != 0 { return false }
+    }
+    true
+}
+
+/// The digits of `BigInt.asIntN(n, x)`, or `.None` if that is `x` itself.
+pub fn as_int_n_result_length(x: [u64], x_negative: bool, n: u64) -> Option<u64> {
+    let needed = div_ceil(n, DIGIT_BITS)
+    if x.len() < needed { return .None }
+    if x.len() > needed { return .Some(needed) }
+    let top = x[needed - 1]
+    let sign_bit = 1u64 << ((n - 1) % DIGIT_BITS)
+    if top < sign_bit { return .None }
+    if top > sign_bit || !x_negative { return .Some(needed) }
+    // -2^(n-1) is unchanged.
+    for i in 0..needed - 1 {
+        if x[i] != 0 { return .Some(needed) }
+    }
+    .None
+}
+
+/// The digits of `BigInt.asUintN(n, x)` for a positive `x`, or `.None` if that is `x` itself.
+pub fn as_uint_n_pos_result_length(x: [u64], n: u64) -> Option<u64> {
+    let needed = div_ceil(n, DIGIT_BITS)
+    if x.len() < needed { return .None }
+    if x.len() > needed { return .Some(needed) }
+    let bits = n % DIGIT_BITS
+    if bits == 0 || (x[needed - 1] >> bits) == 0 { return .None }
+    .Some(needed)
+}
+
+pub fn as_uint_n_neg_result_length(n: u64) -> u64 { div_ceil(n, DIGIT_BITS) }
+
+/// `z = BigInt.asUintN(n, x)` for a positive `x`, if `as_uint_n_pos_result_length` gives a length.
+pub fn as_uint_n_pos(mut z: [u64], x: [u64], n: u64) { truncate_to_n_bits(mut z, x, n) }
+
+/// `z = BigInt.asUintN(n, -x)`
+pub fn as_uint_n_neg(mut z: [u64], x: [u64], n: u64) { truncate_and_sub_from_power_of_two(mut z, x, n) }

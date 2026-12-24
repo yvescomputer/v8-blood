@@ -1,0 +1,154 @@
+/// Port of fast_float (third_party/fast_float/src/include/fast_float/bigint.h, pinned by V8's DEPS).
+/// Copyright 2021 The fast_float authors, Apache-2.0, Boost or MIT.
+namespace v8.third_party.fast_float
+
+/// 4000 bits, enough for 769 significant digits scaled by any binary64 exponent.
+priv const BIGINT_LIMBS: u64 = 62
+
+/// Fixed-capacity unsigned integer, little-endian limbs without leading zeros.
+pub struct Big { priv limbs: [u64; 62], priv length: u64 }
+
+pub fn Big.from_u64(value: u64) -> Big {
+    let b = Big { limbs: [0u64; 62], length: 0 }
+    b.push(value)
+    b.normalize()
+    b
+}
+
+priv fn Big.push(mut b: Big, value: u64) {
+    b.limbs[b.length] = value
+    b.length += 1
+}
+
+priv fn Big.normalize(mut b: Big) {
+    while b.length > 0 && b.limbs[b.length - 1] == 0 { b.length -= 1 }
+}
+
+priv fn Big.add_from(mut b: Big, value: u64, start: u64) {
+    let i = start
+    let carry = value
+    while carry != 0 && i < b.length {
+        let (x, c) = b.limbs[i].carrying_add(carry, false)
+        b.limbs[i] = x
+        carry = if c { 1 } else { 0 }
+        i += 1
+    }
+    if carry != 0 { b.push(carry) }
+}
+
+pub fn Big.add(mut b: Big, value: u64) { b.add_from(value, 0) }
+
+@overflow(wrap)
+pub fn Big.mul(mut b: Big, y: u64) {
+    let carry: u64 = 0
+    for i in 0..b.length {
+        let p = b.limbs[i].mul_wide(y)
+        let (lo, c) = p.lo.carrying_add(carry, false)
+        b.limbs[i] = lo
+        carry = if c { p.hi + 1 } else { p.hi }
+    }
+    if carry != 0 { b.push(carry) }
+}
+
+/// 5^135
+priv const LARGE_POWER_OF_5: [u64; 5] =
+    [1414648277510068013, 9180637584431281687, 4539964771860779200, 10482974169319127550, 198276706040285095]
+
+@overflow(wrap)
+priv fn Big.mul_large(mut b: Big, ys: [u64]) {
+    let n = b.length
+    assert n + ys.len() <= BIGINT_LIMBS + 1
+    let z = [0u64; 63]
+    for j in 0..ys.len() {
+        let y = ys[j]
+        let carry: u64 = 0
+        for i in 0..n {
+            let p = b.limbs[i].mul_wide(y)
+            let (lo, c1) = p.lo.carrying_add(carry, false)
+            let (sum, c2) = z[i + j].carrying_add(lo, false)
+            z[i + j] = sum
+            carry = p.hi + (if c1 { 1u64 } else { 0u64 }) + (if c2 { 1u64 } else { 0u64 })
+        }
+        z[n + j] = carry
+    }
+    let len = n + ys.len()
+    while len > 0 && z[len - 1] == 0 { len -= 1 }
+    assert len <= BIGINT_LIMBS
+    for i in 0..len { b.limbs[i] = z[i] }
+    b.length = len
+}
+
+pub fn Big.pow5(mut b: Big, exp0: u64) {
+    let exp = exp0
+    while exp >= 135 {
+        b.mul_large(LARGE_POWER_OF_5)
+        exp -= 135
+    }
+    while exp >= 27 {
+        b.mul(7450580596923828125)
+        exp -= 27
+    }
+    if exp != 0 {
+        let p: u64 = 1
+        for _i in 0..exp { p *= 5 }
+        b.mul(p)
+    }
+}
+
+/// Shifts left by `n` bits.
+pub fn Big.pow2(mut b: Big, n: u64) {
+    let rem = n % 64
+    if rem != 0 {
+        let prev: u64 = 0
+        for i in 0..b.length {
+            let x = b.limbs[i]
+            b.limbs[i] = (x << rem) | (prev >> (64 - rem))
+            prev = x
+        }
+        let carry = prev >> (64 - rem)
+        if carry != 0 { b.push(carry) }
+    }
+    let limbs = n / 64
+    if limbs == 0 || b.length == 0 { return }
+    assert limbs + b.length <= BIGINT_LIMBS
+    let i = b.length
+    while i > 0 {
+        i -= 1
+        b.limbs[i + limbs] = b.limbs[i]
+    }
+    for j in 0..limbs { b.limbs[j] = 0 }
+    b.length += limbs
+}
+
+pub fn Big.pow10(mut b: Big, exp: u64) {
+    b.pow5(exp)
+    b.pow2(exp)
+}
+
+pub fn Big.compare(a: Big, b: Big) -> i32 {
+    if a.length != b.length { return if a.length > b.length { 1 } else { -1 } }
+    let i = a.length
+    while i > 0 {
+        i -= 1
+        if a.limbs[i] != b.limbs[i] { return if a.limbs[i] > b.limbs[i] { 1 } else { -1 } }
+    }
+    0
+}
+
+/// The top 64 bits, left-aligned, and whether any lower bit is set.
+pub fn Big.hi64(b: Big) -> (u64, bool) {
+    if b.length == 0 { return (0, false) }
+    let r0 = b.limbs[b.length - 1]
+    let shl = r0.leading_zeros()
+    if b.length == 1 { return (r0 << shl, false) }
+    let r1 = b.limbs[b.length - 2]
+    let hi = if shl == 0 { r0 } else { (r0 << shl) | (r1 >> (64 - shl)) }
+    let truncated = (r1 << shl) != 0
+    for i in 0..b.length - 2 { truncated = truncated || b.limbs[i] != 0 }
+    (hi, truncated)
+}
+
+pub fn Big.bit_length(b: Big) -> i32 {
+    if b.length == 0 { return 0 }
+    (64 * b.length - b.limbs[b.length - 1].leading_zeros()).to_i32()
+}
