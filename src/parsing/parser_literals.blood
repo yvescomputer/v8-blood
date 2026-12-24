@@ -1,0 +1,721 @@
+/// Port of V8 src/parsing/parser-base.h, src/parsing/parser.cc: literals, object properties and constant folding
+namespace v8.parsing
+
+@derive(Copy, Eq) @repr(u8) enum ParsePropertyKind {
+    AccessorGetter
+    AccessorSetter
+    Value
+    Shorthand
+    Assign
+    Method
+    ClassField
+    AutoAccessorClassField
+    ShorthandOrClassField
+    Spread
+    NotSet
+}
+
+/// `ParsePropertyInfo`: a property of an object literal or a member of a class.
+@derive(Copy) struct PropertyInfo {
+    /// Of an object literal, or -1.
+    accumulation_scope: i32
+    /// `kNoString` if it is computed.
+    name: v8.ast.StringId = v8.ast.StringId { raw: 0xFFFFFFFF }
+    in_class: bool
+    function_flags: u32 = 0
+    kind: ParsePropertyKind = .NotSet
+    is_computed_name: bool = false
+    is_private: bool = false
+    is_static: bool = false
+    is_rest: bool = false
+}
+
+/// `ParsePropertyKindFromToken`: what the token after a name says.
+fn PropertyInfo.kind_from_token(mut i: PropertyInfo, token: Token) -> bool {
+    i.kind = match token {
+        .Colon => .Value
+        .Comma => .Shorthand
+        .RightBrace => .ShorthandOrClassField
+        .Assign => .Assign
+        .LeftParen => .Method
+        .Mul | .Semicolon | .Eos => .ClassField
+        _ => { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Nodes
+
+/// `name` is `kNoString` for a function whose name is set when it is created.
+fn Parser.new_function_literal(mut p: Parser, name: v8.ast.StringId, scope: v8.ast.ScopeId, body: v8.ast.NodeList, expected_property_count: i32, parameter_count: i32, function_length: i32,
+    has_duplicate_parameters: bool, syntax_kind: v8.objects.FunctionSyntaxKind, position: i32, has_braces: bool, function_literal_id: i32, produced_preparse_data: i32) -> v8.ast.NodeId {
+    let name_list = if name.is_none() || name.is_empty() { v8.ast.kEmptyList } else { p.ast.add_list([name.raw]) }
+    p.ast.functions.push(v8.ast.FunctionLiteralData {
+        scope, body, name: name_list, has_name: name.is_some(), expected_property_count, parameter_count, function_length, function_literal_id, syntax_kind,
+        has_duplicate_parameters, has_braces, produced_preparse_data
+    })
+    p.ast.add(position, .FunctionLiteral { index: p.ast.functions.len().to_u32() - 1 })
+}
+
+/// `NewThrowReferenceError`.
+fn Parser.new_throw_reference_error(mut p: Parser, message: v8.common.MessageTemplate, pos: i32) -> v8.ast.NodeId {
+    let template = p.ast.new_smi_literal(message.to_u32().to_i32(), pos)
+    let args = p.ast.add_list([template.raw])
+    let call = p.ast.add(pos, .CallRuntime { name: p.ast.strings.get_str("NewReferenceError"), arguments: args })
+    p.ast.add(pos, .Throw { exception: call })
+}
+
+fn Parser.new_super_property_reference(mut p: Parser, pos: i32) -> v8.ast.NodeId {
+    let receiver = p.ast.receiver_scope(p.current_scope())
+    let name = if p.ast.scopes[receiver.ix()].function_kind.is_static() { v8.ast.kDotStaticHomeObjectString } else { v8.ast.kDotHomeObjectString }
+    let proxy = p.ast.new_unresolved(p.current_scope(), name, pos)
+    p.ast.set_flag(proxy, v8.ast.kNodeIsHomeObject)
+    p.ast.add(pos, .SuperPropertyReference { home_object: proxy })
+}
+
+fn Parser.new_super_call_reference(mut p: Parser, pos: i32) -> v8.ast.NodeId {
+    let new_target_var = p.ast.new_unresolved(p.current_scope(), v8.ast.kDotNewTargetString, pos)
+    let this_function_var = p.ast.new_unresolved(p.current_scope(), v8.ast.kDotThisFunctionString, pos)
+    p.ast.add(pos, .SuperCallReference { new_target_var, this_function_var })
+}
+
+fn Parser.import_meta_expression(mut p: Parser, pos: i32) -> v8.ast.NodeId {
+    // Only the debugger can be here without a module.
+    if !p.has_module_in_scope_chain { return p.ast.new_undefined_literal(pos) }
+    p.ast.add(pos, .CallRuntime { name: p.ast.strings.get_str("_GetImportMetaObject"), arguments: v8.ast.kEmptyList })
+}
+
+/// `NewV8Intrinsic`, with the arguments from the buffer.
+fn Parser.new_v8_intrinsic(mut p: Parser, name: v8.ast.StringId, args_start: u64, pos: i32) -> v8.ast.NodeId {
+    if p.preparsing { return p.ast.add(pos, .CallRuntime { name, arguments: v8.ast.kEmptyList }) }
+    // The function has to be compiled together with the extension's script.
+    if p.is_extension { p.ast.force_eager_compilation(p.ast.closure_scope(p.current_scope())) }
+    let nargs: Option<i32> = .None
+    if p.ast.strings.is_one_byte(name) { nargs = v8.runtime.function_for_name(p.ast.strings.to_str(name)) }
+    let .Some(expected) = nargs else {
+        p.report_message_with(.NotDefined, name)
+        return p.failure_expression()
+    }
+    if expected != -1 && expected != (p.pointer_buffer.len() - args_start).to_i32() {
+        p.report_message(.RuntimeWrongNumArgs)
+        return p.failure_expression()
+    }
+    let arguments = p.make_list(args_start)
+    p.ast.add(pos, .CallRuntime { name, arguments })
+}
+
+/// `ExpressionFromLiteral`, for the current token.
+fn Parser.expression_from_literal(mut p: Parser, token: Token, pos: i32) -> v8.ast.NodeId {
+    match token {
+        .NullLiteral => p.ast.new_null_literal(pos)
+        .TrueLiteral => p.ast.new_boolean_literal(true, pos)
+        .FalseLiteral => p.ast.new_boolean_literal(false, pos)
+        .Smi => p.ast.new_smi_literal(p.scanner.smi_value().to_i32(), pos)
+        .Number => p.ast.new_number_literal(p.scanner.double_value(), pos)
+        .BigInt => {
+            p.count_usage(.BigInt)
+            let text = p.get_symbol()
+            p.ast.add(pos, .Literal { value: .BigInt { text } })
+        }
+        .String => p.ast.new_string_literal(p.get_symbol(), pos)
+        _ => p.failure_expression()
+    }
+}
+
+/// `BuildUnaryExpression`: folds operators on literals.
+fn Parser.build_unary_expression(mut p: Parser, expression: v8.ast.NodeId, op: Token, pos: i32) -> v8.ast.NodeId {
+    if p.ast.literal(expression) is .Some(literal) {
+        if op == .Not { return p.ast.new_boolean_literal(p.ast.to_boolean_is_false(expression), pos) }
+        if p.ast.is_number_literal(expression) {
+            let value = literal.as_number()
+            match op {
+                .Add => { return expression }
+                .Sub => { return p.ast.new_number_literal(-value, pos) }
+                .BitNot => { return p.ast.new_number_literal((~double_to_int32(value)).to_f64(), pos) }
+                _ => {}
+            }
+        }
+    }
+    p.ast.add(pos, .UnaryOperation { op, expression })
+}
+
+/// `ToInt32`.
+fn double_to_int32(d: f64) -> i32 {
+    let bits = d.to_bits()
+    let exponent = ((bits >> 52) & 0x7FF).to_i32() - 1075
+    // Too small, or a multiple of 2^32, or not finite.
+    if exponent <= -53 || exponent >= 32 { return 0 }
+    let mantissa = (bits & 0xFFFFFFFFFFFFF) | 0x10000000000000
+    let magnitude = if exponent < 0 { mantissa >> (-exponent).to_u32() } else { mantissa << exponent.to_u32() }
+    let low = (magnitude & 0xFFFFFFFF).to_u32()
+    if bits >> 63 != 0 { (0u32).wrapping_sub(low).to_i32() } else { low.to_i32() }
+}
+
+/// `ShortcutLiteralBinaryExpression`: folds an operation on two numbers and joins string literals.
+///
+/// V8 folds `**` as well; that is left to run time here, which gives the same value.
+fn Parser.shortcut_literal_binary_expression(mut p: Parser, mut x: v8.ast.NodeId, y: v8.ast.NodeId, op: Token, pos: i32) -> bool {
+    if p.preparsing { return false }
+    if p.ast.literal(x) is .Some(left) && p.ast.literal(y) is .Some(right) && p.ast.is_number_literal(x) && p.ast.is_number_literal(y) {
+        let a = left.as_number()
+        let b = right.as_number()
+        let shift = double_to_int32(b).to_u32() & 31
+        let value: f64 = match op {
+            .Add => a + b
+            .Sub => a - b
+            .Mul => a * b
+            .Div => a / b
+            .Mod => a % b
+            .BitOr => (double_to_int32(a) | double_to_int32(b)).to_f64()
+            .BitAnd => (double_to_int32(a) & double_to_int32(b)).to_f64()
+            .BitXor => (double_to_int32(a) ^ double_to_int32(b)).to_f64()
+            .Shl => (double_to_int32(a).to_u32() << shift).to_i32().to_f64()
+            .Shr => (double_to_int32(a).to_u32() >> shift).to_f64()
+            .Sar => (double_to_int32(a) >> shift.to_i32()).to_f64()
+            _ => { return false }
+        }
+        x = p.ast.new_number_literal(value, pos)
+        return true
+    }
+    op == .Add && p.shortcut_string_literal_append_expression(mut x, y)
+}
+
+fn Parser.shortcut_string_literal_append_expression(mut p: Parser, mut x: v8.ast.NodeId, y: v8.ast.NodeId) -> bool {
+    let y_val = p.ast.string_literal(y)
+    if y_val.is_none() { return false }
+    let x_val = p.ast.string_literal(x)
+    if x_val.is_some() {
+        let parts = v8.ast.kEmptyList
+        if !x_val.is_empty() { parts = p.ast.list_push(parts, x_val.raw) }
+        if !y_val.is_empty() { parts = p.ast.list_push(parts, y_val.raw) }
+        p.ast.cons_strings.push(parts)
+        x = p.ast.add(p.ast.pos(x), .Literal { value: .ConsString { index: p.ast.cons_strings.len().to_u32() - 1 } })
+        return true
+    }
+    if p.ast.literal(x) is .Some(.ConsString { index }) {
+        let i = index.to_u64()
+        if !y_val.is_empty() {
+            let parts = p.ast.list_push(p.ast.cons_strings[i], y_val.raw)
+            p.ast.cons_strings[i] = parts
+        }
+        p.ast.clear_flag(x, v8.ast.kNodeParenthesized)
+        return true
+    }
+    false
+}
+
+/// `CollapseNaryExpression`: `a + b + c` becomes one node, which keeps the tree flat.
+fn Parser.collapse_nary_expression(mut p: Parser, mut x: v8.ast.NodeId, y: v8.ast.NodeId, op: Token, pos: i32, range: v8.ast.SourceRange) -> bool {
+    if !op.is_binary_op() || op == .Exp { return false }
+    match p.ast.kind(x) {
+        .BinaryOperation { op: x_op, left, right } => {
+            if x_op != op { return false }
+            let rest = p.ast.add_list([right.raw, p.ast.pos(x).to_u32()])
+            let nary = p.ast.add(p.ast.pos(left), .NaryOperation { op, first: left, rest })
+            if p.collects_ranges() && p.ast.source_ranges.find(x) is .Some(i) {
+                let first = p.ast.source_ranges.ranges[i].range(.Right)
+                p.ast.source_ranges.insert(nary, .NaryOperation { ranges: [first] })
+            }
+            x = nary
+        }
+        .NaryOperation { op: x_op, .. } => { if x_op != op { return false } }
+        _ => { return false }
+    }
+    let .NaryOperation { first, rest, .. } = p.ast.kind(x) else { return false }
+    let last = p.ast.node_at(rest, rest.len.to_u64() - 2)
+    if op == .Add && p.shortcut_string_literal_append_expression(mut last, y) {
+        p.ast.lists[(rest.start + rest.len - 2).to_u64()] = last.raw
+    } else {
+        rest = p.ast.list_push(rest, y.raw)
+        rest = p.ast.list_push(rest, pos.to_u32())
+        p.ast.nodes[x.ix()].kind = .NaryOperation { op, first, rest }
+    }
+    p.ast.clear_flag(x, v8.ast.kNodeParenthesized)
+    p.append_nary_range(x, range)
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Names of functions
+
+/// `SetFunctionName`: the name of an anonymous function, class, method or accessor. `kNoString` if it is set when the
+/// function is created.
+fn Parser.set_function_name(mut p: Parser, value: v8.ast.NodeId, name: v8.ast.StringId, prefix: v8.ast.StringId) -> () {
+    if !p.ast.is_anonymous_function_definition(value) && !p.ast.is_concise_method_definition(value) && !p.ast.is_accessor_function_definition(value) { return }
+    let function = value
+    if p.ast.kind(value) is .ClassLiteral { index } { function = p.ast.classes[index.to_u64()].constructor }
+    if function.is_none() || !p.ast.is_function_literal(function) { return }
+    let parts = v8.ast.kEmptyList
+    if name.is_some() {
+        if prefix.is_some() { parts = p.ast.list_push(parts, prefix.raw) }
+        if !name.is_empty() { parts = p.ast.list_push(parts, name.raw) }
+    }
+    let i = p.ast.function_index(function)
+    p.ast.functions[i].name = parts
+    p.ast.functions[i].has_name = name.is_some()
+}
+
+fn Parser.set_function_name_from_property_name(mut p: Parser, value: v8.ast.NodeId, is_computed_name: bool, name: v8.ast.StringId, prefix: v8.ast.StringId) -> () {
+    if p.has_error() || p.preparsing { return }
+    if p.ast.needs_set_function_name(is_computed_name, value) {
+        p.set_function_name(value, v8.ast.kNoString, v8.ast.kNoString)
+    } else {
+        p.set_function_name(value, name, prefix)
+    }
+}
+
+fn Parser.set_function_name_from_identifier_ref(mut p: Parser, value: v8.ast.NodeId, identifier: v8.ast.NodeId) -> () {
+    if p.preparsing || value.is_none() || !p.ast.is_variable_proxy(identifier) || p.ast.is_parenthesized(identifier) { return }
+    p.set_function_name(value, p.ast.proxy_name(identifier), v8.ast.kNoString)
+}
+
+// ---------------------------------------------------------------------------
+// Regular expressions, arrays, templates
+
+fn Parser.parse_regexp_literal(mut p: Parser) -> v8.ast.NodeId {
+    let pos = p.peek_position()
+    if !p.scanner.scan_regexp_pattern() {
+        let _ = p.next()
+        p.report_message(.UnterminatedRegExp)
+        return p.failure_expression()
+    }
+    let pattern = p.scanner.next_symbol(mut p.ast.strings)
+    let flags = p.scanner.scan_regexp_flags()
+    let flags_text = p.scanner.next_symbol(mut p.ast.strings)
+    let _ = p.next()
+    let .Some(bits) = flags else {
+        p.report_message(.MalformedRegExpFlags)
+        return p.failure_expression()
+    }
+    // V8 checks the pattern here. That takes the regular expression parser, which is not a part of the front end, so
+    // the caller does it with this list. A function that is compiled lazily has been checked before.
+    if !p.flags.is_lazy_compile { p.regexp_literals.push(RegExpLiteralSite { pattern, flags: bits, flags_text, location: p.scanner.location() }) }
+    p.ast.add(pos, .RegExpLiteral { pattern, flags: bits })
+}
+
+fn Parser.parse_array_literal(mut p: Parser) -> v8.ast.NodeId {
+    let pos = p.peek_position()
+    let start = p.pointer_buffer.len()
+    defer p.pop_pointers(start)
+    let first_spread_index: i32 = -1
+    p.consume(.LeftBracket)
+    let acc = p.enter_accumulation_scope()
+    defer p.leave_accumulation_scope(acc)
+    while !p.check(.RightBracket) {
+        let elem = v8.ast.kNoNode
+        if p.peek() == .Comma {
+            elem = p.ast.new_the_hole_literal()
+        } else if p.check(.Ellipsis) {
+            let start_pos = p.position()
+            let expr_pos = p.peek_position()
+            let argument = p.parse_possible_destructuring_sub_pattern(acc)
+            elem = p.ast.add(start_pos, .Spread { expression: argument, expr_pos })
+            if first_spread_index < 0 { first_spread_index = (p.pointer_buffer.len() - start).to_i32() }
+            let loc = Location.new(start_pos, p.end_position())
+            if p.is_assignment(argument) { p.record_pattern_error(loc, .InvalidDestructuringTarget) }
+            if p.peek() == .Comma { p.record_pattern_error(loc, .ElementAfterRest) }
+        } else if p.peek().is_literal() && p.scanner.has_immediate_comma_or_right_bracket() {
+            // A literal alone needs no trip through all the levels of precedence.
+            let begin = p.peek_position()
+            elem = p.expression_from_literal(p.next(), begin)
+            p.record_pattern_error(Location.new(begin, p.end_position()), .InvalidDestructuringTarget)
+        } else {
+            elem = p.parse_possible_destructuring_sub_pattern(acc)
+        }
+        p.pointer_buffer.push(elem.raw)
+        if p.peek() != .RightBracket {
+            p.parse_literal_run()
+            p.expect(.Comma)
+            if p.ast.is_failure(elem) { return elem }
+        }
+    }
+    let values = p.make_list(start)
+    p.ast.array_literals.push(v8.ast.ArrayLiteralData { values, first_spread_index })
+    p.ast.add(pos, .ArrayLiteral { index: p.ast.array_literals.len().to_u32() - 1 })
+}
+
+/// Lets the scanner go over numbers in a row by itself.
+fn Parser.parse_literal_run(mut p: Parser) -> () {
+    while true {
+        let count = p.scanner.scan_array_literal_elements()
+        if count == 0 { return }
+        p.record_pattern_error(p.scanner.array_literal_element(0).location, .InvalidDestructuringTarget)
+        for i in 0..count {
+            let element = p.scanner.array_literal_element(i)
+            let pos = element.location.beg_pos
+            let node = if element.is_null { p.ast.new_null_literal(pos) } else { p.ast.new_number_literal(element.number, pos) }
+            p.pointer_buffer.push(node.raw)
+        }
+    }
+}
+
+/// `ParseTemplateLiteral`; `tag` is `kNoNode` if there is none.
+fn Parser.parse_template_literal(mut p: Parser, tag: v8.ast.NodeId, tagged: bool) -> v8.ast.NodeId {
+    // The strings of a tagged template are one object for each site, so that evals must not share the code.
+    if tagged { p.allow_eval_cache = false }
+    let forbid_illegal_escapes = !tagged
+    let cooked: Vec<u32> = []
+    let raw_strings: Vec<u32> = []
+    let expressions: Vec<u32> = []
+    let next = p.peek()
+    p.consume(next)
+    let pos = p.position()
+    p.add_template_span(forbid_illegal_escapes, mut cooked, mut raw_strings)
+    // For the template object.
+    let arguments_count: i32 = 1
+    while next == .TemplateSpan {
+        let expr_pos = p.peek_position()
+        let expression = p.parse_expression()
+        arguments_count += 1
+        if tagged && arguments_count + 1 > kMaxArguments {
+            p.report_message_at(Location.new(expr_pos, p.peek_position()), .TooManyArguments)
+            return p.failure_expression()
+        }
+        expressions.push(expression.raw)
+        if p.peek() != .RightBrace {
+            p.report_message_at(Location.new(expr_pos, p.peek_position()), .UnterminatedTemplateExpr)
+            return p.failure_expression()
+        }
+        // What follows is the string up to the next `${` or the end.
+        next = p.scanner.scan_template_continuation()
+        let _ = p.next()
+        p.add_template_span(forbid_illegal_escapes, mut cooked, mut raw_strings)
+    }
+    if tag.is_none() {
+        if cooked.len() == 1 { return p.ast.new_string_literal(v8.ast.StringId { raw: cooked[0] }, pos) }
+        let string_parts = p.ast.add_list(cooked)
+        let substitutions = p.ast.add_list(expressions)
+        return p.ast.add(pos, .TemplateLiteral { string_parts, substitutions })
+    }
+    let cooked_list = p.ast.add_list(cooked)
+    let raw_list = p.ast.add_list(raw_strings)
+    let template_object = p.ast.add(pos, .GetTemplateObject { cooked: cooked_list, raw_strings: raw_list })
+    let args: Vec<u32> = [template_object.raw]
+    for x in expressions { args.push(x) }
+    let list = p.ast.add_list(args)
+    p.ast.new_tagged_template(tag, list, pos)
+}
+
+fn Parser.add_template_span(mut p: Parser, forbid_illegal_escapes: bool, mut cooked: Vec<u32>, mut raw_strings: Vec<u32>) -> () {
+    let is_valid = p.check_template_escapes(forbid_illegal_escapes)
+    if p.preparsing {
+        cooked.push(v8.ast.kEmptyString.raw)
+        raw_strings.push(v8.ast.kEmptyString.raw)
+        return
+    }
+    raw_strings.push(p.scanner.current_raw_symbol(mut p.ast.strings).raw)
+    // A tagged template gets `undefined` for a string with a bad escape.
+    cooked.push(if is_valid { p.get_symbol().raw } else { v8.ast.kNoString.raw })
+}
+
+// ---------------------------------------------------------------------------
+// Objects
+
+/// `ParseProperty`: the name of a property or member, with `async`, `*`, `get` and `set` before it. Returns its key.
+fn Parser.parse_property(mut p: Parser, mut info: PropertyInfo) -> v8.ast.NodeId {
+    if p.check(.Async) {
+        let token = p.peek()
+        if (token != .Mul && info.kind_from_token(token)) || p.scanner.has_line_terminator_before_next() { return p.keyword_as_property_name(mut info) }
+        info.function_flags = kIsAsync
+        info.kind = .Method
+    }
+    if p.check(.Mul) {
+        info.function_flags = info.function_flags | kIsGenerator
+        info.kind = .Method
+    }
+    if info.kind == .NotSet && (p.peek() == .Get || p.peek() == .Set) {
+        let token = p.next()
+        if info.kind_from_token(p.peek()) { return p.keyword_as_property_name(mut info) }
+        info.kind = if token == .Get { .AccessorGetter } else { .AccessorSetter }
+    }
+    let pos = p.peek_position()
+    let array_index: Option<u32> = .None
+    match p.peek() {
+        .PrivateName => {
+            info.is_private = true
+            p.consume(.PrivateName)
+            if info.kind == .NotSet { let _ = info.kind_from_token(p.peek()) }
+            info.name = p.get_symbol()
+            if !info.in_class {
+                p.report_unexpected_token(.PrivateName)
+                info.kind = .NotSet
+                return p.failure_expression()
+            }
+        }
+        .String => {
+            p.consume(.String)
+            info.name = p.get_symbol()
+            array_index = p.ast.strings.as_array_index(info.name)
+        }
+        .Smi => {
+            p.consume(.Smi)
+            array_index = .Some(p.scanner.smi_value())
+            info.name = p.get_symbol()
+        }
+        .Number => {
+            p.consume(.Number)
+            info.name = p.get_number_as_symbol()
+            array_index = p.ast.strings.as_array_index(info.name)
+        }
+        .BigInt => {
+            p.consume(.BigInt)
+            let literal = p.get_symbol()
+            // The decimal digits might not fit into a string any more.
+            if p.ast.strings.length(literal) > 2 + (kMaxStringLength - 4) * 4 / 5 && (p.ast.strings.char_at(literal, 1) | 32) == 'x' {
+                p.report_message(.InvalidStringLength)
+                info.kind = .NotSet
+                return p.failure_expression()
+            }
+            info.name = p.get_bigint_as_symbol()
+            array_index = p.ast.strings.as_array_index(info.name)
+        }
+        .LeftBracket => {
+            info.name = v8.ast.kNoString
+            info.is_computed_name = true
+            p.consume(.LeftBracket)
+            let accept = p.enter_accept_in(true)
+            // A class may put its initializer function before the functions in here.
+            p.max_drift += 1
+            let expression = p.parse_assignment_expression()
+            p.leave_accept_in(accept)
+            p.expect(.RightBracket)
+            if info.kind == .NotSet { let _ = info.kind_from_token(p.peek()) }
+            return expression
+        }
+        .Ellipsis if info.kind == .NotSet => { return p.parse_spread_property(mut info) }
+        _ => {
+            let next = p.next()
+            if next.is_property_name() {
+                info.name = p.get_symbol()
+            } else {
+                p.report_unexpected_token(next)
+                info.name = v8.ast.kEmptyString
+            }
+        }
+    }
+    if info.kind == .NotSet { let _ = info.kind_from_token(p.peek()) }
+    p.push_literal_name(info.name)
+    if array_index is .Some(index) { p.ast.new_number_literal(index.to_f64(), pos) } else { p.ast.new_string_literal(info.name, pos) }
+}
+
+/// `get`, `set` or `async` as the name of the property.
+fn Parser.keyword_as_property_name(mut p: Parser, mut info: PropertyInfo) -> v8.ast.NodeId {
+    info.name = p.get_symbol()
+    p.push_literal_name(info.name)
+    p.ast.new_string_literal(info.name, p.position())
+}
+
+fn Parser.parse_spread_property(mut p: Parser, mut info: PropertyInfo) -> v8.ast.NodeId {
+    info.name = v8.ast.kNoString
+    p.consume(.Ellipsis)
+    let start_pos = p.peek_position()
+    let expression = p.parse_possible_destructuring_sub_pattern(info.accumulation_scope)
+    info.kind = .Spread
+    if !p.is_identifier(expression) && !p.ast.is_property(expression) {
+        if info.accumulation_scope >= 0 { p.accumulation_validate_expression(info.accumulation_scope) }
+        let loc = Location.new(start_pos, p.end_position())
+        p.record_declaration_error(loc, .InvalidRestBindingPattern)
+        p.record_pattern_error(loc, .InvalidRestAssignmentPattern)
+    }
+    if p.peek() == .Comma { p.record_pattern_error(p.scanner.location(), .ElementAfterRest) }
+    expression
+}
+
+fn Parser.method_kind_for(p: Parser, is_static: bool, flags: u32) -> v8.objects.FunctionKind {
+    match flags {
+        0 => if is_static { .StaticConciseMethod } else { .ConciseMethod }
+        1 => if is_static { .StaticConciseGeneratorMethod } else { .ConciseGeneratorMethod }
+        2 => if is_static { .StaticAsyncConciseMethod } else { .AsyncConciseMethod }
+        _ => if is_static { .StaticAsyncConciseGeneratorMethod } else { .AsyncConciseGeneratorMethod }
+    }
+}
+
+fn function_kind_for(flags: u32) -> v8.objects.FunctionKind {
+    match flags {
+        0 => .NormalFunction
+        1 => .GeneratorFunction
+        2 => .AsyncFunction
+        _ => .AsyncGeneratorFunction
+    }
+}
+
+/// `ClassifyPropertyIdentifier`: whether a shorthand property may have this name.
+fn Parser.classify_property_identifier(mut p: Parser, next: Token, info: PropertyInfo) -> bool {
+    if next >= .Identifier && next <= .Async {
+        if info.name == v8.ast.kArgumentsString && p.ast.should_ban_arguments(p.current_scope()) {
+            p.report_message(.ArgumentsDisallowedInInitializerAndStaticBlock)
+            return false
+        }
+        return true
+    }
+    if !next.is_valid_identifier(p.is_strict(), p.is_generator(), p.is_await_as_identifier_disallowed()) {
+        p.report_unexpected_token(next)
+        return false
+    }
+    if next == .Await { p.record_async_arrow_parameters_error(p.scanner.location(), .AwaitBindingIdentifier) }
+    true
+}
+
+/// Returns an index into `object_properties`, or -1 after an error. Kinds other than given ones follow from key and value.
+fn Parser.new_object_property(mut p: Parser, key: v8.ast.NodeId, value: v8.ast.NodeId, kind: Option<v8.ast.ObjectPropertyKind>, is_computed_name: bool) -> i32 {
+    let k: v8.ast.ObjectPropertyKind = .Computed
+    if kind is .Some(given) {
+        k = given
+    } else if !is_computed_name && p.ast.string_literal(key) == v8.ast.kProtoString {
+        k = .Prototype
+    } else if p.ast.is_materialized_literal(value) {
+        k = .MaterializedLiteral
+    } else if p.ast.is_literal(value) {
+        k = .Constant
+    }
+    p.ast.object_properties.push(v8.ast.ObjectProperty { key, value, kind: k, is_computed_name })
+    p.ast.object_properties.len().to_i32() - 1
+}
+
+/// `SetFunctionNameFromPropertyName`; `__proto__: value` gives no name.
+fn Parser.name_object_property(mut p: Parser, property: i32, name: v8.ast.StringId, prefix: v8.ast.StringId) -> () {
+    let x = p.ast.object_properties[property.to_u64()]
+    if x.kind == .Prototype { return }
+    p.set_function_name_from_property_name(x.value, x.is_computed_name, name, prefix)
+}
+
+/// `ParseObjectPropertyDefinition`.
+fn Parser.parse_object_property_definition(mut p: Parser, mut info: PropertyInfo, mut has_seen_proto: bool) -> i32 {
+    let name_token = p.peek()
+    let next_loc = p.scanner.peek_location()
+    let name_expression = p.parse_property(mut info)
+    if p.has_error() { return -1 }
+    match info.kind {
+        .Spread => {
+            info.is_computed_name = true
+            info.is_rest = true
+            let hole = p.ast.new_the_hole_literal()
+            p.new_object_property(hole, name_expression, .Some(.Spread), true)
+        }
+        .Value => {
+            if !info.is_computed_name && p.scanner.current_literal_equals(b"__proto__") {
+                if has_seen_proto { p.record_expression_error(p.scanner.location(), .DuplicateProto) }
+                has_seen_proto = true
+            }
+            p.consume(.Colon)
+            let value = p.parse_possible_destructuring_sub_pattern(info.accumulation_scope)
+            let result = p.new_object_property(name_expression, value, .None, info.is_computed_name)
+            p.name_object_property(result, info.name, v8.ast.kNoString)
+            result
+        }
+        .Assign | .ShorthandOrClassField | .Shorthand => p.parse_shorthand_property(info, name_token, next_loc, name_expression)
+        .Method | .AccessorGetter | .AccessorSetter => p.parse_object_method(info, next_loc, name_expression)
+        .AutoAccessorClassField | .ClassField | .NotSet => {
+            p.report_unexpected_token(p.next())
+            -1
+        }
+    }
+}
+
+/// `{ a }`, or `{ a = 1 }`, which is good for a pattern only.
+fn Parser.parse_shorthand_property(mut p: Parser, info: PropertyInfo, name_token: Token, next_loc: Location, name_expression: v8.ast.NodeId) -> i32 {
+    if !p.classify_property_identifier(name_token, info) { return -1 }
+    let lhs = p.expression_from_identifier(info.name, next_loc.beg_pos, true)
+    if !p.is_assignable_identifier(lhs) { p.record_pattern_error(next_loc, .StrictEvalArguments) }
+    let value = lhs
+    if p.peek() == .Assign {
+        p.consume(.Assign)
+        let accept = p.enter_accept_in(true)
+        let rhs = p.parse_assignment_expression()
+        value = p.ast.new_assignment(.Assign, lhs, rhs, v8.ast.kNoSourcePosition)
+        p.set_function_name_from_identifier_ref(rhs, lhs)
+        p.leave_accept_in(accept)
+        p.record_expression_error(Location.new(next_loc.beg_pos, p.end_position()), .InvalidCoverInitializedName)
+    }
+    let result = p.new_object_property(name_expression, value, .Some(.Computed), false)
+    p.name_object_property(result, info.name, v8.ast.kNoString)
+    result
+}
+
+fn Parser.parse_object_method(mut p: Parser, info: PropertyInfo, next_loc: Location, name: v8.ast.NodeId) -> i32 {
+    p.record_pattern_error(Location.new(next_loc.beg_pos, p.end_position()), .InvalidDestructuringTarget)
+    let name_expression = name
+    if info.kind != .Method && !info.is_computed_name {
+        // An accessor's key is a string always, never a number.
+        name_expression = p.ast.new_string_literal(info.name, p.ast.pos(name))
+    }
+    // The scope of the object, for `super`.
+    let outer = p.enter_block(if p.object_literal_scope.is_some() { p.object_literal_scope } else { p.scope })
+    defer p.leave_block(outer)
+    let kind: v8.objects.FunctionKind = match info.kind {
+        .AccessorGetter => .GetterFunction
+        .AccessorSetter => .SetterFunction
+        _ => p.method_kind_for(false, info.function_flags)
+    }
+    let value = p.parse_function_literal(info.name, p.scanner.location(), .SkipFunctionNameCheck, kind, next_loc.beg_pos, .AccessorOrMethod, p.language_mode(), false)
+    if value.is_none() { return -1 }
+    let property_kind: v8.ast.ObjectPropertyKind = match info.kind {
+        .AccessorGetter => .Getter
+        .AccessorSetter => .Setter
+        _ => .Computed
+    }
+    let result = p.new_object_property(name_expression, value, .Some(property_kind), info.is_computed_name)
+    let prefix = match info.kind {
+        .AccessorGetter => v8.ast.kGetSpaceString
+        .AccessorSetter => v8.ast.kSetSpaceString
+        _ => v8.ast.kNoString
+    }
+    p.name_object_property(result, info.name, prefix)
+    result
+}
+
+fn Parser.leave_object_literal_scope(mut p: Parser, scope: v8.ast.ScopeId) -> () { p.object_literal_scope = scope }
+fn Parser.leave_reindexing(mut p: Parser, max_drift: i32) -> () { p.max_drift = max_drift }
+
+fn Parser.parse_object_literal(mut p: Parser) -> v8.ast.NodeId {
+    let pos = p.peek_position()
+    let start = p.pointer_buffer.len()
+    defer p.pop_pointers(start)
+    let boilerplate_properties: u32 = 0
+    let has_computed_names = false
+    let has_rest_property = false
+    let has_seen_proto = false
+    p.consume(.LeftBrace)
+    let acc = p.enter_accumulation_scope()
+    defer p.leave_accumulation_scope(acc)
+    // Methods go into a scope of their own, for the home object if one of them uses `super`.
+    let block_scope = p.new_block_scope()
+    p.ast.scopes[block_scope.ix()].is_block_scope_for_object_literal = true
+    p.ast.scopes[block_scope.ix()].start_position = pos
+    let outer_object_literal_scope = p.object_literal_scope
+    p.object_literal_scope = block_scope
+    defer p.leave_object_literal_scope(outer_object_literal_scope)
+    while !p.check(.RightBrace) {
+        let names = p.fni.enter()
+        defer p.fni.leave(names)
+        let max_drift = p.max_drift
+        defer p.leave_reindexing(max_drift)
+        let info = PropertyInfo { accumulation_scope: acc, in_class: false }
+        let property = p.parse_object_property_definition(mut info, mut has_seen_proto)
+        if property < 0 { return p.failure_expression() }
+        if info.is_computed_name { has_computed_names = true }
+        if info.is_rest { has_rest_property = true }
+        // The part before the first computed name can be made from a template.
+        if p.ast.object_properties[property.to_u64()].kind != .Prototype && !has_computed_names { boilerplate_properties += 1 }
+        p.pointer_buffer.push(property.to_u32())
+        if p.peek() != .RightBrace { p.expect(.Comma) }
+        p.infer_function_name()
+    }
+    // The home object is needed if a method uses `super`.
+    let home_object = v8.ast.kNoVar
+    if p.ast.scopes[block_scope.ix()].needs_home_object {
+        home_object = p.ast.declare_home_object_variable(block_scope)
+        p.ast.scopes[block_scope.ix()].end_position = p.end_position()
+    } else {
+        let _ = p.ast.finalize_block_scope(block_scope)
+    }
+    if has_rest_property && p.pointer_buffer.len() - start > kMaxArguments.to_u64() {
+        p.record_pattern_error(Location.new(pos, p.position()), .TooManyArguments)
+    }
+    let properties = p.make_list(start)
+    p.ast.object_literals.push(v8.ast.ObjectLiteralData { properties, boilerplate_properties, home_object, has_rest_property })
+    let index = p.ast.object_literals.len().to_u32() - 1
+    if !p.preparsing && !p.has_error() { p.ast.calculate_emit_store(index) }
+    p.ast.add(pos, .ObjectLiteral { index })
+}

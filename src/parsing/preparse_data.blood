@@ -1,0 +1,319 @@
+/// Port of V8 src/parsing/preparse-data.h, src/parsing/preparse-data-impl.h, src/parsing/preparse-data.cc
+///
+/// When a function is preparsed, the functions within it are looked at as well. What the scope analysis of the outer
+/// function will need to know about them is saved here, so that they can be skipped when the outer function is parsed
+/// in full. The bytes are those of a V8 release build:
+///
+/// - per skippable inner function: start, end, `has data | length equals parameters | parameter count`, function
+///   length if it differs, count of the functions within; then two bits for language mode and use of `super`,
+/// - then for the scope of the function and the scopes in it that need it: a byte of flags, and two bits for each
+///   variable (maybe assigned, forced into a context).
+///
+/// V8 has one variant on the heap and one in the zone; here the data are entries of `Parser.preparse_data` that refer
+/// to their children by index.
+namespace v8.parsing
+
+pub struct PreparseData {
+    pub bytes: Vec<u8> = []
+    /// Of the skippable functions that have data themselves, in order.
+    pub children: Vec<i32> = []
+}
+
+/// `PreparseDataBuilder`.
+struct PreparseDataBuilder {
+    parent: i32
+    children: Vec<i32> = []
+    function_scope: v8.ast.ScopeId = v8.ast.ScopeId { raw: 0xFFFFFFFF }
+    function_length: i32 = -1
+    num_inner_functions: i32 = 0
+    has_data: bool = false
+    bytes: Vec<u8> = []
+    free_quarters_in_last_byte: u32 = 0
+}
+
+/// `ConsumedPreparseData`: where the parser is in an entry of `Parser.preparse_data`.
+@derive(Copy) struct ConsumedPreparseData {
+    /// -1 if there is none.
+    data: i32 = -1
+    index: u64 = 0
+    stored_quarters: u32 = 0
+    stored_byte: u8 = 0
+    child_index: u64 = 0
+}
+
+const kMaybeAssignedBit: u8 = 1
+const kContextAllocatedBit: u8 = 2
+const kSloppyEvalCanExtendVarsBit: u8 = 1
+const kInnerScopeCallsEvalBit: u8 = 2
+const kNeedsPrivateNameContextChainRecalcBit: u8 = 4
+const kShouldSaveClassVariableBit: u8 = 8
+
+// ---------------------------------------------------------------------------
+// Gathering
+
+/// `DataGatheringScope::Start`. Returns the builder for [[Parser.close_data_gathering]].
+fn Parser.start_data_gathering(mut p: Parser, function_scope: v8.ast.ScopeId) -> i32 {
+    let b = p.preparse_data_builders.len().to_i32()
+    p.preparse_data_builders.push(PreparseDataBuilder { parent: p.preparse_data_builder })
+    p.preparse_data_builder = b
+    p.ast.scopes[function_scope.ix()].preparse_data_builder = b
+    b
+}
+
+fn Parser.set_skippable_function(mut p: Parser, b: i32, function_scope: v8.ast.ScopeId, function_length: i32, num_inner_functions: i32) -> () {
+    let i = b.to_u64()
+    p.preparse_data_builders[i].function_scope = function_scope
+    p.preparse_data_builders[i].function_length = function_length
+    p.preparse_data_builders[i].num_inner_functions = num_inner_functions
+    p.preparse_data_builders[p.preparse_data_builders[i].parent.to_u64()].has_data = true
+}
+
+/// `DataGatheringScope::Close`. Does nothing for -1.
+fn Parser.close_data_gathering(mut p: Parser, b: i32) -> () {
+    if b < 0 { return }
+    let i = b.to_u64()
+    let parent = p.preparse_data_builders[i].parent
+    p.preparse_data_builder = parent
+    if parent < 0 || !(p.preparse_data_builders[i].has_data || p.preparse_data_builders[i].function_scope.is_some()) { return }
+    p.preparse_data_builders[parent.to_u64()].children.push(b)
+}
+
+fn PreparseDataBuilder.write_varint32(mut b: PreparseDataBuilder, value: i32) -> () {
+    let data = value.to_u32()
+    while true {
+        let next_byte = (data & 0x7F).to_u8()
+        data = data >> 7
+        b.bytes.push(if data != 0 { next_byte | 0x80 } else { next_byte })
+        if data == 0 { break }
+    }
+    b.free_quarters_in_last_byte = 0
+}
+
+fn PreparseDataBuilder.write_uint8(mut b: PreparseDataBuilder, data: u8) -> () {
+    b.bytes.push(data)
+    b.free_quarters_in_last_byte = 0
+}
+
+fn PreparseDataBuilder.write_quarter(mut b: PreparseDataBuilder, data: u8) -> () {
+    if b.free_quarters_in_last_byte == 0 {
+        b.bytes.push(0)
+        b.free_quarters_in_last_byte = 3
+    } else {
+        b.free_quarters_in_last_byte -= 1
+    }
+    let last = b.bytes.len() - 1
+    b.bytes[last] = b.bytes[last] | (data << (b.free_quarters_in_last_byte * 2).to_u8())
+}
+
+/// `ScopeNeedsData`: whether the scope or one in it has variables to save.
+fn scope_needs_data(a: v8.ast.Ast, s: v8.ast.ScopeId) -> bool {
+    let i = s.ix()
+    // Default constructors have no function that could be skipped.
+    if a.scopes[i].is_function() { return !a.scopes[i].function_kind.is_default_constructor() }
+    if !a.scopes[i].is_hidden {
+        for v in a.scopes[i].locals { if a.vars[v.ix()].mode.is_serializable() { return true } }
+    }
+    let inner = a.scopes[i].inner
+    while inner.is_some() {
+        if scope_needs_data(a, inner) { return true }
+        inner = a.scopes[inner.ix()].sibling
+    }
+    false
+}
+
+fn PreparseDataBuilder.save_variable(mut b: PreparseDataBuilder, a: v8.ast.Ast, v: v8.ast.VarId) -> () {
+    let data: u8 = 0
+    if a.vars[v.ix()].maybe_assigned { data = data | kMaybeAssignedBit }
+    if a.vars[v.ix()].force_context_allocation { data = data | kContextAllocatedBit }
+    b.write_quarter(data)
+}
+
+fn PreparseDataBuilder.save_scope(mut b: PreparseDataBuilder, a: v8.ast.Ast, s: v8.ast.ScopeId) -> () {
+    let i = s.ix()
+    let flags: u8 = 0
+    if a.scopes[i].is_declaration_scope && a.scopes[i].sloppy_eval_can_extend_vars { flags = flags | kSloppyEvalCanExtendVarsBit }
+    if a.scopes[i].inner_scope_calls_eval { flags = flags | kInnerScopeCallsEvalBit }
+    if a.scopes[i].is_function() && a.scopes[i].needs_private_name_context_chain_recalc { flags = flags | kNeedsPrivateNameContextChainRecalcBit }
+    if a.scopes[i].is_class() && a.scopes[i].should_save_class_variable() { flags = flags | kShouldSaveClassVariableBit }
+    b.write_uint8(flags)
+    if a.scopes[i].is_function() && a.scopes[i].function_var.is_some() { b.save_variable(a, a.scopes[i].function_var) }
+    for v in a.scopes[i].locals { if a.vars[v.ix()].mode.is_serializable() { b.save_variable(a, v) } }
+    let inner = a.scopes[i].inner
+    while inner.is_some() {
+        // Functions that can be skipped save their own data.
+        let skippable = a.scopes[inner.ix()].is_function() && a.scopes[inner.ix()].preparse_data_builder >= 0
+        if !skippable && scope_needs_data(a, inner) { b.save_scope(a, inner) }
+        inner = a.scopes[inner.ix()].sibling
+    }
+}
+
+/// `SaveScopeAllocationData`.
+fn Parser.save_scope_allocation_data(mut p: Parser, builder: i32, s: v8.ast.ScopeId) -> () {
+    let i = builder.to_u64()
+    if !p.preparse_data_builders[i].has_data { return }
+    for k in 0..p.preparse_data_builders[i].children.len() {
+        let c = p.preparse_data_builders[i].children[k].to_u64()
+        let has_data = p.preparse_data_builders[c].has_data
+        let length = p.preparse_data_builders[c].function_length
+        let inner_functions = p.preparse_data_builders[c].num_inner_functions
+        let f = p.preparse_data_builders[c].function_scope.ix()
+        let num_parameters = p.ast.scopes[f].num_parameters
+        p.preparse_data_builders[i].write_varint32(p.ast.scopes[f].start_position)
+        p.preparse_data_builders[i].write_varint32(p.ast.scopes[f].end_position)
+        p.preparse_data_builders[i].write_varint32((if has_data { 1i32 } else { 0i32 }) + (if num_parameters == length { 2i32 } else { 0i32 }) + num_parameters * 4)
+        if num_parameters != length { p.preparse_data_builders[i].write_varint32(length) }
+        p.preparse_data_builders[i].write_varint32(inner_functions)
+        p.preparse_data_builders[i].write_quarter((if p.ast.scopes[f].is_strict() { 1u8 } else { 0u8 }) | (if p.ast.scopes[f].uses_super_property { 2u8 } else { 0u8 }))
+    }
+    if scope_needs_data(p.ast, s) { p.preparse_data_builders[i].save_scope(p.ast, s) }
+}
+
+/// `Scope::SavePreparseData`: saves for every skippable function in `s`, unless that happened before (to functions in
+/// the head of an arrow function).
+fn Parser.save_preparse_data(mut p: Parser, s: v8.ast.ScopeId) -> () {
+    let x = s
+    while x.is_some() {
+        let i = x.ix()
+        if p.ast.scopes[i].is_function() && p.ast.scopes[i].preparse_data_builder >= 0 && !p.ast.scopes[i].was_lazily_parsed {
+            p.save_scope_allocation_data(p.ast.scopes[i].preparse_data_builder, x)
+        }
+        x = p.ast.next_scope(s, x, true)
+    }
+}
+
+/// `PreparseDataBuilder::Serialize`. Returns the index of the data, or -1 if there are none.
+fn Parser.serialize_preparse_data(mut p: Parser, builder: i32) -> i32 {
+    let i = builder.to_u64()
+    if !p.preparse_data_builders[i].has_data { return -1 }
+    let children: Vec<i32> = []
+    for k in 0..p.preparse_data_builders[i].children.len() {
+        let child = p.serialize_preparse_data(p.preparse_data_builders[i].children[k])
+        if child >= 0 { children.push(child) }
+    }
+    let bytes = std.mem.take(mut p.preparse_data_builders[i].bytes)
+    p.preparse_data.push(PreparseData { bytes: move bytes, children: move children })
+    p.preparse_data.len().to_i32() - 1
+}
+
+// ---------------------------------------------------------------------------
+// Use
+
+/// Gives the parser what an earlier parse saved for the function that is to be parsed. `data` is the
+/// `Parser.preparse_data` of then, `root` the function's `produced_preparse_data`.
+pub fn Parser.consume_preparse_data(mut p: Parser, move data: Vec<PreparseData>, root: i32) -> () {
+    p.preparse_data = move data
+    p.consumed_preparse_data = ConsumedPreparseData { data: root }
+}
+
+fn Parser.read_byte(mut p: Parser) -> u8 {
+    let i = p.consumed_preparse_data.index
+    p.consumed_preparse_data.index = i + 1
+    p.preparse_data[p.consumed_preparse_data.data.to_u64()].bytes[i]
+}
+
+fn Parser.read_varint32(mut p: Parser) -> i32 {
+    let value: u32 = 0
+    let shift: u32 = 0
+    while true {
+        let byte = p.read_byte()
+        value = value | ((byte & 0x7F).to_u32() << shift)
+        shift += 7
+        if byte & 0x80 == 0 { break }
+    }
+    p.consumed_preparse_data.stored_quarters = 0
+    value.to_i32()
+}
+
+fn Parser.read_quarter(mut p: Parser) -> u8 {
+    if p.consumed_preparse_data.stored_quarters == 0 {
+        p.consumed_preparse_data.stored_byte = p.read_byte()
+        p.consumed_preparse_data.stored_quarters = 4
+    }
+    p.consumed_preparse_data.stored_quarters -= 1
+    (p.consumed_preparse_data.stored_byte >> (p.consumed_preparse_data.stored_quarters * 2).to_u8()) & 3
+}
+
+@derive(Copy) struct SkippableFunction {
+    end_position: i32
+    num_parameters: i32
+    function_length: i32
+    num_inner_functions: i32
+    uses_super_property: bool
+    language_mode: v8.common.LanguageMode
+    /// The data of the function itself, or -1.
+    data: i32
+}
+
+/// `GetDataForSkippableFunction`, for the next function in order.
+fn Parser.data_for_skippable_function(mut p: Parser, start_position: i32) -> SkippableFunction {
+    let start_position_from_data = p.read_varint32()
+    assert start_position == start_position_from_data
+    let end_position = p.read_varint32()
+    assert end_position > start_position
+    let has_data_and_num_parameters = p.read_varint32()
+    let num_parameters = has_data_and_num_parameters / 4
+    let function_length = if has_data_and_num_parameters & 2 != 0 { num_parameters } else { p.read_varint32() }
+    let num_inner_functions = p.read_varint32()
+    let language_and_super = p.read_quarter()
+    let data: i32 = -1
+    if has_data_and_num_parameters & 1 != 0 {
+        data = p.preparse_data[p.consumed_preparse_data.data.to_u64()].children[p.consumed_preparse_data.child_index]
+        p.consumed_preparse_data.child_index += 1
+    }
+    SkippableFunction {
+        end_position, num_parameters, function_length, num_inner_functions, uses_super_property: language_and_super & 2 != 0,
+        language_mode: if language_and_super & 1 != 0 { .Strict } else { .Sloppy }, data
+    }
+}
+
+/// `RestoreScopeAllocationData`, once the function was parsed.
+fn Parser.restore_scope_allocation_data(mut p: Parser, s: v8.ast.ScopeId) -> () {
+    // The bytes of the scopes start anew.
+    p.consumed_preparse_data.stored_quarters = 0
+    p.restore_scope(s)
+    assert p.consumed_preparse_data.index == p.preparse_data[p.consumed_preparse_data.data.to_u64()].bytes.len()
+}
+
+fn Parser.restore_scope(mut p: Parser, s: v8.ast.ScopeId) -> () {
+    let i = s.ix()
+    if p.ast.scopes[i].is_declaration_scope && p.ast.scopes[i].is_skipped_function { return }
+    // It is possible that the scope is not in the data, if it has nothing to say.
+    if !scope_needs_data(p.ast, s) { return }
+    let flags = p.read_byte()
+    p.consumed_preparse_data.stored_quarters = 0
+    if flags & kSloppyEvalCanExtendVarsBit != 0 { p.ast.record_eval_call(s) }
+    if flags & kInnerScopeCallsEvalBit != 0 { p.ast.record_inner_scope_eval_call(s) }
+    if flags & kNeedsPrivateNameContextChainRecalcBit != 0 { p.ast.record_needs_private_name_context_chain_recalc(s) }
+    if flags & kShouldSaveClassVariableBit != 0 {
+        if p.ast.scopes[i].class_variable.is_none() {
+            // An anonymous class whose variable an inner function needs.
+            let declared = p.ast.declare_class_variable(s, v8.ast.kEmptyString, v8.ast.kNoSourcePosition)
+            let declaration = p.ast.add(v8.ast.kNoSourcePosition, .VariableDeclaration { var: declared, scope: v8.ast.kNoScope })
+            p.ast.scopes[i].declarations.push(declaration)
+        }
+        let v = p.ast.scopes[i].class_variable
+        p.ast.vars[v.ix()].is_used = true
+        p.ast.force_context_allocation(v)
+        p.ast.set_maybe_assigned(v)
+        p.ast.scopes[i].should_save_class_variable_flag = true
+    }
+    if p.ast.scopes[i].is_function() && p.ast.scopes[i].function_var.is_some() { p.restore_variable(p.ast.scopes[i].function_var) }
+    for k in 0..p.ast.scopes[i].locals.len() {
+        let v = p.ast.scopes[i].locals[k]
+        if p.ast.vars[v.ix()].mode.is_serializable() { p.restore_variable(v) }
+    }
+    let inner = p.ast.scopes[i].inner
+    while inner.is_some() {
+        p.restore_scope(inner)
+        inner = p.ast.scopes[inner.ix()].sibling
+    }
+}
+
+fn Parser.restore_variable(mut p: Parser, v: v8.ast.VarId) -> () {
+    let data = p.read_quarter()
+    if data & kMaybeAssignedBit != 0 { p.ast.set_maybe_assigned(v) }
+    if data & kContextAllocatedBit != 0 {
+        p.ast.vars[v.ix()].is_used = true
+        p.ast.force_context_allocation(v)
+    }
+}

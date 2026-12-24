@@ -174,6 +174,6 @@ function unicode() {
 /// Each table is a sorted list of inclusive ranges, low end then high end. Ranges that end below 0x100 are left out:
 /// \`kOneByteCharFlags\` answers for those.
 namespace v8.strings
-${table('kIdStartRanges', 'UCHAR_ID_START', /^\p{ID_Start}$/u)}${table('kIdContinueRanges', 'UCHAR_ID_CONTINUE', /^\p{ID_Continue}$/u)}${table('kSpaceSeparatorRanges', 'U_SPACE_SEPARATOR (general category Zs)', /^\p{Zs}$/u)}`);
+${table('kIdStartRanges', 'UCHAR_ID_START', /^\p{ID_Start}$/u)}${table('kIdContinueRanges', 'UCHAR_ID_CONTINUE', /^\p{ID_Continue}$/u)}${table('kSpaceSeparatorRanges', 'U_SPACE_SEPARATOR (general category Zs)', /^\p{Zs}$/u)}${table('kUppercaseLetterRanges', 'U_UPPERCASE_LETTER (general category Lu)', /^\p{Lu}$/u)}`);
 }
 token(); messages(); unicode();

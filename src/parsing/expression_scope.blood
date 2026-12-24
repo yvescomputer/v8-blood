@@ -1,0 +1,521 @@
+/// Port of V8 src/parsing/expression-scope.h
+///
+/// What the parser is in the middle of: an expression, a declaration, or something that may turn out to be either
+/// (the cover grammars of patterns and arrow function parameters). V8's class family is one struct here, and the
+/// scopes lie in a stack of the parser instead of being linked on the C++ stack. "The" scope is
+/// `p.expression_scope`, an index into `p.expression_scopes`, or -1.
+namespace v8.parsing
+
+@derive(Copy, Eq, Ord) @repr(u8) pub enum ExpressionScopeType {
+    /// Expression or assignment target.
+    Expression
+    /// Declaration or expression or assignment target.
+    MaybeArrowParameterDeclaration
+    MaybeAsyncArrowParameterDeclaration
+    /// Declarations.
+    ParameterDeclaration
+    VarDeclaration
+    LexicalDeclaration
+}
+
+/// An error that counts only if the text turns out to be the wrong kind of thing.
+@derive(Copy) pub struct RecordedError {
+    pub location: Location = Location { beg_pos: -1, end_pos: -1 }
+    pub message: v8.common.MessageTemplate = .None
+}
+
+pub struct ExpressionScope {
+    parent: i32
+    scope_type: ExpressionScopeType
+    has_possible_parameter_in_scope_chain: bool
+    has_possible_arrow_parameter_in_scope_chain: bool
+
+    // Expression and arrow head scopes.
+    /// The first of the scope's variables in `p.variable_buffer`.
+    variable_start: u64 = 0
+    expression_error: RecordedError = RecordedError {}
+    pattern_error: RecordedError = RecordedError {}
+    has_async_arrow_in_scope_chain: bool = false
+
+    // Arrow head scopes.
+    declaration_error: RecordedError = RecordedError {}
+    pub function_literal_id: i32 = 0
+    has_simple_parameter_list: bool = true
+    uses_this: bool = false
+
+    // Variable declaration scopes.
+    mode: v8.common.VariableMode = .Var
+    scope: v8.ast.ScopeId = v8.ast.ScopeId { raw: 0xFFFFFFFF }
+    /// The names declared so far.
+    names: Vec<v8.ast.StringId> = []
+
+    // Parameter declaration scopes.
+    pub duplicate_loc: Location = Location { beg_pos: -1, end_pos: -1 }
+}
+
+/// A proxy that an expression scope keeps track of, and where its initializer ends.
+@derive(Copy) pub struct TrackedVariable {
+    pub proxy: v8.ast.NodeId
+    pub initializer_position: i32
+}
+
+/// `VariableDeclarationParsingScope::kMaxNumFunctionLocals`.
+const kMaxNumFunctionLocals: u64 = (1 << 23) - 1
+
+@inline fn ExpressionScopeType.can_be_expression(t: ExpressionScopeType) -> bool { t <= .MaybeAsyncArrowParameterDeclaration }
+@inline fn ExpressionScopeType.can_be_declaration(t: ExpressionScopeType) -> bool { t >= .MaybeArrowParameterDeclaration }
+@inline fn ExpressionScopeType.is_certainly_declaration(t: ExpressionScopeType) -> bool { t >= .ParameterDeclaration }
+@inline fn ExpressionScopeType.is_arrow_head(t: ExpressionScopeType) -> bool {
+    t >= .MaybeArrowParameterDeclaration && t <= .MaybeAsyncArrowParameterDeclaration
+}
+@inline fn ExpressionScopeType.can_be_parameter_declaration(t: ExpressionScopeType) -> bool {
+    t >= .MaybeArrowParameterDeclaration && t <= .ParameterDeclaration
+}
+
+// ---------------------------------------------------------------------------
+// Entering and leaving
+
+fn Parser.push_expression_scope(mut p: Parser, scope_type: ExpressionScopeType) -> u64 {
+    let parent = p.expression_scope
+    let index = p.expression_scopes.len()
+    p.expression_scopes.push(ExpressionScope {
+        parent, scope_type, variable_start: p.variable_buffer.len(),
+        has_possible_parameter_in_scope_chain: scope_type.can_be_parameter_declaration() || (parent >= 0 && p.expression_scopes[parent.to_u64()].has_possible_parameter_in_scope_chain),
+        has_possible_arrow_parameter_in_scope_chain: scope_type.is_arrow_head() || (parent >= 0 && p.expression_scopes[parent.to_u64()].has_possible_arrow_parameter_in_scope_chain),
+        has_async_arrow_in_scope_chain: scope_type == .MaybeAsyncArrowParameterDeclaration || (scope_type.can_be_expression() && parent >= 0
+            && p.expression_scopes[parent.to_u64()].scope_type.can_be_expression() && p.expression_scopes[parent.to_u64()].has_async_arrow_in_scope_chain)
+    })
+    p.expression_scope = index.to_i32()
+    index
+}
+
+/// `ExpressionParsingScope`.
+pub fn Parser.enter_expression_parsing_scope(mut p: Parser) -> u64 { p.push_expression_scope(.Expression) }
+
+/// `ArrowHeadParsingScope`.
+pub fn Parser.enter_arrow_head_parsing_scope(mut p: Parser, is_async: bool, function_literal_id: i32) -> u64 {
+    let e = p.push_expression_scope(if is_async { .MaybeAsyncArrowParameterDeclaration } else { .MaybeArrowParameterDeclaration })
+    p.expression_scopes[e].function_literal_id = function_literal_id
+    p.max_drift += 1
+    p.next_arrow_function_info.clear_strict_parameter_error()
+    e
+}
+
+/// `VariableDeclarationParsingScope`.
+pub fn Parser.enter_variable_declaration_parsing_scope(mut p: Parser, mode: v8.common.VariableMode) -> u64 {
+    let e = p.push_expression_scope(if mode.is_lexical() { .LexicalDeclaration } else { .VarDeclaration })
+    p.expression_scopes[e].mode = mode
+    p.expression_scopes[e].scope = p.scope
+    e
+}
+
+/// `ParameterDeclarationParsingScope`.
+pub fn Parser.enter_parameter_declaration_parsing_scope(mut p: Parser) -> u64 { p.push_expression_scope(.ParameterDeclaration) }
+
+/// The destructors of all of them.
+pub fn Parser.leave_expression_scope(mut p: Parser, e: u64) -> () {
+    if p.expression_scopes[e].scope_type.is_arrow_head() { p.max_drift -= 1 }
+    if p.expression_scopes[e].scope_type.can_be_expression() { p.variable_buffer.truncate(p.expression_scopes[e].variable_start) }
+    p.expression_scope = p.expression_scopes[e].parent
+    p.expression_scopes.truncate(e)
+}
+
+// ---------------------------------------------------------------------------
+// What the parser tells the innermost scope
+
+@inline fn Parser.scope_type_now(p: Parser) -> ExpressionScopeType { p.expression_scopes[p.expression_scope.to_u64()].scope_type }
+
+/// `MaybeParsingArrowhead`.
+pub fn Parser.maybe_parsing_arrowhead(p: Parser) -> bool {
+    p.expression_scope >= 0 && p.expression_scopes[p.expression_scope.to_u64()].has_possible_arrow_parameter_in_scope_chain
+}
+
+pub fn Parser.can_be_arrow_parameter_declaration(p: Parser) -> bool { p.scope_type_now().is_arrow_head() }
+pub fn Parser.is_certainly_declaration(p: Parser) -> bool { p.scope_type_now().is_certainly_declaration() }
+
+/// `NewVariable`: a use of a name in an expression, or its declaration.
+pub fn Parser.new_variable(mut p: Parser, name: v8.ast.StringId, pos: i32) -> v8.ast.NodeId {
+    let result = p.ast.new_variable_proxy(name, pos)
+    let t = p.scope_type_now()
+    if t.can_be_expression() {
+        p.track_variable(result)
+        return result
+    }
+    let var = p.declare_in_expression_scope(name, pos)
+    if t == .VarDeclaration {
+        // The proxy refers to a variable of a catch around it, if one has the name, and not to the declared one.
+        let passed_through_with = false
+        let scope = p.scope
+        while !p.ast.scopes[scope.ix()].is_declaration_scope {
+            if p.ast.scopes[scope.ix()].is_with() {
+                passed_through_with = true
+            } else if p.ast.scopes[scope.ix()].is_catch() {
+                let masking_var = p.ast.lookup_local(scope, name)
+                if masking_var.is_some() {
+                    p.ast.set_is_assigned(result)
+                    if passed_through_with { break }
+                    p.ast.bind_to(result, masking_var)
+                    p.ast.set_maybe_assigned(masking_var)
+                    return result
+                }
+            }
+            scope = p.ast.scopes[scope.ix()].outer
+        }
+        if passed_through_with {
+            // The name has to be looked up at run time.
+            p.ast.add_unresolved(p.current_scope(), result)
+            return result
+        }
+    }
+    if t == .ParameterDeclaration { p.ast.bind_without_use(result, var) } else { p.ast.bind_to(result, var) }
+    result
+}
+
+/// `ExpressionScope::Declare`.
+pub fn Parser.declare_in_expression_scope(mut p: Parser, name: v8.ast.StringId, pos: i32) -> v8.ast.VarId {
+    let e = p.expression_scope.to_u64()
+    if p.expression_scopes[e].scope_type == .ParameterDeclaration {
+        let was_added = false
+        let var = p.declare_variable(name, .Parameter, .Var, false, p.current_scope(), mut was_added, pos, v8.ast.kNoSourcePosition)
+        if !p.expression_scopes[e].duplicate_loc.is_valid() && !was_added {
+            p.expression_scopes[e].duplicate_loc = Location.new(pos, pos + p.ast.strings.length(name).to_i32())
+        }
+        return var
+    }
+    let mode = p.expression_scopes[e].mode
+    let scope = p.expression_scopes[e].scope
+    let was_added = false
+    let var = p.declare_variable(name, .Normal, mode, v8.ast.default_needs_initialization(mode), scope, mut was_added, pos, v8.ast.kNoSourcePosition)
+    if was_added && p.ast.scopes[scope.ix()].variables.occupancy() > kMaxNumFunctionLocals { p.report_message(.TooManyVariables) }
+    p.expression_scopes[e].names.push(name)
+    if p.expression_scopes[e].scope_type == .LexicalDeclaration {
+        if name == v8.ast.kLetString { p.report_message_at(Location.new(pos, pos + 3), .LetInLexicalBinding) }
+    } else if p.loop_nesting_depth() > 0 {
+        // The initialization of a `var` in a loop is an assignment that runs many times.
+        p.ast.set_maybe_assigned(var)
+    }
+    var
+}
+
+/// `TrackVariable`.
+fn Parser.track_variable(mut p: Parser, proxy: v8.ast.NodeId) -> () {
+    if !p.scope_type_now().can_be_declaration() { p.ast.add_unresolved(p.current_scope(), proxy) }
+    p.variable_buffer.push(TrackedVariable { proxy, initializer_position: v8.ast.kNoSourcePosition })
+}
+
+/// `MergeVariableList`: the variables of a scope that turned out to be an expression go to its parent.
+fn Parser.merge_variable_list(mut p: Parser, e: u64) -> () {
+    let parent = p.expression_scopes[e].parent
+    if parent < 0 || !p.expression_scopes[parent.to_u64()].scope_type.can_be_expression() { return }
+    if !p.expression_scopes[parent.to_u64()].scope_type.can_be_declaration() {
+        for i in p.expression_scopes[e].variable_start..p.variable_buffer.len() {
+            let proxy = p.variable_buffer[i].proxy
+            p.ast.add_unresolved(p.current_scope(), proxy)
+        }
+    }
+    // The parent's variables lie right below, so that they just change hands.
+    p.expression_scopes[e].variable_start = p.variable_buffer.len()
+}
+
+/// The last variable of the innermost scope, if that may be an expression.
+fn Parser.last_tracked(p: Parser) -> v8.ast.NodeId {
+    let e = p.expression_scope.to_u64()
+    if !p.expression_scopes[e].scope_type.can_be_expression() || p.variable_buffer.len() == p.expression_scopes[e].variable_start { return v8.ast.kNoNode }
+    p.variable_buffer[p.variable_buffer.len() - 1].proxy
+}
+
+pub fn Parser.mark_identifier_as_assigned(mut p: Parser) -> () {
+    let proxy = p.last_tracked()
+    if proxy.is_some() { p.ast.set_is_assigned(proxy) }
+}
+
+pub fn Parser.mark_identifier_as_single_assignment_candidate(mut p: Parser) -> () {
+    let proxy = p.last_tracked()
+    if proxy.is_some() { p.ast.set_flag(proxy, v8.ast.kNodeSingleAssignmentCandidate) }
+}
+
+/// Takes back the `async` that starts an arrow function.
+pub fn Parser.remove_async_keyword(mut p: Parser) -> () {
+    let proxy = p.last_tracked()
+    if proxy.is_none() { return }
+    if !p.scope_type_now().can_be_declaration() { p.ast.delete_unresolved(proxy) }
+    p.variable_buffer.truncate(p.variable_buffer.len() - 1)
+}
+
+pub fn Parser.variable_list_length(p: Parser) -> u64 {
+    let e = p.expression_scope.to_u64()
+    if !p.expression_scopes[e].scope_type.can_be_expression() { return 0 }
+    p.variable_buffer.len() - p.expression_scopes[e].variable_start
+}
+
+pub fn Parser.discard_variables_since(mut p: Parser, variable_index: u64) -> () {
+    let e = p.expression_scope.to_u64()
+    if !p.expression_scopes[e].scope_type.can_be_expression() { return }
+    let from = p.expression_scopes[e].variable_start + variable_index
+    if p.expression_scopes[e].scope_type.can_be_declaration() {
+        for i in from..p.variable_buffer.len() {
+            let proxy = p.variable_buffer[i].proxy
+            p.ast.add_unresolved(p.current_scope(), proxy)
+        }
+    }
+    p.variable_buffer.truncate(from)
+}
+
+/// `SetInitializers`: notes where the initializers of the parameters since `variable_index` end. Returns the number
+/// of variables.
+pub fn Parser.set_initializers(mut p: Parser, variable_index: u64) -> u64 {
+    let e = p.expression_scope.to_u64()
+    if !p.expression_scopes[e].scope_type.is_arrow_head() { return variable_index }
+    let start = p.expression_scopes[e].variable_start
+    let position = p.end_position()
+    let i = p.variable_buffer.len()
+    while i > start + variable_index && p.variable_buffer[i - 1].initializer_position == v8.ast.kNoSourcePosition {
+        p.variable_buffer[i - 1].initializer_position = position
+        i -= 1
+    }
+    p.variable_buffer.len() - start
+}
+
+/// `ValidateAsPattern`.
+pub fn Parser.validate_as_pattern(mut p: Parser, expression: v8.ast.NodeId, begin: i32, end: i32, variable_index: u64) -> () {
+    let e = p.expression_scope.to_u64()
+    if !p.expression_scopes[e].scope_type.can_be_expression() { return }
+    p.validate_pattern_error(e)
+    if p.ast.is_parenthesized(expression) { p.report_message_at(Location.new(begin, end), .InvalidDestructuringTarget) }
+    for i in p.expression_scopes[e].variable_start + variable_index..p.variable_buffer.len() {
+        let proxy = p.variable_buffer[i].proxy
+        p.ast.set_is_assigned(proxy)
+        p.ast.clear_flag(proxy, v8.ast.kNodeSingleAssignmentCandidate)
+    }
+    p.expression_scopes[e].expression_error = RecordedError {}
+}
+
+/// `ValidateAsExpression`.
+pub fn Parser.validate_as_expression(mut p: Parser) -> () {
+    let e = p.expression_scope.to_u64()
+    if !p.expression_scopes[e].scope_type.can_be_expression() { return }
+    p.validate_expression_error(e)
+    p.expression_scopes[e].pattern_error = RecordedError {}
+}
+
+fn Parser.validate_expression_error(mut p: Parser, e: u64) -> () {
+    let error = p.expression_scopes[e].expression_error
+    if error.location.is_valid() { p.report_message_at(error.location, error.message) }
+}
+
+fn Parser.validate_pattern_error(mut p: Parser, e: u64) -> () {
+    let error = p.expression_scopes[e].pattern_error
+    if error.location.is_valid() { p.report_message_at(error.location, error.message) }
+}
+
+/// `ValidateExpression` of the scope `e`, for expression and arrow head scopes.
+pub fn Parser.validate_expression(mut p: Parser, e: u64) -> () {
+    if p.expression_scopes[e].scope_type.is_arrow_head() {
+        // It was no arrow function after all.
+        p.next_arrow_function_info.clear_strict_parameter_error()
+        p.validate_expression_error(e)
+        p.merge_variable_list(e)
+        return
+    }
+    p.validate_expression_error(e)
+}
+
+/// `ValidateAndRewriteReference`.
+pub fn Parser.validate_and_rewrite_reference(mut p: Parser, e: u64, expression: v8.ast.NodeId, beg_pos: i32, end_pos: i32) -> v8.ast.NodeId {
+    if p.is_assignable_identifier(expression) {
+        p.mark_identifier_as_assigned()
+        return expression
+    }
+    p.validate_expression(e)
+    if p.ast.is_property(expression) { return expression }
+    p.rewrite_invalid_reference_expression(expression, beg_pos, end_pos, .InvalidLhsInFor, false)
+}
+
+// ---------------------------------------------------------------------------
+// Errors that may or may not count
+
+@inline fn RecordedError.record(mut r: RecordedError, location: Location, message: v8.common.MessageTemplate) -> () {
+    if !r.location.is_valid() { r = RecordedError { location, message } }
+}
+
+fn Parser.record_declaration_error_in(mut p: Parser, e: u64, loc: Location, message: v8.common.MessageTemplate) -> () {
+    p.expression_scopes[e].declaration_error.record(loc, message)
+}
+
+pub fn Parser.record_async_arrow_parameters_error(mut p: Parser, loc: Location, message: v8.common.MessageTemplate) -> () {
+    // Only expression scopes in a row matter: async arrow heads end at declarations.
+    let i = p.expression_scope
+    while i >= 0 {
+        let e = i.to_u64()
+        if !p.expression_scopes[e].scope_type.can_be_expression() || !p.expression_scopes[e].has_async_arrow_in_scope_chain { break }
+        if p.expression_scopes[e].scope_type == .MaybeAsyncArrowParameterDeclaration { p.record_declaration_error_in(e, loc, message) }
+        i = p.expression_scopes[e].parent
+    }
+}
+
+/// For `yield` and `await`, which may not occur in the initializers of parameters.
+pub fn Parser.record_parameter_initializer_error(mut p: Parser, loc: Location, message: v8.common.MessageTemplate) -> () {
+    let e = p.expression_scope.to_u64()
+    while p.expression_scopes[e].scope_type != .ParameterDeclaration {
+        if !p.expression_scopes[e].has_possible_parameter_in_scope_chain { return }
+        if p.expression_scopes[e].scope_type.can_be_parameter_declaration() { p.record_declaration_error_in(e, loc, message) }
+        if p.expression_scopes[e].parent < 0 { return }
+        e = p.expression_scopes[e].parent.to_u64()
+    }
+    p.report_message_at(loc, message)
+}
+
+pub fn Parser.record_this_use(mut p: Parser) -> () {
+    let i = p.expression_scope
+    while i >= 0 {
+        let e = i.to_u64()
+        if p.expression_scopes[e].scope_type.is_arrow_head() { p.expression_scopes[e].uses_this = true }
+        i = p.expression_scopes[e].parent
+    }
+}
+
+pub fn Parser.record_pattern_error(mut p: Parser, loc: Location, message: v8.common.MessageTemplate) -> () {
+    let e = p.expression_scope.to_u64()
+    if p.expression_scopes[e].scope_type.is_certainly_declaration() {
+        p.report_message_at(loc, message)
+    } else {
+        p.expression_scopes[e].pattern_error.record(loc, message)
+    }
+}
+
+/// For names that strict functions must not have as parameters.
+pub fn Parser.record_strict_mode_parameter_error(mut p: Parser, loc: Location, message: v8.common.MessageTemplate) -> () {
+    let e = p.expression_scope.to_u64()
+    let t = p.expression_scopes[e].scope_type
+    if !t.can_be_parameter_declaration() { return }
+    if t == .ParameterDeclaration {
+        if p.is_strict() { p.report_message_at(loc, message) } else { p.strict_parameter_error.record(loc, message) }
+    } else if p.is_strict() {
+        p.record_declaration_error_in(e, loc, message)
+    } else {
+        p.next_arrow_function_info.strict_parameter_error.record(loc, message)
+    }
+}
+
+pub fn Parser.record_declaration_error(mut p: Parser, loc: Location, message: v8.common.MessageTemplate) -> () {
+    let e = p.expression_scope.to_u64()
+    let t = p.expression_scopes[e].scope_type
+    if !t.can_be_declaration() { return }
+    if t.is_certainly_declaration() { p.report_message_at(loc, message) } else { p.record_declaration_error_in(e, loc, message) }
+}
+
+pub fn Parser.record_expression_error(mut p: Parser, loc: Location, message: v8.common.MessageTemplate) -> () {
+    let e = p.expression_scope.to_u64()
+    if !p.expression_scopes[e].scope_type.can_be_expression() { return }
+    p.expression_scopes[e].expression_error.record(loc, message)
+}
+
+pub fn Parser.record_non_simple_parameter(mut p: Parser) -> () {
+    if p.scope_type_now().is_arrow_head() { p.expression_scopes[p.expression_scope.to_u64()].has_simple_parameter_list = false }
+}
+
+// ---------------------------------------------------------------------------
+// Arrow heads
+
+/// `ArrowHeadParsingScope::ValidateDeclaration`.
+fn Parser.validate_arrow_declaration(mut p: Parser, e: u64) -> () {
+    let error = p.expression_scopes[e].declaration_error
+    if error.location.is_valid() { p.report_message_at(error.location, error.message) }
+    p.validate_pattern_error(e)
+}
+
+/// `ValidateAndCreateScope`: the function scope with the parameters declared.
+pub fn Parser.validate_and_create_scope(mut p: Parser, e: u64) -> v8.ast.ScopeId {
+    let kind: v8.objects.FunctionKind = if p.expression_scopes[e].scope_type == .MaybeAsyncArrowParameterDeclaration { .AsyncArrowFunction } else { .ArrowFunction }
+    let result = p.new_function_scope(kind)
+    p.validate_arrow_declaration(e)
+    if p.has_error() { return result }
+    let is_simple = p.expression_scopes[e].has_simple_parameter_list
+    if !is_simple { p.ast.scopes[result.ix()].has_simple_parameters = false }
+    for i in p.expression_scopes[e].variable_start..p.variable_buffer.len() {
+        let v = p.variable_buffer[i]
+        // What was an assignment pattern is a parameter now.
+        p.ast.clear_flag(v.proxy, v8.ast.kNodeIsAssigned)
+        let was_added = false
+        p.declare_and_bind_variable(v.proxy, .Parameter, if is_simple { .Var } else { .Let }, result, mut was_added, v.initializer_position, !is_simple)
+        if !was_added { p.report_message_at(Location.new(p.ast.pos(v.proxy), p.ast.proxy_end(v.proxy)), .ParamDupe) }
+    }
+    if p.expression_scopes[e].uses_this { p.ast.uses_this(result) }
+    result
+}
+
+// ---------------------------------------------------------------------------
+// Accumulation
+
+/// `AccumulationScope`: keeps the first expression and pattern errors of a list whose elements are validated one by
+/// one. They lie in a stack of the parser like the scopes.
+pub struct AccumulationScope {
+    /// -1 if the expression scope cannot be an expression.
+    scope: i32
+    expression_error: RecordedError = RecordedError {}
+    pattern_error: RecordedError = RecordedError {}
+}
+
+pub fn Parser.enter_accumulation_scope(mut p: Parser) -> i32 {
+    let index = p.accumulation_scopes.len().to_i32()
+    let e = p.expression_scope.to_u64()
+    if !p.expression_scopes[e].scope_type.can_be_expression() {
+        p.accumulation_scopes.push(AccumulationScope { scope: -1 })
+        return index
+    }
+    p.accumulation_scopes.push(AccumulationScope {
+        scope: p.expression_scope, expression_error: p.expression_scopes[e].expression_error, pattern_error: p.expression_scopes[e].pattern_error
+    })
+    p.expression_scopes[e].expression_error = RecordedError {}
+    p.expression_scopes[e].pattern_error = RecordedError {}
+    index
+}
+
+/// Takes the errors of the scope over, unless there are earlier ones.
+pub fn Parser.accumulate(mut p: Parser, acc: i32) -> () {
+    let c = acc.to_u64()
+    if p.accumulation_scopes[c].scope < 0 { return }
+    let e = p.accumulation_scopes[c].scope.to_u64()
+    if !p.accumulation_scopes[c].expression_error.location.is_valid() { p.accumulation_scopes[c].expression_error = p.expression_scopes[e].expression_error }
+    if !p.accumulation_scopes[c].pattern_error.location.is_valid() { p.accumulation_scopes[c].pattern_error = p.expression_scopes[e].pattern_error }
+    p.expression_scopes[e].expression_error = RecordedError {}
+    p.expression_scopes[e].pattern_error = RecordedError {}
+}
+
+/// `AccumulationScope::ValidateExpression`.
+pub fn Parser.accumulation_validate_expression(mut p: Parser, acc: i32) -> () {
+    let c = acc.to_u64()
+    if p.accumulation_scopes[c].scope < 0 { return }
+    let e = p.accumulation_scopes[c].scope.to_u64()
+    // As in V8, this is the validation of a plain expression scope, whatever the scope is.
+    p.validate_expression_error(e)
+    p.expression_scopes[e].pattern_error = RecordedError {}
+}
+
+/// `AccumulationScope::ValidateDeclaration`.
+pub fn Parser.accumulation_validate_declaration(mut p: Parser, acc: i32) -> () {
+    let c = acc.to_u64()
+    if p.accumulation_scopes[c].scope < 0 { return }
+    let e = p.accumulation_scopes[c].scope.to_u64()
+    if !p.expression_scopes[e].scope_type.is_arrow_head() {
+        p.accumulation_validate_expression(acc)
+        return
+    }
+    p.accumulate(acc)
+    if p.accumulation_scopes[c].pattern_error.location.is_valid() { p.expression_scopes[e].pattern_error = p.accumulation_scopes[c].pattern_error }
+    p.validate_arrow_declaration(e)
+    p.expression_scopes[e].pattern_error = RecordedError {}
+    p.accumulation_scopes[c].expression_error = RecordedError {}
+    p.accumulation_scopes[c].pattern_error = RecordedError {}
+}
+
+pub fn Parser.leave_accumulation_scope(mut p: Parser, acc: i32) -> () {
+    let c = acc.to_u64()
+    if p.accumulation_scopes[c].scope >= 0 {
+        p.accumulate(acc)
+        let e = p.accumulation_scopes[c].scope.to_u64()
+        if p.accumulation_scopes[c].expression_error.location.is_valid() { p.expression_scopes[e].expression_error = p.accumulation_scopes[c].expression_error }
+        if p.accumulation_scopes[c].pattern_error.location.is_valid() { p.expression_scopes[e].pattern_error = p.accumulation_scopes[c].pattern_error }
+    }
+    p.accumulation_scopes.truncate(c)
+}

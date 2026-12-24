@@ -1,0 +1,575 @@
+/// Port of V8 src/parsing/parser-base.h, src/parsing/parser.cc: loops
+namespace v8.parsing
+
+/// `ForInfo`.
+struct ForInfo {
+    is_of: bool = false
+    position: i32 = -1
+    parsed: DeclarationParsingResult
+    bound_names: Vec<v8.ast.StringId> = []
+}
+fn ForInfo.new() -> ForInfo { ForInfo { parsed: DeclarationParsingResult {} } }
+
+/// `CheckInOrOf`.
+fn Parser.check_in_or_of(mut p: Parser, mut is_of: bool) -> bool {
+    if p.check(.In) {
+        is_of = false
+        return true
+    }
+    if p.check(.Of) {
+        is_of = true
+        return true
+    }
+    false
+}
+
+fn Parser.push_loop_target(mut p: Parser, statement: v8.ast.NodeId, labels: v8.ast.NodeList, own_labels: v8.ast.NodeList) -> () {
+    p.push_target(Target { statement, labels, own_labels, is_iteration: true, is_target_for_anonymous: true })
+}
+
+fn Parser.new_for_each_statement(mut p: Parser, is_of: bool, is_async: bool, pos: i32) -> v8.ast.NodeId {
+    let none = v8.ast.kNoNode
+    p.ast.add(pos, if is_of { .ForOfStatement { each: none, subject: none, body: none, subject_scope: v8.ast.kNoScope, is_async } } else { .ForInStatement { each: none, subject: none, body: none, subject_scope: v8.ast.kNoScope } })
+}
+/// `ForEachStatement::Initialize`.
+fn Parser.initialize_for_each(mut p: Parser, loop_id: v8.ast.NodeId, each: v8.ast.NodeId, subject: v8.ast.NodeId, body: v8.ast.NodeId, subject_scope: v8.ast.ScopeId) -> () {
+    p.ast.nodes[loop_id.ix()].kind = if p.ast.kind(loop_id) is .ForOfStatement { is_async, .. } { .ForOfStatement { each, subject, body, subject_scope, is_async } } else { .ForInStatement { each, subject, body, subject_scope } }
+}
+
+/// The body of a loop, with its range noted for `loop_id`.
+fn Parser.parse_loop_body(mut p: Parser, loop_id: v8.ast.NodeId) -> v8.ast.NodeId {
+    let start = p.peek_position()
+    let body = p.parse_statement(v8.ast.kEmptyList, v8.ast.kEmptyList, false)
+    p.record_iteration_range(loop_id, p.range_since(start))
+    body
+}
+
+fn Parser.parse_do_while_statement(mut p: Parser, labels: v8.ast.NodeList, own_labels: v8.ast.NodeList) -> v8.ast.NodeId {
+    p.enter_loop()
+    defer p.leave_loop()
+    let result = p.ast.add(p.peek_position(), .DoWhileStatement { cond: v8.ast.kNoNode, body: v8.ast.kNoNode })
+    p.push_loop_target(result, labels, own_labels)
+    defer p.pop_target()
+    p.consume(.Do)
+    let body = p.parse_loop_body(result)
+    p.expect(.While)
+    p.expect(.LeftParen)
+    let cond = p.parse_expression()
+    p.expect(.RightParen)
+    // A semicolon is added here even without a new line.
+    let _ = p.check(.Semicolon)
+    if body.is_none() { return body }
+    p.ast.nodes[result.ix()].kind = .DoWhileStatement { cond, body }
+    result
+}
+
+fn Parser.parse_while_statement(mut p: Parser, labels: v8.ast.NodeList, own_labels: v8.ast.NodeList) -> v8.ast.NodeId {
+    p.enter_loop()
+    defer p.leave_loop()
+    let result = p.ast.add(p.peek_position(), .WhileStatement { cond: v8.ast.kNoNode, body: v8.ast.kNoNode })
+    p.push_loop_target(result, labels, own_labels)
+    defer p.pop_target()
+    p.consume(.While)
+    p.expect(.LeftParen)
+    let cond = p.parse_expression()
+    p.expect(.RightParen)
+    let body = p.parse_loop_body(result)
+    if body.is_none() { return body }
+    p.ast.nodes[result.ix()].kind = .WhileStatement { cond, body }
+    result
+}
+
+fn Parser.leave_function_or_eval_recording_scope(mut p: Parser, previous: bool) -> () {
+    let i = p.fs()
+    if !p.function_states[i].contains_function_or_eval { p.function_states[i].contains_function_or_eval = previous }
+}
+
+fn Parser.parse_for_statement(mut p: Parser, labels: v8.ast.NodeList, own_labels: v8.ast.NodeList) -> v8.ast.NodeId {
+    p.enter_loop()
+    defer p.leave_loop()
+    // Either an ordinary loop, or over `in` or `of`, with or without a declaration.
+    let stmt_pos = p.peek_position()
+    let info = ForInfo.new()
+    p.consume(.For)
+    p.expect(.LeftParen)
+    let starts_with_let = p.peek() == .Let
+    let starts_with_using = p.if_starts_with_using_keyword()
+    if p.peek() == .Const || (starts_with_let && p.is_next_let_keyword()) || starts_with_using {
+        return p.parse_for_with_lexical_declaration(stmt_pos, mut info, labels, own_labels, starts_with_using)
+    }
+    let init = v8.ast.kNoNode
+    if p.peek() == .Var {
+        p.parse_variable_declarations(.ForStatement, mut info.parsed, mut info.bound_names)
+        info.position = p.position()
+        if p.check_in_or_of(mut info.is_of) {
+            let scope = p.scope
+            return p.parse_for_each_statement_with_declarations(stmt_pos, mut info, labels, own_labels, scope)
+        }
+        init = p.build_initialization_block(info.parsed)
+    } else if p.peek() != .Semicolon {
+        let next_loc = p.scanner.peek_location()
+        let lhs_beg_pos = next_loc.beg_pos
+        let e = p.enter_expression_parsing_scope()
+        let accept = p.enter_accept_in(false)
+        let expression = p.parse_expression_cover_grammar()
+        // `for (async of ...` is not allowed.
+        let expression_is_async = p.is_identifier(expression) && p.scanner.current_token() == .Async
+        let lhs_end_pos = p.end_position()
+        let is_for_each = p.check_in_or_of(mut info.is_of)
+        let is_bad = is_for_each && info.is_of && (starts_with_let || expression_is_async)
+        if is_bad {
+            p.report_message_at(next_loc, if starts_with_let { .ForOfLet } else { .ForOfAsync })
+        } else if !is_for_each {
+            p.validate_expression(e)
+        } else if p.ast.is_pattern(expression) {
+            p.validate_as_pattern(expression, lhs_beg_pos, lhs_end_pos, 0)
+        } else {
+            expression = p.validate_and_rewrite_reference(e, expression, lhs_beg_pos, lhs_end_pos)
+        }
+        p.leave_accept_in(accept)
+        p.leave_expression_scope(e)
+        if is_bad { return v8.ast.kNoNode }
+        if is_for_each { return p.parse_for_each_statement_without_declarations(stmt_pos, expression, info, labels, own_labels) }
+        // The initializer is just an expression.
+        init = p.new_expression_statement(expression, lhs_beg_pos)
+    }
+    p.expect(.Semicolon)
+    let parts = p.parse_standard_for_loop(stmt_pos, labels, own_labels)
+    if p.has_error() { return v8.ast.kNoNode }
+    p.ast.nodes[parts.loop_id.ix()].kind = .ForStatement { init, cond: parts.cond, next: parts.next, body: parts.body }
+    parts.loop_id
+}
+
+fn Parser.parse_for_with_lexical_declaration(mut p: Parser, stmt_pos: i32, mut info: ForInfo, labels: v8.ast.NodeList, own_labels: v8.ast.NodeList, starts_with_using: bool) -> v8.ast.NodeId {
+    // The declaration may be of the loop, or of each iteration, so its scope comes later.
+    let for_scope = p.new_block_scope()
+    let outer = p.enter_block(for_scope)
+    defer p.leave_block(outer)
+    p.ast.scopes[for_scope.ix()].start_position = p.position()
+    // Whether there is a closure that could see that the iterations have variables of their own.
+    let previous = p.function_state().contains_function_or_eval
+    p.function_states[p.fs()].contains_function_or_eval = false
+    defer p.leave_function_or_eval_recording_scope(previous)
+    let inner_block_scope = p.new_block_scope()
+    p.ast.scopes[inner_block_scope.ix()].start_position = p.end_position()
+    let for_state = p.enter_block(inner_block_scope)
+    p.parse_variable_declarations(.ForStatement, mut info.parsed, mut info.bound_names)
+    p.leave_block(for_state)
+    info.position = p.position()
+    if p.check_in_or_of(mut info.is_of) {
+        p.ast.scopes[for_scope.ix()].is_hidden = true
+        if starts_with_using && !info.is_of { p.report_message_at(p.scanner.location(), .InvalidUsingInForInLoop) }
+        return p.parse_for_each_statement_with_declarations(stmt_pos, mut info, labels, own_labels, inner_block_scope)
+    }
+    p.expect(.Semicolon)
+    // The scope of the loop is empty and gets dropped.
+    let inner_state = p.enter_block(inner_block_scope)
+    let init = p.build_initialization_block(info.parsed)
+    let result = p.parse_standard_for_loop_with_lexical_declarations(stmt_pos, init, info, labels, own_labels)
+    p.leave_block(inner_state)
+    let _ = p.ast.finalize_block_scope(for_scope)
+    result
+}
+
+fn Parser.parse_for_each_statement_with_declarations(mut p: Parser, stmt_pos: i32, mut info: ForInfo, labels: v8.ast.NodeList, own_labels: v8.ast.NodeList, inner_block_scope: v8.ast.ScopeId) -> v8.ast.NodeId {
+    let mode = info.parsed.mode
+    let what = if info.is_of { "for-of" } else { "for-in" }
+    // Exactly one declaration.
+    if info.parsed.declarations.len() != 1 {
+        p.report_message_at_with(info.parsed.bindings_loc, .ForInOfLoopMultiBindings, p.ast.strings.get_str(what))
+        return v8.ast.kNoNode
+    }
+    // `for (var x = 1 in y)` is legacy that sloppy code may use.
+    if info.parsed.first_initializer_loc.is_valid() && (p.is_strict() || info.is_of || mode.is_lexical() || !p.is_identifier(info.parsed.declarations[0].pattern)) {
+        p.report_message_at_with(info.parsed.first_initializer_loc, .ForInOfLoopInitializer, p.ast.strings.get_str(what))
+        return v8.ast.kNoNode
+    }
+    let init_block = p.rewrite_for_var_in_legacy(info)
+    let result = p.new_for_each_statement(info.is_of, false, stmt_pos)
+    p.push_loop_target(result, labels, own_labels)
+    defer p.pop_target()
+    let enumerable_block_scope = p.new_block_scope()
+    p.ast.scopes[enumerable_block_scope.ix()].start_position = p.position()
+    p.ast.scopes[enumerable_block_scope.ix()].is_hidden = true
+    let outer = p.enter_block(enumerable_block_scope)
+    let enumerable = if info.is_of { p.parse_assignment_expression() } else { p.parse_expression() }
+    p.leave_block(outer)
+    p.ast.scopes[enumerable_block_scope.ix()].end_position = p.end_position()
+    p.expect(.RightParen)
+    let inner_state = p.enter_block(inner_block_scope)
+    let body = p.parse_loop_body(result)
+    if body.is_none() {
+        p.leave_block(inner_state)
+        return body
+    }
+    let each_variable = v8.ast.kNoNode
+    let body_block = p.desugar_binding_in_for_each_statement(mut info, mut each_variable)
+    p.ast.block_push(body_block, body)
+    if mode.is_lexical() {
+        p.ast.scopes[inner_block_scope.ix()].end_position = p.end_position()
+        let finalized = p.ast.finalize_block_scope(inner_block_scope)
+        p.ast.set_block_scope(body_block, finalized)
+    }
+    p.leave_block(inner_state)
+    p.initialize_for_each(result, each_variable, enumerable, body_block, enumerable_block_scope)
+    init_block = p.create_for_each_statement_tdz(init_block, info)
+    if init_block.is_none() { return result }
+    p.ast.block_push(init_block, result)
+    if mode.is_lexical() {
+        p.ast.scopes[p.scope.ix()].end_position = p.end_position()
+        let finalized = p.ast.finalize_block_scope(p.current_scope())
+        p.ast.set_block_scope(init_block, finalized)
+    }
+    init_block
+}
+
+fn Parser.parse_for_each_statement_without_declarations(mut p: Parser, stmt_pos: i32, expression: v8.ast.NodeId, info: ForInfo, labels: v8.ast.NodeList, own_labels: v8.ast.NodeList) -> v8.ast.NodeId {
+    let result = p.new_for_each_statement(info.is_of, false, stmt_pos)
+    p.push_loop_target(result, labels, own_labels)
+    defer p.pop_target()
+    let enumerable = if info.is_of { p.parse_assignment_expression() } else { p.parse_expression() }
+    p.expect(.RightParen)
+    let body = p.parse_loop_body(result)
+    if p.has_error() { return v8.ast.kNoNode }
+    p.initialize_for_each(result, expression, enumerable, body, v8.ast.kNoScope)
+    result
+}
+
+/// What `for (init; cond; next) body` has after `init`.
+@derive(Copy) struct ForLoopParts {
+    loop_id: v8.ast.NodeId
+    cond: v8.ast.NodeId = v8.ast.NodeId { raw: 0xFFFFFFFF }
+    next: v8.ast.NodeId = v8.ast.NodeId { raw: 0xFFFFFFFF }
+    body: v8.ast.NodeId = v8.ast.NodeId { raw: 0xFFFFFFFF }
+}
+
+fn Parser.parse_standard_for_loop(mut p: Parser, stmt_pos: i32, labels: v8.ast.NodeList, own_labels: v8.ast.NodeList) -> ForLoopParts {
+    let none = v8.ast.kNoNode
+    let parts = ForLoopParts { loop_id: p.ast.add(stmt_pos, .ForStatement { init: none, cond: none, next: none, body: none }) }
+    p.push_loop_target(parts.loop_id, labels, own_labels)
+    defer p.pop_target()
+    if p.peek() != .Semicolon { parts.cond = p.parse_expression() }
+    p.expect(.Semicolon)
+    if p.peek() != .RightParen {
+        let expression = p.parse_expression()
+        parts.next = p.new_expression_statement(expression, p.ast.pos(expression))
+    }
+    p.expect(.RightParen)
+    parts.body = p.parse_loop_body(parts.loop_id)
+    parts
+}
+
+fn Parser.parse_standard_for_loop_with_lexical_declarations(mut p: Parser, stmt_pos: i32, init: v8.ast.NodeId, info: ForInfo, labels: v8.ast.NodeList, own_labels: v8.ast.NodeList) -> v8.ast.NodeId {
+    // Each iteration may need its own variables, and those may be captured by the condition and the increment.
+    let is_let_with_bound_names = info.parsed.mode == .Let && info.bound_names.len() != 0
+    let inner_scope = v8.ast.kNoScope
+    let outer = p.scope
+    if is_let_with_bound_names {
+        inner_scope = p.new_block_scope()
+        p.scope = inner_scope
+        p.ast.scopes[inner_scope.ix()].start_position = p.position()
+    }
+    let parts = p.parse_standard_for_loop(stmt_pos, labels, own_labels)
+    p.scope = outer
+    if p.has_error() { return v8.ast.kNoNode }
+    if is_let_with_bound_names { p.ast.scopes[inner_scope.ix()].end_position = p.end_position() }
+    p.ast.scopes[outer.ix()].end_position = p.end_position()
+    if is_let_with_bound_names {
+        if p.function_state().contains_function_or_eval {
+            p.ast.scopes[outer.ix()].is_hidden = true
+            return p.desugar_let_bindings_in_for_statement(parts, init, inner_scope, info)
+        }
+        let _ = p.ast.finalize_block_scope(inner_scope)
+    }
+    let for_scope = p.ast.finalize_block_scope(outer)
+    let loop_id = parts.loop_id
+    if for_scope.is_some() {
+        // `for (const x = i; c; n) b` is `{ const x = i; for (; c; n) b }`.
+        let statements = p.ast.add_list([init.raw, loop_id.raw])
+        let block = p.ast.new_block(false, statements)
+        p.ast.set_block_scope(block, for_scope)
+        p.ast.nodes[loop_id.ix()].kind = .ForStatement { init: v8.ast.kNoNode, cond: parts.cond, next: parts.next, body: parts.body }
+        return block
+    }
+    p.ast.nodes[loop_id.ix()].kind = .ForStatement { init, cond: parts.cond, next: parts.next, body: parts.body }
+    loop_id
+}
+
+fn Parser.parse_for_await_statement(mut p: Parser, labels: v8.ast.NodeList, own_labels: v8.ast.NodeList) -> v8.ast.NodeId {
+    p.enter_loop()
+    defer p.leave_loop()
+    let stmt_pos = p.peek_position()
+    let info = ForInfo.new()
+    info.is_of = true
+    let for_scope = p.new_block_scope()
+    let outer = p.enter_block(for_scope)
+    defer p.leave_block(outer)
+    p.expect(.For)
+    p.expect(.Await)
+    if p.scanner.literal_contains_escapes() {
+        p.report_unexpected_token(.EscapedKeyword)
+        return v8.ast.kNoNode
+    }
+    p.expect(.LeftParen)
+    p.ast.scopes[for_scope.ix()].start_position = p.position()
+    p.ast.scopes[for_scope.ix()].is_hidden = true
+    let result = p.new_for_each_statement(true, true, stmt_pos)
+    // The awaits of `next` and of `return`.
+    p.add_suspend()
+    p.add_suspend()
+    p.push_loop_target(result, labels, own_labels)
+    defer p.pop_target()
+    let each_variable = v8.ast.kNoNode
+    let has_declarations = false
+    let inner_block_scope = p.new_block_scope()
+    p.ast.scopes[inner_block_scope.ix()].start_position = p.peek_position()
+    let starts_with_let = p.peek() == .Let
+    if p.peek() == .Var || p.peek() == .Const || (starts_with_let && p.is_next_let_keyword()) || p.if_starts_with_using_keyword() {
+        has_declarations = true
+        let inner_state = p.enter_block(inner_block_scope)
+        p.parse_variable_declarations(.ForStatement, mut info.parsed, mut info.bound_names)
+        p.leave_block(inner_state)
+        info.position = p.position()
+        if p.has_error() { return v8.ast.kNoNode }
+        if info.parsed.declarations.len() != 1 {
+            p.report_message_at_with(info.parsed.bindings_loc, .ForInOfLoopMultiBindings, p.ast.strings.get_str("for-await-of"))
+            return v8.ast.kNoNode
+        }
+        if info.parsed.first_initializer_loc.is_valid() {
+            p.report_message_at_with(info.parsed.first_initializer_loc, .ForInOfLoopInitializer, p.ast.strings.get_str("for-await-of"))
+            return v8.ast.kNoNode
+        }
+    } else {
+        if starts_with_let {
+            p.report_message_at(p.scanner.peek_location(), .ForOfLet)
+            return v8.ast.kNoNode
+        }
+        let lhs_beg_pos = p.peek_position()
+        let inner_state = p.enter_block(inner_block_scope)
+        let e = p.enter_expression_parsing_scope()
+        each_variable = p.parse_left_hand_side_expression()
+        let lhs_end_pos = p.end_position()
+        if p.ast.is_pattern(each_variable) {
+            p.validate_as_pattern(each_variable, lhs_beg_pos, lhs_end_pos, 0)
+        } else {
+            each_variable = p.validate_and_rewrite_reference(e, each_variable, lhs_beg_pos, lhs_end_pos)
+        }
+        p.leave_expression_scope(e)
+        p.leave_block(inner_state)
+    }
+    p.expect(.Of)
+    let iterable_block_scope = p.new_block_scope()
+    p.ast.scopes[iterable_block_scope.ix()].start_position = p.position()
+    p.ast.scopes[iterable_block_scope.ix()].is_hidden = true
+    let iterable_state = p.enter_block(iterable_block_scope)
+    let iterable = p.parse_assignment_expression()
+    p.leave_block(iterable_state)
+    p.ast.scopes[iterable_block_scope.ix()].end_position = p.end_position()
+    p.expect(.RightParen)
+    let inner_state = p.enter_block(inner_block_scope)
+    let body = p.parse_loop_body(result)
+    p.ast.scopes[inner_block_scope.ix()].end_position = p.end_position()
+    if body.is_none() {
+        p.leave_block(inner_state)
+        return body
+    }
+    if has_declarations {
+        let body_block = p.desugar_binding_in_for_each_statement(mut info, mut each_variable)
+        p.ast.block_push(body_block, body)
+        let finalized = p.ast.finalize_block_scope(inner_block_scope)
+        p.ast.set_block_scope(body_block, finalized)
+        body = body_block
+    } else {
+        let _ = p.ast.finalize_block_scope(inner_block_scope)
+    }
+    p.leave_block(inner_state)
+    p.initialize_for_each(result, each_variable, iterable, body, iterable_block_scope)
+    if !has_declarations {
+        let _ = p.ast.finalize_block_scope(for_scope)
+        return result
+    }
+    let init_block = p.create_for_each_statement_tdz(v8.ast.kNoNode, info)
+    p.ast.scopes[for_scope.ix()].end_position = p.end_position()
+    let finalized = p.ast.finalize_block_scope(for_scope)
+    if init_block.is_none() { return result }
+    p.ast.block_push(init_block, result)
+    p.ast.set_block_scope(init_block, finalized)
+    init_block
+}
+
+// ---------------------------------------------------------------------------
+// Rewriting
+
+/// `RewriteForVarInLegacy`: `for (var x = i in e) b` is `{ x = i; for (var x in e) b }`. `kNoNode` for other loops.
+fn Parser.rewrite_for_var_in_legacy(mut p: Parser, info: ForInfo) -> v8.ast.NodeId {
+    let decl = info.parsed.declarations[0]
+    if p.preparsing || info.parsed.mode.is_lexical() || decl.initializer.is_none() || !p.ast.is_variable_proxy(decl.pattern) { return v8.ast.kNoNode }
+    p.count_usage(.ForInInitializer)
+    let single_var = p.new_unresolved(p.ast.proxy_name(decl.pattern))
+    p.ast.set_is_assigned(single_var)
+    let assignment = p.ast.new_assignment(.Assign, single_var, decl.initializer, decl.value_beg_pos)
+    let statement = p.new_expression_statement(assignment, v8.ast.kNoSourcePosition)
+    p.ignore_completion(statement)
+}
+
+/// `DesugarBindingInForEachStatement`: `for (let x of e) b` is `for (temp of e) { let x = temp; b }`.
+fn Parser.desugar_binding_in_for_each_statement(mut p: Parser, mut info: ForInfo, mut each_variable: v8.ast.NodeId) -> v8.ast.NodeId {
+    let body_block = p.new_breakable_block(false)
+    if p.preparsing { return body_block }
+    let temp = p.new_temporary(v8.ast.kDotForString)
+    let start = p.pointer_buffer.len()
+    let initializer = p.ast.new_bound_proxy(temp, info.position)
+    info.parsed.declarations[0].initializer = initializer
+    p.initialize_variables(info.parsed.declarations[0])
+    let list = p.make_list(start)
+    p.pop_pointers(start)
+    let init = p.ast.new_block(true, list)
+    p.ast.block_push(body_block, init)
+    each_variable = p.ast.new_bound_proxy(temp, info.position)
+    body_block
+}
+
+/// `CreateForEachStatementTDZ`: in `for (let x of x)` the second `x` is the first one, before its initialization.
+fn Parser.create_for_each_statement_tdz(mut p: Parser, init_block: v8.ast.NodeId, info: ForInfo) -> v8.ast.NodeId {
+    if !info.parsed.mode.is_lexical() { return init_block }
+    let result = p.new_breakable_block(false)
+    for i in 0..info.bound_names.len() {
+        if p.preparsing {
+            let was_added = false
+            let _ = p.declare_variable_name(info.bound_names[i], .Let, p.current_scope(), mut was_added, v8.ast.kNoSourcePosition, .Normal)
+            continue
+        }
+        let proxy = p.declare_bound_variable(info.bound_names[i], .Let, v8.ast.kNoSourcePosition)
+        p.ast.vars[p.ast.proxy_var(proxy).ix()].initializer_position = p.position()
+    }
+    result
+}
+
+/// `var = value` as a statement.
+fn Parser.assign_smi_statement(mut p: Parser, variable: v8.ast.VarId, value: i32) -> v8.ast.NodeId {
+    let none = v8.ast.kNoSourcePosition
+    let proxy = p.ast.new_bound_proxy(variable, none)
+    let literal = p.ast.new_smi_literal(value, none)
+    let assignment = p.ast.new_assignment(.Assign, proxy, literal, none)
+    p.new_expression_statement(assignment, none)
+}
+/// `var == 1`.
+fn Parser.compare_with_one(mut p: Parser, variable: v8.ast.VarId) -> v8.ast.NodeId {
+    let none = v8.ast.kNoSourcePosition
+    let left = p.ast.new_bound_proxy(variable, none)
+    let right = p.ast.new_smi_literal(1, none)
+    p.ast.add(none, .CompareOperation { op: .Eq, left, right })
+}
+
+/// `DesugarLetBindingsInForStatement`. Each iteration gets a copy of the variables, made before `next` runs:
+///
+///     {
+///       let x = i;
+///       temp_x = x;
+///       first = 1;
+///       undefined;
+///       outer: for (;;) {
+///         let x = temp_x;
+///         {{ if (first == 1) { first = 0; } else { next; }
+///            flag = 1;
+///            if (!cond) break; }}
+///         labels: for (; flag == 1; flag = 0, temp_x = x) { body }
+///         {{ if (flag == 1) break; }}   // The body used break.
+///       }
+///     }
+///
+/// where `{{ }}` is a block whose value does not count.
+fn Parser.desugar_let_bindings_in_for_statement(mut p: Parser, parts: ForLoopParts, init: v8.ast.NodeId, inner_scope: v8.ast.ScopeId, info: ForInfo) -> v8.ast.NodeId {
+    let none = v8.ast.kNoSourcePosition
+    if p.preparsing {
+        for i in 0..info.bound_names.len() {
+            let was_added = false
+            let _ = p.declare_variable_name(info.bound_names[i], .Let, inner_scope, mut was_added, none, .Normal)
+        }
+        return parts.loop_id
+    }
+    let temps: Vec<v8.ast.VarId> = []
+    let outer_block = p.new_breakable_block(false)
+    p.ast.block_push(outer_block, init)
+    // temp_x = x
+    for i in 0..info.bound_names.len() {
+        let proxy = p.new_unresolved(info.bound_names[i])
+        let temp = p.new_temporary(v8.ast.kDotForString)
+        let temp_proxy = p.ast.new_bound_proxy(temp, none)
+        let assignment = p.ast.new_assignment(.Assign, temp_proxy, proxy, none)
+        let statement = p.new_expression_statement(assignment, none)
+        p.ast.block_push(outer_block, statement)
+        temps.push(temp)
+    }
+    let first = v8.ast.kNoVar
+    if parts.next.is_some() {
+        first = p.new_temporary(v8.ast.kDotForString)
+        let statement = p.assign_smi_statement(first, 1)
+        p.ast.block_push(outer_block, statement)
+    }
+    let undefined = p.ast.new_undefined_literal(none)
+    let undefined_statement = p.new_expression_statement(undefined, none)
+    p.ast.block_push(outer_block, undefined_statement)
+    // The outer loop is no target for the statements in the source.
+    let no_node = v8.ast.kNoNode
+    let outer_loop = p.ast.add(none, .ForStatement { init: no_node, cond: no_node, next: no_node, body: no_node })
+    p.ast.block_push(outer_block, outer_loop)
+    p.ast.set_block_scope(outer_block, p.current_scope())
+    let inner_block = p.new_breakable_block(false)
+    let outer_scope = p.enter_block(inner_scope)
+    let ignore_completion_block = p.ast.new_block(true, v8.ast.kEmptyList)
+    let inner_vars: Vec<v8.ast.VarId> = []
+    // let x = temp_x
+    for i in 0..info.bound_names.len() {
+        let proxy = p.declare_bound_variable(info.bound_names[i], .Let, none)
+        let var = p.ast.proxy_var(proxy)
+        inner_vars.push(var)
+        let temp_proxy = p.ast.new_bound_proxy(temps[i], none)
+        let assignment = p.ast.new_assignment(.Init, proxy, temp_proxy, none)
+        let statement = p.new_expression_statement(assignment, none)
+        p.ast.vars[var.ix()].initializer_position = info.parsed.declaration_pos
+        p.ast.block_push(ignore_completion_block, statement)
+    }
+    if parts.next.is_some() {
+        let condition = p.compare_with_one(first)
+        let clear_first = p.assign_smi_statement(first, 0)
+        let statement = p.ast.add(none, .IfStatement { condition, then_statement: clear_first, else_statement: parts.next })
+        p.ast.block_push(ignore_completion_block, statement)
+    }
+    let flag = p.new_temporary(v8.ast.kDotForString)
+    let set_flag = p.assign_smi_statement(flag, 1)
+    p.ast.block_push(ignore_completion_block, set_flag)
+    if parts.cond.is_some() {
+        let stop = p.ast.add(none, .BreakStatement { target: outer_loop })
+        let noop = p.empty_statement()
+        let statement = p.ast.add(p.ast.pos(parts.cond), .IfStatement { condition: parts.cond, then_statement: noop, else_statement: stop })
+        p.ast.block_push(ignore_completion_block, statement)
+    }
+    p.ast.block_push(inner_block, ignore_completion_block)
+    let flag_cond = p.compare_with_one(flag)
+    // flag = 0, temp_x = x, ...
+    let flag_proxy = p.ast.new_bound_proxy(flag, none)
+    let zero = p.ast.new_smi_literal(0, none)
+    let compound_next = p.ast.new_assignment(.Assign, flag_proxy, zero, none)
+    let inner_var_proxy_pos = p.position()
+    for i in 0..info.bound_names.len() {
+        let temp_proxy = p.ast.new_bound_proxy(temps[i], none)
+        let proxy = p.ast.new_bound_proxy(inner_vars[i], inner_var_proxy_pos)
+        let assignment = p.ast.new_assignment(.Assign, temp_proxy, proxy, none)
+        compound_next = p.ast.add(none, .BinaryOperation { op: .Comma, left: compound_next, right: assignment })
+    }
+    let next = p.new_expression_statement(compound_next, none)
+    // The original loop keeps its labels, so that `break` and `continue` in the body lead to the right place.
+    p.ast.nodes[parts.loop_id.ix()].kind = .ForStatement { init: no_node, cond: flag_cond, next, body: parts.body }
+    p.ast.block_push(inner_block, parts.loop_id)
+    let compare = p.compare_with_one(flag)
+    let stop = p.ast.add(none, .BreakStatement { target: outer_loop })
+    let empty = p.empty_statement()
+    let if_flag_break = p.ast.add(none, .IfStatement { condition: compare, then_statement: stop, else_statement: empty })
+    let ignored = p.ignore_completion(if_flag_break)
+    p.ast.block_push(inner_block, ignored)
+    p.ast.set_block_scope(inner_block, inner_scope)
+    p.leave_block(outer_scope)
+    p.ast.nodes[outer_loop.ix()].kind = .ForStatement { init: no_node, cond: no_node, next: no_node, body: inner_block }
+    outer_block
+}

@@ -1,0 +1,842 @@
+/// Port of V8 src/parsing/parser-base.h, src/parsing/parser.cc: statements and declarations
+///
+/// `kNoNode` for a statement says that there was an error. Loops are in `parser_loops.blood`.
+namespace v8.parsing
+
+fn Parser.new_expression_statement(mut p: Parser, expression: v8.ast.NodeId, pos: i32) -> v8.ast.NodeId { p.ast.add(pos, .ExpressionStatement { expression }) }
+fn Parser.empty_statement(mut p: Parser) -> v8.ast.NodeId { p.ast.add(v8.ast.kNoSourcePosition, .EmptyStatement) }
+fn Parser.is_empty_statement(p: Parser, n: v8.ast.NodeId) -> bool { p.ast.kind(n) is .EmptyStatement }
+
+/// `IgnoreCompletion`: a block around a statement that does not count for the value of an eval.
+fn Parser.ignore_completion(mut p: Parser, statement: v8.ast.NodeId) -> v8.ast.NodeId {
+    let statements = p.ast.add_list([statement.raw])
+    p.ast.new_block(true, statements)
+}
+
+fn Parser.new_breakable_block(mut p: Parser, is_breakable: bool) -> v8.ast.NodeId {
+    let result = p.ast.new_block(false, v8.ast.kEmptyList)
+    if is_breakable { p.ast.set_flag(result, v8.ast.kNodeIsBreakable) }
+    result
+}
+
+/// A target for `break label` only.
+fn Parser.push_named_target(mut p: Parser, statement: v8.ast.NodeId, labels: v8.ast.NodeList) -> () {
+    p.push_target(Target { statement, labels, own_labels: v8.ast.kEmptyList, is_iteration: false, is_target_for_anonymous: false })
+}
+
+// ---------------------------------------------------------------------------
+// Source ranges
+
+fn Parser.collects_ranges(p: Parser) -> bool { p.collect_source_ranges && !p.preparsing }
+fn Parser.record_right_range(mut p: Parser, n: v8.ast.NodeId, range: v8.ast.SourceRange) -> () { if p.collects_ranges() { p.ast.source_ranges.insert(n, .Right { range }) } }
+fn Parser.record_conditional_range(mut p: Parser, n: v8.ast.NodeId, then_range: v8.ast.SourceRange, else_range: v8.ast.SourceRange) -> () {
+    if p.collects_ranges() { p.ast.source_ranges.insert(n, .Conditional { then_range, else_range }) }
+}
+/// For blocks, jumps, suspends, switches and throws.
+fn Parser.record_continuation_range(mut p: Parser, n: v8.ast.NodeId, position: i32) -> () { if p.collects_ranges() { p.ast.source_ranges.insert(n, .Continuation { position }) } }
+fn Parser.record_function_literal_range(mut p: Parser, n: v8.ast.NodeId) -> () { if p.collects_ranges() { p.ast.source_ranges.insert(n, .FunctionLiteral) } }
+fn Parser.record_iteration_range(mut p: Parser, n: v8.ast.NodeId, body: v8.ast.SourceRange) -> () { if p.collects_ranges() { p.ast.source_ranges.insert(n, .IterationStatement { body }) } }
+fn Parser.append_nary_range(mut p: Parser, n: v8.ast.NodeId, range: v8.ast.SourceRange) -> () {
+    if !p.collects_ranges() { return }
+    let .Some(i) = p.ast.source_ranges.find(n) else { return }
+    let all: Vec<v8.ast.SourceRange> = []
+    if p.ast.source_ranges.ranges[i].ranges is .NaryOperation { ranges } { for r in ranges { all.push(r) } }
+    all.push(range)
+    p.ast.source_ranges.ranges[i].ranges = .NaryOperation { ranges: move all }
+}
+/// The range from `start` to here (`SourceRangeScope`).
+fn Parser.range_since(p: Parser, start: i32) -> v8.ast.SourceRange { v8.ast.SourceRange.new(start, p.end_position()) }
+
+// ---------------------------------------------------------------------------
+// Lists
+
+/// `ParseStatementList`: pushes the statements up to `end_token`, and reads the directives at the start.
+fn Parser.parse_statement_list(mut p: Parser, end_token: Token) -> () {
+    while p.peek() == .String {
+        let use_strict = p.scanner.next_literal_exactly_equals(b"use strict")
+        let token_loc = p.scanner.peek_location()
+        let stat = p.parse_statement_list_item()
+        if stat.is_none() { return }
+        p.pointer_buffer.push(stat.raw)
+        // Only a string alone is a directive.
+        let is_string = p.ast.kind(stat) is .ExpressionStatement { expression } && p.ast.is_string_literal(expression)
+        if !is_string { break }
+        if use_strict {
+            p.raise_language_mode(.Strict)
+            if !p.ast.has_simple_parameters(p.current_scope()) {
+                p.report_message_at_with(token_loc, .IllegalLanguageModeDirective, p.ast.strings.get_str("use strict"))
+                return
+            }
+        } else {
+            p.raise_language_mode(.Sloppy)
+        }
+    }
+    while p.peek() != end_token {
+        let stat = p.parse_statement_list_item()
+        if stat.is_none() { return }
+        if !p.is_empty_statement(stat) { p.pointer_buffer.push(stat.raw) }
+    }
+}
+
+fn Parser.is_next_let_keyword(mut p: Parser) -> bool {
+    match p.scanner.peek_ahead() {
+        .LeftBrace | .LeftBracket | .Identifier | .Static | .Let | .Yield | .Await | .Get | .Set | .Of | .Using | .Accessor | .Async => true
+        .FutureStrictReservedWord | .EscapedStrictReservedWord => !p.is_strict()
+        _ => false
+    }
+}
+
+fn Parser.parse_statement_list_item(mut p: Parser) -> v8.ast.NodeId {
+    let names: Vec<v8.ast.StringId> = []
+    match p.peek() {
+        .Function => { return p.parse_hoistable_declaration(mut names, false) }
+        .Class => {
+            p.consume(.Class)
+            return p.parse_class_declaration(mut names, false)
+        }
+        .Var | .Const => { return p.parse_variable_statement(.StatementListItem, mut names) }
+        .Let => { if p.is_next_let_keyword() { return p.parse_variable_statement(.StatementListItem, mut names) } }
+        .Using => {
+            if p.is_using_allowed() && !p.scanner.has_line_terminator_after_next() && p.scanner.peek_ahead().is_any_identifier() {
+                return p.parse_variable_statement(.StatementListItem, mut names)
+            }
+        }
+        .Await => {
+            if p.is_await_allowed() && p.is_using_allowed() && !p.scanner.has_line_terminator_after_next() && p.scanner.peek_ahead() == .Using
+                && !p.scanner.has_line_terminator_after_next_next() && p.scanner.peek_ahead_ahead().is_any_identifier() {
+                return p.parse_variable_statement(.StatementListItem, mut names)
+            }
+        }
+        .Async => {
+            if p.scanner.peek_ahead() == .Function && !p.scanner.has_line_terminator_after_next() {
+                p.consume(.Async)
+                return p.parse_async_function_declaration(mut names, false)
+            }
+        }
+        _ => {}
+    }
+    p.parse_statement(v8.ast.kEmptyList, v8.ast.kEmptyList, true)
+}
+
+/// `ParseStatement`. `allow_function` is about functions with a label.
+fn Parser.parse_statement(mut p: Parser, labels: v8.ast.NodeList, own_labels: v8.ast.NodeList, allow_function: bool) -> v8.ast.NodeId {
+    p.enter_level()
+    defer p.leave_level()
+    match p.peek() {
+        .LeftBrace => {
+            let scope = p.new_block_scope()
+            return p.parse_block(labels, scope)
+        }
+        .Semicolon => {
+            let _ = p.next()
+            return p.empty_statement()
+        }
+        .If => { return p.parse_if_statement(labels) }
+        .Do => { return p.parse_do_while_statement(labels, own_labels) }
+        .While => { return p.parse_while_statement(labels, own_labels) }
+        .For => {
+            if p.is_await_allowed() && p.scanner.peek_ahead() == .Await { return p.parse_for_await_statement(labels, own_labels) }
+            return p.parse_for_statement(labels, own_labels)
+        }
+        .Continue => { return p.parse_continue_statement() }
+        .Break => { return p.parse_break_statement(labels) }
+        .Return => { return p.parse_return_statement() }
+        .Throw => { return p.parse_throw_statement() }
+        .Try => {
+            if labels.len == 0 { return p.parse_try_statement() }
+            // `try` is no target for `break`, so a block around it is.
+            let result = p.new_breakable_block(true)
+            p.push_named_target(result, labels)
+            let statement = p.parse_try_statement()
+            p.pop_target()
+            if statement.is_none() { return statement }
+            p.ast.block_push(result, statement)
+            return result
+        }
+        .With => { return p.parse_with_statement(labels) }
+        .Switch => { return p.parse_switch_statement(labels) }
+        .Function => {
+            p.report_message_at(p.scanner.peek_location(), if p.is_strict() { .StrictFunction } else { .SloppyFunction })
+            return v8.ast.kNoNode
+        }
+        .Debugger => {
+            let pos = p.peek_position()
+            p.consume(.Debugger)
+            p.expect_semicolon()
+            return p.ast.add(pos, .DebuggerStatement)
+        }
+        .Var => {
+            let names: Vec<v8.ast.StringId> = []
+            return p.parse_variable_statement(.Statement, mut names)
+        }
+        .Async => {
+            if !p.has_checked_syntax() && !p.scanner.has_line_terminator_after_next() && p.scanner.peek_ahead() == .Function {
+                p.report_message_at(p.scanner.peek_location(), .AsyncFunctionInSingleStatementContext)
+                return v8.ast.kNoNode
+            }
+        }
+        _ => {}
+    }
+    p.parse_expression_or_labelled_statement(labels, own_labels, allow_function)
+}
+
+/// `ParseBlock`, in a scope that was made for it.
+fn Parser.parse_block(mut p: Parser, labels: v8.ast.NodeList, block_scope: v8.ast.ScopeId) -> v8.ast.NodeId {
+    let body = p.new_breakable_block(labels.len != 0)
+    let start = p.pointer_buffer.len()
+    defer p.pop_pointers(start)
+    p.enter_level()
+    defer p.leave_level()
+    let outer = p.enter_block(block_scope)
+    defer p.leave_block(outer)
+    p.ast.scopes[block_scope.ix()].start_position = p.peek_position()
+    p.push_named_target(body, labels)
+    defer p.pop_target()
+    p.expect(.LeftBrace)
+    while p.peek() != .RightBrace {
+        let stat = p.parse_statement_list_item()
+        if stat.is_none() { return body }
+        if !p.is_empty_statement(stat) { p.pointer_buffer.push(stat.raw) }
+    }
+    p.expect(.RightBrace)
+    let end_pos = p.end_position()
+    p.ast.scopes[block_scope.ix()].end_position = end_pos
+    p.record_continuation_range(body, end_pos)
+    let scope = p.ast.finalize_block_scope(block_scope)
+    p.ast.set_block_scope(body, scope)
+    let statements = p.make_list(start)
+    p.ast.set_block_statements(body, statements)
+    body
+}
+
+fn Parser.parse_plain_block(mut p: Parser) -> v8.ast.NodeId {
+    let scope = p.new_block_scope()
+    p.parse_block(v8.ast.kEmptyList, scope)
+}
+
+/// `ParseScopedStatement`: `if (x) function f() {}` is like `if (x) { function f() {} }` in sloppy code.
+fn Parser.parse_scoped_statement(mut p: Parser, labels: v8.ast.NodeList) -> v8.ast.NodeId {
+    if p.is_strict() || p.peek() != .Function { return p.parse_statement(labels, v8.ast.kEmptyList, false) }
+    let scope = p.new_block_scope()
+    let outer = p.enter_block(scope)
+    defer p.leave_block(outer)
+    p.ast.scopes[scope.ix()].start_position = p.position()
+    let block = p.new_breakable_block(false)
+    let body = p.parse_function_declaration()
+    if body.is_none() { return body }
+    p.ast.block_push(block, body)
+    p.ast.scopes[scope.ix()].end_position = p.end_position()
+    let finalized = p.ast.finalize_block_scope(scope)
+    p.ast.set_block_scope(block, finalized)
+    block
+}
+
+// ---------------------------------------------------------------------------
+// Declarations
+
+fn Parser.parse_variable_statement(mut p: Parser, context: VariableDeclarationContext, mut names: Vec<v8.ast.StringId>) -> v8.ast.NodeId {
+    let result = DeclarationParsingResult {}
+    p.parse_variable_declarations(context, mut result, mut names)
+    p.expect_semicolon()
+    p.build_initialization_block(result)
+}
+
+/// `BuildInitializationBlock`.
+fn Parser.build_initialization_block(mut p: Parser, parsed: DeclarationParsingResult) -> v8.ast.NodeId {
+    let start = p.pointer_buffer.len()
+    for i in 0..parsed.declarations.len() {
+        if parsed.declarations[i].initializer.is_some() { p.initialize_variables(parsed.declarations[i]) }
+    }
+    let statements = p.make_list(start)
+    p.pop_pointers(start)
+    p.ast.new_block(true, statements)
+}
+
+/// `ParseVariableDeclarations`. Adds the declared names to `names`.
+fn Parser.parse_variable_declarations(mut p: Parser, context: VariableDeclarationContext, mut result: DeclarationParsingResult, mut names: Vec<v8.ast.StringId>) -> () {
+    result.declaration_pos = p.peek_position()
+    let target_scope = p.scope
+    match p.peek() {
+        .Var => {
+            result.mode = .Var
+            target_scope = p.ast.declaration_scope(p.current_scope())
+            p.consume(.Var)
+        }
+        .Const => {
+            p.consume(.Const)
+            result.mode = .Const
+        }
+        .Let => {
+            p.consume(.Let)
+            result.mode = .Let
+        }
+        .Using => {
+            p.consume(.Using)
+            p.count_usage(.ExplicitResourceManagement)
+            result.mode = .Using
+        }
+        _ => {
+            p.consume(.Await)
+            if p.scanner.literal_contains_escapes() { p.report_unexpected_token(.EscapedKeyword) }
+            p.consume(.Using)
+            p.count_usage(.ExplicitResourceManagement)
+            result.mode = .AwaitUsing
+            // The scope awaits once at its end, however many resources it has.
+            if !p.ast.scopes[target_scope.ix()].has_await_using_declaration { p.add_suspend() }
+        }
+    }
+    let e = p.enter_variable_declaration_parsing_scope(result.mode)
+    p.parse_variable_declaration_list(context, mut result, target_scope)
+    for i in 0..p.expression_scopes[e].names.len() { names.push(p.expression_scopes[e].names[i]) }
+    p.leave_expression_scope(e)
+}
+
+fn Parser.parse_variable_declaration_list(mut p: Parser, context: VariableDeclarationContext, mut result: DeclarationParsingResult, target_scope: v8.ast.ScopeId) -> () {
+    let mode = result.mode
+    let first_declaration = p.ast.scopes[target_scope.ix()].declarations.len()
+    let bindings_start = p.peek_position()
+    while true {
+        let fni_state = p.fni.enter()
+        defer p.fni.leave(fni_state)
+        let decl_pos = p.peek_position()
+        let has_name = p.peek_any_identifier()
+        let pattern = v8.ast.kNoNode
+        if has_name {
+            let name = p.parse_and_classify_identifier(p.next())
+            if is_eval_or_arguments(name) && p.is_strict() {
+                p.report_message_at(p.scanner.location(), .StrictEvalArguments)
+                return
+            }
+            if p.peek() == .Assign || (context == .ForStatement && p.peek_in_or_of()) || mode == .Let {
+                // Assignments need the variable proxy.
+                pattern = p.expression_from_identifier(name, decl_pos, true)
+            } else {
+                // Declare the variable only.
+                let var = p.declare_in_expression_scope(name, decl_pos)
+                if p.flags.single_assignment_var_is_initializer && var.is_some() && mode == .Var { p.ast.set_is_declared_without_initializer(var) }
+            }
+        } else if mode != .Using && mode != .AwaitUsing {
+            pattern = p.parse_binding_pattern()
+        } else {
+            // `using` declares plain names only.
+            p.report_message_at_with(p.scanner.peek_location(), .DeclarationMissingInitializer, p.ast.strings.get_str("using"))
+            return
+        }
+        let variable_loc = p.scanner.location()
+        let value = v8.ast.kNoNode
+        let value_beg_pos = v8.ast.kNoSourcePosition
+        if p.check(.Assign) {
+            value_beg_pos = p.peek_position()
+            let accept = p.enter_accept_in(context != .ForStatement)
+            value = p.parse_assignment_expression()
+            p.leave_accept_in(accept)
+            variable_loc.end_pos = p.end_position()
+            if !result.first_initializer_loc.is_valid() { result.first_initializer_loc = variable_loc }
+            // `var x = function() {}()` does not name the function `x`.
+            if p.is_identifier(pattern) { if p.is_call_or_call_new(value) { p.remove_last_function() } else { p.infer_function_name() } }
+            p.set_function_name_from_identifier_ref(value, pattern)
+        } else if context != .ForStatement || !p.peek_in_or_of() {
+            if mode.is_immutable_lexical() || !has_name {
+                let what = if has_name { p.ast.strings.get_str(match mode { .Using => "using", .AwaitUsing => "await using", _ => "const" }) } else { p.ast.strings.get_str("destructuring") }
+                p.report_message_at_with(Location.new(decl_pos, p.end_position()), .DeclarationMissingInitializer, what)
+                return
+            }
+            // `let x` starts out undefined.
+            if mode == .Let { value = p.ast.new_undefined_literal(p.position()) }
+        }
+        p.set_initializer_positions(target_scope, first_declaration, p.end_position())
+        first_declaration = p.ast.scopes[target_scope.ix()].declarations.len()
+        result.declarations.push(ParsedDeclaration { pattern, initializer: value, value_beg_pos })
+        if !p.check(.Comma) { break }
+    }
+    result.bindings_loc = Location.new(bindings_start, p.end_position())
+}
+
+/// `ParseFunctionDeclaration`: a function where only a statement can stand.
+fn Parser.parse_function_declaration(mut p: Parser) -> v8.ast.NodeId {
+    p.consume(.Function)
+    let pos = p.position()
+    if p.check(.Mul) {
+        p.report_message_at(p.scanner.location(), .GeneratorInSingleStatementContext)
+        return v8.ast.kNoNode
+    }
+    let names: Vec<v8.ast.StringId> = []
+    p.parse_hoistable_declaration_at(pos, kIsNormal, mut names, false)
+}
+
+fn Parser.parse_hoistable_declaration(mut p: Parser, mut names: Vec<v8.ast.StringId>, default_export: bool) -> v8.ast.NodeId {
+    p.consume(.Function)
+    let pos = p.position()
+    let flags = if p.check(.Mul) { kIsGenerator } else { kIsNormal }
+    p.parse_hoistable_declaration_at(pos, flags, mut names, default_export)
+}
+
+fn Parser.parse_async_function_declaration(mut p: Parser, mut names: Vec<v8.ast.StringId>, default_export: bool) -> v8.ast.NodeId {
+    let pos = p.position()
+    p.consume(.Function)
+    p.parse_hoistable_declaration_at(pos, kIsAsync, mut names, default_export)
+}
+
+fn Parser.parse_hoistable_declaration_at(mut p: Parser, pos: i32, function_flags: u32, mut names: Vec<v8.ast.StringId>, default_export: bool) -> v8.ast.NodeId {
+    p.enter_level()
+    defer p.leave_level()
+    let flags = function_flags
+    if flags & kIsAsync != 0 && p.check(.Mul) { flags = flags | kIsGenerator }
+    let name = v8.ast.kDefaultString
+    let variable_name = v8.ast.kDotDefaultString
+    let name_validity: FunctionNameValidity = .SkipFunctionNameCheck
+    if p.peek() == .LeftParen {
+        if !default_export {
+            p.report_message(.MissingFunctionName)
+            return v8.ast.kNoNode
+        }
+    } else {
+        let is_strict_reserved = p.peek().is_strict_reserved_word()
+        name = p.parse_identifier(p.function_state().kind)
+        name_validity = if is_strict_reserved { .FunctionNameIsStrictReserved } else { .FunctionNameValidityUnknown }
+        variable_name = name
+    }
+    let fni_state = p.fni.enter()
+    defer p.fni.leave(fni_state)
+    p.push_enclosing_name(name)
+    let function = p.parse_function_literal(name, p.scanner.location(), name_validity, function_kind_for(flags), pos, .Declaration, p.language_mode(), false)
+    if function.is_none() { return function }
+    // In a block, and in a module, functions are lexical.
+    let is_declaration_scope = p.ast.scopes[p.scope.ix()].is_declaration_scope
+    let mode: v8.common.VariableMode = if !is_declaration_scope || p.ast.scopes[p.scope.ix()].is_module() { .Let } else { .Var }
+    // Sloppy functions in blocks may be hoisted out of them as well.
+    let kind: v8.common.VariableKind = if !p.is_strict() && !is_declaration_scope && flags == kIsNormal { .SloppyBlockFunction } else { .Normal }
+    p.declare_function(variable_name, function, mode, kind, pos, p.end_position(), mut names)
+}
+
+/// `DeclareFunction`.
+fn Parser.declare_function(mut p: Parser, variable_name: v8.ast.StringId, function: v8.ast.NodeId, mode: v8.common.VariableMode, kind: v8.common.VariableKind, beg_pos: i32, end_pos: i32,
+    mut names: Vec<v8.ast.StringId>) -> v8.ast.NodeId {
+    let was_added = false
+    let var = if p.preparsing {
+        p.declare_variable_name(variable_name, mode, p.current_scope(), mut was_added, beg_pos, kind)
+    } else {
+        let declaration = p.ast.add(beg_pos, .FunctionDeclaration { var: v8.ast.kNoVar, fun: function })
+        p.declare(declaration, variable_name, kind, mode, false, p.current_scope(), mut was_added, beg_pos, v8.ast.kNoSourcePosition)
+    }
+    // Coverage wants dead functions as well.
+    if p.flags.coverage_enabled && !p.preparsing { p.ast.vars[var.ix()].is_used = true }
+    names.push(variable_name)
+    if kind != .SloppyBlockFunction { return p.empty_statement() }
+    let init: Token = if p.loop_nesting_depth() > 0 { .Assign } else { .Init }
+    let empty = p.empty_statement()
+    let statement = p.ast.add(end_pos, .SloppyBlockFunctionStatement { statement: empty, var, init })
+    p.ast.scopes[p.ast.declaration_scope(p.current_scope()).ix()].sloppy_block_functions.push(statement)
+    statement
+}
+
+/// `ParseClassDeclaration`, after `class`.
+fn Parser.parse_class_declaration(mut p: Parser, mut names: Vec<v8.ast.StringId>, default_export: bool) -> v8.ast.NodeId {
+    let class_token_pos = p.position()
+    let name = v8.ast.kDefaultString
+    let variable_name = v8.ast.kDotDefaultString
+    let is_strict_reserved = p.peek().is_strict_reserved_word()
+    if !default_export || (p.peek() != .Extends && p.peek() != .LeftBrace) {
+        name = p.parse_identifier(p.function_state().kind)
+        variable_name = name
+    }
+    let e = p.enter_expression_parsing_scope()
+    let scope = p.scope
+    let value = p.parse_class_literal(scope, name, p.scanner.location(), is_strict_reserved, class_token_pos)
+    p.validate_expression(e)
+    p.leave_expression_scope(e)
+    p.declare_class(variable_name, value, mut names, class_token_pos, p.position())
+}
+
+/// `DeclareClass`.
+fn Parser.declare_class(mut p: Parser, variable_name: v8.ast.StringId, value: v8.ast.NodeId, mut names: Vec<v8.ast.StringId>, class_token_pos: i32, end_pos: i32) -> v8.ast.NodeId {
+    names.push(variable_name)
+    if p.preparsing {
+        let was_added = false
+        let _ = p.declare_variable_name(variable_name, .Let, p.current_scope(), mut was_added, v8.ast.kNoSourcePosition, .Normal)
+        return p.ast.new_block(true, v8.ast.kEmptyList)
+    }
+    let proxy = p.declare_bound_variable(variable_name, .Let, class_token_pos)
+    p.ast.vars[p.ast.proxy_var(proxy).ix()].initializer_position = end_pos
+    let assignment = p.ast.new_assignment(.Init, proxy, value, class_token_pos)
+    let statement = p.new_expression_statement(assignment, v8.ast.kNoSourcePosition)
+    p.ignore_completion(statement)
+}
+
+/// `ParseNativeDeclaration`: `native function f();` in an extension.
+fn Parser.parse_native_declaration(mut p: Parser) -> v8.ast.NodeId {
+    let pos = p.peek_position()
+    p.consume(.Function)
+    let kind = p.function_state().kind
+    let name = p.parse_identifier(kind)
+    p.expect(.LeftParen)
+    if p.peek() != .RightParen {
+        while true {
+            let _ = p.parse_identifier(kind)
+            if !p.check(.Comma) { break }
+        }
+    }
+    p.expect(.RightParen)
+    p.expect(.Semicolon)
+    if p.preparsing { return p.empty_statement() }
+    // The extension is there for the first parse only.
+    p.ast.force_eager_compilation(p.ast.closure_scope(p.current_scope()))
+    let proxy = p.declare_bound_variable(name, .Var, pos)
+    let literal = p.ast.add(v8.ast.kNoSourcePosition, .NativeFunctionLiteral { name })
+    let assignment = p.ast.new_assignment(.Init, proxy, literal, v8.ast.kNoSourcePosition)
+    p.new_expression_statement(assignment, pos)
+}
+
+// ---------------------------------------------------------------------------
+// Statements
+
+fn Parser.parse_expression_or_labelled_statement(mut p: Parser, outer_labels: v8.ast.NodeList, outer_own_labels: v8.ast.NodeList, allow_function: bool) -> v8.ast.NodeId {
+    let labels = outer_labels
+    let own_labels = outer_own_labels
+    let pos = p.peek_position()
+    match p.peek() {
+        .Class => {
+            p.report_unexpected_token(p.next())
+            return v8.ast.kNoNode
+        }
+        .Let => {
+            let next_next = p.scanner.peek_ahead()
+            // `let` can be a name, but not before `[`, and not before `{` or a name in the same line.
+            if next_next == .LeftBracket || ((next_next == .LeftBrace || next_next == .Identifier) && !p.scanner.has_line_terminator_after_next()) {
+                p.report_message_at(p.scanner.peek_location(), .UnexpectedLexicalDeclaration)
+                return v8.ast.kNoNode
+            }
+        }
+        _ => {}
+    }
+    let starts_with_identifier = p.peek_any_identifier()
+    let e = p.enter_expression_parsing_scope()
+    let accept = p.enter_accept_in(true)
+    let expr = p.parse_expression_cover_grammar()
+    p.validate_expression(e)
+    let is_label = p.peek() == .Colon && starts_with_identifier && p.is_identifier(expr)
+    p.leave_accept_in(accept)
+    p.leave_expression_scope(e)
+    if is_label {
+        p.declare_label(mut labels, mut own_labels, p.ast.proxy_name(expr))
+        // The name is no use of a variable.
+        p.ast.delete_unresolved(expr)
+        p.consume(.Colon)
+        if p.peek() == .Function && !p.is_strict() && allow_function { return p.parse_function_declaration() }
+        return p.parse_statement(labels, own_labels, allow_function)
+    }
+    if p.is_extension && p.peek() == .Function && !p.scanner.has_line_terminator_before_next() && !p.scanner.literal_contains_escapes()
+        && p.is_identifier(expr) && p.ast.proxy_name(expr) == v8.ast.kNativeString {
+        return p.parse_native_declaration()
+    }
+    p.expect_semicolon()
+    if p.ast.is_failure(expr) { return v8.ast.kNoNode }
+    p.new_expression_statement(expr, pos)
+}
+
+fn Parser.parse_if_statement(mut p: Parser, labels: v8.ast.NodeList) -> v8.ast.NodeId {
+    let pos = p.peek_position()
+    p.consume(.If)
+    p.expect(.LeftParen)
+    let condition = p.parse_expression()
+    p.expect(.RightParen)
+    let start = p.peek_position()
+    let then_statement = p.parse_scoped_statement(labels)
+    let then_range = p.range_since(start)
+    let else_range = v8.ast.SourceRange.empty()
+    let else_statement = v8.ast.kNoNode
+    if p.check(.Else) {
+        else_statement = p.parse_scoped_statement(labels)
+        else_range = v8.ast.SourceRange.new(then_range.end, p.end_position())
+    } else {
+        else_statement = p.empty_statement()
+    }
+    if then_statement.is_none() || else_statement.is_none() { return v8.ast.kNoNode }
+    let result = p.ast.add(pos, .IfStatement { condition, then_statement, else_statement })
+    if p.collects_ranges() { p.ast.source_ranges.insert(result, .IfStatement { then_range, else_range }) }
+    result
+}
+
+/// The label after `break` or `continue`, or `kNoString`.
+fn Parser.parse_optional_label(mut p: Parser) -> v8.ast.StringId {
+    if p.scanner.has_line_terminator_before_next() || p.peek().is_auto_semicolon() { return v8.ast.kNoString }
+    p.parse_identifier(p.function_state().kind)
+}
+
+fn Parser.parse_continue_statement(mut p: Parser) -> v8.ast.NodeId {
+    let pos = p.peek_position()
+    p.consume(.Continue)
+    let label = p.parse_optional_label()
+    let target = p.lookup_continue_target(label)
+    if target.is_none() {
+        let message: v8.common.MessageTemplate = if label.is_none() { .NoIterationStatement } else if p.lookup_break_target(label).is_none() { .UnknownLabel } else { .IllegalContinue }
+        p.report_message_with(message, label)
+        return v8.ast.kNoNode
+    }
+    p.expect_semicolon()
+    let result = p.ast.add(pos, .ContinueStatement { target })
+    p.record_continuation_range(result, p.end_position())
+    result
+}
+
+fn Parser.parse_break_statement(mut p: Parser, labels: v8.ast.NodeList) -> v8.ast.NodeId {
+    let pos = p.peek_position()
+    p.consume(.Break)
+    let label = p.parse_optional_label()
+    // `l: break l` does nothing.
+    if label.is_some() && p.contains_label(labels, label) {
+        p.expect_semicolon()
+        return p.empty_statement()
+    }
+    let target = p.lookup_break_target(label)
+    if target.is_none() {
+        p.report_message_with(if label.is_some() { .UnknownLabel } else { .IllegalBreak }, label)
+        return v8.ast.kNoNode
+    }
+    p.expect_semicolon()
+    let result = p.ast.add(pos, .BreakStatement { target })
+    p.record_continuation_range(result, p.end_position())
+    result
+}
+
+fn Parser.parse_return_statement(mut p: Parser) -> v8.ast.NodeId {
+    p.consume(.Return)
+    let loc = p.scanner.location()
+    let scope_type = p.ast.scopes[p.ast.declaration_scope(p.current_scope()).ix()].scope_type
+    let is_illegal = match scope_type {
+        .Script | .ReplMode | .Eval | .Module => true
+        // A static block.
+        .Block => p.function_state().kind.is_class_static_initializer_function()
+        _ => false
+    }
+    if is_illegal {
+        p.report_message_at(loc, .IllegalReturn)
+        return v8.ast.kNoNode
+    }
+    let return_value = v8.ast.kNoNode
+    if !p.scanner.has_line_terminator_before_next() && !p.peek().is_auto_semicolon() { return_value = p.parse_expression() }
+    p.expect_semicolon()
+    let result = p.build_return_statement(return_value, loc.beg_pos, p.end_position())
+    p.record_continuation_range(result, p.end_position())
+    result
+}
+
+fn Parser.parse_with_statement(mut p: Parser, labels: v8.ast.NodeList) -> v8.ast.NodeId {
+    p.consume(.With)
+    let pos = p.position()
+    if p.is_strict() {
+        p.report_message(.StrictWith)
+        return v8.ast.kNoNode
+    }
+    p.count_usage(.WithStatement)
+    p.expect(.LeftParen)
+    let expression = p.parse_expression()
+    p.expect(.RightParen)
+    let scope = p.ast.new_scope(p.current_scope(), .With)
+    let outer = p.enter_block(scope)
+    p.ast.scopes[scope.ix()].start_position = p.position()
+    let statement = p.parse_statement(labels, v8.ast.kEmptyList, false)
+    p.ast.scopes[scope.ix()].end_position = p.end_position()
+    p.leave_block(outer)
+    if statement.is_none() { return statement }
+    p.ast.add(pos, .WithStatement { scope, expression, statement })
+}
+
+fn Parser.parse_throw_statement(mut p: Parser) -> v8.ast.NodeId {
+    p.consume(.Throw)
+    let pos = p.position()
+    if p.scanner.has_line_terminator_before_next() {
+        p.report_message(.NewlineAfterThrow)
+        return v8.ast.kNoNode
+    }
+    let exception = p.parse_expression()
+    p.expect_semicolon()
+    let expression = p.ast.add(pos, .Throw { exception })
+    p.record_continuation_range(expression, p.end_position())
+    p.new_expression_statement(expression, pos)
+}
+
+fn Parser.parse_switch_statement(mut p: Parser, labels: v8.ast.NodeList) -> v8.ast.NodeId {
+    let switch_pos = p.peek_position()
+    p.consume(.Switch)
+    p.expect(.LeftParen)
+    let tag = p.parse_expression()
+    p.expect(.RightParen)
+    let result = p.ast.add(switch_pos, .SwitchStatement { tag, cases: v8.ast.kEmptyList })
+    let scope = p.new_block_scope()
+    let outer = p.enter_block(scope)
+    defer p.leave_block(outer)
+    p.ast.scopes[scope.ix()].start_position = p.peek_position()
+    p.ast.scopes[scope.ix()].is_nonlinear = true
+    p.push_target(Target { statement: result, labels, own_labels: v8.ast.kEmptyList, is_iteration: false, is_target_for_anonymous: true })
+    defer p.pop_target()
+    let default_seen = false
+    let cases: Vec<u32> = []
+    p.expect(.LeftBrace)
+    while p.peek() != .RightBrace {
+        let start = p.pointer_buffer.len()
+        defer p.pop_pointers(start)
+        let clause_start = p.peek_position()
+        let label = v8.ast.kNoNode
+        if p.check(.Case) {
+            label = p.parse_expression()
+        } else {
+            p.expect(.Default)
+            if default_seen {
+                p.report_message(.MultipleDefaultsInSwitch)
+                return v8.ast.kNoNode
+            }
+            default_seen = true
+        }
+        p.expect(.Colon)
+        while p.peek() != .Case && p.peek() != .Default && p.peek() != .RightBrace {
+            let stat = p.parse_statement_list_item()
+            if stat.is_none() { return stat }
+            if !p.is_empty_statement(stat) { p.pointer_buffer.push(stat.raw) }
+        }
+        let statements = p.make_list(start)
+        let index = p.ast.cases.len().to_u32()
+        p.ast.cases.push(v8.ast.CaseClause { label, statements })
+        if p.collects_ranges() { p.ast.source_ranges.insert_case_clause(index, .CaseClause { body: p.range_since(clause_start) }) }
+        cases.push(index)
+    }
+    p.expect(.RightBrace)
+    let end_pos = p.end_position()
+    p.ast.scopes[scope.ix()].end_position = end_pos
+    p.record_continuation_range(result, end_pos)
+    let list = p.ast.add_list(cases)
+    p.ast.nodes[result.ix()].kind = .SwitchStatement { tag, cases: list }
+    let switch_scope = p.ast.finalize_block_scope(scope)
+    if switch_scope.is_none() { return result }
+    // The order of cases says nothing about which declarations ran before, so all of them need checks.
+    for i in 0..p.ast.scopes[switch_scope.ix()].locals.len() {
+        let var = p.ast.scopes[switch_scope.ix()].locals[i]
+        p.ast.vars[var.ix()].initializer_position = 2147483647
+        if p.ast.vars[var.ix()].needs_initialization { p.ast.force_hole_initialization(var, v8.ast.kHasHoleCheckUseInSameClosureScope) }
+    }
+    p.rewrite_switch_statement(result, tag, list, switch_scope)
+}
+
+/// `RewriteSwitchStatement`: `{ .tag = tag; { switch (.tag) { cases } } }`, so that the cases have a scope of their own.
+fn Parser.rewrite_switch_statement(mut p: Parser, statement: v8.ast.NodeId, tag: v8.ast.NodeId, cases: v8.ast.NodeList, scope: v8.ast.ScopeId) -> v8.ast.NodeId {
+    if p.preparsing { return statement }
+    let switch_block = p.new_breakable_block(false)
+    let tag_variable = p.new_temporary(v8.ast.kDotSwitchTagString)
+    let target = p.ast.new_bound_proxy(tag_variable, v8.ast.kNoSourcePosition)
+    let tag_assign = p.ast.new_assignment(.Assign, target, tag, p.ast.pos(tag))
+    let tag_statement = p.new_expression_statement(tag_assign, v8.ast.kNoSourcePosition)
+    let first = p.ignore_completion(tag_statement)
+    p.ast.block_push(switch_block, first)
+    let tag_proxy = p.ast.new_bound_proxy(tag_variable, v8.ast.kNoSourcePosition)
+    p.ast.nodes[statement.ix()].kind = .SwitchStatement { tag: tag_proxy, cases }
+    let cases_block = p.new_breakable_block(false)
+    p.ast.block_push(cases_block, statement)
+    p.ast.set_block_scope(cases_block, scope)
+    p.ast.block_push(switch_block, cases_block)
+    switch_block
+}
+
+fn Parser.parse_try_statement(mut p: Parser) -> v8.ast.NodeId {
+    p.consume(.Try)
+    let pos = p.position()
+    let try_block = p.parse_plain_block()
+    if p.peek() != .Catch && p.peek() != .Finally {
+        p.report_message(.NoCatchOrFinally)
+        return v8.ast.kNoNode
+    }
+    let catch_block = v8.ast.kNoNode
+    let catch_scope = v8.ast.kNoScope
+    let catch_start = p.peek_position()
+    if p.check(.Catch) {
+        if p.check(.LeftParen) {
+            catch_scope = p.ast.new_scope(p.current_scope(), .Catch)
+            p.ast.scopes[catch_scope.ix()].start_position = p.position()
+            let outer = p.enter_block(catch_scope)
+            catch_block = p.parse_catch_with_binding(catch_scope)
+            p.leave_block(outer)
+            if p.has_error() { return v8.ast.kNoNode }
+            p.ast.scopes[catch_scope.ix()].end_position = p.end_position()
+        } else {
+            catch_block = p.parse_plain_block()
+        }
+    }
+    let catch_range = p.range_since(catch_start)
+    let finally_block = v8.ast.kNoNode
+    let finally_start = p.peek_position()
+    if p.check(.Finally) { finally_block = p.parse_plain_block() }
+    let finally_range = p.range_since(finally_start)
+    if p.has_error() { return v8.ast.kNoNode }
+    p.rewrite_try_statement(try_block, catch_block, catch_range, finally_block, finally_range, catch_scope, pos)
+}
+
+/// The binding and the block of `catch (x) { }`: `catch_scope { x, { let pattern = x; { block } } }`.
+fn Parser.parse_catch_with_binding(mut p: Parser, catch_scope: v8.ast.ScopeId) -> v8.ast.NodeId {
+    let scope = p.new_block_scope()
+    let outer = p.enter_block(scope)
+    defer p.leave_block(outer)
+    p.ast.scopes[scope.ix()].start_position = p.peek_position()
+    let start = p.pointer_buffer.len()
+    defer p.pop_pointers(start)
+    let name = v8.ast.kNoString
+    if p.peek_any_identifier() {
+        name = p.parse_non_restricted_identifier()
+        if p.has_error() { return v8.ast.kNoNode }
+        let _ = p.ast.declare_catch_variable_name(catch_scope, name)
+    } else {
+        let variable = p.ast.declare_catch_variable_name(catch_scope, v8.ast.kDotCatchString)
+        let first_declaration = p.ast.scopes[scope.ix()].declarations.len()
+        let e = p.enter_variable_declaration_parsing_scope(.Let)
+        let pattern = p.parse_binding_pattern()
+        p.set_initializer_positions(scope, first_declaration, p.end_position())
+        p.leave_expression_scope(e)
+        if p.has_error() { return v8.ast.kNoNode }
+        if !p.preparsing {
+            // `RewriteCatchPattern`.
+            let init = p.pointer_buffer.len()
+            let initializer = p.ast.new_bound_proxy(variable, v8.ast.kNoSourcePosition)
+            p.initialize_variables(ParsedDeclaration { pattern, initializer })
+            let list = p.make_list(init)
+            p.pop_pointers(init)
+            p.pointer_buffer.push(p.ast.new_block(true, list).raw)
+        }
+    }
+    p.expect(.RightParen)
+    let inner_block = p.parse_plain_block()
+    p.pointer_buffer.push(inner_block.raw)
+    if !p.has_checked_syntax() {
+        // `catch (e) { let e }` is an error. `var e` is fine.
+        let inner_scope = v8.ast.kNoScope
+        if p.ast.kind(inner_block) is .Block { scope: s, .. } { inner_scope = s }
+        if inner_scope.is_some() {
+            let conflict = v8.ast.kNoString
+            if name.is_some() {
+                if p.ast.lookup_local(inner_scope, name).is_some() { conflict = name }
+            } else {
+                conflict = p.ast.find_variable_declared_in(inner_scope, scope, .Var)
+            }
+            if conflict.is_some() { p.report_var_redeclaration_in(conflict, inner_scope) }
+        }
+    }
+    p.ast.scopes[scope.ix()].end_position = p.end_position()
+    let statements = p.make_list(start)
+    let result = p.ast.new_block(false, statements)
+    let finalized = p.ast.finalize_block_scope(scope)
+    p.ast.set_block_scope(result, finalized)
+    result
+}
+
+/// `RewriteTryStatement`: `try A catch B finally C` is `try { try A catch B } finally C`.
+fn Parser.rewrite_try_statement(mut p: Parser, block: v8.ast.NodeId, catch_block: v8.ast.NodeId, catch_range: v8.ast.SourceRange, finally_block: v8.ast.NodeId, finally_range: v8.ast.SourceRange,
+    catch_scope: v8.ast.ScopeId, pos: i32) -> v8.ast.NodeId {
+    let try_block = block
+    if catch_block.is_some() {
+        let inner = p.ast.add(if finally_block.is_some() { v8.ast.kNoSourcePosition } else { pos }, .TryCatchStatement { try_block, scope: catch_scope, catch_block, prediction: .Caught })
+        if p.collects_ranges() { p.ast.source_ranges.insert(inner, .TryCatchStatement { catch_range }) }
+        if finally_block.is_none() { return inner }
+        try_block = p.new_breakable_block(false)
+        p.ast.block_push(try_block, inner)
+    }
+    let result = p.ast.add(pos, .TryFinallyStatement { try_block, finally_block })
+    if p.collects_ranges() { p.ast.source_ranges.insert(result, .TryFinallyStatement { finally_range }) }
+    result
+}

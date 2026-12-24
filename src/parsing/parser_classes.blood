@@ -1,0 +1,542 @@
+/// Port of V8 src/parsing/parser-base.h, src/parsing/parser.cc: classes
+namespace v8.parsing
+
+/// `ParserBase::ClassInfo`. Members are indices into the tree's `class_properties`.
+struct ClassInfo {
+    extends: v8.ast.NodeId = v8.ast.NodeId { raw: 0xFFFFFFFF }
+    constructor: v8.ast.NodeId = v8.ast.NodeId { raw: 0xFFFFFFFF }
+    public_members: Vec<u32> = []
+    private_members: Vec<u32> = []
+    instance_fields: Vec<u32> = []
+    /// Indices into `static_elements`.
+    static_elements: Vec<u32> = []
+    static_elements_scope: v8.ast.ScopeId = v8.ast.ScopeId { raw: 0xFFFFFFFF }
+    instance_members_scope: v8.ast.ScopeId = v8.ast.ScopeId { raw: 0xFFFFFFFF }
+    home_object: v8.ast.VarId = v8.ast.VarId { raw: 0xFFFFFFFF }
+    static_home_object: v8.ast.VarId = v8.ast.VarId { raw: 0xFFFFFFFF }
+    autoaccessor_count: i32 = 0
+    static_elements_function_id: i32 = -1
+    instance_members_function_id: i32 = -1
+    computed_field_count: i32 = 0
+    has_seen_constructor: bool = false
+    has_static_computed_names: bool = false
+    has_static_private_methods_or_accessors: bool = false
+    requires_brand: bool = false
+    is_anonymous: bool = false
+}
+
+/// `EnsureStaticElementsScope` and `EnsureInstanceMembersScope`: the function that runs the initializers.
+fn Parser.ensure_initializer_scope(mut p: Parser, mut info: ClassInfo, is_static: bool, beg_pos: i32, info_id: i32) -> v8.ast.ScopeId {
+    let existing = if is_static { info.static_elements_scope } else { info.instance_members_scope }
+    if existing.is_some() { return existing }
+    let kind: v8.objects.FunctionKind = if is_static {
+        if info.instance_members_scope.is_some() { .ClassStaticInitializerFunctionPrecededByMember } else { .ClassStaticInitializerFunction }
+    } else if info.static_elements_scope.is_some() { .ClassMembersInitializerFunctionPrecededByStatic } else { .ClassMembersInitializerFunction }
+    let allows_await = p.is_await_allowed()
+    let scope = p.new_function_scope(kind)
+    p.ast.scopes[scope.ix()].language_mode = .Strict
+    p.ast.scopes[scope.ix()].start_position = beg_pos
+    p.ast.scopes[scope.ix()].class_initializer_allows_await = allows_await
+    if is_static {
+        info.static_elements_scope = scope
+        info.static_elements_function_id = info_id
+    } else {
+        info.instance_members_scope = scope
+        info.instance_members_function_id = info_id
+    }
+    // Takes the id. The one given may be earlier, if functions in a computed name have moved up.
+    let _ = p.get_next_info_id()
+    scope
+}
+
+// ---------------------------------------------------------------------------
+// Members
+
+fn Parser.check_class_method_name(mut p: Parser, name: v8.ast.StringId, is_accessor: bool, flags: u32, is_static: bool, mut has_seen_constructor: bool) -> () {
+    if name == v8.ast.kPrivateConstructorString {
+        p.report_message(.ConstructorIsPrivate)
+    } else if is_static {
+        if name == v8.ast.kPrototypeString { p.report_message(.StaticPrototype) }
+    } else if name == v8.ast.kConstructorString {
+        if flags != kIsNormal || is_accessor {
+            p.report_message(if flags & kIsGenerator != 0 { .ConstructorIsGenerator } else if flags & kIsAsync != 0 { .ConstructorIsAsync } else { .ConstructorIsAccessor })
+            return
+        }
+        if has_seen_constructor {
+            p.report_message(.DuplicateConstructor)
+            return
+        }
+        has_seen_constructor = true
+    }
+}
+
+fn Parser.check_class_field_name(mut p: Parser, name: v8.ast.StringId, is_static: bool) -> () {
+    if is_static && name == v8.ast.kPrototypeString {
+        p.report_message(.StaticPrototype)
+    } else if name == v8.ast.kConstructorString || name == v8.ast.kPrivateConstructorString {
+        p.report_message(.ConstructorClassField)
+    }
+}
+
+/// `ParseCurrentSymbolAsClassFieldOrMethod`: `static` or `accessor` is the name of the member itself.
+fn Parser.parse_current_symbol_as_class_field_or_method(mut p: Parser, mut info: PropertyInfo, mut name_expression: v8.ast.NodeId) -> bool {
+    if p.peek() == .LeftParen {
+        info.kind = .Method
+    } else if p.peek() != .Assign && !p.peek().is_auto_semicolon() {
+        return false
+    }
+    info.name = p.get_symbol()
+    name_expression = p.ast.new_string_literal(info.name, p.position())
+    true
+}
+
+/// `ParseAccessorPropertyOrAutoAccessors`.
+fn Parser.parse_accessor_property_or_auto_accessors(mut p: Parser, mut info: PropertyInfo, mut name_expression: v8.ast.NodeId, mut name_token_position: i32) -> bool {
+    p.consume(.Accessor)
+    name_token_position = p.peek_position()
+    if p.parse_current_symbol_as_class_field_or_method(mut info, mut name_expression) { return true }
+    if p.scanner.has_line_terminator_before_next() || p.scanner.literal_contains_escapes() {
+        info.kind = .ClassField
+        info.name = p.get_symbol()
+        name_expression = p.ast.new_string_literal(info.name, p.position())
+        return true
+    }
+    name_expression = p.parse_property(mut info)
+    if p.has_error() { return false }
+    // `VerifyCanHaveAutoAccessorOrThrow`.
+    match info.kind {
+        .Assign | .ClassField | .ShorthandOrClassField | .NotSet => {
+            info.kind = .AutoAccessorClassField
+            true
+        }
+        _ => {
+            p.report_unexpected_token_at(Location.new(name_token_position, std.num.max(name_token_position, p.ast.pos(name_expression))), .Accessor)
+            false
+        }
+    }
+}
+
+/// `ParseClassPropertyDefinition`. Returns an index into `class_properties`, or -1 after an error.
+fn Parser.parse_class_property_definition(mut p: Parser, mut class_info: ClassInfo, mut info: PropertyInfo, has_extends: bool) -> i32 {
+    let next_info_id = p.peek_next_info_id()
+    let name_token = p.peek()
+    let property_beg_pos = p.peek_position()
+    let name_token_position = property_beg_pos
+    let name_expression = v8.ast.kNoNode
+    if name_token == .Static {
+        p.consume(.Static)
+        name_token_position = p.peek_position()
+        if !p.parse_current_symbol_as_class_field_or_method(mut info, mut name_expression) {
+            info.is_static = true
+            if p.flags.js_decorators && p.peek() == .Accessor {
+                if !p.parse_accessor_property_or_auto_accessors(mut info, mut name_expression, mut name_token_position) { return -1 }
+            } else {
+                name_expression = p.parse_property(mut info)
+            }
+        }
+    } else if p.flags.js_decorators && name_token == .Accessor {
+        if !p.parse_accessor_property_or_auto_accessors(mut info, mut name_expression, mut name_token_position) { return -1 }
+    } else {
+        name_expression = p.parse_property(mut info)
+    }
+    if p.has_error() { return -1 }
+    match info.kind {
+        .Assign | .AutoAccessorClassField | .ClassField | .ShorthandOrClassField | .NotSet => {
+            p.parse_class_field(mut class_info, mut info, name_expression, property_beg_pos, next_info_id)
+        }
+        .Method => {
+            if !info.is_computed_name { p.check_class_method_name(info.name, false, info.function_flags, info.is_static, mut class_info.has_seen_constructor) }
+            let kind = p.method_kind_for(info.is_static, info.function_flags)
+            if !info.is_static && info.name == v8.ast.kConstructorString {
+                class_info.has_seen_constructor = true
+                kind = if has_extends { .DerivedConstructor } else { .BaseConstructor }
+            }
+            let value = p.parse_function_literal(info.name, p.scanner.location(), .SkipFunctionNameCheck, kind, name_token_position, .AccessorOrMethod, p.language_mode(), false)
+            if value.is_none() { return -1 }
+            let result = p.new_class_property(name_expression, value, .Method, info)
+            p.set_function_name_from_property_name(value, info.is_computed_name, info.name, v8.ast.kNoString)
+            result
+        }
+        .AccessorGetter | .AccessorSetter => {
+            let is_get = info.kind == .AccessorGetter
+            if !info.is_computed_name {
+                p.check_class_method_name(info.name, true, kIsNormal, info.is_static, mut class_info.has_seen_constructor)
+                // The key of an accessor is a string, never a number.
+                name_expression = p.ast.new_string_literal(info.name, p.ast.pos(name_expression))
+            }
+            let kind: v8.objects.FunctionKind = if is_get {
+                if info.is_static { .StaticGetterFunction } else { .GetterFunction }
+            } else if info.is_static { .StaticSetterFunction } else { .SetterFunction }
+            let value = p.parse_function_literal(info.name, p.scanner.location(), .SkipFunctionNameCheck, kind, name_token_position, .AccessorOrMethod, p.language_mode(), false)
+            if value.is_none() { return -1 }
+            let result = p.new_class_property(name_expression, value, if is_get { .Getter } else { .Setter }, info)
+            p.set_function_name_from_property_name(value, info.is_computed_name, info.name, if is_get { v8.ast.kGetSpaceString } else { v8.ast.kSetSpaceString })
+            result
+        }
+        .Value | .Shorthand | .Spread => {
+            p.report_unexpected_token_at(Location.new(name_token_position, std.num.max(name_token_position, p.ast.pos(name_expression))), name_token)
+            -1
+        }
+    }
+}
+
+fn Parser.parse_class_field(mut p: Parser, mut class_info: ClassInfo, mut info: PropertyInfo, name_expression: v8.ast.NodeId, property_beg_pos: i32, next_info_id: i32) -> i32 {
+    if info.is_computed_name {
+        let has_initializer = if info.is_static { class_info.static_elements_scope.is_some() } else { class_info.instance_members_scope.is_some() }
+        if next_info_id != p.peek_next_info_id() && !has_initializer && !p.preparsing {
+            // `ReindexComputedMemberName`: the initializer function goes before the functions in the name.
+            p.ast.reindex_function_literals(name_expression, 1)
+        }
+    } else {
+        p.check_class_field_name(info.name, info.is_static)
+    }
+    let value = p.parse_member_initializer(mut class_info, property_beg_pos, next_info_id, info.is_static)
+    p.expect_semicolon()
+    let result: i32 = -1
+    if info.kind == .AutoAccessorClassField {
+        result = p.new_class_property(name_expression, value, .AutoAccessor, info)
+        p.add_auto_accessor(result, mut class_info, info.name, info.is_static, property_beg_pos)
+    } else {
+        info.kind = .ClassField
+        result = p.new_class_property(name_expression, value, .Field, info)
+    }
+    p.set_function_name_from_property_name(value, info.is_computed_name, info.name, v8.ast.kNoString)
+    result
+}
+
+fn Parser.new_class_property(mut p: Parser, key: v8.ast.NodeId, value: v8.ast.NodeId, kind: v8.ast.ClassPropertyKind, info: PropertyInfo) -> i32 {
+    p.ast.class_properties.push(v8.ast.ClassProperty { key, value, kind, is_static: info.is_static, is_computed_name: info.is_computed_name, is_private: info.is_private })
+    p.ast.class_properties.len().to_i32() - 1
+}
+
+/// `NewAutoAccessorInfo`.
+fn Parser.add_auto_accessor(mut p: Parser, property: i32, mut class_info: ClassInfo, name: v8.ast.StringId, is_static: bool, pos: i32) -> () {
+    let storage_name = p.ast.strings.get_str(".accessor-storage-${class_info.autoaccessor_count}")
+    class_info.autoaccessor_count += 1
+    if p.preparsing {
+        let was_added = false
+        let _ = p.declare_variable_name(storage_name, .Const, p.current_scope(), mut was_added, v8.ast.kNoSourcePosition, .Normal)
+        p.add_synthetic_function_declaration(if is_static { .StaticGetterFunction } else { .GetterFunction }, pos + 1)
+        p.add_synthetic_function_declaration(if is_static { .StaticSetterFunction } else { .SetterFunction }, pos + 2)
+        return
+    }
+    let proxy = p.create_synthetic_context_variable_proxy(class_info, storage_name, is_static)
+    // The member may start where the class does, so its functions get the positions after that.
+    let getter = p.make_auto_accessor(true, proxy, name, is_static, pos + 1)
+    let setter = p.make_auto_accessor(false, proxy, name, is_static, pos + 2)
+    let i = property.to_u64()
+    p.ast.class_properties[i].generated_getter = getter
+    p.ast.class_properties[i].generated_setter = setter
+    p.ast.class_properties[i].accessor_storage_name_proxy = proxy
+}
+
+/// `CreateSyntheticContextVariableProxy`, for the current class scope.
+fn Parser.create_synthetic_context_variable_proxy(mut p: Parser, class_info: ClassInfo, name: v8.ast.StringId, is_static: bool) -> v8.ast.NodeId {
+    if p.ast.scopes[p.scope.ix()].from_scope_info() {
+        return p.ast.new_unresolved(if is_static { class_info.static_elements_scope } else { class_info.instance_members_scope }, name, p.position())
+    }
+    let proxy = p.declare_bound_variable(name, .Const, v8.ast.kNoSourcePosition)
+    p.ast.force_context_allocation(p.ast.proxy_var(proxy))
+    proxy
+}
+
+fn Parser.parse_member_initializer(mut p: Parser, mut class_info: ClassInfo, beg_pos: i32, info_id: i32, is_static: bool) -> v8.ast.NodeId {
+    let expressions = p.enter_function_parsing_scope()
+    defer p.leave_function_parsing_scope(expressions)
+    let scope = p.ensure_initializer_scope(mut class_info, is_static, beg_pos, info_id)
+    let result = v8.ast.kNoNode
+    if p.check(.Assign) {
+        p.enter_function_state(scope)
+        let accept = p.enter_accept_in(true)
+        result = p.parse_assignment_expression()
+        p.leave_accept_in(accept)
+        p.leave_function_state()
+    } else {
+        result = p.ast.new_undefined_literal(v8.ast.kNoSourcePosition)
+    }
+    p.ast.scopes[scope.ix()].end_position = p.end_position()
+    result
+}
+
+/// `ParseClassStaticBlock`, and `AddClassStaticBlock` with it.
+fn Parser.parse_class_static_block(mut p: Parser, mut class_info: ClassInfo) -> () {
+    p.consume(.Static)
+    let scope = p.ensure_initializer_scope(mut class_info, true, p.position(), p.peek_next_info_id())
+    p.enter_function_state(scope)
+    let expressions = p.enter_function_parsing_scope()
+    let accept = p.enter_accept_in(true)
+    // Each block has its own `var`s.
+    let var_scope = p.new_varblock_scope()
+    let block = p.parse_block(v8.ast.kEmptyList, var_scope)
+    p.check_conflicting_var_declarations(var_scope)
+    p.ast.scopes[scope.ix()].end_position = p.end_position()
+    p.leave_accept_in(accept)
+    p.leave_function_parsing_scope(expressions)
+    p.leave_function_state()
+    p.ast.static_elements.push(.StaticBlock { block })
+    class_info.static_elements.push(p.ast.static_elements.len().to_u32() - 1)
+}
+
+/// `AddInstanceFieldOrStaticElement`.
+fn Parser.add_instance_field_or_static_element(mut p: Parser, property: u32, mut class_info: ClassInfo, is_static: bool) -> () {
+    if is_static {
+        p.ast.static_elements.push(.Property { index: property })
+        class_info.static_elements.push(p.ast.static_elements.len().to_u32() - 1)
+    } else {
+        class_info.instance_fields.push(property)
+    }
+}
+
+fn private_name_mode(kind: v8.ast.ClassPropertyKind) -> v8.common.VariableMode {
+    match kind {
+        .Field => .Const
+        .Method => .PrivateMethod
+        .Getter => .PrivateGetterOnly
+        .Setter => .PrivateSetterOnly
+        .AutoAccessor => .PrivateGetterAndSetter
+    }
+}
+
+/// `DeclarePrivateClassMember`.
+fn Parser.declare_private_class_member(mut p: Parser, name: v8.ast.StringId, property: u32, mut class_info: ClassInfo) -> () {
+    let x = p.ast.class_properties[property.to_u64()]
+    if x.kind == .Field || x.kind == .AutoAccessor { p.add_instance_field_or_static_element(property, mut class_info, x.is_static) }
+    class_info.private_members.push(property)
+    if p.ast.scopes[p.scope.ix()].from_scope_info() {
+        let scopes = p.ast.private_name_scopes(p.current_scope())
+        p.ast.class_properties[property.to_u64()].private_or_computed_name_proxy = p.expression_from_private_name(scopes, name, p.position())
+        return
+    }
+    let begin = p.position()
+    let was_added = false
+    let var = p.ast.declare_private_name(p.current_scope(), name, private_name_mode(x.kind), x.is_static, mut was_added)
+    if !was_added { p.report_message_at_with(Location.new(begin, p.end_position()), .VarRedeclaration, name) }
+    if p.preparsing { return }
+    let proxy = p.ast.new_bound_proxy(var, begin)
+    let pos = p.ast.pos(x.value)
+    if pos == v8.ast.kNoSourcePosition { pos = p.ast.pos(x.key) }
+    p.ast.vars[var.ix()].initializer_position = pos
+    p.ast.class_properties[property.to_u64()].private_or_computed_name_proxy = proxy
+}
+
+/// `DeclarePublicClassField`.
+fn Parser.declare_public_class_field(mut p: Parser, property: u32, info: PropertyInfo, mut class_info: ClassInfo) -> () {
+    p.add_instance_field_or_static_element(property, mut class_info, info.is_static)
+    if !info.is_computed_name { return }
+    // A variable keeps the value of the name until the initializer runs.
+    let name = p.ast.strings.get_str(".class-field-${class_info.computed_field_count}")
+    if p.preparsing {
+        let was_added = false
+        let _ = p.declare_variable_name(name, .Const, p.current_scope(), mut was_added, v8.ast.kNoSourcePosition, .Normal)
+        return
+    }
+    let proxy = p.create_synthetic_context_variable_proxy(class_info, name, info.is_static)
+    p.ast.class_properties[property.to_u64()].private_or_computed_name_proxy = proxy
+    class_info.public_members.push(property)
+}
+
+/// `DeclarePublicClassMethod`.
+fn Parser.declare_public_class_method(mut p: Parser, class_name: v8.ast.StringId, property: u32, is_constructor: bool, mut class_info: ClassInfo) -> () {
+    if !is_constructor {
+        class_info.public_members.push(property)
+        return
+    }
+    if p.preparsing { return }
+    class_info.constructor = p.ast.class_properties[property.to_u64()].value
+    let i = p.ast.function_index(class_info.constructor)
+    p.ast.functions[i].name = if class_name.is_none() || class_name.is_empty() { v8.ast.kEmptyList } else { p.ast.add_list([class_name.raw]) }
+    p.ast.functions[i].has_name = class_name.is_some()
+}
+
+// ---------------------------------------------------------------------------
+// The class
+
+/// `ParseClassExpression`. The scope around may be that of a heritage expression.
+fn Parser.parse_class_expression(mut p: Parser, outer_scope: v8.ast.ScopeId) -> v8.ast.NodeId {
+    p.consume(.Class)
+    let class_token_pos = p.position()
+    let name = v8.ast.kEmptyString
+    let is_strict_reserved_name = false
+    let class_name_location = Location.invalid()
+    if p.peek_any_identifier() {
+        name = p.parse_and_classify_identifier(p.next())
+        class_name_location = p.scanner.location()
+        is_strict_reserved_name = p.scanner.current_token().is_strict_reserved_word()
+    }
+    p.parse_class_literal(outer_scope, name, class_name_location, is_strict_reserved_name, class_token_pos)
+}
+
+fn Parser.parse_class_literal(mut p: Parser, outer_scope: v8.ast.ScopeId, name: v8.ast.StringId, class_name_location: Location, name_is_strict_reserved: bool, class_token_pos: i32) -> v8.ast.NodeId {
+    p.enter_level()
+    defer p.leave_level()
+    let is_anonymous = name.is_empty()
+    // All parts of a class are strict.
+    if !is_anonymous && !p.has_checked_syntax() {
+        if name_is_strict_reserved {
+            p.report_message_at(class_name_location, .UnexpectedStrictReserved)
+            return p.failure_expression()
+        }
+        if is_eval_or_arguments(name) {
+            p.report_message_at(class_name_location, .StrictEvalArguments)
+            return p.failure_expression()
+        }
+    }
+    let class_scope = p.ast.new_class_scope(outer_scope, is_anonymous)
+    let c = class_scope.ix()
+    let outer = p.enter_block(class_scope)
+    defer p.leave_block(outer)
+    p.raise_language_mode(.Strict)
+    let outer_object_literal_scope = p.object_literal_scope
+    p.object_literal_scope = v8.ast.kNoScope
+    defer p.leave_object_literal_scope(outer_object_literal_scope)
+    let class_info = ClassInfo { is_anonymous }
+    p.ast.scopes[c].start_position = class_token_pos
+    if p.check(.Extends) {
+        p.ast.scopes[c].is_parsing_heritage = true
+        let names = p.fni.enter()
+        let e = p.enter_expression_parsing_scope()
+        class_info.extends = p.parse_left_hand_side_expression()
+        p.validate_expression(e)
+        p.leave_expression_scope(e)
+        p.fni.leave(names)
+        p.ast.scopes[c].is_parsing_heritage = false
+    }
+    p.expect(.LeftBrace)
+    p.parse_class_literal_body(mut class_info, name, class_token_pos, .RightBrace)
+    if p.has_error() { return p.failure_expression() }
+    p.check_strict_octal_literal(p.ast.scopes[c].start_position, p.ast.scopes[c].end_position)
+    let unresolvable = p.ast.resolve_private_names_partially(class_scope)
+    if unresolvable.is_some() {
+        let pos = p.ast.pos(unresolvable)
+        p.report_message_at_with(Location.new(pos, pos + 1), .InvalidPrivateFieldResolution, p.ast.proxy_name(unresolvable))
+        return p.failure_expression()
+    }
+    if class_info.requires_brand { let _ = p.ast.declare_brand_variable(class_scope, false, v8.ast.kNoSourcePosition) }
+    if p.ast.scopes[c].needs_home_object {
+        class_info.home_object = p.ast.declare_home_object_variable(class_scope)
+        class_info.static_home_object = p.ast.declare_static_home_object_variable(class_scope)
+    }
+    let should_save_class_variable = p.ast.scopes[c].should_save_class_variable()
+    if !is_anonymous || should_save_class_variable {
+        p.declare_class_variable(class_scope, name, class_token_pos)
+        if should_save_class_variable {
+            let var = p.ast.scopes[c].class_variable
+            p.ast.vars[var.ix()].is_used = true
+            p.ast.force_context_allocation(var)
+            p.ast.set_maybe_assigned(var)
+        }
+    }
+    p.rewrite_class_literal(class_scope, name, mut class_info, class_token_pos)
+}
+
+fn Parser.declare_class_variable(mut p: Parser, scope: v8.ast.ScopeId, name: v8.ast.StringId, class_token_pos: i32) -> () {
+    let var = p.ast.declare_class_variable(scope, name, class_token_pos)
+    if p.preparsing { return }
+    let declaration = p.ast.add(class_token_pos, .VariableDeclaration { var, scope: v8.ast.kNoScope })
+    p.ast.scopes[scope.ix()].declarations.push(declaration)
+}
+
+fn Parser.parse_class_literal_body(mut p: Parser, mut class_info: ClassInfo, name: v8.ast.StringId, class_token_pos: i32, end_token: Token) -> () {
+    let has_extends = class_info.extends.is_some()
+    // The arguments of `Runtime_DefineClass`, of which there may not be too many.
+    let expected_define_class_args: i32 = 3
+    while p.peek() != end_token {
+        if p.check(.Semicolon) { continue }
+        if p.peek() == .Static && p.scanner.peek_ahead() == .LeftBrace {
+            p.parse_class_static_block(mut class_info)
+            continue
+        }
+        let names = p.fni.enter()
+        defer p.fni.leave(names)
+        let max_drift = p.max_drift
+        defer p.leave_reindexing(max_drift)
+        let had_constructor = class_info.has_seen_constructor
+        let info = PropertyInfo { accumulation_scope: -1, in_class: true }
+        let index = p.parse_class_property_definition(mut class_info, mut info, has_extends)
+        if p.has_error() { return }
+        let property = index.to_u32()
+        let kind = p.ast.class_properties[index.to_u64()].kind
+        let is_field = kind == .Field
+        if info.is_static && info.is_computed_name { class_info.has_static_computed_names = true }
+        let is_constructor = !had_constructor && class_info.has_seen_constructor
+        if info.is_private {
+            if !is_field {
+                if info.is_static { class_info.has_static_private_methods_or_accessors = true } else { class_info.requires_brand = true }
+            }
+            p.declare_private_class_member(info.name, property, mut class_info)
+            p.infer_function_name()
+            continue
+        }
+        if info.is_computed_name { expected_define_class_args += 1 }
+        if !is_field { expected_define_class_args += if kind == .AutoAccessor { 2 } else { 1 } }
+        if expected_define_class_args > kMaxArguments {
+            p.report_message_at(Location.new(class_token_pos, p.position()), .TooManyArguments)
+            return
+        }
+        if is_field {
+            if info.is_computed_name { class_info.computed_field_count += 1 }
+            p.declare_public_class_field(property, info, mut class_info)
+        } else {
+            if kind == .AutoAccessor { p.add_instance_field_or_static_element(property, mut class_info, info.is_static) }
+            p.declare_public_class_method(name, property, is_constructor, mut class_info)
+        }
+        p.infer_function_name()
+    }
+    if end_token == .RightBrace { p.check_strict_octal_literal(p.ast.scopes[p.scope.ix()].start_position, p.peek_end_position()) }
+    p.expect(end_token)
+    p.ast.scopes[p.scope.ix()].end_position = p.end_position()
+}
+
+/// `CreateInitializerFunction`.
+fn Parser.create_initializer_function(mut p: Parser, class_name: v8.ast.StringId, scope: v8.ast.ScopeId, function_literal_id: i32, statement: v8.ast.NodeId) -> v8.ast.NodeId {
+    let body = p.ast.add_list([statement.raw])
+    p.ast.scopes[scope.ix()].should_eager_compile = true
+    let result = p.new_function_literal(class_name, scope, body, 0, 0, 0, false, .AccessorOrMethod, p.ast.scopes[scope.ix()].start_position, false, function_literal_id, -1)
+    p.record_function_literal_range(result)
+    result
+}
+
+fn Parser.create_static_elements_initializer(mut p: Parser, name: v8.ast.StringId, class_info: ClassInfo) -> v8.ast.NodeId {
+    let elements = p.ast.add_list(class_info.static_elements)
+    let statement = p.ast.add(v8.ast.kNoSourcePosition, .InitializeClassStaticElementsStatement { elements })
+    p.create_initializer_function(name, class_info.static_elements_scope, class_info.static_elements_function_id, statement)
+}
+
+fn Parser.create_instance_members_initializer(mut p: Parser, name: v8.ast.StringId, class_info: ClassInfo) -> v8.ast.NodeId {
+    let fields = p.ast.add_list(class_info.instance_fields)
+    let statement = p.ast.add(v8.ast.kNoSourcePosition, .InitializeClassMembersStatement { fields })
+    p.create_initializer_function(name, class_info.instance_members_scope, class_info.instance_members_function_id, statement)
+}
+
+/// `RewriteClassLiteral`: the node, with a default constructor if there is none.
+fn Parser.rewrite_class_literal(mut p: Parser, block_scope: v8.ast.ScopeId, name: v8.ast.StringId, mut class_info: ClassInfo, pos: i32) -> v8.ast.NodeId {
+    let has_extends = class_info.extends.is_some()
+    if p.preparsing {
+        if !class_info.has_seen_constructor { p.add_synthetic_function_declaration(if has_extends { .DefaultDerivedConstructor } else { .DefaultBaseConstructor }, pos) }
+        // The kind of node counts, as a class is a function without a name.
+        return p.ast.add(pos, .EmptyParentheses)
+    }
+    let end_position = p.ast.scopes[block_scope.ix()].end_position
+    if class_info.constructor.is_none() { class_info.constructor = p.default_constructor(name, has_extends, pos) }
+    if !name.is_empty() { p.ast.vars[p.ast.scopes[block_scope.ix()].class_variable.ix()].initializer_position = end_position }
+    let static_initializer = if class_info.static_elements_scope.is_some() { p.create_static_elements_initializer(name, class_info) } else { v8.ast.kNoNode }
+    let instance_members_initializer_function = v8.ast.kNoNode
+    let c = p.ast.function_index(class_info.constructor)
+    if class_info.instance_members_scope.is_some() {
+        instance_members_initializer_function = p.create_instance_members_initializer(name, class_info)
+        p.ast.functions[c].requires_instance_members_initializer = true
+        p.ast.functions[c].expected_property_count += class_info.instance_fields.len().to_i32()
+    }
+    if class_info.requires_brand { p.ast.scopes[p.ast.functions[c].scope.ix()].class_scope_has_private_brand = true }
+    if class_info.has_static_private_methods_or_accessors { p.ast.functions[c].has_static_private_methods_or_accessors = true }
+    let public_members = p.ast.add_list(class_info.public_members)
+    let private_members = p.ast.add_list(class_info.private_members)
+    p.ast.classes.push(v8.ast.ClassLiteralData {
+        scope: block_scope, extends: class_info.extends, constructor: class_info.constructor, public_members, private_members, static_initializer,
+        instance_members_initializer_function, end_position, has_static_computed_names: class_info.has_static_computed_names,
+        is_anonymous_expression: class_info.is_anonymous, home_object: class_info.home_object, static_home_object: class_info.static_home_object
+    })
+    let result = p.ast.add(pos, .ClassLiteral { index: p.ast.classes.len().to_u32() - 1 })
+    p.add_function_for_name_inference(class_info.constructor)
+    result
+}
