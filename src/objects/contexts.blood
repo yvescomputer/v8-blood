@@ -1,0 +1,314 @@
+/// Contexts, context cells, and the table of script contexts.
+/// Port of V8 src/objects/contexts.h, src/objects/contexts-inl.h, src/objects/contexts.cc, src/objects/context-cell.h,
+/// and the context functions of src/heap/factory.cc
+namespace v8
+
+@inline(always)
+pub fn ctx_get(c: Val, i: u64) -> Val needs { std.Unsafe } { c.f(CONTEXT_SIZE + i * 8) }
+@inline(always)
+pub fn ctx_set(iso: Iso, c: Val, i: u64, v: Val) needs { Rt } { store_field(iso, c, CONTEXT_SIZE + i * 8, v) }
+pub fn ctx_len(c: Val) -> u64 needs { std.Unsafe } { c.f(CONTEXT_LENGTH).usmi() }
+@inline(always)
+pub fn ctx_scope_info(c: Val) -> Val needs { std.Unsafe } { ctx_get(c, SCOPE_INFO_INDEX) }
+@inline(always)
+pub fn ctx_previous(c: Val) -> Val needs { std.Unsafe } { ctx_get(c, PREVIOUS_INDEX) }
+pub fn is_native_context(v: Val) -> bool needs { std.Unsafe } { has_type(v, NATIVE_CONTEXT_TYPE) }
+
+/// The native context of the map `m`: Map::native_context through its meta map, or 0 for contextless maps.
+pub fn map_native_context(m: Val) -> Val needs { std.Unsafe } { m.map().f(MAP_CONSTRUCTOR_OR_BACK_POINTER) }
+/// Context::native_context
+pub fn context_native_context(c: Val) -> Val needs { std.Unsafe } { map_native_context(c.map()) }
+/// A slot of the current native context.
+@inline(always)
+pub fn nc(iso: Iso, slot: u64) -> Val needs { std.Unsafe } { ctx_get(native_context(iso), slot) }
+
+/// Factory::NewRawContext: a context of `n` slots, all undefined.
+fn new_raw_context(iso: Iso, map: Val, n: u64) -> Val needs { Rt } {
+    let c = allocate_raw(iso, CONTEXT_SIZE + n * 8)
+    store_init(c, 0, map)
+    store_init(c, CONTEXT_LENGTH, smi_u(n))
+    fill_words(c.addr() + CONTEXT_SIZE, iso.undefined().bits, n)
+    c
+}
+
+/// Factory::NewNativeContext, with the context maps Genesis::CreateRoots makes (src/init/bootstrapper.cc). The caller enters it.
+pub fn new_native_context(iso: Iso) -> Val needs { Rt } {
+    // A map of its own describes the maps that belong to this context, and leads from them to it.
+    let meta = new_map(iso, iso.root(R_META_MAP), MAP_TYPE, MAP_SIZE, TERMINAL_FAST_ELEMENTS_KIND, 0)
+    store_field(iso, meta, 0, meta)
+    let map = new_map(iso, meta, NATIVE_CONTEXT_TYPE, 0, TERMINAL_FAST_ELEMENTS_KIND, 0)
+    let c = new_raw_context(iso, map, NATIVE_CONTEXT_SLOTS)
+    store_field(iso, meta, MAP_CONSTRUCTOR_OR_BACK_POINTER, c)
+    ctx_set(iso, c, NC_META_MAP, meta)
+    ctx_set(iso, c, SCOPE_INFO_INDEX, iso.root(R_NATIVE_SCOPE_INFO))
+    ctx_set(iso, c, PREVIOUS_INDEX, SMI_ZERO)
+    for r in [NC_ERRORS_THROWN, NC_IS_WASM_JS_INSTALLED, NC_IS_WASM_JSPI_INSTALLED, NC_MATH_RANDOM_INDEX] { ctx_set(iso, c, r, SMI_ZERO) }
+    ctx_set(iso, c, NC_SERIALIZED_OBJECTS, iso.empty_fixed_array())
+    ctx_set(iso, c, NC_RETAINED_MAPS, iso.root(R_EMPTY_WEAK_ARRAY_LIST))
+    let types = [
+        FUNCTION_CONTEXT_TYPE, MODULE_CONTEXT_TYPE, EVAL_CONTEXT_TYPE, SCRIPT_CONTEXT_TYPE, AWAIT_CONTEXT_TYPE, BLOCK_CONTEXT_TYPE, CATCH_CONTEXT_TYPE,
+        WITH_CONTEXT_TYPE, DEBUG_EVALUATE_CONTEXT_TYPE,
+    ]
+    for i in 0..types.len() { ctx_set(iso, c, NC_FUNCTION_CONTEXT_MAP + i, new_map(iso, meta, types[i], 0, TERMINAL_FAST_ELEMENTS_KIND, 0)) }
+    ctx_set(iso, c, NC_SCRIPT_CONTEXT_TABLE, new_script_context_table(iso, 0))
+    c
+}
+
+/// Factory::NewContextfulMap for the current native context
+pub fn new_js_map(iso: Iso, t: u16, instance_size: u64, kind: u8, inobject: u64) -> Val needs { Rt } { new_map(iso, nc(iso, NC_META_MAP), t, instance_size, kind, inobject) }
+
+/// Makes a context with the map in slot `map_slot` of the native context: the Factory::New*Context functions.
+pub fn new_context(iso: Iso, map_slot: u64, scope_info: Val, previous: Val, n: u64) -> Val needs { Rt } {
+    let c = new_raw_context(iso, ctx_get(if is_native_context(previous) { previous } else { context_native_context(previous) }, map_slot), n)
+    store_init(c, CONTEXT_SIZE + SCOPE_INFO_INDEX * 8, scope_info)
+    store_init(c, CONTEXT_SIZE + PREVIOUS_INDEX * 8, previous)
+    c
+}
+/// Factory::NewFunctionContext, for function and eval scopes.
+pub fn new_function_context(iso: Iso, outer: Val, scope_info: Val) -> Val needs { Rt } {
+    new_context(iso, if si_scope_type(scope_info) == SCOPE_EVAL { NC_EVAL_CONTEXT_MAP } else { NC_FUNCTION_CONTEXT_MAP }, scope_info, outer, si_context_length(scope_info))
+}
+/// Factory::NewBlockContext
+pub fn new_block_context(iso: Iso, previous: Val, scope_info: Val) -> Val needs { Rt } { new_context(iso, NC_BLOCK_CONTEXT_MAP, scope_info, previous, si_context_length(scope_info)) }
+/// Factory::NewScriptContext
+pub fn new_script_context(iso: Iso, native: Val, scope_info: Val) -> Val needs { Rt } { new_context(iso, NC_SCRIPT_CONTEXT_MAP, scope_info, native, si_context_length(scope_info)) }
+/// Factory::NewModuleContext
+pub fn new_module_context(iso: Iso, module: Val, native: Val, scope_info: Val) -> Val needs { Rt } {
+    let c = new_context(iso, NC_MODULE_CONTEXT_MAP, scope_info, native, si_context_length(scope_info))
+    ctx_set(iso, c, EXTENSION_INDEX, module)
+    c
+}
+/// Factory::NewCatchContext
+pub fn new_catch_context(iso: Iso, previous: Val, scope_info: Val, thrown: Val) -> Val needs { Rt } {
+    let c = new_context(iso, NC_CATCH_CONTEXT_MAP, scope_info, previous, MIN_CONTEXT_SLOTS + 1)
+    ctx_set(iso, c, THROWN_OBJECT_INDEX, thrown)
+    c
+}
+/// Factory::NewWithContext
+pub fn new_with_context(iso: Iso, previous: Val, scope_info: Val, extension: Val) -> Val needs { Rt } {
+    let c = new_context(iso, NC_WITH_CONTEXT_MAP, scope_info, previous, MIN_CONTEXT_EXTENDED_SLOTS)
+    ctx_set(iso, c, EXTENSION_INDEX, extension)
+    c
+}
+/// Factory::NewBuiltinContext
+pub fn new_builtin_context(iso: Iso, native: Val, n: u64) -> Val needs { Rt } { new_context(iso, NC_FUNCTION_CONTEXT_MAP, iso.root(R_EMPTY_SCOPE_INFO), native, n) }
+
+/// Context::Initialize: variables that need initialization start as holes.
+pub fn initialize_context(iso: Iso, c: Val) needs { Rt } {
+    let s = ctx_scope_info(c)
+    let header = si_context_header_length(s)
+    for i in 0..si_context_local_count(s) {
+        if si_local_info(s, i).needs_initialization() { store_init(c, CONTEXT_SIZE + (header + i) * 8, iso.root(R_TDZ_HOLE_VALUE)) }
+    }
+}
+
+/// Context::is_declaration_context
+pub fn is_declaration_context(c: Val) -> bool needs { std.Unsafe } {
+    match instance_type(c) {
+        FUNCTION_CONTEXT_TYPE | NATIVE_CONTEXT_TYPE | SCRIPT_CONTEXT_TYPE | MODULE_CONTEXT_TYPE => true,
+        EVAL_CONTEXT_TYPE => si_is_strict(ctx_scope_info(c)),
+        BLOCK_CONTEXT_TYPE => si_flags(ctx_scope_info(c)) & SI_DECLARATION_SCOPE != 0,
+        _ => false,
+    }
+}
+/// Context::declaration_context
+pub fn declaration_context(c0: Val) -> Val needs { std.Unsafe } {
+    let c = c0
+    while !is_declaration_context(c) { c = ctx_previous(c) }
+    c
+}
+/// Context::closure_context
+pub fn closure_context(c0: Val) -> Val needs { std.Unsafe } {
+    let c = c0
+    while true {
+        match instance_type(c) {
+            FUNCTION_CONTEXT_TYPE | SCRIPT_CONTEXT_TYPE | MODULE_CONTEXT_TYPE | NATIVE_CONTEXT_TYPE | EVAL_CONTEXT_TYPE => return c,
+            _ => (),
+        }
+        c = ctx_previous(c)
+    }
+    c
+}
+/// Context::script_context and Context::module's context: the nearest enclosing context of type `t`.
+pub fn enclosing_context(c0: Val, t: u16) -> Val needs { std.Unsafe } {
+    let c = c0
+    while instance_type(c) != t { c = ctx_previous(c) }
+    c
+}
+/// Context::extension; undefined for contexts without that slot.
+pub fn ctx_extension(iso: Iso, c: Val) -> Val needs { std.Unsafe } {
+    if si_flags(ctx_scope_info(c)) & SI_HAS_CONTEXT_EXTENSION_SLOT == 0 { iso.undefined() } else { ctx_get(c, EXTENSION_INDEX) }
+}
+
+// ---- context cells: variables that optimized code may treat as constants or as unboxed numbers
+
+pub const CONTEXT_CELL_CONST: u32 = 0
+pub const CONTEXT_CELL_SMI: u32 = 1
+pub const CONTEXT_CELL_INT32: u32 = 2
+pub const CONTEXT_CELL_FLOAT64: u32 = 3
+pub const CONTEXT_CELL_DETACHED: u32 = 4
+
+fn is_context_cell(v: Val) -> bool needs { std.Unsafe } { has_type(v, CONTEXT_CELL_TYPE) }
+
+/// Factory::NewContextCell
+fn new_context_cell(iso: Iso, value: Val) -> Val needs { Rt } {
+    let c = allocate_raw(iso, CONTEXT_CELL_SIZE)
+    store_init(c, 0, iso.root(R_CONTEXT_CELL_MAP))
+    store_init(c, CONTEXT_CELL_TAGGED_VALUE, value)
+    store_init(c, CONTEXT_CELL_DEPENDENT_CODE, iso.root(R_EMPTY_WEAK_ARRAY_LIST))
+    c.set_u64(CONTEXT_CELL_STATE, 0)
+    c.set_u64(CONTEXT_CELL_DOUBLE_VALUE, 0)
+    c
+}
+
+/// Without V8_ENABLE_TDZ_HOLE this is the_hole.
+pub const R_TDZ_HOLE_VALUE: u64 = R_THE_HOLE_VALUE
+
+/// Context::Get: the variable in slot `i`, out of its cell if it has one. Can be the TDZ hole.
+pub fn context_load(iso: Iso, c: Val, i: u64) -> Val needs { Rt } {
+    let v = ctx_get(c, i)
+    if !is_context_cell(v) { return v }
+    match v.u32_at(CONTEXT_CELL_STATE) {
+        CONTEXT_CELL_CONST | CONTEXT_CELL_SMI => v.f(CONTEXT_CELL_TAGGED_VALUE),
+        CONTEXT_CELL_INT32 => smi(v.u32_at(CONTEXT_CELL_DOUBLE_VALUE).to_i32()),
+        CONTEXT_CELL_FLOAT64 => new_heap_number(iso, v.f64_at(CONTEXT_CELL_DOUBLE_VALUE)),
+        _ => fatal<Val>("detached context cell"),
+    }
+}
+
+/// DoubleFitsInInt32: exactly, and not -0.
+fn fits_int32(x: f64) -> bool { x >= -2147483648.0 && x <= 2147483647.0 && x.to_i32_sat().to_f64() == x && x.to_bits() != 0x8000_0000_0000_0000 }
+
+fn context_cell_changes(iso: Iso, cell: Val) needs { Rt } { deoptimize_dependency_groups(iso, cell, CONTEXT_CELL_DEPENDENT_CODE, DEP_CONTEXT_CELL_CHANGED) }
+fn context_cell_set_number(iso: Iso, cell: Val, x: f64) needs { std.Unsafe } {
+    if fits_int32(x) {
+        cell.set_u64(CONTEXT_CELL_DOUBLE_VALUE, x.to_i32_sat().to_u32().to_u64())
+        cell.set_u32(CONTEXT_CELL_STATE, CONTEXT_CELL_INT32)
+    } else {
+        cell.set_f64(CONTEXT_CELL_DOUBLE_VALUE, x)
+        cell.set_u32(CONTEXT_CELL_STATE, CONTEXT_CELL_FLOAT64)
+    }
+    store_init(cell, CONTEXT_CELL_TAGGED_VALUE, SMI_ZERO)
+}
+fn context_cell_detach(iso: Iso, c: Val, i: u64, cell: Val, value: Val) needs { Rt } {
+    ctx_set(iso, c, i, value)
+    store_init(cell, CONTEXT_CELL_TAGGED_VALUE, SMI_ZERO)
+    cell.set_u32(CONTEXT_CELL_STATE, CONTEXT_CELL_DETACHED)
+}
+
+/// Context::Set
+pub fn context_store(iso: Iso, c: Val, i: u64, value: Val) needs { Rt } {
+    let old = ctx_get(c, i)
+    let s = ctx_scope_info(c)
+    if si_flags(s) & SI_HAS_CONTEXT_CELLS == 0 {
+        ctx_set(iso, c, i, value)
+        return
+    }
+    if old == iso.root(R_TDZ_HOLE_VALUE) && si_slot_may_have_cell(s, i) {
+        ctx_set(iso, c, i, new_context_cell(iso, value))
+        return
+    }
+    if !is_context_cell(old) {
+        ctx_set(iso, c, i, value)
+        return
+    }
+    if old == iso.root(R_UNDEFINED_CONTEXT_CELL) {
+        if value != iso.undefined() { ctx_set(iso, c, i, new_context_cell(iso, value)) }
+        return
+    }
+    match old.u32_at(CONTEXT_CELL_STATE) {
+        CONTEXT_CELL_CONST => {
+            let was = old.f(CONTEXT_CELL_TAGGED_VALUE)
+            if was == value { return }
+            if is_heap_number(was) && is_heap_number(value) && number_value(was) == number_value(value) && number_value(was) != 0.0 { return }
+            context_cell_changes(iso, old)
+            if value.is_smi() {
+                store_init(old, CONTEXT_CELL_TAGGED_VALUE, value)
+                old.set_u32(CONTEXT_CELL_STATE, CONTEXT_CELL_SMI)
+            } else if is_heap_number(value) {
+                context_cell_set_number(iso, old, number_value(value))
+            } else {
+                context_cell_detach(iso, c, i, old, value)
+            }
+        }
+        CONTEXT_CELL_SMI => {
+            if value.is_smi() {
+                store_init(old, CONTEXT_CELL_TAGGED_VALUE, value)
+                return
+            }
+            context_cell_changes(iso, old)
+            if is_heap_number(value) { context_cell_set_number(iso, old, number_value(value)) } else { context_cell_detach(iso, c, i, old, value) }
+        }
+        CONTEXT_CELL_INT32 => {
+            if !is_number(value) {
+                context_cell_changes(iso, old)
+                context_cell_detach(iso, c, i, old, value)
+                return
+            }
+            let x = number_value(value)
+            if !fits_int32(x) { context_cell_changes(iso, old) }
+            context_cell_set_number(iso, old, x)
+        }
+        CONTEXT_CELL_FLOAT64 => {
+            if is_number(value) {
+                old.set_f64(CONTEXT_CELL_DOUBLE_VALUE, number_value(value))
+                return
+            }
+            context_cell_changes(iso, old)
+            context_cell_detach(iso, c, i, old, value)
+        }
+        _ => fatal<()>("detached context cell"),
+    }
+}
+
+// ---- ScriptContextTable: the contexts of all scripts, for global lexical variables
+
+pub fn sct_len(t: Val) -> u64 needs { std.Unsafe } { t.u32_at(SCRIPT_CONTEXT_TABLE_LENGTH).to_u64() }
+pub fn sct_get(t: Val, i: u64) -> Val needs { std.Unsafe } { t.f(SCRIPT_CONTEXT_TABLE_SIZE + i * 8) }
+
+/// ScriptContextTable::New
+pub fn new_script_context_table(iso: Iso, capacity: u64) -> Val needs { Rt } {
+    let names = new_hash_table(iso, R_NAME_TO_INDEX_HASH_TABLE_MAP, SHAPE_PAIRS, 16)
+    let t = allocate_raw(iso, SCRIPT_CONTEXT_TABLE_SIZE + capacity * 8)
+    store_init(t, 0, iso.root(R_SCRIPT_CONTEXT_TABLE_MAP))
+    t.set_u32(SCRIPT_CONTEXT_TABLE_CAPACITY, capacity.to_u32())
+    t.set_u32(SCRIPT_CONTEXT_TABLE_LENGTH, 0)
+    store_init(t, SCRIPT_CONTEXT_TABLE_NAMES_TO_CONTEXT_INDEX, names)
+    fill_words(t.addr() + SCRIPT_CONTEXT_TABLE_SIZE, iso.undefined().bits, capacity)
+    t
+}
+
+/// ScriptContextTable::Add
+pub fn script_context_table_add(iso: Iso, t0: Val, context: Val, ignore_duplicates: bool) -> Val needs { Rt } {
+    let t = t0
+    let n = sct_len(t)
+    let capacity = t.u32_at(SCRIPT_CONTEXT_TABLE_CAPACITY).to_u64()
+    if n == capacity {
+        t = new_script_context_table(iso, n + n / 2 + 16)
+        t.set_u32(SCRIPT_CONTEXT_TABLE_LENGTH, n.to_u32())
+        store_field(iso, t, SCRIPT_CONTEXT_TABLE_NAMES_TO_CONTEXT_INDEX, t0.f(SCRIPT_CONTEXT_TABLE_NAMES_TO_CONTEXT_INDEX))
+        for i in 0..n { store_field(iso, t, SCRIPT_CONTEXT_TABLE_SIZE + i * 8, sct_get(t0, i)) }
+    }
+    let names = t.f(SCRIPT_CONTEXT_TABLE_NAMES_TO_CONTEXT_INDEX)
+    si_each_local(iso, ctx_scope_info(context)) {
+        name, _i =>
+        if !ignore_duplicates || name_to_index_lookup(iso, names, name) == NOT_FOUND { names = name_to_index_add(iso, names, name, n) }
+    }
+    store_field(iso, t, SCRIPT_CONTEXT_TABLE_NAMES_TO_CONTEXT_INDEX, names)
+    store_field(iso, t, SCRIPT_CONTEXT_TABLE_SIZE + n * 8, context)
+    t.set_u32(SCRIPT_CONTEXT_TABLE_LENGTH, (n + 1).to_u32())
+    t
+}
+
+/// VariableLookupResult of ScriptContextTable::Lookup. `context_index` is NOT_FOUND if no script declared the name.
+@derive(Copy)
+pub struct ScriptVariable { pub context_index: u64, pub slot_index: u64, pub info: VariableInfo, pub is_repl_mode: bool }
+pub fn script_context_table_lookup(iso: Iso, t: Val, name: Val) -> ScriptVariable needs { Rt } {
+    let none = ScriptVariable { context_index: NOT_FOUND, slot_index: 0, info: VariableInfo { bits: 0 }, is_repl_mode: false }
+    let i = name_to_index_lookup(iso, t.f(SCRIPT_CONTEXT_TABLE_NAMES_TO_CONTEXT_INDEX), name)
+    if i == NOT_FOUND { return none }
+    let s = ctx_scope_info(sct_get(t, i))
+    let local = si_local_index(iso, s, name)
+    if local == NOT_FOUND { return none }
+    ScriptVariable { context_index: i, slot_index: si_context_header_length(s) + local, info: si_local_info(s, local), is_repl_mode: si_scope_type(s) == SCOPE_REPL_MODE }
+}

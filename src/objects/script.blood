@@ -1,0 +1,107 @@
+/// Script objects: source text, where it came from, and its functions.
+/// Port of V8 src/objects/script.h, src/objects/script-inl.h, and the Script functions of src/objects/objects.cc and src/heap/factory.cc
+namespace v8
+
+// Script::Type
+pub const SCRIPT_TYPE_NATIVE: u64 = 0
+pub const SCRIPT_TYPE_EXTENSION: u64 = 1
+pub const SCRIPT_TYPE_NORMAL: u64 = 2
+pub const SCRIPT_TYPE_INSPECTOR: u64 = 4
+
+// Script::Flags
+pub const SCRIPT_COMPILATION_KIND_MASK: u64 = 7
+pub const SCRIPT_HOST: u64 = 0
+pub const SCRIPT_DIRECT_EVAL: u64 = 1
+pub const SCRIPT_INDIRECT_EVAL: u64 = 2
+pub const SCRIPT_IS_COMPILED: u64 = 8
+pub const SCRIPT_IS_REPL_MODE: u64 = 16
+/// ScriptOriginOptions: shared cross origin, opaque, wasm, module.
+pub const SCRIPT_ORIGIN_OPTIONS_SHIFT: u64 = 5
+pub const SCRIPT_OUTER_IS_STRICT: u64 = 0x1000
+
+/// Factory::NewScript with the next id. `source` is a string or undefined.
+pub fn new_script(iso: Iso, source: Val) -> Val needs { Rt } {
+    // Isolate::GetNextScriptId
+    let id = iso.root(R_LAST_SCRIPT_ID).usmi() + 1
+    if id > 0x7fff_ffff { id = 1 }
+    iso.set_root(R_LAST_SCRIPT_ID, smi_u(id))
+    let undefined = iso.undefined()
+    let text = if is_string(source) { flatten(iso, source) } else { source }
+    let s = new_struct(iso, R_SCRIPT_MAP, SCRIPT_SIZE)
+    store_init(s, SCRIPT_SOURCE, text)
+    store_init(s, SCRIPT_LINE_OFFSET, SMI_ZERO)
+    store_init(s, SCRIPT_COLUMN_OFFSET, SMI_ZERO)
+    store_init(s, SCRIPT_CONTEXT_DATA, undefined)
+    store_init(s, SCRIPT_SCRIPT_TYPE, smi_u(SCRIPT_TYPE_NORMAL))
+    store_init(s, SCRIPT_LINE_ENDS, SMI_ZERO)
+    store_init(s, SCRIPT_ID, smi_u(id))
+    store_init(s, SCRIPT_EVAL_FROM_POSITION, SMI_ZERO)
+    store_init(s, SCRIPT_INFOS, iso.root(R_EMPTY_WEAK_FIXED_ARRAY))
+    store_init(s, SCRIPT_FLAGS, SMI_ZERO)
+    store_init(s, SCRIPT_HOST_DEFINED_OPTIONS, iso.empty_fixed_array())
+    // ProcessNewScript
+    iso.set_root(R_SCRIPT_LIST, weak_list_append(iso, iso.root(R_SCRIPT_LIST), s.weak()))
+    s
+}
+pub fn script_flags(s: Val) -> u64 needs { std.Unsafe } { s.f(SCRIPT_FLAGS).usmi() }
+pub fn script_set_flags(s: Val, mask: u64, bits: u64) needs { std.Unsafe } { store_init(s, SCRIPT_FLAGS, smi_u((script_flags(s) & ~mask) | bits)) }
+
+/// Makes room for `n` function literals in the script's list of SharedFunctionInfos.
+pub fn script_ensure_infos(iso: Iso, s: Val, n: u64) needs { Rt } {
+    let old = s.f(SCRIPT_INFOS)
+    if fa_len(old) >= n { return }
+    let infos = new_weak_fixed_array(iso, n)
+    for i in 0..fa_len(old) { wfa_set(iso, infos, i, wfa_get(old, i)) }
+    store_field(iso, s, SCRIPT_INFOS, infos)
+}
+/// Script::FindSharedFunctionInfo; undefined if there is none (any more).
+pub fn script_find_info(iso: Iso, s: Val, literal_id: u64) -> Val needs { std.Unsafe } {
+    let infos = s.f(SCRIPT_INFOS)
+    if literal_id >= fa_len(infos) { return iso.undefined() }
+    let m = wfa_get(infos, literal_id)
+    if m.is_weak() { m.val() } else { iso.undefined() }
+}
+
+/// Script::PositionInfo, zero based.
+@derive(Copy)
+pub struct ScriptPosition { pub valid: bool, pub line: u64, pub column: u64, pub line_start: u64, pub line_end: u64 }
+
+/// Script::InitLineEnds
+pub fn script_init_line_ends(iso: Iso, s: Val) needs { Rt } {
+    if s.f(SCRIPT_LINE_ENDS).is_heap() { return }
+    let source = s.f(SCRIPT_SOURCE)
+    store_field(iso, s, SCRIPT_LINE_ENDS, if is_string(source) { string_line_ends(iso, source, true) } else { iso.empty_fixed_array() })
+}
+
+/// Script::GetPositionInfo. With `with_offset` the script's own place in its resource is added.
+pub fn script_position_info(iso: Iso, s: Val, position0: u64, with_offset: bool) -> ScriptPosition needs { Rt } {
+    script_init_line_ends(iso, s)
+    let ends = s.f(SCRIPT_LINE_ENDS)
+    let n = fa_len(ends)
+    let bad = ScriptPosition { valid: false, line: 0, column: 0, line_start: 0, line_end: 0 }
+    let position = position0
+    if n == 0 || position > fa_get(ends, n - 1).usmi() { return bad }
+    let line: u64 = 0
+    if fa_get(ends, 0).usmi() < position {
+        let left: u64 = 0
+        let right = n - 1
+        while right > 0 {
+            let mid = left + (right - left) / 2
+            if position > fa_get(ends, mid).usmi() { left = mid + 1 } else if position <= fa_get(ends, mid - 1).usmi() { right = mid - 1 } else {
+                line = mid
+                break
+            }
+        }
+    }
+    let line_end = fa_get(ends, line).usmi()
+    let line_start = if line == 0 { 0 } else { fa_get(ends, line - 1).usmi() + 1 }
+    let source = s.f(SCRIPT_SOURCE)
+    // Line end is position of the linebreak character: leave a carriage return out.
+    if line_end > 0 && is_string(source) && line_end <= str_len(source) && char_at(source, line_end - 1) == 13 { line_end -= 1 }
+    let column = position - line_start
+    if with_offset {
+        if line == 0 { column += s.f(SCRIPT_COLUMN_OFFSET).usmi() }
+        line += s.f(SCRIPT_LINE_OFFSET).usmi()
+    }
+    ScriptPosition { valid: true, line, column, line_start, line_end }
+}

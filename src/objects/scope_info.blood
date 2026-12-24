@@ -1,0 +1,331 @@
+/// ScopeInfo: what the runtime knows about a scope and the variables in its context.
+/// Port of V8 src/objects/scope-info.h, src/objects/scope-info-inl.h, src/objects/scope-info.cc. `ScopeInfo::Create` from an analyzed
+/// scope is up to the compiler: it calls `new_scope_info` and fills in the parts.
+namespace v8
+
+// ScopeType
+pub const SCOPE_SCRIPT: u32 = 0
+pub const SCOPE_REPL_MODE: u32 = 1
+pub const SCOPE_EVAL: u32 = 2
+pub const SCOPE_MODULE: u32 = 3
+pub const SCOPE_CLASS: u32 = 4
+pub const SCOPE_FUNCTION: u32 = 5
+pub const SCOPE_CATCH: u32 = 6
+pub const SCOPE_BLOCK: u32 = 7
+pub const SCOPE_WITH: u32 = 8
+pub const SCOPE_SHADOW_REALM: u32 = 9
+
+// VariableAllocationInfo
+pub const VAR_NONE: u32 = 0
+pub const VAR_STACK: u32 = 1
+pub const VAR_CONTEXT: u32 = 2
+pub const VAR_UNUSED: u32 = 3
+
+// ScopeInfo::Flags, next to the scope type (bits 0..3), receiver_variable (7..8), function_variable (12..13), function_kind (16..20)
+pub const SI_SLOPPY_EVAL_CAN_EXTEND_VARS: u32 = 0x10
+pub const SI_STRICT: u32 = 0x20
+pub const SI_DECLARATION_SCOPE: u32 = 0x40
+pub const SI_CLASS_SCOPE_HAS_PRIVATE_BRAND: u32 = 0x200
+pub const SI_HAS_SAVED_CLASS_VARIABLE: u32 = 0x400
+pub const SI_ALLOCATES_ARGUMENTS: u32 = 0x800
+pub const SI_HAS_INFERRED_FUNCTION_NAME: u32 = 0x4000
+pub const SI_HAS_SIMPLE_PARAMETERS: u32 = 0x8000
+pub const SI_HAS_OUTER_SCOPE_INFO: u32 = 0x20_0000
+pub const SI_IS_DEBUG_EVALUATE_SCOPE: u32 = 0x40_0000
+pub const SI_FORCE_CONTEXT_ALLOCATION: u32 = 0x80_0000
+pub const SI_PRIVATE_NAME_LOOKUP_SKIPS_OUTER_CLASS: u32 = 0x100_0000
+pub const SI_HAS_CONTEXT_EXTENSION_SLOT: u32 = 0x200_0000
+pub const SI_SOME_CONTEXT_HAS_EXTENSION: u32 = 0x400_0000
+pub const SI_IS_HIDDEN: u32 = 0x800_0000
+pub const SI_IS_WRAPPED_FUNCTION: u32 = 0x1000_0000
+pub const SI_HAS_CONTEXT_CELLS: u32 = 0x2000_0000
+pub const SI_IS_HOISTED_IN_CONTEXT: u32 = 0x4000_0000
+pub fn si_receiver_bits(v: u32) -> u32 { v << 7 }
+pub fn si_function_variable_bits(v: u32) -> u32 { v << 12 }
+pub fn si_function_kind_bits(k: u32) -> u32 { k << 16 }
+
+// VariableMode
+pub const MODE_LET: u32 = 0
+pub const MODE_CONST: u32 = 1
+pub const MODE_AWAIT_USING: u32 = 3
+pub const MODE_VAR: u32 = 4
+pub const MODE_PRIVATE_METHOD: u32 = 9
+/// IsImmutableLexicalOrPrivateVariableMode
+pub fn is_immutable_mode(m: u32) -> bool { (m >= MODE_CONST && m <= MODE_AWAIT_USING) || m >= MODE_PRIVATE_METHOD }
+
+/// kScopeInfoMaxInlinedLocalNamesSize: scopes with more context locals keep a hash table of their names.
+pub const MAX_INLINED_LOCAL_NAMES: u64 = 75
+/// ParameterNumberOrPositionBits::kMax: no position known.
+pub const NO_LOCAL_POSITION: u32 = 0xffff
+
+/// VariableProperties of a context local or module variable. `position` is a parameter's number, or where its initializer is, from the
+/// start of the scope.
+@derive(Copy)
+pub struct VariableInfo { pub bits: u32 }
+pub fn VariableInfo.new(mode: u32, created_initialized: bool, maybe_assigned: bool, is_parameter: bool, position: u32, is_static: bool) -> VariableInfo {
+    VariableInfo {
+        bits: mode | (if created_initialized { 0x10 } else { 0 }) | (if maybe_assigned { 0x20 } else { 0 }) | (if is_parameter { 0x40 } else { 0 }) |
+            (position << 7) | (if is_static { 0x80_0000 } else { 0 }),
+    }
+}
+pub fn VariableInfo.mode(v: VariableInfo) -> u32 { v.bits & 15 }
+pub fn VariableInfo.needs_initialization(v: VariableInfo) -> bool { v.bits & 0x10 == 0 }
+pub fn VariableInfo.maybe_assigned(v: VariableInfo) -> bool { v.bits & 0x20 != 0 }
+pub fn VariableInfo.is_parameter(v: VariableInfo) -> bool { v.bits & 0x40 != 0 }
+pub fn VariableInfo.position(v: VariableInfo) -> u32 { (v.bits >> 7) & 0xffff }
+pub fn VariableInfo.is_static(v: VariableInfo) -> bool { v.bits & 0x80_0000 != 0 }
+
+/// Factory::NewScopeInfo with room for everything `flags` and the counts call for. Every part is undefined or 0 until set.
+pub fn new_scope_info(iso: Iso, flags: u32, context_locals: u64, module_variables: u64) -> Val needs { Rt } {
+    let n = context_locals * 2
+    let module = flags & 15 == SCOPE_MODULE
+    if context_locals >= MAX_INLINED_LOCAL_NAMES { n = context_locals + 1 }
+    if flags & SI_HAS_SAVED_CLASS_VARIABLE != 0 { n += 1 }
+    if (flags >> 12) & 3 != VAR_NONE { n += 2 }
+    if flags & SI_HAS_INFERRED_FUNCTION_NAME != 0 { n += 1 }
+    if flags & SI_HAS_OUTER_SCOPE_INFO != 0 { n += 1 }
+    if module {
+        n += 2 + module_variables * 3
+        if module_variables >= MAX_INLINED_LOCAL_NAMES { n += 1 }
+    }
+    if flags & SI_SLOPPY_EVAL_CAN_EXTEND_VARS != 0 { n += 1 }
+    if flags & 15 == SCOPE_FUNCTION { n += 1 }
+    let s = allocate_raw(iso, SCOPE_INFO_SIZE + n * 8)
+    store_init(s, 0, iso.root(R_SCOPE_INFO_MAP))
+    s.set_u32(SCOPE_INFO_FLAGS, flags)
+    s.set_u32(SCOPE_INFO_SLOT_COUNT, (n + (SCOPE_INFO_SIZE - SCOPE_INFO_PARAMETER_COUNT) / 8).to_u32())
+    store_init(s, SCOPE_INFO_PARAMETER_COUNT, SMI_ZERO)
+    store_init(s, SCOPE_INFO_CONTEXT_LOCAL_COUNT, smi_u(context_locals))
+    store_init(s, SCOPE_INFO_POSITION_START, SMI_ZERO)
+    store_init(s, SCOPE_INFO_POSITION_END, SMI_ZERO)
+    fill_words(s.addr() + SCOPE_INFO_SIZE, iso.undefined().bits, n)
+    if module { store_init(s, SCOPE_INFO_SIZE, smi_u(module_variables)) }
+    if flags & SI_SLOPPY_EVAL_CAN_EXTEND_VARS != 0 { store_init(s, si_dependent_code_offset(s), iso.root(R_EMPTY_WEAK_ARRAY_LIST)) }
+    if flags & 15 == SCOPE_FUNCTION { store_init(s, si_unused_parameter_bits_offset(s), SMI_ZERO) }
+    s
+}
+
+@inline(always)
+pub fn si_flags(s: Val) -> u32 needs { std.Unsafe } { s.u32_at(SCOPE_INFO_FLAGS) }
+pub fn si_set_flag(s: Val, flag: u32) needs { std.Unsafe } { s.set_u32(SCOPE_INFO_FLAGS, si_flags(s) | flag) }
+pub fn si_scope_type(s: Val) -> u32 needs { std.Unsafe } { si_flags(s) & 15 }
+pub fn si_is_strict(s: Val) -> bool needs { std.Unsafe } { si_flags(s) & SI_STRICT != 0 }
+pub fn si_function_kind(s: Val) -> u32 needs { std.Unsafe } { (si_flags(s) >> 16) & 31 }
+fn si_receiver_variable(s: Val) -> u32 needs { std.Unsafe } { (si_flags(s) >> 7) & 3 }
+fn si_function_variable(s: Val) -> u32 needs { std.Unsafe } { (si_flags(s) >> 12) & 3 }
+pub fn si_parameter_count(s: Val) -> u64 needs { std.Unsafe } { s.f(SCOPE_INFO_PARAMETER_COUNT).usmi() }
+pub fn si_context_local_count(s: Val) -> u64 needs { std.Unsafe } { s.f(SCOPE_INFO_CONTEXT_LOCAL_COUNT).usmi() }
+pub fn si_start_position(s: Val) -> i32 needs { std.Unsafe } { s.f(SCOPE_INFO_POSITION_START).smi() }
+pub fn si_end_position(s: Val) -> i32 needs { std.Unsafe } { s.f(SCOPE_INFO_POSITION_END).smi() }
+pub fn si_set_positions(s: Val, start: i32, end: i32) needs { std.Unsafe } {
+    store_init(s, SCOPE_INFO_POSITION_START, smi(start))
+    store_init(s, SCOPE_INFO_POSITION_END, smi(end))
+}
+
+// ---- offsets of the optional parts, in order
+
+fn si_names_offset(s: Val) -> u64 needs { std.Unsafe } { if si_scope_type(s) == SCOPE_MODULE { SCOPE_INFO_SIZE + 8 } else { SCOPE_INFO_SIZE } }
+fn si_has_inlined_names(s: Val) -> bool needs { std.Unsafe } { si_context_local_count(s) < MAX_INLINED_LOCAL_NAMES }
+/// ContextLocalInfosOffset
+fn si_infos_offset(s: Val) -> u64 needs { std.Unsafe } { si_names_offset(s) + (if si_has_inlined_names(s) { si_context_local_count(s) } else { 1 }) * 8 }
+fn si_saved_class_variable_offset(s: Val) -> u64 needs { std.Unsafe } { si_infos_offset(s) + si_context_local_count(s) * 8 }
+fn si_function_variable_offset(s: Val) -> u64 needs { std.Unsafe } {
+    si_saved_class_variable_offset(s) + (if si_flags(s) & SI_HAS_SAVED_CLASS_VARIABLE != 0 { 8 } else { 0 })
+}
+fn si_inferred_name_offset(s: Val) -> u64 needs { std.Unsafe } { si_function_variable_offset(s) + (if si_function_variable(s) != VAR_NONE { 16 } else { 0 }) }
+fn si_outer_offset(s: Val) -> u64 needs { std.Unsafe } { si_inferred_name_offset(s) + (if si_flags(s) & SI_HAS_INFERRED_FUNCTION_NAME != 0 { 8 } else { 0 }) }
+fn si_module_info_offset(s: Val) -> u64 needs { std.Unsafe } { si_outer_offset(s) + (if si_flags(s) & SI_HAS_OUTER_SCOPE_INFO != 0 { 8 } else { 0 }) }
+fn si_module_variables_offset(s: Val) -> u64 needs { std.Unsafe } { si_module_info_offset(s) + (if si_scope_type(s) == SCOPE_MODULE { 8 } else { 0 }) }
+fn si_dependent_code_offset(s: Val) -> u64 needs { std.Unsafe } {
+    let n = si_module_variable_count(s)
+    si_module_variables_offset(s) + n * 24 + (if n >= MAX_INLINED_LOCAL_NAMES { 8 } else { 0 })
+}
+fn si_unused_parameter_bits_offset(s: Val) -> u64 needs { std.Unsafe } {
+    si_dependent_code_offset(s) + (if si_flags(s) & SI_SLOPPY_EVAL_CAN_EXTEND_VARS != 0 { 8 } else { 0 })
+}
+
+// ---- context locals
+
+/// ScopeInfo::ContextInlinedLocalName; for the names of scopes with a hash table use si_context_slot_index.
+pub fn si_local_info(s: Val, i: u64) -> VariableInfo needs { std.Unsafe } { VariableInfo { bits: s.f(si_infos_offset(s) + i * 8).usmi().to_u32() } }
+/// Sets context local `i`. Names have to be set in order: the hash table of a big scope is made with the first one.
+pub fn si_set_local(iso: Iso, s: Val, i: u64, name: Val, info: VariableInfo) needs { Rt } {
+    store_init(s, si_infos_offset(s) + i * 8, smi_u(info.bits.to_u64()))
+    if si_has_inlined_names(s) {
+        store_field(iso, s, si_names_offset(s) + i * 8, name)
+        return
+    }
+    if i == 0 { store_field(iso, s, si_names_offset(s), new_hash_table(iso, R_NAME_TO_INDEX_HASH_TABLE_MAP, SHAPE_PAIRS, si_context_local_count(s))) }
+    store_field(iso, s, si_names_offset(s), name_to_index_add(iso, s.f(si_names_offset(s)), name, i))
+}
+/// The index of the context local called `name` (internalized), or NOT_FOUND.
+pub fn si_local_index(iso: Iso, s: Val, name: Val) -> u64 needs { Rt } {
+    if !si_has_inlined_names(s) { return name_to_index_lookup(iso, s.f(si_names_offset(s)), name) }
+    let p = s.addr() + si_names_offset(s)
+    for i in 0..si_context_local_count(s) { if ld(p + i * 8) == name.bits { return i } }
+    NOT_FOUND
+}
+/// ScopeInfo::IterateLocalNames: calls `f` with each context local's name and index. `f` may allocate but not change `s`.
+pub fn si_each_local(iso: Iso, s: Val, f: (Val, u64) -> ()) needs { Rt } {
+    if si_has_inlined_names(s) {
+        for i in 0..si_context_local_count(s) { f(s.f(si_names_offset(s) + i * 8), i) }
+        return
+    }
+    let t = s.f(si_names_offset(s))
+    for e in 0..hash_table_capacity(t) {
+        let k = fa_get(t, ht_index(SHAPE_PAIRS, e))
+        if ht_is_key(iso, k) { f(k, fa_get(t, ht_index(SHAPE_PAIRS, e) + 1).usmi()) }
+    }
+}
+/// ScopeInfo::ContextLocalInitializerPosition
+pub fn si_initializer_position(s: Val, v: VariableInfo) -> i32 needs { std.Unsafe } {
+    if v.is_parameter() { return -1 }
+    if v.position() == NO_LOCAL_POSITION { 0x7fff_ffff } else { si_start_position(s) + v.position().to_i32() }
+}
+
+/// ScopeInfo::ContextHeaderLength
+pub fn si_context_header_length(s: Val) -> u64 needs { std.Unsafe } { if si_flags(s) & SI_HAS_CONTEXT_EXTENSION_SLOT != 0 { MIN_CONTEXT_EXTENDED_SLOTS } else { MIN_CONTEXT_SLOTS } }
+/// ScopeInfo::ContextLength: the slots of the scope's context, or 0 if it has none.
+pub fn si_context_length(s: Val) -> u64 needs { std.Unsafe } {
+    let flags = si_flags(s)
+    let t = flags & 15
+    let locals = si_context_local_count(s)
+    let function_name = si_function_variable(s) == VAR_CONTEXT
+    let eval = flags & SI_SLOPPY_EVAL_CAN_EXTEND_VARS != 0
+    let has_context = locals > 0 || flags & SI_FORCE_CONTEXT_ALLOCATION != 0 || function_name || t == SCOPE_WITH || t == SCOPE_CLASS ||
+        (t == SCOPE_BLOCK && eval && flags & SI_DECLARATION_SCOPE != 0) || (t == SCOPE_FUNCTION && eval) || t == SCOPE_MODULE
+    if !has_context { return 0 }
+    si_context_header_length(s) + locals + (if function_name { 1 } else { 0 })
+}
+/// ScopeInfo::ContextSlotIndex, or NOT_FOUND.
+pub fn si_context_slot_index(iso: Iso, s: Val, name: Val) -> u64 needs { Rt } {
+    let i = si_local_index(iso, s, name)
+    if i == NOT_FOUND { NOT_FOUND } else { si_context_header_length(s) + i }
+}
+/// ScopeInfo::ContextSlotMayHaveContextCell
+pub fn si_slot_may_have_cell(s: Val, slot: u64) -> bool needs { std.Unsafe } {
+    if si_flags(s) & SI_HAS_CONTEXT_CELLS == 0 { return false }
+    let header = si_context_header_length(s)
+    slot >= header && slot - header < si_context_local_count(s) && si_local_info(s, slot - header).maybe_assigned()
+}
+/// ScopeInfo::VariableIsSynthetic
+pub fn variable_is_synthetic(iso: Iso, name: Val) -> bool needs { Rt } {
+    if str_len(name) == 0 { return true }
+    let c = char_at(name, 0)
+    c == 46 || c == 35 || name == iso.root(R_THIS_STRING)
+}
+
+// ---- the function's name
+
+pub fn si_has_function_name(s: Val) -> bool needs { std.Unsafe } { si_function_variable(s) != VAR_NONE }
+/// ScopeInfo::FunctionName: a string, or 0 if the function has no shared name.
+pub fn si_function_name(s: Val) -> Val needs { std.Unsafe } { s.f(si_function_variable_offset(s)) }
+pub fn si_set_function_name(iso: Iso, s: Val, name: Val) needs { Rt } { store_field(iso, s, si_function_variable_offset(s), name) }
+/// The context or stack slot of the function's own name.
+pub fn si_set_function_name_slot(s: Val, slot: u64) needs { std.Unsafe } { store_init(s, si_function_variable_offset(s) + 8, smi_u(slot)) }
+/// ScopeInfo::FunctionContextSlotIndex, or NOT_FOUND.
+pub fn si_function_context_slot(s: Val) -> u64 needs { std.Unsafe } {
+    if si_function_variable(s) == VAR_CONTEXT { s.f(si_function_variable_offset(s) + 8).usmi() } else { NOT_FOUND }
+}
+pub fn si_inferred_name(s: Val) -> Val needs { std.Unsafe } { s.f(si_inferred_name_offset(s)) }
+pub fn si_set_inferred_name(iso: Iso, s: Val, name: Val) needs { Rt } { store_field(iso, s, si_inferred_name_offset(s), name) }
+/// ScopeInfo::FunctionDebugName
+pub fn si_function_debug_name(iso: Iso, s: Val) -> Val needs { std.Unsafe } {
+    if !si_has_function_name(s) { return iso.root(R_EMPTY_STRING) }
+    let name = si_function_name(s)
+    if is_string(name) && str_len(name) > 0 { return name }
+    if si_flags(s) & SI_HAS_INFERRED_FUNCTION_NAME != 0 && is_string(si_inferred_name(s)) { return si_inferred_name(s) }
+    iso.root(R_EMPTY_STRING)
+}
+
+// ---- receiver, outer scope, class variable, modules, dependents
+
+/// ScopeInfo::HasAllocatedReceiver
+pub fn si_has_allocated_receiver(s: Val) -> bool needs { std.Unsafe } {
+    let v = si_receiver_variable(s)
+    v == VAR_STACK || v == VAR_CONTEXT || si_flags(s) & SI_IS_DEBUG_EVALUATE_SCOPE != 0
+}
+/// ScopeInfo::ReceiverContextSlotIndex, or NOT_FOUND.
+pub fn si_receiver_context_slot(s: Val) -> u64 needs { std.Unsafe } { if si_receiver_variable(s) == VAR_CONTEXT { si_context_header_length(s) } else { NOT_FOUND } }
+/// ScopeInfo::ParametersStartIndex
+pub fn si_parameters_start(s: Val) -> u64 needs { std.Unsafe } { si_context_header_length(s) + (if si_receiver_variable(s) == VAR_CONTEXT { 1 } else { 0 }) }
+pub fn si_has_outer(s: Val) -> bool needs { std.Unsafe } { si_flags(s) & SI_HAS_OUTER_SCOPE_INFO != 0 }
+pub fn si_outer(s: Val) -> Val needs { std.Unsafe } { s.f(si_outer_offset(s)) }
+pub fn si_set_outer(iso: Iso, s: Val, outer: Val) needs { Rt } { store_field(iso, s, si_outer_offset(s), outer) }
+/// The saved class variable: its context slot as a Smi, or its name if the scope has a hash table of names.
+pub fn si_set_saved_class_variable(iso: Iso, s: Val, v: Val) needs { Rt } { store_field(iso, s, si_saved_class_variable_offset(s), v) }
+/// ScopeInfo::SavedClassVariable: the index among the context locals.
+pub fn si_saved_class_variable(iso: Iso, s: Val) -> u64 needs { Rt } {
+    let v = s.f(si_saved_class_variable_offset(s))
+    if v.is_smi() { v.usmi() - MIN_CONTEXT_SLOTS } else { si_local_index(iso, s, v) }
+}
+pub fn si_unused_parameter_bits(s: Val) -> u64 needs { std.Unsafe } { s.f(si_unused_parameter_bits_offset(s)).usmi() }
+pub fn si_set_unused_parameter_bits(s: Val, bits: u64) needs { std.Unsafe } { store_init(s, si_unused_parameter_bits_offset(s), smi_u(bits)) }
+/// ScopeInfo::mark_some_context_has_extension with the dependents it invalidates.
+pub fn si_mark_some_context_has_extension(iso: Iso, s: Val) needs { Rt } {
+    if si_flags(s) & SI_SOME_CONTEXT_HAS_EXTENSION != 0 { return }
+    si_set_flag(s, SI_SOME_CONTEXT_HAS_EXTENSION)
+    deoptimize_dependency_groups(iso, s, si_dependent_code_offset(s), DEP_EMPTY_CONTEXT_EXTENSION)
+}
+
+pub fn si_module_variable_count(s: Val) -> u64 needs { std.Unsafe } { if si_scope_type(s) == SCOPE_MODULE { s.f(SCOPE_INFO_SIZE).usmi() } else { 0 } }
+/// ScopeInfo::ModuleDescriptorInfo
+pub fn si_module_info(s: Val) -> Val needs { std.Unsafe } { s.f(si_module_info_offset(s)) }
+pub fn si_set_module_info(iso: Iso, s: Val, info: Val) needs { Rt } { store_field(iso, s, si_module_info_offset(s), info) }
+/// Sets module variable `i`, in order.
+pub fn si_set_module_variable(iso: Iso, s: Val, i: u64, name: Val, cell_index: i32, info: VariableInfo) needs { Rt } {
+    let base = si_module_variables_offset(s)
+    store_field(iso, s, base + i * 24, name)
+    store_init(s, base + i * 24 + 8, smi(cell_index))
+    store_init(s, base + i * 24 + 16, smi_u(info.bits.to_u64()))
+    let n = si_module_variable_count(s)
+    if n < MAX_INLINED_LOCAL_NAMES { return }
+    let t = base + n * 24
+    if i == 0 { store_field(iso, s, t, new_hash_table(iso, R_NAME_TO_INDEX_HASH_TABLE_MAP, SHAPE_PAIRS, n)) }
+    store_field(iso, s, t, name_to_index_add(iso, s.f(t), name, i))
+}
+/// ScopeInfo::ModuleIndex: the cell index of module variable `name` (0 if there is none) and its properties.
+@derive(Copy)
+pub struct ModuleVariable { pub cell_index: i32, pub info: VariableInfo }
+pub fn si_module_variable(iso: Iso, s: Val, name: Val) -> ModuleVariable needs { Rt } {
+    let base = si_module_variables_offset(s)
+    let n = si_module_variable_count(s)
+    let at_index = NOT_FOUND
+    if n >= MAX_INLINED_LOCAL_NAMES {
+        at_index = name_to_index_lookup(iso, s.f(base + n * 24), name)
+    } else {
+        for i in 0..n { if s.f(base + i * 24) == name { at_index = i; break } }
+    }
+    if at_index == NOT_FOUND { return ModuleVariable { cell_index: 0, info: VariableInfo { bits: 0 } } }
+    ModuleVariable { cell_index: s.f(base + at_index * 24 + 8).smi(), info: VariableInfo { bits: s.f(base + at_index * 24 + 16).usmi().to_u32() } }
+}
+
+// ---- scopes that do not come from source
+
+/// ScopeInfo::CreateForWithScope. `outer` is undefined if there is none.
+pub fn new_with_scope_info(iso: Iso, outer: Val) -> Val needs { Rt } {
+    let has_outer = outer != iso.undefined()
+    let s = new_scope_info(iso, SCOPE_WITH | SI_HAS_SIMPLE_PARAMETERS | SI_HAS_CONTEXT_EXTENSION_SLOT | (if has_outer { SI_HAS_OUTER_SCOPE_INFO } else { 0 }), 0, 0)
+    if has_outer { si_set_outer(iso, s, outer) }
+    s
+}
+
+/// ScopeInfo::CreateForBootstrapping and the empty scope info of Heap::CreateReadOnlyObjects
+fn create_scope_info_roots(iso: Iso) needs { Rt } {
+    let common = SI_DECLARATION_SCOPE | SI_HAS_SIMPLE_PARAMETERS
+    iso.set_root(R_EMPTY_SCOPE_INFO, new_scope_info(iso, 0, 0, 0))
+    let script = new_scope_info(iso, SCOPE_SCRIPT | common | si_receiver_bits(VAR_CONTEXT), 1, 0)
+    si_set_local(iso, script, 0, iso.root(R_THIS_STRING), VariableInfo.new(MODE_CONST, true, false, false, NO_LOCAL_POSITION, false))
+    iso.set_root(R_GLOBAL_THIS_BINDING_SCOPE_INFO, script)
+    let empty = new_scope_info(
+        iso, SCOPE_FUNCTION | common | si_receiver_bits(VAR_UNUSED) | si_function_variable_bits(VAR_UNUSED) | SI_HAS_INFERRED_FUNCTION_NAME | SI_HAS_CONTEXT_CELLS,
+        0, 0,
+    )
+    si_set_function_name(iso, empty, iso.root(R_EMPTY_STRING))
+    si_set_function_name_slot(empty, 0)
+    si_set_inferred_name(iso, empty, iso.root(R_EMPTY_STRING))
+    iso.set_root(R_EMPTY_FUNCTION_SCOPE_INFO, empty)
+    let native = common | si_receiver_bits(VAR_UNUSED) | SI_HAS_CONTEXT_EXTENSION_SLOT
+    iso.set_root(R_NATIVE_SCOPE_INFO, new_scope_info(iso, SCOPE_SCRIPT | native, 0, 0))
+    iso.set_root(R_SHADOW_REALM_SCOPE_INFO, new_scope_info(iso, SCOPE_SHADOW_REALM | native, 0, 0))
+}

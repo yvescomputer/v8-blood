@@ -1,0 +1,97 @@
+/// Error objects and their messages.
+/// Port of V8 MessageFormatter and ErrorUtils of src/execution/messages.cc. Stack traces are captured by the interpreter stage.
+namespace v8
+
+/// MessageFormatter::TryFormat: replaces each % by the next argument, %% by a percent sign.
+pub fn format_message(iso: Iso, template: v8.common.MessageTemplate, args: [Val]) -> Val needs { Rt } {
+    let text = std.bytes.of_str(template.string())
+    let out: Vec<u16> = []
+    let next: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text[i]
+        i += 1
+        if c != 37 {
+            out.push(c.to_u16())
+            continue
+        }
+        if i < text.len() && text[i] == 37 {
+            i += 1
+            out.push(37)
+            continue
+        }
+        check(next < args.len(), "missing argument to a message template")
+        let s = no_side_effects_to_string(iso, args[next])
+        next += 1
+        let f = flatten(iso, s)
+        let chars = flat_chars(f)
+        for j in 0..chars.len { out.push(chars.at(j)) }
+        keep_alive(f)
+    }
+    check(next == args.len(), "too many arguments to a message template")
+    new_string_utf16(iso, out)
+}
+
+/// Object::NoSideEffectsToString for messages.
+pub fn no_side_effects_to_string(iso: Iso, v: Val) -> Val needs { Rt } {
+    if v.is_smi() { return number_to_string(iso, v) }
+    let t = instance_type(v)
+    if t < FIRST_NONSTRING_TYPE { return v }
+    if t == HEAP_NUMBER_TYPE { return number_to_string(iso, v) }
+    if t == ODDBALL_TYPE { return v.f(ODDBALL_TO_STRING) }
+    if t == HOLE_TYPE { return new_string(iso, "TheHole") }
+    if t == SYMBOL_TYPE {
+        let d = v.f(SYMBOL_DESCRIPTION)
+        if is_any_private_name(v) { return d }
+        let out: Vec<u16> = []
+        for b in std.bytes.of_str("Symbol(") { out.push(b.to_u16()) }
+        if is_string(d) { append_shortened(iso, mut out, d, 56, 56) }
+        out.push(41)
+        return new_string_utf16(iso, out)
+    }
+    if t == BIG_INT_TYPE { return new_string_latin1(iso, bigint_decimal(v).view_of()) }
+    if t == JS_PROXY_TYPE { return no_side_effects_to_string(iso, v.f(JS_PROXY_TARGET)) }
+    if is_js_receiver(v) { return receiver_to_message_string(iso, v) }
+    unimplemented<Val>("NoSideEffectsToString of an internal object")
+}
+fn append_shortened(iso: Iso, mut out: Vec<u16>, s: Val, head: u64, tail: u64) needs { Rt } {
+    let f = flatten(iso, s)
+    let c = flat_chars(f)
+    if c.len <= 128 {
+        for i in 0..c.len { out.push(c.at(i)) }
+    } else {
+        for i in 0..head { out.push(c.at(i)) }
+        for b in std.bytes.of_str("...<omitted>...") { out.push(b.to_u16()) }
+        for i in c.len - tail..c.len { out.push(c.at(i)) }
+    }
+    keep_alive(f)
+}
+/// BigInt::NoSideEffectsToString
+fn bigint_decimal(v: Val) -> std.bytes.Bytes needs { std.Unsafe } {
+    let b = std.bytes.Bytes.new()
+    let digits = bigint_digits(v)
+    if digits.len() == 0 {
+        b.push_byte(48)
+        return b
+    }
+    let p = v8.bigint.Processor.new()
+    let _ = p.to_string(mut b, digits, 10, bigint_sign(v))
+    b
+}
+
+/// ErrorUtils::Construct: an error object of the constructor in native context slot `constructor_slot`, with a message.
+pub fn new_error(iso: Iso, constructor_slot: u64, template: v8.common.MessageTemplate, args: [Val]) -> Val needs { Rt } {
+    let message = format_message(iso, template, args)
+    let e = new_js_object_from_map(iso, nc(iso, constructor_slot).f(JS_FUNCTION_WITH_PROTOTYPE_PROTOTYPE_OR_INITIAL_MAP))
+    add_data_property(iso, e, iso.root(R_MESSAGE_STRING), message, DONT_ENUM)
+    e
+}
+pub fn throw_type_error(iso: Iso, template: v8.common.MessageTemplate, args: [Val]) needs { Rt } fails { JsThrow } {
+    throw(iso, new_error(iso, NC_TYPE_ERROR_FUNCTION, template, args))?
+}
+pub fn throw_range_error(iso: Iso, template: v8.common.MessageTemplate, args: [Val]) needs { Rt } fails { JsThrow } {
+    throw(iso, new_error(iso, NC_RANGE_ERROR_FUNCTION, template, args))?
+}
+pub fn throw_reference_error(iso: Iso, template: v8.common.MessageTemplate, args: [Val]) needs { Rt } fails { JsThrow } {
+    throw(iso, new_error(iso, NC_REFERENCE_ERROR_FUNCTION, template, args))?
+}
