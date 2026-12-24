@@ -1,0 +1,138 @@
+/// The state of an inline cache in its feedback slot.
+/// Port of FeedbackNexus and FeedbackIterator of V8 src/objects/feedback-vector.cc
+///
+/// The first entry of the slot is the uninitialized or megamorphic symbol, a weak map (one map), a WeakFixedArray of maps and handlers,
+/// or for a keyed access a name: then the second entry is such an array. Otherwise the second entry is the handler of the one map.
+/// Global accesses have a weak PropertyCell or the place of a script context variable in the first entry, or a handler in the second.
+/// V8's homomorphic state (many maps with the same handler) is left out: such an access is megamorphic here.
+namespace v8
+
+// InlineCacheState
+pub const IC_NO_FEEDBACK: u32 = 0
+pub const IC_UNINITIALIZED: u32 = 1
+pub const IC_MONOMORPHIC: u32 = 2
+pub const IC_RECOMPUTE_HANDLER: u32 = 3
+pub const IC_POLYMORPHIC: u32 = 4
+pub const IC_MEGAMORPHIC: u32 = 6
+
+/// DEFINE_INT(max_valid_polymorphic_map_count)
+pub const MAX_POLYMORPHIC_MAP_COUNT: u64 = 4
+
+// IcCheckType
+pub const CHECK_PROPERTY: u64 = 0
+pub const CHECK_ELEMENT: u64 = 1
+
+pub struct MapAndHandler { pub map: Val, pub handler: MaybeVal }
+
+fn is_global_ic_kind(kind: u32) -> bool { kind == SLOT_LOAD_GLOBAL_NOT_INSIDE_TYPEOF || kind == SLOT_LOAD_GLOBAL_INSIDE_TYPEOF || kind == SLOT_STORE_GLOBAL_SLOPPY || kind == SLOT_STORE_GLOBAL_STRICT }
+
+/// FeedbackNexus::ic_state
+pub fn feedback_ic_state(iso: Iso, v: Val, slot: u64, kind: u32) -> u32 needs { std.Unsafe } {
+    let a = feedback_get(v, slot)
+    if is_global_ic_kind(kind) {
+        if a.is_smi() || !a.is_cleared() || feedback_get(v, slot + 1) != iso.root(R_UNINITIALIZED_SYMBOL).strong() { return IC_MONOMORPHIC }
+        return IC_UNINITIALIZED
+    }
+    if a == iso.root(R_UNINITIALIZED_SYMBOL).strong() { return IC_UNINITIALIZED }
+    if a == iso.root(R_MEGAMORPHIC_SYMBOL).strong() { return IC_MEGAMORPHIC }
+    if a.is_weak() || a.is_cleared() { return IC_MONOMORPHIC }
+    if has_type(a.val(), WEAK_FIXED_ARRAY_TYPE) { return IC_POLYMORPHIC }
+    if fa_len(feedback_get(v, slot + 1).val()) > 2 { IC_POLYMORPHIC } else { IC_MONOMORPHIC }
+}
+/// FeedbackNexus::GetName: the name that a keyed access always had, or NO_VAL.
+pub fn feedback_name(v: Val, slot: u64) -> Val needs { std.Unsafe } {
+    let a = feedback_get(v, slot)
+    // The symbols of the states are names too.
+    if a.is_strong() && is_name(a.val()) && feedback_get(v, slot + 1).is_strong() && has_type(feedback_get(v, slot + 1).val(), WEAK_FIXED_ARRAY_TYPE) { a.val() } else { NO_VAL }
+}
+/// FeedbackNexus::GetKeyType
+pub fn feedback_key_type(iso: Iso, v: Val, slot: u64) -> u64 needs { std.Unsafe } {
+    if feedback_get(v, slot) == iso.root(R_MEGAMORPHIC_SYMBOL).strong() { return feedback_get(v, slot + 1).val().usmi() }
+    if feedback_name(v, slot) != NO_VAL { CHECK_PROPERTY } else { CHECK_ELEMENT }
+}
+/// FeedbackNexus::ExtractMapsAndHandlers. The caller must hold the maps in the feedback vector until it is done with them.
+pub fn feedback_maps(iso: Iso, v: Val, slot: u64) -> Vec<MapAndHandler> needs { std.Unsafe } {
+    let out: Vec<MapAndHandler> = Vec.new()
+    let a = feedback_get(v, slot)
+    if a.is_weak() {
+        out.push(MapAndHandler { map: a.val(), handler: feedback_get(v, slot + 1) })
+        return out
+    }
+    if a.is_smi() || a.is_cleared() { return out }
+    let array = if has_type(a.val(), WEAK_FIXED_ARRAY_TYPE) { a.val() } else if feedback_name(v, slot) != NO_VAL { feedback_get(v, slot + 1).val() } else { return out }
+    let i: u64 = 0
+    while i < fa_len(array) {
+        if wfa_get(array, i).is_weak() && !wfa_get(array, i + 1).is_cleared() { out.push(MapAndHandler { map: wfa_get(array, i).val(), handler: wfa_get(array, i + 1) }) }
+        i += 2
+    }
+    out
+}
+fn maps_array(iso: Iso, maps: Vec<MapAndHandler>) -> Val needs { Rt } {
+    let array = new_weak_fixed_array(iso, maps.len() * 2)
+    for i in 0..maps.len() {
+        wfa_set(iso, array, i * 2, maps[i].map.weak())
+        wfa_set(iso, array, i * 2 + 1, maps[i].handler)
+    }
+    array
+}
+/// FeedbackNexus::ConfigureMonomorphic and ConfigurePolymorphic. `name` is NO_VAL unless the access is keyed with a name.
+/// The handlers are only in the Vec: nothing may be allocated between making them and this but the array, which `keep` holds.
+pub fn configure_maps(iso: Iso, v: Val, slot: u64, name: Val, maps: Vec<MapAndHandler>) needs { Rt } {
+    if name == NO_VAL && maps.len() == 1 {
+        feedback_set(iso, v, slot, maps[0].map.weak())
+        feedback_set(iso, v, slot + 1, maps[0].handler)
+        return
+    }
+    // The array is allocated while the new handler is only in `maps`: the slot holds the handlers until the array does.
+    let hold = RootList.new(iso)
+    for x in maps {
+        let _ = hold.push(x.map)
+        let _ = hold.push(if x.handler.is_smi() { SMI_ZERO } else { x.handler.val() })
+    }
+    let array = maps_array(iso, maps)
+    hold.release(iso)
+    if name == NO_VAL {
+        feedback_set(iso, v, slot, array.strong())
+        feedback_set(iso, v, slot + 1, iso.root(R_UNINITIALIZED_SYMBOL).strong())
+    } else {
+        feedback_set(iso, v, slot, name.strong())
+        feedback_set(iso, v, slot + 1, array.strong())
+    }
+}
+/// FeedbackNexus::ConfigureMegamorphic: whether that changed anything
+pub fn configure_megamorphic(iso: Iso, v: Val, slot: u64, check_type: u64) -> bool needs { Rt } {
+    let symbol = iso.root(R_MEGAMORPHIC_SYMBOL).strong()
+    let t = smi_u(check_type).strong()
+    if feedback_get(v, slot) == symbol && feedback_get(v, slot + 1) == t { return false }
+    feedback_set(iso, v, slot, symbol)
+    feedback_set(iso, v, slot + 1, t)
+    true
+}
+// FeedbackNexus::ContextIndexBits, SlotIndexBits, ImmutabilityBit
+pub const LEXICAL_CONTEXT_INDEX_BITS: u64 = 12
+pub const LEXICAL_SLOT_INDEX_BITS: u64 = 18
+/// FeedbackNexus::ConfigureLexicalVarMode: the place of a variable in the script contexts, if it fits.
+pub fn configure_lexical_variable(iso: Iso, v: Val, slot: u64, context_index: u64, slot_index: u64, immutable: bool) -> bool needs { Rt } {
+    if context_index >> LEXICAL_CONTEXT_INDEX_BITS != 0 || slot_index >> LEXICAL_SLOT_INDEX_BITS != 0 { return false }
+    feedback_set(iso, v, slot, smi_u(context_index | (slot_index << LEXICAL_CONTEXT_INDEX_BITS) | (if immutable { 1 << 30 } else { 0 })).strong())
+    feedback_set(iso, v, slot + 1, iso.root(R_UNINITIALIZED_SYMBOL).strong())
+    true
+}
+/// FeedbackNexus::ConfigurePropertyCellMode
+pub fn configure_property_cell(iso: Iso, v: Val, slot: u64, cell: Val) needs { Rt } {
+    feedback_set(iso, v, slot, cell.weak())
+    feedback_set(iso, v, slot + 1, iso.root(R_UNINITIALIZED_SYMBOL).strong())
+}
+/// FeedbackNexus::ConfigureHandlerMode
+pub fn configure_global_handler(iso: Iso, v: Val, slot: u64, handler: MaybeVal) needs { Rt } {
+    feedback_set(iso, v, slot, CLEARED)
+    feedback_set(iso, v, slot + 1, handler)
+}
+
+/// CodeStubAssembler::UpdateFeedback for a slot with a Smi of feedback bits
+@inline(always)
+pub fn or_feedback(v: Val, slot: u64, bits: u64) needs { std.Unsafe } {
+    let at = FEEDBACK_VECTOR_SIZE + slot * 8
+    let old = v.u64_at(at)
+    v.set_u64(at, old | (bits << 32))
+}

@@ -1,0 +1,59 @@
+/// The bytecodes GetIterator and ForOfNext.
+/// Port of V8 src/builtins/builtins-iterator-gen.cc (ForOfNextHelper) and src/builtins/iterator.tq (GetIteratorWithFeedback,
+/// CallIteratorWithFeedback)
+namespace v8
+
+/// GetIteratorWithFeedback and CallIteratorWithFeedback
+pub fn get_iterator_with_feedback(iso: Iso, o: Val, v: Val, load_slot: u64, call_slot: u64) -> Val needs { Rt } fails { JsThrow } {
+    let method = if v == iso.undefined() {
+        if is_null_or_undefined(iso, o) { return throw_iterator_error<Val>(iso, o)? }
+        get_iterator_method(iso, o)?
+    } else { load_ic(iso, v, load_slot, o, iso.root(R_ITERATOR_SYMBOL))? }
+    collect_call_feedback(iso, v, call_slot, method, o)
+    if !is_callable(method) { return throw_iterator_error<Val>(iso, o)? }
+    let it = call(iso, method, o, [])?
+    if !is_js_receiver(it) { return type_error<Val>(iso, .SymbolIteratorInvalid, [])? }
+    it
+}
+/// ForOfNextHelper: the next value, or the hole if there is none.
+pub fn for_of_next(iso: Iso, o: Val, next: Val, v: Val, slot: u64) -> Val needs { Rt } fails { JsThrow } {
+    if has_type(o, JS_ARRAY_ITERATOR_TYPE) && is_protector_intact(iso, R_ARRAY_ITERATOR_PROTECTOR) && is_protector_intact(iso, R_NO_ELEMENTS_PROTECTOR) {
+        let r = array_iterator_step(iso, o)
+        if r != NO_VAL {
+            collect_call_feedback(iso, v, slot, next, o)
+            return r
+        }
+    }
+    // CallIteratorNext
+    collect_call_feedback(iso, v, slot, next, o)
+    let r = call(iso, next, o, [])?
+    if !is_js_receiver(r) { return type_error<Val>(iso, .IteratorResultNotAnObject, [r])? }
+    if iterator_complete(iso, r)? { return iso.the_hole() }
+    iterator_value(iso, r)?
+}
+/// The fast path: a step of an iterator over a fast array, without the result object. NO_VAL if this is not such a case.
+fn array_iterator_step(iso: Iso, it: Val) -> Val needs { Rt } {
+    let a = it.f(JS_ARRAY_ITERATOR_ITERATED_OBJECT)
+    if !is_js_array(a) { return NO_VAL }
+    let kind = js_elements_kind(a)
+    if !is_fast_kind(kind) { return NO_VAL }
+    // Holes are looked up in the prototype chain, which has no elements as long as the arrays have their initial prototype.
+    if is_holey_kind(kind) && map_prototype(a.map()) != nc(iso, NC_INITIAL_ARRAY_PROTOTYPE) { return NO_VAL }
+    let index = it.f(JS_ARRAY_ITERATOR_NEXT_INDEX)
+    // The index of an exhausted iterator is not a Smi.
+    if !index.is_smi() { return iso.the_hole() }
+    let i = index.usmi()
+    if i >= js_array_len(a) {
+        store_field(iso, it, JS_ARRAY_ITERATOR_NEXT_INDEX, number_from_u64(iso, 0xffff_ffff))
+        return iso.the_hole()
+    }
+    let what = it.f(JS_ARRAY_ITERATOR_KIND).smi()
+    let r = index
+    if what != ITERATE_KEYS {
+        r = fast_element(iso, a, i)
+        if r == iso.the_hole() { r = iso.undefined() }
+        if what != ITERATE_VALUES { r = js_array_from(iso, [index, r]) }
+    }
+    store_init(it, JS_ARRAY_ITERATOR_NEXT_INDEX, smi_u(i + 1))
+    r
+}

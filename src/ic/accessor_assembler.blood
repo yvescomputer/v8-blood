@@ -1,0 +1,645 @@
+/// Loads and stores with a handler: the fast paths of the inline caches.
+/// Port of V8 src/ic/accessor-assembler.cc
+///
+/// The functions named `cached_*` and `store_cached_*` are the parts that the interpreter runs inline: own fields and elements of one
+/// map. NO_VAL, or false for a store, means that they don't apply. `*_with_handler` do every kind of handler; for them NO_VAL or false
+/// means that the cache has to be updated (a miss).
+namespace v8
+
+// ---- the paths in the interpreter
+
+/// LoadGlobalIC_TryPropertyCellCase
+@inline(always)
+@overflow(wrap)
+pub fn cached_global(iso: Iso, fv: Val, slot: u64) -> Val needs { std.Unsafe } {
+    if fv == iso.undefined() { return NO_VAL }
+    let a = feedback_get(fv, slot).bits
+    if a & 3 != 3 || a == CLEARED_WEAK { return NO_VAL }
+    let v = ld(a - WEAK_TAG + PROPERTY_CELL_VALUE)
+    if v == iso.root(R_PROPERTY_CELL_HOLE_VALUE).bits { NO_VAL } else { Val { bits: v } }
+}
+/// An own field that isn't a double, of the one map that was seen
+@inline(always)
+@overflow(wrap)
+pub fn cached_field(iso: Iso, fv: Val, slot: u64, o: Val) -> Val needs { std.Unsafe } {
+    if o.is_smi() || fv == iso.undefined() { return NO_VAL }
+    let at = fv.bits + FEEDBACK_VECTOR_SIZE - 1 + slot * 8
+    if ld(at) != ld(o.bits - 1) | 2 { return NO_VAL }
+    let h = ld(at + 8)
+    let config = (h >> 32).to_u32()
+    // A heap object as handler has bit 0; a double field, or a kind that isn't a field, has other bits.
+    if h & 1 != 0 || config & (LH_FIELD_IS_DOUBLE | H_KIND_MASK | H_ACCESS_CHECK | H_LOOKUP_ON_START) != LH_FIELD { return NO_VAL }
+    let offset = ((config >> LH_FIELD_OFFSET_SHIFT) & LH_FIELD_OFFSET_MASK).to_u64() * 8
+    let holder = if config & LH_FIELD_IN_OBJECT != 0 { o.bits } else { o.f(JS_RECEIVER_PROPERTIES_OR_HASH).bits }
+    Val { bits: ld(holder - 1 + offset) }
+}
+/// An element of fast tagged elements that is there, of the one map that was seen
+@inline(always)
+@overflow(wrap)
+pub fn cached_element(iso: Iso, fv: Val, slot: u64, o: Val, key: Val) -> Val needs { std.Unsafe } {
+    if o.is_smi() || key.is_heap() || fv == iso.undefined() { return NO_VAL }
+    let at = fv.bits + FEEDBACK_VECTOR_SIZE - 1 + slot * 8
+    if ld(at) != ld(o.bits - 1) | 2 { return NO_VAL }
+    let h = ld(at + 8)
+    let config = (h >> 32).to_u32()
+    if h & 1 != 0 || config & H_KIND_MASK != LH_ELEMENT || (config >> LH_ELEMENTS_KIND_SHIFT) > HOLEY_ELEMENTS.to_u32() { return NO_VAL }
+    // Behind the length of an array there are holes, so the length of the store is the only one to compare.
+    let e = o.f(JS_OBJECT_ELEMENTS)
+    let i = key.bits >> 32
+    if i >= fa_len(e) { return NO_VAL }
+    let v = fa_get(e, i)
+    if v == iso.the_hole() { NO_VAL } else { v }
+}
+/// An own field that can change and holds any value or Smis
+@inline(always)
+@overflow(wrap)
+pub fn store_cached_field(iso: Iso, fv: Val, slot: u64, o: Val, v: Val) -> bool needs { Rt } {
+    if o.is_smi() || fv == iso.undefined() { return false }
+    let at = fv.bits + FEEDBACK_VECTOR_SIZE - 1 + slot * 8
+    if ld(at) != ld(o.bits - 1) | 2 { return false }
+    let h = ld(at + 8)
+    let config = (h >> 32).to_u32()
+    if h & 1 != 0 || config & (H_KIND_MASK | H_LOOKUP_ON_START | H_ACCESS_CHECK) != SH_FIELD { return false }
+    let rep = (config >> SH_REPRESENTATION_SHIFT) & 7
+    if rep != REP_TAGGED && (rep != REP_SMI || v.is_heap()) { return false }
+    let holder = if config & SH_FIELD_IN_OBJECT != 0 { o } else { o.f(JS_RECEIVER_PROPERTIES_OR_HASH) }
+    store_field(iso, holder, (config >> SH_FIELD_OFFSET_SHIFT).to_u64() * 8, v)
+    true
+}
+/// An element inside of an array or object with fast tagged elements
+@inline(always)
+@overflow(wrap)
+pub fn store_cached_element(iso: Iso, fv: Val, slot: u64, o: Val, key: Val, v: Val) -> bool needs { Rt } {
+    if o.is_smi() || key.is_heap() || fv == iso.undefined() { return false }
+    let at = fv.bits + FEEDBACK_VECTOR_SIZE - 1 + slot * 8
+    if ld(at) != ld(o.bits - 1) | 2 { return false }
+    let h = ld(at + 8)
+    if h & 3 != 1 {
+        if h & 1 != 0 { return false }
+    } else {
+        if !handler_is_valid(Val { bits: h }) { return false }
+        h = Val { bits: h }.f(LOAD_HANDLER_SMI_HANDLER).bits
+        if h & 1 != 0 { return false }
+    }
+    let config = (h >> 32).to_u32()
+    let kind = config >> SH_ELEMENTS_KIND_SHIFT
+    if config & H_KIND_MASK != SH_ELEMENT || kind > HOLEY_ELEMENTS.to_u32() || (kind < PACKED_ELEMENTS.to_u32() && v.is_heap()) { return false }
+    let e = o.f(JS_OBJECT_ELEMENTS)
+    let i = key.bits >> 32
+    if i >= (if config & SH_IS_JS_ARRAY != 0 { js_array_len(o) } else { fa_len(e) }) || e.map() != iso.root(R_FIXED_ARRAY_MAP) { return false }
+    fa_set(iso, e, i, v)
+    true
+}
+
+// ---- loads
+
+/// CallGetterIfAccessor for an accessor of an object in dictionary mode
+fn value_or_getter(iso: Iso, v: Val, x: Details, receiver: Val, holder: Val, name: Val) -> Val needs { Rt } fails { JsThrow } {
+    if !x.is_accessor() { return v }
+    if has_type(v, ACCESSOR_PAIR_TYPE) { return call_getter(iso, v.f(ACCESSOR_PAIR_GETTER), receiver)? }
+    let l = lookup_from(iso, receiver, key_of_name(iso, name), holder, true)
+    l.get(false)?
+}
+fn call_getter(iso: Iso, getter: Val, receiver: Val) -> Val needs { Rt } fails { JsThrow } { if is_callable(getter) { call(iso, getter, receiver, [])? } else { iso.undefined() } }
+
+/// HandleLoadICSmiHandlerLoadNamedCase. `holder` has the property. `p` is true for a property that `holder` got through a prototype.
+fn load_with_smi_handler(iso: Iso, config: u32, receiver: Val, holder: Val, name: Val) -> Val needs { Rt } fails { JsThrow } {
+    match config & H_KIND_MASK {
+        LH_FIELD => {
+            let offset = ((config >> LH_FIELD_OFFSET_SHIFT) & LH_FIELD_OFFSET_MASK).to_u64() * 8
+            let v = if config & LH_FIELD_IN_OBJECT != 0 { holder.f(offset) } else { holder.f(JS_RECEIVER_PROPERTIES_OR_HASH).f(offset) }
+            if config & LH_FIELD_IS_DOUBLE != 0 { new_heap_number(iso, v.f64_at(HEAP_NUMBER_VALUE)) } else { v }
+        }
+        LH_NORMAL => {
+            let d = property_dictionary(iso, holder)
+            let e = nd_find(iso, d, name)
+            if e == NOT_FOUND { return NO_VAL }
+            value_or_getter(iso, nd_value(d, e), nd_details(d, e), receiver, holder, name)?
+        }
+        LH_NON_EXISTENT => iso.undefined(),
+        LH_CODE => match config >> 6 {
+            LC_STRING_LENGTH => smi_u(str_len(holder)),
+            LC_STRING_WRAPPER_LENGTH => smi_u(str_len(holder.f(JS_PRIMITIVE_WRAPPER_VALUE))),
+            LC_FUNCTION_PROTOTYPE => {
+                let v = holder.f(JS_FUNCTION_WITH_PROTOTYPE_PROTOTYPE_OR_INITIAL_MAP)
+                if v == iso.the_hole() { NO_VAL } else { function_prototype(holder) }
+            }
+            LC_FUNCTION_NAME => function_name(iso, holder),
+            _ => NO_VAL,
+        },
+        // Native data properties, proxies and what is slow for another reason
+        _ => {
+            let l = lookup_from(iso, receiver, key_of_name(iso, name), holder, false)
+            l.get(false)?
+        }
+    }
+}
+/// Whether a handler that was made for a primitive or the global proxy is for this native context
+fn passes_access_check(iso: Iso, h: Val) -> bool needs { std.Unsafe } {
+    let c = h.f(LOAD_HANDLER_VALIDITY_CELL)
+    c != NO_VALIDITY_CELL && c.mf(CELL_MAYBE_VALUE).is_heap() && c.mf(CELL_MAYBE_VALUE).val() == native_context(iso)
+}
+/// HandleLoadICHandlerCase: `o` is where the lookup starts.
+pub fn load_with_handler(iso: Iso, h: MaybeVal, receiver: Val, o: Val, name: Val) -> Val needs { Rt } fails { JsThrow } {
+    if h.is_smi() { return load_with_smi_handler(iso, h.val().usmi().to_u32(), receiver, o, name)? }
+    if h.is_cleared() { return NO_VAL }
+    // An accessor of the object itself
+    if h.is_weak() { return call_getter(iso, h.val().f(ACCESSOR_PAIR_GETTER), receiver)? }
+    let handler = h.val()
+    if !handler_is_valid(handler) { return NO_VAL }
+    let config = handler.f(LOAD_HANDLER_SMI_HANDLER).usmi().to_u32()
+    if config & H_ACCESS_CHECK != 0 && !passes_access_check(iso, handler) { return NO_VAL }
+    if config & H_LOOKUP_ON_START != 0 {
+        let d = property_dictionary(iso, o)
+        let e = nd_find(iso, d, name)
+        if e != NOT_FOUND { return value_or_getter(iso, nd_value(d, e), nd_details(d, e), receiver, o, name)? }
+    }
+    let kind = config & H_KIND_MASK
+    if kind == LH_NON_EXISTENT { return iso.undefined() }
+    let data = handler.mf(LOAD_HANDLER_DATA1)
+    if data.is_cleared() { return NO_VAL }
+    match kind {
+        LH_CONSTANT_FROM_PROTOTYPE => data.val(),
+        LH_ACCESSOR_FROM_PROTOTYPE => call_getter(iso, data.val(), receiver)?,
+        LH_GLOBAL => {
+            let v = cell_value(data.val())
+            if v == iso.root(R_PROPERTY_CELL_HOLE_VALUE) { return NO_VAL }
+            value_or_getter(iso, v, cell_property_details(data.val()), receiver, global_object(iso), name)?
+        }
+        _ => load_with_smi_handler(iso, config, receiver, data.val(), name)?,
+    }
+}
+
+/// HandleLoadICSmiHandlerLoadElementCase and IndexedString: NO_VAL for what the handler doesn't allow
+fn load_element_with_handler(iso: Iso, h: MaybeVal, o: Val, key: Val) -> Val needs { Rt } fails { JsThrow } {
+    if !h.is_smi() { return NO_VAL }
+    let config = h.val().usmi().to_u32()
+    let index = NOT_FOUND
+    if key.is_smi() { index = if key.smi() >= 0 { key.usmi() } else { NOT_FOUND } } else if is_heap_number(key) {
+        let x = number_value(key)
+        if x >= 0.0 && x <= 4294967294.0 && x.floor() == x { index = x.to_u64() } else { return NO_VAL }
+    } else { return NO_VAL }
+    match config & H_KIND_MASK {
+        LH_ELEMENT => {
+            let kind = ((config >> LH_ELEMENTS_KIND_SHIFT) & 0xff).to_u8()
+            if is_typed_array_or_rab_gsab_kind(kind) {
+                let n = typed_length_or_out_of_bounds(o)
+                if n != OUT_OF_BOUNDS && index < n { return typed_get(iso, o, index) }
+                return if config & LH_ALLOW_OUT_OF_BOUNDS != 0 { iso.undefined() } else { NO_VAL }
+            }
+            if kind == DICTIONARY_ELEMENTS {
+                if index == NOT_FOUND { return NO_VAL }
+                let e = element_entry(iso, o, index)
+                if e == NOT_FOUND { return NO_VAL }
+                return if element_details(o, e).is_accessor() { NO_VAL } else { element_get(iso, o, e) }
+            }
+            let store = o.f(JS_OBJECT_ELEMENTS)
+            let n = if config & LH_IS_JS_ARRAY != 0 { js_array_len(o) } else { fa_len(store) }
+            if index >= n {
+                // A key below zero is a name, whose absence the protector says nothing about.
+                return if index != NOT_FOUND && config & LH_ALLOW_OUT_OF_BOUNDS != 0 && is_protector_intact(iso, R_NO_ELEMENTS_PROTECTOR) { iso.undefined() } else { NO_VAL }
+            }
+            if is_double_kind(kind) {
+                if !fda_is_hole(store, index) { return new_heap_number_or_smi(iso, store, index) }
+            } else {
+                let v = fa_get(store, index)
+                if v != iso.the_hole() { return v }
+            }
+            if config & LH_ALLOW_HOLE != 0 && is_protector_intact(iso, R_NO_ELEMENTS_PROTECTOR) { iso.undefined() } else { NO_VAL }
+        }
+        LH_INDEXED_STRING => {
+            if index < str_len(o) { return single_character_string(iso, char_at(o, index)) }
+            if index != NOT_FOUND && config & LH_ALLOW_OUT_OF_BOUNDS != 0 && is_protector_intact(iso, R_NO_ELEMENTS_PROTECTOR) { iso.undefined() } else { NO_VAL }
+        }
+        LH_CODE => {
+            if index == NOT_FOUND || config >> 6 != LC_SLOPPY_ARGUMENTS { return NO_VAL }
+            let e = element_entry(iso, o, index)
+            if e == NOT_FOUND { NO_VAL } else { element_get(iso, o, e) }
+        }
+        LH_SLOW | LH_PROXY => get_object_property(iso, o, key)?,
+        _ => NO_VAL,
+    }
+}
+/// What a FixedDoubleArray holds at `i`, which isn't a hole
+fn new_heap_number_or_smi(iso: Iso, store: Val, i: u64) -> Val needs { Rt } { fda_get_value(iso, store, i) }
+
+/// The handler for a map in a feedback slot that isn't megamorphic, or CLEARED
+@inline(always)
+fn find_handler_for_map(iso: Iso, fv: Val, slot: u64, m: Val) -> MaybeVal needs { std.Unsafe } {
+    let a = feedback_get(fv, slot)
+    if a.bits == m.bits | 2 { return feedback_get(fv, slot + 1) }
+    if a.is_strong() && has_type(a.val(), WEAK_FIXED_ARRAY_TYPE) { return handler_in_array(a.val(), m) }
+    CLEARED
+}
+fn handler_in_array(array: Val, m: Val) -> MaybeVal needs { std.Unsafe } {
+    let i: u64 = 0
+    while i < fa_len(array) {
+        if wfa_get(array, i).bits == m.bits | 2 { return wfa_get(array, i + 1) }
+        i += 2
+    }
+    CLEARED
+}
+@inline(always)
+fn map_of(iso: Iso, v: Val) -> Val needs { std.Unsafe } { if v.is_smi() { iso.root(R_HEAP_NUMBER_MAP) } else { v.map() } }
+
+/// LoadIC: `name` is an internalized string or a symbol. `receiver` differs from `o` for super properties.
+@inline(never)
+pub fn load_with_receiver(iso: Iso, fv: Val, slot: u64, receiver: Val, o: Val, name: Val, kind: u32) -> Val needs { Rt } fails { JsThrow } {
+    if fv != iso.undefined() {
+        let m = map_of(iso, o)
+        let h = find_handler_for_map(iso, fv, slot, m)
+        if h.is_cleared() && feedback_get(fv, slot) == iso.root(R_MEGAMORPHIC_SYMBOL).strong() { h = stub_cache_get(iso, ISO_LOAD_STUB_CACHE, name, m) }
+        if !h.is_cleared() {
+            let v = load_with_handler(iso, h, receiver, o, name)?
+            if v != NO_VAL { return v }
+        }
+    }
+    let ic = new_ic(iso, fv, slot, kind)
+    ic.load(o, name, receiver)?
+}
+pub fn load_ic(iso: Iso, fv: Val, slot: u64, o: Val, name: Val) -> Val needs { Rt } fails { JsThrow } { load_with_receiver(iso, fv, slot, o, o, name, SLOT_LOAD_PROPERTY)? }
+/// LoadSuperIC
+pub fn load_super_ic(iso: Iso, fv: Val, slot: u64, receiver: Val, o: Val, name: Val) -> Val needs { Rt } fails { JsThrow } { load_with_receiver(iso, fv, slot, receiver, o, name, SLOT_LOAD_PROPERTY)? }
+
+/// LoadGlobalIC, but for what `cached_global` does
+pub fn load_global_ic(iso: Iso, fv: Val, slot: u64, name: Val, inside_typeof: bool) -> Val needs { Rt } fails { JsThrow } {
+    let kind = if inside_typeof { SLOT_LOAD_GLOBAL_INSIDE_TYPEOF } else { SLOT_LOAD_GLOBAL_NOT_INSIDE_TYPEOF }
+    if fv != iso.undefined() {
+        let cached = cached_global(iso, fv, slot)
+        if cached != NO_VAL { return cached }
+        let a = feedback_get(fv, slot)
+        if a.is_smi() { return context_load(iso, lexical_context(iso, a.val().usmi()), lexical_slot(a.val().usmi())) }
+        let h = feedback_get(fv, slot + 1)
+        if a.is_cleared() && h != iso.root(R_UNINITIALIZED_SYMBOL).strong() {
+            // LoadGlobalIC_TryHandlerCase: LoadHandler::LoadSlow looks for script variables too.
+            if h != handler_smi(LH_SLOW) {
+                let v = load_with_handler(iso, h, nc(iso, NC_GLOBAL_PROXY), global_object(iso), name)?
+                if v != NO_VAL { return v }
+            }
+        }
+    }
+    let ic = new_ic(iso, fv, slot, kind)
+    ic.load_global(name)?
+}
+/// The script context and the slot that ConfigureLexicalVarMode put in the feedback
+fn lexical_context(iso: Iso, bits: u64) -> Val needs { std.Unsafe } { sct_get(nc(iso, NC_SCRIPT_CONTEXT_TABLE), bits & ((1 << LEXICAL_CONTEXT_INDEX_BITS) - 1)) }
+fn lexical_slot(bits: u64) -> u64 { (bits >> LEXICAL_CONTEXT_INDEX_BITS) & ((1 << LEXICAL_SLOT_INDEX_BITS) - 1) }
+/// JSGlobalObject of the running native context
+pub fn global_object(iso: Iso) -> Val needs { std.Unsafe } { ctx_get(native_context(iso), EXTENSION_INDEX) }
+
+/// KeyedLoadIC and KeyedLoadIC_Megamorphic
+@inline(never)
+pub fn keyed_load_ic(iso: Iso, fv: Val, slot: u64, o: Val, key: Val) -> Val needs { Rt } fails { JsThrow } {
+    if fv != iso.undefined() {
+        let m = map_of(iso, o)
+        let a = feedback_get(fv, slot)
+        if a == iso.root(R_MEGAMORPHIC_SYMBOL).strong() {
+            let v = generic_keyed_load(iso, o, m, key)?
+            if v != NO_VAL { return v }
+        } else {
+            let h = find_handler_for_map(iso, fv, slot, m)
+            if !h.is_cleared() {
+                let v = load_element_with_handler(iso, h, o, key)?
+                if v != NO_VAL { return v }
+            } else if a.bits == key.bits && key.is_heap() && feedback_get(fv, slot + 1).is_strong() {
+                // KeyedLoadICPolymorphicName: always the same name
+                h = handler_in_array(feedback_get(fv, slot + 1).val(), m)
+                if !h.is_cleared() {
+                    let v = load_with_handler(iso, h, o, o, key)?
+                    if v != NO_VAL { return v }
+                }
+            }
+        }
+    }
+    let ic = new_ic(iso, fv, slot, SLOT_LOAD_KEYED)
+    ic.keyed_load(o, key)?
+}
+/// KeyedLoadICGeneric: elements by their kind, names through the stub cache
+fn generic_keyed_load(iso: Iso, o: Val, m: Val, key: Val) -> Val needs { Rt } fails { JsThrow } {
+    if o.is_smi() { return NO_VAL }
+    if key.is_smi() || is_heap_number(key) {
+        let t = map_type(m)
+        if is_string(o) { return load_element_with_handler(iso, handler_smi(LH_INDEXED_STRING), o, key)? }
+        if is_custom_elements_receiver_type(t) && !is_typed_array_or_rab_gsab_kind(map_elements_kind(m)) || !is_js_object(o) { return NO_VAL }
+        let kind = map_elements_kind(m)
+        let mode = if is_typed_array_or_rab_gsab_kind(kind) || may_read_holes(iso, m) { LH_ALLOW_OUT_OF_BOUNDS | LH_ALLOW_HOLE } else { 0 }
+        if is_sloppy_arguments_kind(kind) { return load_element_with_handler(iso, handler_smi(LH_CODE | (LC_SLOPPY_ARGUMENTS << 6)), o, key)? }
+        if kind == NO_ELEMENTS || is_string_wrapper_kind(kind) { return NO_VAL }
+        return load_element_with_handler(iso, handler_smi(load_element_handler(kind, t == JS_ARRAY_TYPE, mode)), o, key)?
+    }
+    if !is_symbol(key) && !is_internalized(key) || key_of_name(iso, key).is_element() { return NO_VAL }
+    let h = stub_cache_get(iso, ISO_LOAD_STUB_CACHE, key, m)
+    if h.is_cleared() { NO_VAL } else { load_with_handler(iso, h, o, o, key)? }
+}
+
+// ---- stores
+
+/// Whether a field with this representation and type can take `v` as it is
+fn field_can_hold(d: Val, i: u64, x: Details, v: Val) -> bool needs { std.Unsafe } {
+    match x.representation() {
+        REP_TAGGED => true,
+        REP_SMI => v.is_smi(),
+        REP_DOUBLE => is_number(v),
+        REP_HEAP_OBJECT => v.is_heap() && field_type_contains(da_field_type(d, i), v),
+        _ => false,
+    }
+}
+/// HandleStoreICTransitionMapHandlerCase and OverwriteExistingFastDataProperty's part for new fields: `t` is the map with the property.
+fn store_transition_case(iso: Iso, o: Val, t: Val, v: Val, check_cell: bool) -> bool needs { Rt } {
+    if map_is_deprecated(t) || (check_cell && !map_validity_cell_is_valid(t)) { return false }
+    let d = map_descriptors(t)
+    let i = map_own_descriptors(t) - 1
+    let x = da_details(d, i)
+    if x.location() != LOCATION_FIELD || !field_can_hold(d, i, x, v) { return false }
+    if x.representation() != REP_DOUBLE && x.is_in_object() && map_instance_size_in_words(o.map()) == map_instance_size_in_words(t) && map_back_pointer(t) == o.map() {
+        set_map(iso, o, t)
+        store_field(iso, o, x.offset_in_words() * 8, v)
+        return true
+    }
+    migrate_to_map(iso, o, t)
+    write_to_field(iso, o, x, v)
+    true
+}
+/// HandleStoreICSmiHandlerCase of a field. A constant field that would change is a miss.
+fn store_field_case(iso: Iso, config: u32, o: Val, v: Val) -> bool needs { Rt } {
+    let i = ((config >> 6) & 0x3ff).to_u64()
+    let d = map_descriptors(o.map())
+    let x = da_details(d, i)
+    if !field_can_hold(d, i, x, v) { return false }
+    if config & H_KIND_MASK == SH_CONST_FIELD {
+        let old = raw_field(iso, o, x)
+        return if x.representation() == REP_DOUBLE { old.is_heap() && old.map() == iso.root(R_HEAP_NUMBER_MAP) && same_number_value(old.f64_at(HEAP_NUMBER_VALUE), number_value(v)) } else { old == v }
+    }
+    write_to_field(iso, o, x, v)
+    true
+}
+fn store_with_smi_handler(iso: Iso, config: u32, o: Val, name: Val, v: Val, f: OnFailure) -> bool needs { Rt } fails { JsThrow } {
+    match config & H_KIND_MASK {
+        SH_FIELD | SH_CONST_FIELD => store_field_case(iso, config, o, v),
+        SH_NORMAL => {
+            let d = property_dictionary(iso, o)
+            let e = nd_find(iso, d, name)
+            if e == NOT_FOUND { return false }
+            let x = nd_details(d, e)
+            if x.is_accessor() || x.is_read_only() || map_is_prototype(o.map()) { return false }
+            nd_set_value(iso, d, e, v)
+            true
+        }
+        SH_SLOW | SH_PROXY | SH_NATIVE_DATA_PROPERTY => {
+            let _ = set_property(iso, o, key_of_name(iso, name), v, f)?
+            true
+        }
+        _ => false,
+    }
+}
+fn call_setter(iso: Iso, setter: Val, receiver: Val, name: Val, v: Val, f: OnFailure) needs { Rt } fails { JsThrow } {
+    if is_callable(setter) { let _ = call(iso, setter, receiver, [v])? } else { let _ = failure(iso, f, .NoSetterInCallback, [name, receiver])? }
+}
+/// StoreGlobalIC_PropertyCellCase: whether the cell could take the value without a change of its type
+fn store_in_cell(iso: Iso, cell: Val, v: Val) -> bool needs { Rt } {
+    let x = cell_property_details(cell)
+    if x.is_read_only() || x.is_accessor() { return false }
+    let old = cell_value(cell)
+    if old == iso.root(R_PROPERTY_CELL_HOLE_VALUE) { return false }
+    match x.cell_type() {
+        CELL_MUTABLE => (),
+        CELL_CONSTANT_TYPE => if old.is_smi() != v.is_smi() || (old.is_heap() && (old.map() != v.map() || !map_is_stable(v.map()) && !is_heap_number(v))) { return false },
+        _ => return old == v,
+    }
+    store_field(iso, cell, PROPERTY_CELL_VALUE, v)
+    true
+}
+/// HandleStoreICHandlerCase
+fn store_with_handler(iso: Iso, h: MaybeVal, o: Val, name: Val, v: Val, own: bool, f: OnFailure) -> bool needs { Rt } fails { JsThrow } {
+    if h.is_smi() { return store_with_smi_handler(iso, h.val().usmi().to_u32(), o, name, v, f)? }
+    if h.is_cleared() { return false }
+    if h.is_weak() {
+        if is_map(h.val()) { return store_transition_case(iso, o, h.val(), v, !own) }
+        call_setter(iso, h.val().f(ACCESSOR_PAIR_SETTER), o, name, v, f)?
+        return true
+    }
+    let handler = h.val()
+    if !handler_is_valid(handler) { return false }
+    let config = handler.f(LOAD_HANDLER_SMI_HANDLER).usmi().to_u32()
+    if config & H_ACCESS_CHECK != 0 && !passes_access_check(iso, handler) { return false }
+    if config & H_LOOKUP_ON_START != 0 {
+        let d = property_dictionary(iso, o)
+        let e = nd_find(iso, d, name)
+        if e != NOT_FOUND {
+            let x = nd_details(d, e)
+            if x.is_accessor() || x.is_read_only() || map_is_prototype(o.map()) { return false }
+            nd_set_value(iso, d, e, v)
+            return true
+        }
+        if config & H_KIND_MASK == SH_NORMAL {
+            if !map_is_extensible(o.map()) || map_is_prototype(o.map()) || is_interesting_name(iso, name) { return false }
+            set_properties(iso, o, nd_add(iso, d, name, v, dictionary_details(KIND_DATA, NONE, CONST)))
+            return true
+        }
+    }
+    let data = handler.mf(LOAD_HANDLER_DATA1)
+    if data.is_cleared() { return false }
+    match config & H_KIND_MASK {
+        SH_ACCESSOR_FROM_PROTOTYPE => {
+            call_setter(iso, data.val(), o, name, v, f)?
+            true
+        }
+        SH_GLOBAL_PROXY => store_in_cell(iso, data.val(), v),
+        SH_SLOW | SH_PROXY => {
+            let _ = set_property(iso, o, key_of_name(iso, name), v, f)?
+            true
+        }
+        _ => false,
+    }
+}
+
+/// How a store reports that it can't: by the language mode of the slot, or of the running function without feedback.
+fn store_failure_mode(iso: Iso, fv: Val, slot: u64, sloppy_kind: u32) -> OnFailure needs { std.Unsafe } {
+    let strict = if fv == iso.undefined() { sfi_is_strict(function_shared(frame_function(iso.g(ISO_FRAME)))) } else { feedback_kind(iso, fv, slot) != sloppy_kind }
+    if strict { .Throw } else { .ReturnFalse }
+}
+/// StoreIC
+@inline(never)
+pub fn store_ic(iso: Iso, fv: Val, slot: u64, o: Val, name: Val, v: Val) needs { Rt } fails { JsThrow } {
+    let f = store_failure_mode(iso, fv, slot, SLOT_SET_NAMED_SLOPPY)
+    if fv != iso.undefined() {
+        let m = map_of(iso, o)
+        let h = find_handler_for_map(iso, fv, slot, m)
+        if h.is_cleared() && feedback_get(fv, slot) == iso.root(R_MEGAMORPHIC_SYMBOL).strong() { h = stub_cache_get(iso, ISO_STORE_STUB_CACHE, name, m) }
+        if !h.is_cleared() && store_with_handler(iso, h, o, name, v, false, f)? { return }
+    }
+    let ic = new_ic(iso, fv, slot, if f == .Throw { SLOT_SET_NAMED_STRICT } else { SLOT_SET_NAMED_SLOPPY })
+    ic.store(o, name, v, f)?
+}
+/// StoreGlobalIC
+@inline(never)
+pub fn store_global_ic(iso: Iso, fv: Val, slot: u64, name: Val, v: Val) needs { Rt } fails { JsThrow } {
+    let f = store_failure_mode(iso, fv, slot, SLOT_STORE_GLOBAL_SLOPPY)
+    if fv != iso.undefined() {
+        let a = feedback_get(fv, slot)
+        if a.is_smi() {
+            if a.val().usmi() >> 30 == 0 { return context_store(iso, lexical_context(iso, a.val().usmi()), lexical_slot(a.val().usmi()), v) }
+        } else if a.is_weak() {
+            if store_in_cell(iso, a.val(), v) { return }
+        } else if a.is_cleared() && feedback_get(fv, slot + 1) != iso.root(R_UNINITIALIZED_SYMBOL).strong() && feedback_get(fv, slot + 1) != handler_smi(SH_SLOW) {
+            if store_with_handler(iso, feedback_get(fv, slot + 1), global_object(iso), name, v, false, f)? { return }
+        }
+    }
+    let ic = new_ic(iso, fv, slot, if f == .Throw { SLOT_STORE_GLOBAL_STRICT } else { SLOT_STORE_GLOBAL_SLOPPY })
+    ic.store_global(name, v, f)?
+}
+/// DefineNamedOwnIC
+@inline(never)
+pub fn define_named_own_ic(iso: Iso, fv: Val, slot: u64, o: Val, name: Val, v: Val) needs { Rt } fails { JsThrow } {
+    if fv != iso.undefined() {
+        let m = map_of(iso, o)
+        let h = find_handler_for_map(iso, fv, slot, m)
+        if h.is_cleared() && feedback_get(fv, slot) == iso.root(R_MEGAMORPHIC_SYMBOL).strong() { h = stub_cache_get(iso, ISO_DEFINE_OWN_STUB_CACHE, name, m) }
+        if !h.is_cleared() && h != handler_smi(SH_SLOW) && store_with_handler(iso, h, o, name, v, true, .Throw)? { return }
+    }
+    let ic = new_ic(iso, fv, slot, SLOT_DEFINE_NAMED_OWN)
+    ic.store(o, name, v, .Throw)?
+}
+
+/// StoreFastElementIC: an element of fast or typed elements. False when the kind of the elements would have to change.
+@overflow(wrap)
+fn store_fast_element(iso: Iso, config: u32, o: Val, key: Val, v0: Val) -> bool needs { Rt } fails { JsThrow } {
+    if !key.is_smi() || key.smi() < 0 { return false }
+    let kind = (config >> SH_ELEMENTS_KIND_SHIFT).to_u8()
+    let mode = (config >> 6) & 3
+    let i = key.usmi()
+    let v = v0
+    if is_typed_array_or_rab_gsab_kind(kind) {
+        if is_bigint_typed_kind(kind) || !(is_number(v) || v == iso.undefined()) { return false }
+        let n = typed_length_or_out_of_bounds(o)
+        if n == OUT_OF_BOUNDS || i >= n { return n != OUT_OF_BOUNDS && mode == STORE_IGNORE_TYPED_ARRAY_OOB }
+        typed_set(o, i, v)
+        return true
+    }
+    if is_smi_kind(kind) && !v.is_smi() || is_double_kind(kind) && !is_number(v) || is_any_nonextensible_kind(kind) && kind != PACKED_NONEXTENSIBLE_ELEMENTS && kind != HOLEY_NONEXTENSIBLE_ELEMENTS && kind != PACKED_SEALED_ELEMENTS && kind != HOLEY_SEALED_ELEMENTS { return false }
+    let js_array = config & SH_IS_JS_ARRAY != 0
+    let e = js_elements(o)
+    let n = if js_array { js_array_len(o) } else { fa_len(e) }
+    if i >= n {
+        if mode != STORE_GROW_AND_HANDLE_COW || !js_array || i != n || !is_fast_kind(kind) { return false }
+        // CheckForCapacityGrow. A store further out makes the array holey, which needs another map.
+        if i >= fa_len(e) || e.map() == iso.root(R_FIXED_COW_ARRAY_MAP) { return false }
+        if is_double_kind(kind) { fda_set_value(iso, e, i, v) } else { fa_set(iso, e, i, v) }
+        set_js_array_len(iso, o, i + 1)
+        return true
+    }
+    if is_double_kind(kind) {
+        fda_set_value(iso, e, i, v)
+        return true
+    }
+    // A hole in elements that can't be extended is not a place for a new element.
+    if is_any_nonextensible_kind(kind) && fa_get(e, i) == iso.the_hole() { return false }
+    if e.map() == iso.root(R_FIXED_COW_ARRAY_MAP) {
+        if mode != STORE_GROW_AND_HANDLE_COW && mode != STORE_HANDLE_COW { return false }
+        ensure_writable_elements(iso, o)
+    }
+    fa_set(iso, js_elements(o), i, v)
+    true
+}
+/// KeyedStoreIC with the handler for an element
+fn store_element_with_handler(iso: Iso, h0: MaybeVal, o: Val, key: Val, v: Val, f: OnFailure) -> bool needs { Rt } fails { JsThrow } {
+    if !h0.is_smi() && !h0.is_strong() { return false }
+    let h = h0.val()
+    let transition = CLEARED
+    if h.is_heap() {
+        if !handler_is_valid(h) { return false }
+        transition = h.mf(LOAD_HANDLER_DATA1)
+        h = h.f(LOAD_HANDLER_SMI_HANDLER)
+    }
+    let config = h.usmi().to_u32()
+    match config & H_KIND_MASK {
+        SH_ELEMENT => store_fast_element(iso, config, o, key, v)?,
+        SH_ELEMENTS_TRANSITION => {
+            if !transition.is_weak() || map_is_deprecated(transition.val()) || !key.is_smi() || key.smi() < 0 { return false }
+            let kind = map_elements_kind(transition.val())
+            if key.usmi() >= js_elements_length(o) { return false }
+            transition_elements_kind(iso, o, kind)
+            o.map() == transition.val() && store_fast_element(iso, (config & ~(H_KIND_MASK | (0xff << SH_ELEMENTS_KIND_SHIFT))) | SH_ELEMENT | (kind.to_u32() << SH_ELEMENTS_KIND_SHIFT), o, key, v)?
+        }
+        SH_SLOPPY_ARGUMENTS => {
+            if !key.is_smi() || key.smi() < 0 { return false }
+            let e = element_entry(iso, o, key.usmi())
+            if e == NOT_FOUND || js_elements(o).map() == iso.root(R_FIXED_COW_ARRAY_MAP) { return false }
+            element_set(iso, o, e, v)
+            true
+        }
+        SH_SLOW | SH_PROXY => {
+            let _ = set_object_property(iso, o, key, v, f)?
+            true
+        }
+        _ => false,
+    }
+}
+fn js_elements_length(o: Val) -> u64 needs { std.Unsafe } { if is_js_array(o) { js_array_len(o) } else { fa_len(js_elements(o)) } }
+
+/// KeyedStoreIC and KeyedStoreIC_Megamorphic
+@inline(never)
+pub fn keyed_store_ic(iso: Iso, fv: Val, slot: u64, o: Val, key: Val, v: Val) needs { Rt } fails { JsThrow } {
+    let f = store_failure_mode(iso, fv, slot, SLOT_SET_KEYED_SLOPPY)
+    if fv != iso.undefined() && o.is_heap() {
+        let m = o.map()
+        let a = feedback_get(fv, slot)
+        if a == iso.root(R_MEGAMORPHIC_SYMBOL).strong() {
+            if generic_keyed_store(iso, o, m, key, v, f)? { return }
+        } else {
+            let h = find_handler_for_map(iso, fv, slot, m)
+            if !h.is_cleared() {
+                if store_element_with_handler(iso, h, o, key, v, f)? { return }
+            } else if a.bits == key.bits && key.is_heap() && feedback_get(fv, slot + 1).is_strong() {
+                h = handler_in_array(feedback_get(fv, slot + 1).val(), m)
+                if !h.is_cleared() && store_with_handler(iso, h, o, key, v, false, f)? { return }
+            }
+        }
+    }
+    let ic = new_ic(iso, fv, slot, if f == .Throw { SLOT_SET_KEYED_STRICT } else { SLOT_SET_KEYED_SLOPPY })
+    ic.keyed_store(o, key, v, f)?
+}
+/// KeyedStoreGenericGenerator
+fn generic_keyed_store(iso: Iso, o: Val, m: Val, key: Val, v: Val, f: OnFailure) -> bool needs { Rt } fails { JsThrow } {
+    if !is_js_object(o) { return false }
+    if key.is_smi() {
+        let t = map_type(m)
+        let kind = map_elements_kind(m)
+        if is_custom_elements_receiver_type(t) && !is_typed_array_or_rab_gsab_kind(kind) { return false }
+        if !is_fast_kind(kind) && !is_typed_array_or_rab_gsab_kind(kind) { return false }
+        let js_array = t == JS_ARRAY_TYPE
+        // Only elements that are there: then neither the prototypes nor the length matter.
+        if element_entry(iso, o, key.usmi()) == NOT_FOUND { return false }
+        return store_fast_element(iso, SH_ELEMENT | (STORE_HANDLE_COW << 6) | (if js_array { SH_IS_JS_ARRAY } else { 0 }) | (kind.to_u32() << SH_ELEMENTS_KIND_SHIFT), o, key, v)?
+    }
+    if !is_name(key) || !is_symbol(key) && !is_internalized(key) || key_of_name(iso, key).is_element() { return false }
+    let h = stub_cache_get(iso, ISO_STORE_STUB_CACHE, key, m)
+    !h.is_cleared() && store_with_handler(iso, h, o, key, v, false, f)?
+}
+/// StoreInArrayLiteralIC
+@inline(never)
+pub fn store_in_array_literal_ic(iso: Iso, fv: Val, slot: u64, a: Val, index: Val, v: Val) needs { Rt } fails { JsThrow } {
+    if fv != iso.undefined() {
+        let h = find_handler_for_map(iso, fv, slot, a.map())
+        if !h.is_cleared() && h != handler_smi(SH_SLOW) && store_element_with_handler(iso, h, a, index, v, .Throw)? { return }
+    }
+    let ic = new_ic(iso, fv, slot, SLOT_STORE_IN_ARRAY_LITERAL)
+    ic.store_in_array_literal(a, index, v)?
+}
+/// DefineKeyedOwnIC. With DefineKeyedOwnPropertyFlag::kSetFunctionName the value is a function that gets the key as its name.
+@inline(never)
+pub fn define_keyed_own_ic(iso: Iso, fv: Val, slot: u64, o: Val, key: Val, v: Val, flags: u8) needs { Rt } fails { JsThrow } {
+    if flags & 1 != 0 { set_function_name(iso, v, to_property_key(iso, key)?, iso.root(R_EMPTY_STRING))? }
+    if fv != iso.undefined() && o.is_heap() && feedback_get(fv, slot).bits == key.bits && key.is_heap() && feedback_get(fv, slot + 1).is_strong() {
+        let h = handler_in_array(feedback_get(fv, slot + 1).val(), o.map())
+        if !h.is_cleared() && h != handler_smi(SH_SLOW) && store_with_handler(iso, h, o, key, v, true, .Throw)? { return }
+    }
+    let ic = new_ic(iso, fv, slot, SLOT_DEFINE_KEYED_OWN)
+    ic.define_keyed_own(o, key, v)?
+}
+/// KeyedHasIC: `key in o`. The caches of V8 only save the lookup.
+pub fn keyed_has_ic(iso: Iso, fv: Val, slot: u64, o: Val, key: Val) -> Val needs { Rt } fails { JsThrow } {
+    if !is_js_receiver(o) { return type_error<Val>(iso, .InvalidInOperatorUse, [key, o])? }
+    if fv != iso.undefined() && feedback_get(fv, slot) != iso.root(R_MEGAMORPHIC_SYMBOL).strong() { let _ = configure_megamorphic(iso, fv, slot, if is_name(key) { CHECK_PROPERTY } else { CHECK_ELEMENT }) }
+    iso.boolean(has_property(iso, o, key_from(iso, key)?)?)
+}
