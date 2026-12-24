@@ -11,9 +11,11 @@ const quote = (s) => '"' + s.replace(/[\\"]/g, '\\$&').replace(/\$/g, '$$$$').re
 const lines = (s) => s.split('\n').map((l) => `        ${quote(l)},\n`).join('');
 for (const name of process.argv.slice(2)) {
   const source = readFileSync(join(root, 'tools/builtins/scripts', name + '.js'), 'utf8').trimEnd();
-  vm.runInThisContext(source, { filename: `/${name}.js` });
+  // A realm of its own, without Node's globals
+  const realm = vm.createContext(vm.constants.DONT_CONTEXTIFY);
+  vm.runInContext(source, realm, { filename: `/${name}.js` });
   await new Promise((r) => setTimeout(r, 50));
-  const result = globalThis.result.split('\n').filter((l) => !/\(?node:|gen_scripts/.test(l)).join('\n');
+  const result = realm.result.split('\n').filter((l) => !/\(?node:|gen_scripts/.test(l)).join('\n');
   let out = `/// tools/builtins/scripts/${name}.js with the results of Node ${process.versions.node}, written by tools/builtins/gen_scripts.mjs.\nnamespace v8\n`;
   out += `\nfn ${name}_source() -> Vec<str> {\n    [\n${lines(source)}    ]\n}\nfn ${name}_result() -> Vec<str> {\n    [\n${lines(result)}    ]\n}\n`;
   for (const [label, stress] of [['', 0], [' under GC stress', 7]])

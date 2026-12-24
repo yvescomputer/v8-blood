@@ -96,6 +96,9 @@ pub const ISO_FLAGS: u64 = 0x10000
 pub const ISO_SIZE: u64 = 0x13000
 
 const REGISTER_STACK_BYTES: u64 = 0x100_0000
+/// What is left for building the error of a stack overflow
+const REGISTER_STACK_RESERVE: u64 = 0x1_0000
+const NATIVE_STACK_FACTOR: u64 = 8
 
 @inline(always)
 @overflow(wrap)
@@ -163,7 +166,7 @@ pub fn allocate_isolate_block() -> Iso needs { Rt } {
     let regs = page_map(REGISTER_STACK_BYTES)
     iso.s(ISO_REGISTERS_BASE, regs + REGISTER_STACK_BYTES)
     iso.s(ISO_REGISTERS_TOP, regs + REGISTER_STACK_BYTES)
-    iso.s(ISO_REGISTERS_LIMIT, regs)
+    iso.s(ISO_REGISTERS_LIMIT, regs + REGISTER_STACK_RESERVE)
     init_stub_caches(iso)
     iso
 }
@@ -181,17 +184,21 @@ pub fn enter_thread(iso: Iso) needs { Rt } {
     iso.s(ISO_STACK_START, base + size)
     // The main thread's stack size is the rlimit; it can be unlimited. Use at most 4 MB and leave a quarter of a small stack.
     let usable = if size / 4 * 3 > 0x40_0000 { 0x40_0000 } else { size / 4 * 3 }
-    // --stack-size, when it is given: its default is for V8's frames.
-    let wanted = flag_int(iso, FLAG_STACK_SIZE).to_u64() * 1024
     let limit = base + size - usable
+    // --stack-size, when it is given, is the size of the register stack, where the frames of JS functions are. Native frames of
+    // the parser and the builtins are a multiple of V8's, so the native stack gets NATIVE_STACK_FACTOR times as much.
     // StackGuard::ThreadLocal::Initialize: as V8 counts it, from here on.
-    if wanted != FLAG_DEFAULTS[FLAG_STACK_SIZE] * 1024 { limit = std.num.max(limit, current_sp(iso) - wanted) }
+    let wanted = flag_int(iso, FLAG_STACK_SIZE).to_u64() * 1024
+    if wanted != FLAG_DEFAULTS[FLAG_STACK_SIZE] * 1024 {
+        limit = std.num.max(limit, current_sp(iso) - wanted * NATIVE_STACK_FACTOR)
+        if wanted < REGISTER_STACK_BYTES - REGISTER_STACK_RESERVE { iso.s(ISO_REGISTERS_LIMIT, iso.g(ISO_REGISTERS_BASE) - wanted) }
+    }
     iso.s(ISO_STACK_LIMIT, limit)
 }
 
 pub fn free_isolate_block(iso: Iso) needs { Rt } {
     let _ = Sys.munmap(iso.g(ISO_STUBS), 4096)
-    let _ = Sys.munmap(iso.g(ISO_REGISTERS_LIMIT), REGISTER_STACK_BYTES)
+    let _ = Sys.munmap(iso.g(ISO_REGISTERS_BASE) - REGISTER_STACK_BYTES, REGISTER_STACK_BYTES)
     let _ = Sys.munmap(iso.addr, ISO_SIZE)
 }
 
@@ -213,9 +220,12 @@ pub fn stack_check(iso: Iso) needs { Rt } fails { JsThrow } {
 pub fn throw_stack_overflow(iso: Iso) needs { Rt } fails { JsThrow } {
     // Leave room for building the error.
     let limit = iso.g(ISO_STACK_LIMIT)
+    let registers_limit = iso.g(ISO_REGISTERS_LIMIT)
     iso.s(ISO_STACK_LIMIT, limit - 0x4_0000)
+    iso.s(ISO_REGISTERS_LIMIT, registers_limit - REGISTER_STACK_RESERVE)
     let e = new_error(iso, NC_RANGE_ERROR_FUNCTION, .StackOverflow, [])
     iso.s(ISO_STACK_LIMIT, limit)
+    iso.s(ISO_REGISTERS_LIMIT, registers_limit)
     throw(iso, e)?
 }
 
