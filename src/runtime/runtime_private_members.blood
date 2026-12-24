@@ -1,0 +1,96 @@
+/// Private names of objects by their description, for DevTools and the bytecode of a REPL.
+/// Port of the private member functions of V8 src/runtime/runtime-object.cc
+namespace v8
+
+@derive(Copy, Eq)
+enum PrivateMemberType {
+    Field
+    Accessor
+    Method
+}
+/// PrivateMember, the first one that was found, and how many there are. `key` is the private symbol of a field.
+struct PrivateMembers {
+    count: u64
+    type: PrivateMemberType
+    key: Val
+    value: Val
+}
+fn PrivateMembers.add(mut m: PrivateMembers, type: PrivateMemberType, key: Val, value: Val) {
+    if m.count == 0 {
+        m.type = type
+        m.key = key
+        m.value = value
+    }
+    m.count += 1
+}
+/// CollectPrivateMethodsAndAccessorsFromContext
+fn collect_from_class_context(iso: Iso, mut m: PrivateMembers, context: Val, name: Val, brand: Val, is_static: bool) needs { Rt } {
+    let s = ctx_scope_info(context)
+    let i = si_local_index(iso, s, name)
+    if i == NOT_FOUND { return }
+    let info = si_local_info(s, i)
+    if info.mode() < MODE_PRIVATE_METHOD || info.is_static() != is_static { return }
+    m.add(if info.mode() == MODE_PRIVATE_METHOD { .Method } else { .Accessor }, brand, ctx_get(context, si_context_header_length(s) + i))
+}
+/// CollectPrivateMembersFromReceiver
+fn collect_private_members(iso: Iso, o: Val, name: Val) -> PrivateMembers needs { Rt } fails { JsThrow } {
+    let m = PrivateMembers { count: 0, type: .Field, key: NO_VAL, value: NO_VAL }
+    let keys = own_keys(iso, o, PRIVATE_NAMES_ONLY, true)?
+    if is_js_function(o) && is_class_constructor(sfi_kind(function_shared(o))) && sfi_flags2(function_shared(o)) & SFI2_HAS_STATIC_PRIVATE_METHODS_OR_ACCESSORS != 0 {
+        collect_from_class_context(iso, mut m, function_context(o), name, o, true)
+    }
+    for i in 0..fa_len(keys) {
+        let symbol = fa_get(keys, i)
+        check(is_any_private_name(symbol), "a private name")
+        let value = get_property(iso, o, key_of_name(iso, symbol))?
+        if is_private_brand(symbol) {
+            collect_from_class_context(iso, mut m, value, name, symbol, false)
+        } else if string_equals(iso, symbol.f(SYMBOL_DESCRIPTION), name) {
+            m.add(.Field, symbol, value)
+        }
+    }
+    if m.count > 1 { throw(iso, new_error(iso, NC_ERROR_FUNCTION, .ConflictingPrivateName, [name]))? }
+    m
+}
+/// FindPrivateMembersFromReceiver
+fn find_private_member(iso: Iso, o: Val, name: Val) -> PrivateMembers needs { Rt } fails { JsThrow } {
+    if !is_js_receiver(o) { return type_error<PrivateMembers>(iso, .NonObjectPrivateNameAccess, [name, o])? }
+    let m = collect_private_members(iso, o, name)?
+    if m.count == 0 { throw(iso, new_error(iso, NC_ERROR_FUNCTION, .InvalidPrivateMemberRead, [name]))? }
+    m
+}
+fn runtime_has_private_member(iso: Iso, a: RuntimeArgs) -> Val needs { Rt } fails { JsThrow } {
+    if !is_js_receiver(a.arg(0)) { return type_error<Val>(iso, .InvalidInOperatorUse, [a.arg(1), a.arg(0)])? }
+    iso.boolean(collect_private_members(iso, a.arg(0), a.arg(1))?.count != 0)
+}
+fn runtime_get_private_member(iso: Iso, a: RuntimeArgs) -> Val needs { Rt } fails { JsThrow } {
+    let m = find_private_member(iso, a.arg(0), a.arg(1))?
+    if m.type != .Accessor { return m.value }
+    let getter = m.value.f(ACCESSOR_PAIR_GETTER)
+    if getter == iso.null() { throw(iso, new_error(iso, NC_ERROR_FUNCTION, .InvalidPrivateGetterAccess, [a.arg(1)]))? }
+    call(iso, getter, a.arg(0), [])?
+}
+fn runtime_set_private_member(iso: Iso, a: RuntimeArgs) -> Val needs { Rt } fails { JsThrow } {
+    let m = find_private_member(iso, a.arg(0), a.arg(1))?
+    match m.type {
+        .Field => {
+            let _ = set_property(iso, a.arg(0), key_of_name(iso, m.key), a.arg(2), .Throw)?
+            a.arg(2)
+        }
+        .Method => {
+            throw(iso, new_error(iso, NC_ERROR_FUNCTION, .InvalidPrivateMethodWrite, [a.arg(1)]))?
+            iso.undefined()
+        }
+        .Accessor => {
+            let setter = m.value.f(ACCESSOR_PAIR_SETTER)
+            if setter == iso.null() { throw(iso, new_error(iso, NC_ERROR_FUNCTION, .InvalidPrivateSetterAccess, [a.arg(1)]))? }
+            call(iso, setter, a.arg(0), [a.arg(2)])?
+        }
+    }
+}
+fn install_private_member_runtime(iso: Iso) needs { Rt } {
+    let e = entry_id()
+    set_runtime_function(iso, RT_HAS_PRIVATE_MEMBER, Sys.runtime_entry(e, |i, move a| js(i, try runtime_has_private_member(i, a))))
+    set_runtime_function(iso, RT_GET_PRIVATE_MEMBER, Sys.runtime_entry(e, |i, move a| js(i, try runtime_get_private_member(i, a))))
+    set_runtime_function(iso, RT_SET_PRIVATE_MEMBER, Sys.runtime_entry(e, |i, move a| js(i, try runtime_set_private_member(i, a))))
+}

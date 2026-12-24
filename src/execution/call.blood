@@ -18,10 +18,9 @@ pub fn call(iso: Iso, f: Val, receiver: Val, args: [Val]) -> Val needs { Rt } fa
     let t = instance_type(f)
     if t == JS_PROXY_TYPE { return call_proxy(iso, f, receiver, args)? }
     if t == JS_BOUND_FUNCTION_TYPE {
-        // Generate_CallBoundFunction
-        let bound = f.f(JS_BOUND_FUNCTION_BOUND_ARGUMENTS)
-        let all = prepend_arguments(bound, args)
-        return call(iso, f.f(JS_BOUND_FUNCTION_BOUND_TARGET_FUNCTION), f.f(JS_BOUND_FUNCTION_BOUND_THIS), all)?
+        // Generate_CallBoundFunctionImpl
+        let last = innermost_bound(f)
+        return call(iso, last.f(JS_BOUND_FUNCTION_BOUND_TARGET_FUNCTION), last.f(JS_BOUND_FUNCTION_BOUND_THIS), bound_arguments(f, args))?
     }
     if t == JS_WRAPPED_FUNCTION_TYPE { return call_wrapped_function(iso, f, receiver, args)? }
     if t == JS_API_OBJECT_TYPE { return call_api_object(iso, f, args)? }
@@ -110,9 +109,26 @@ fn stack_overflow_value(iso: Iso) -> Val needs { Rt } fails { JsThrow } {
     throw_stack_overflow(iso)?
     iso.undefined()
 }
-fn prepend_arguments(bound: Val, args: [Val]) -> Vec<Val> needs { std.Unsafe } {
+/// The last function of a chain of bound functions
+fn innermost_bound(f: Val) -> Val needs { std.Unsafe } {
+    let b = f
+    while has_type(b.f(JS_BOUND_FUNCTION_BOUND_TARGET_FUNCTION), JS_BOUND_FUNCTION_TYPE) { b = b.f(JS_BOUND_FUNCTION_BOUND_TARGET_FUNCTION) }
+    b
+}
+/// Generate_PushBoundArguments for a whole chain, whose calls take no space on V8's stack: the arguments of the last function are first.
+fn bound_arguments(f: Val, args: [Val]) -> Vec<Val> needs { std.Unsafe } {
+    let chain: Vec<Val> = []
+    let b = f
+    while has_type(b, JS_BOUND_FUNCTION_TYPE) {
+        chain.push(b.f(JS_BOUND_FUNCTION_BOUND_ARGUMENTS))
+        b = b.f(JS_BOUND_FUNCTION_BOUND_TARGET_FUNCTION)
+    }
     let all: Vec<Val> = []
-    for i in 0..fa_len(bound) { all.push(fa_get(bound, i)) }
+    let i = chain.len()
+    while i > 0 {
+        i -= 1
+        for j in 0..fa_len(chain[i]) { all.push(fa_get(chain[i], j)) }
+    }
     for a in args { all.push(a) }
     all
 }
@@ -125,8 +141,9 @@ fn call_proxy(iso: Iso, p: Val, receiver: Val, args: [Val]) -> Val needs { Rt } 
     call(iso, trap, handler, [target, receiver, js_array_from(iso, args)])?
 }
 /// Execution::New
-pub fn construct(iso: Iso, f: Val, args: [Val], new_target: Val) -> Val needs { Rt } fails { JsThrow } {
+pub fn construct(iso: Iso, f: Val, args: [Val], new_target0: Val) -> Val needs { Rt } fails { JsThrow } {
     stack_check(iso)?
+    let new_target = new_target0
     if !is_constructor(f) { return type_error<Val>(iso, .NotConstructor, [f])? }
     let t = instance_type(f)
     if t == JS_PROXY_TYPE {
@@ -139,9 +156,14 @@ pub fn construct(iso: Iso, f: Val, args: [Val], new_target: Val) -> Val needs { 
         return if is_js_receiver(r) { r } else { type_error<Val>(iso, .ProxyConstructNonObject, [r])? }
     }
     if t == JS_BOUND_FUNCTION_TYPE {
-        let target = f.f(JS_BOUND_FUNCTION_BOUND_TARGET_FUNCTION)
-        let all = prepend_arguments(f.f(JS_BOUND_FUNCTION_BOUND_ARGUMENTS), args)
-        return construct(iso, target, all, if new_target == f { target } else { new_target })?
+        // Generate_ConstructBoundFunction: a new.target that is one of the bound functions becomes the function in it.
+        let target = innermost_bound(f).f(JS_BOUND_FUNCTION_BOUND_TARGET_FUNCTION)
+        let b = f
+        while has_type(b, JS_BOUND_FUNCTION_TYPE) {
+            if new_target == b { new_target = b.f(JS_BOUND_FUNCTION_BOUND_TARGET_FUNCTION) }
+            b = b.f(JS_BOUND_FUNCTION_BOUND_TARGET_FUNCTION)
+        }
+        return construct(iso, target, bound_arguments(f, args), new_target)?
     }
     if t == JS_API_OBJECT_TYPE { return call_api_object(iso, f, args)? }
     if !is_js_function_type(t) { return unimplemented<Val>("constructing with ${instance_type_name(t)}") }
