@@ -157,7 +157,6 @@ Behaviour that is left out or done elsewhere:
 - Without Intl, methods like `Array.prototype.toLocaleString` pass no locale arguments on.
 - The `zipKeyed` helper has the type of the `zip` helper with keys, and `windows` keeps its window in a ring buffer.
 - The callbacks of an embedder that decide about code from strings are absent; only the flag of the context counts. There are no trace categories.
-- `%GetPrivateMember`, `%SetPrivateMember` and `%HasPrivateMember` are not there.
 
 ## Promises, collections, buffers, modules
 - Microtasks: one loop in Blood stands for the CSA builtin RunMicrotasks and the C++ entry around it. A queue that belongs to a context
