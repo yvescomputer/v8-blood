@@ -6,7 +6,7 @@ namespace v8.regexp
 
 /// `IrregexpInterpreter::Result`
 @derive(Copy, Eq)
-pub enum MatchResult { Failure, Success, Exception, Retry, FallbackToExperimental }
+pub enum MatchResult { Failure, Success, Exception, Retry, FallbackToExperimental, Terminated }
 
 /// Executable bytecode.
 pub struct Bytecode { pub code: Vec<u8> = [], pub words: Vec<u32> = [] }
@@ -144,14 +144,14 @@ priv fn in_special_class(c: u32, set: u32) -> bool {
 /// `backtrack_limit` 0 means no limit.
 pub fn raw_match<C: v8.strings.Unit + Copy>(
     code: [u32], subject: [C], mut scratch: MatchScratch, register_count: i32, start: i32, previous_char: u32
-    backtrack_limit: u32
+    backtrack_limit: u32, terminated: () -> bool
 ) -> MatchResult {
     let registers = std.mem.take(mut scratch.registers)
     let stack = std.mem.take(mut scratch.stack)
     registers.clear()
     for _ in 0..register_count { registers.push(-1) }
     if stack.len() == 0 { stack = Vec.filled(64, 0i32) }
-    let result = run(code, subject, mut registers, mut stack, start, previous_char, backtrack_limit)
+    let result = run(code, subject, mut registers, mut stack, start, previous_char, backtrack_limit, terminated)
     scratch.registers = registers
     scratch.stack = stack
     result
@@ -159,7 +159,7 @@ pub fn raw_match<C: v8.strings.Unit + Copy>(
 
 priv fn run<C: v8.strings.Unit + Copy>(
     code: [u32], subject: [C], mut registers: [i32], mut stack: Vec<i32>, start: i32, previous_char: u32
-    backtrack_limit: u32
+    backtrack_limit: u32, terminated: () -> bool
 ) -> MatchResult {
     let length = subject.len().to_i32()
     let pc: u64 = 0
@@ -232,6 +232,7 @@ priv fn run<C: v8.strings.Unit + Copy>(
                 if backtrack_count == backtrack_limit {
                     return if hi_i(insn) == RE_FALLBACK_TO_EXPERIMENTAL { .FallbackToExperimental } else { .Failure }
                 }
+                if backtrack_count & 0x3ff == 0 && terminated() { return .Terminated }
                 sp -= 1
                 pc = stack[sp].to_u64()
             }
@@ -539,13 +540,14 @@ pub fn interpreter_match<C: v8.strings.Unit + Copy>(
     code: Bytecode, subject: [C], mut scratch: MatchScratch, mut output: [i32], registers_per_match: i32
     register_count: i32, start: i32, unicode: bool, backtrack_limit: u32
 ) -> (MatchResult, i32) {
-    match_words(code.words, subject, mut scratch, mut output, registers_per_match, register_count, start, unicode, backtrack_limit)
+    match_words(code.words, subject, mut scratch, mut output, registers_per_match, register_count, start, unicode, backtrack_limit, || false)
 }
 
-/// The same for code that is kept outside of a `Bytecode`: its `words`.
+/// The same for code that is kept outside of a `Bytecode`: its `words`. `terminated` says from time to time whether something else ends the
+/// match. V8 answers all interrupts there; those after which the match goes on wait here until it is over.
 pub fn match_words<C: v8.strings.Unit + Copy>(
     words: [u32], subject: [C], mut scratch: MatchScratch, mut output: [i32], registers_per_match: i32
-    register_count: i32, start: i32, unicode: bool, backtrack_limit: u32
+    register_count: i32, start: i32, unicode: bool, backtrack_limit: u32, terminated: () -> bool
 ) -> (MatchResult, i32) {
     assert registers_per_match >= 2 && register_count >= registers_per_match
     let matches = output.len().to_i32() / registers_per_match
@@ -553,7 +555,7 @@ pub fn match_words<C: v8.strings.Unit + Copy>(
     let num_matches: i32 = 0
     while num_matches < matches {
         let previous_char: u32 = if position != 0 { unit_at(subject, position - 1) } else { '\n' }
-        let result = raw_match(words, subject, mut scratch, register_count, position, previous_char, backtrack_limit)
+        let result = raw_match(words, subject, mut scratch, register_count, position, previous_char, backtrack_limit, terminated)
         match result {
             .Success => {}
             .Failure => break
