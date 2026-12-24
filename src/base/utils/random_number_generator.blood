@@ -1,0 +1,148 @@
+/// Port of V8 src/base/utils/random-number-generator.cc, src/base/utils/random-number-generator.h
+namespace v8.base.utils
+
+/// xorshift128+. Not cryptographically secure; behind Math.random and V8's internal choices.
+@derive(Copy, Eq)
+pub struct RandomNumberGenerator { pub initial_seed: i64, state0: u64, state1: u64 }
+
+/// The state after `xor_shift128`, and its output.
+@inline
+@overflow(wrap)
+pub fn xor_shift128(mut state0: u64, mut state1: u64) -> u64 {
+    let s1 = state0
+    let s0 = state1
+    state0 = s0
+    s1 = s1 ^ (s1 << 23)
+    s1 = s1 ^ (s1 >> 17)
+    s1 = s1 ^ s0
+    s1 = s1 ^ (s0 >> 26)
+    state1 = s1
+    s0 + s1
+}
+
+/// Maps random bits to [0, 1).
+@inline
+pub fn random_to_double(random: u64) -> f64 { (random >> 11).to_f64() / 9007199254740992.0 }
+
+/// The finalizer of MurmurHash3.
+@overflow(wrap)
+pub fn murmur_hash3(h0: u64) -> u64 {
+    let h = h0
+    h = h ^ (h >> 33)
+    h *= 0xFF51_AFD7_ED55_8CCD
+    h = h ^ (h >> 33)
+    h *= 0xC4CE_B9FE_1A85_EC53
+    h ^ (h >> 33)
+}
+
+pub fn RandomNumberGenerator.new(seed: i64) -> RandomNumberGenerator {
+    let state0 = murmur_hash3(seed.to_u64())
+    let state1 = murmur_hash3(~state0)
+    assert state0 != 0 || state1 != 0
+    RandomNumberGenerator { initial_seed: seed, state0, state1 }
+}
+
+/// Seeds from the system's entropy.
+pub fn RandomNumberGenerator.from_entropy() -> RandomNumberGenerator needs { std.sys.Random } fails { std.os.Errno } {
+    let bytes = std.sys.Random.bytes(8)?
+    RandomNumberGenerator.new(std.bytes.load_u64_le(bytes, 0).to_i64())
+}
+
+pub fn RandomNumberGenerator.set_seed(mut r: RandomNumberGenerator, seed: i64) { r = RandomNumberGenerator.new(seed) }
+
+/// `bits` random bits, 1 to 32.
+pub fn RandomNumberGenerator.next(mut r: RandomNumberGenerator, bits: u64) -> i32 {
+    assert bits > 0 && bits <= 32
+    (xor_shift128(mut r.state0, mut r.state1) >> (64 - bits)).to_i32()
+}
+
+pub fn RandomNumberGenerator.next_int(mut r: RandomNumberGenerator) -> i32 { r.next(32) }
+
+/// A uniform number in `0..max`.
+pub fn RandomNumberGenerator.next_int_below(mut r: RandomNumberGenerator, max: i32) -> i32 {
+    assert max > 0
+    if (max & (max - 1)) == 0 { return ((max.to_i64() * r.next(31).to_i64()) >> 31).to_i32() }
+    while true {
+        let rnd = r.next(31)
+        let v = rnd % max
+        if std.i32.MAX - (rnd - v) >= max - 1 { return v }
+    }
+    0
+}
+
+pub fn RandomNumberGenerator.next_bool(mut r: RandomNumberGenerator) -> bool { r.next(1) != 0 }
+
+/// A uniform number in [0, 1).
+pub fn RandomNumberGenerator.next_double(mut r: RandomNumberGenerator) -> f64 { random_to_double(xor_shift128(mut r.state0, mut r.state1)) }
+
+pub fn RandomNumberGenerator.next_int64(mut r: RandomNumberGenerator) -> i64 { xor_shift128(mut r.state0, mut r.state1).to_i64() }
+
+pub fn RandomNumberGenerator.next_bytes(mut r: RandomNumberGenerator, mut buffer: [u8]) {
+    for i in 0..buffer.len() { buffer[i] = r.next(8).to_u8() }
+}
+
+/// The numbers below `max` that aren't in `set`.
+priv fn complement_sample(set: Set<u64>, max: u64) -> Vec<u64> {
+    let r: Vec<u64> = []
+    for i in 0..max {
+        if !set.contains(i) { r.push(i) }
+    }
+    r
+}
+
+/// `n` distinct numbers below `max`, in no particular order.
+pub fn RandomNumberGenerator.next_sample(mut r: RandomNumberGenerator, max: u64, n: u64) -> Vec<u64> {
+    assert n <= max
+    if n == 0 { return [] }
+    // Select or exclude, whichever takes fewer numbers.
+    let smaller_part = std.num.min(max - n, n)
+    let selected: Set<u64> = Set.new()
+    let counter: u64 = 0
+    while selected.len() != smaller_part && counter / 3 < smaller_part {
+        let _ = selected.insert((r.next_double() * max.to_f64()).to_u64())
+        counter += 1
+    }
+    if selected.len() != smaller_part { return r.next_sample_slow(max, n, selected) }
+    if smaller_part != n { return complement_sample(selected, max) }
+    selected.items_view().to_vec()
+}
+
+/// `next_sample` by listing all numbers and removing random ones; none are in `excluded`.
+pub fn RandomNumberGenerator.next_sample_slow(mut r: RandomNumberGenerator, max: u64, n: u64, excluded: Set<u64>) -> Vec<u64> {
+    assert max - excluded.len() >= n
+    let result = complement_sample(excluded, max)
+    let larger_part = std.num.max(max - n, n)
+    while result.len() != larger_part && result.len() > n {
+        let x = (r.next_double() * result.len().to_f64()).to_u64()
+        let last = result.len() - 1
+        result[x] = result[last]
+        result.truncate(last)
+    }
+    if result.len() == n { return result }
+    let set: Set<u64> = Set.new()
+    for i in 0..result.len() { let _ = set.insert(result[i]) }
+    complement_sample(set, max)
+}
+
+test "samples are distinct and in range" {
+    for seed in 0..20i64 {
+        let r = RandomNumberGenerator.new(seed)
+        for (max, n) in [(10u64, 3u64), (10, 8), (10, 10), (1000, 500), (1, 1), (5, 0)] {
+            for slow in 0..2 {
+                let none: Set<u64> = Set.new()
+                let s = if slow == 1 { r.next_sample_slow(max, n, none) } else { r.next_sample(max, n) }
+                assert s.len() == n
+                s.sort()
+                for i in 0..n { assert s[i] < max && (i == 0 || s[i - 1] < s[i]) }
+            }
+        }
+        for _i in 0..1000 {
+            let v = r.next_int_below(77)
+            assert v >= 0 && v < 77
+            let w = r.next_int_below(64)
+            assert w >= 0 && w < 64
+            let d = r.next_double()
+            assert d >= 0.0 && d < 1.0
+        }
+    }
+}

@@ -1,0 +1,190 @@
+/// Port of V8 src/strings/string-hasher.h, src/strings/string-hasher-inl.h, src/strings/string-hasher.cc, src/objects/name.h (the raw hash field's layout)
+namespace v8.strings
+
+/// The low two bits of a raw hash field.
+pub const HASH_FIELD_TYPE_INTEGER_INDEX: u32 = 0
+pub const HASH_FIELD_TYPE_HASH: u32 = 2
+pub const HASH_FIELD_TYPE_EMPTY: u32 = 3
+pub const HASH_FIELD_TYPE_BITS: u32 = 2
+priv const ARRAY_INDEX_VALUE_BITS: u32 = 24
+priv const ARRAY_INDEX_VALUE_MASK: u32 = 0xFF_FFFF
+priv const ARRAY_INDEX_HASH_SHIFT: u32 = 12
+priv const ARRAY_INDEX_LENGTH_SHIFT: u32 = 26
+priv const HASH_BITS_MAX: u32 = 0x3FFF_FFFF
+
+/// Array index strings this short keep their value in the hash field.
+pub const MAX_CACHED_ARRAY_INDEX_LENGTH: u32 = 7
+pub const MAX_ARRAY_INDEX: u64 = 0xFFFF_FFFE
+pub const MAX_ARRAY_INDEX_SIZE: u64 = 10
+pub const MAX_INTEGER_INDEX_SIZE: u64 = 16
+/// Longer strings hash to their length.
+pub const MAX_HASH_CALC_LENGTH: u64 = 16383
+
+/// When any of these bits is set, the hash field doesn't hold a cached array index.
+pub const DOES_NOT_CONTAIN_CACHED_ARRAY_INDEX_MASK: u32 = (~7u32 << 26) | 3
+
+/// Whether array indexes are scrambled with the seed (V8_ENABLE_SEEDED_ARRAY_INDEX_HASH), off by
+/// default as in V8's build.
+pub const SEEDED_ARRAY_INDEX_HASH: bool = false
+
+/// No string hashes to 0.
+priv const ZERO_HASH: u32 = 27
+
+@inline
+pub fn create_hash_field_value(hash: u32, field_type: u32) -> u32 { (hash << HASH_FIELD_TYPE_BITS) | field_type }
+
+@inline
+pub fn contains_cached_array_index(raw_hash_field: u32) -> bool { (raw_hash_field & DOES_NOT_CONTAIN_CACHED_ARRAY_INDEX_MASK) == 0 }
+
+@inline
+priv fn convert_raw_hash_to_usable_hash(raw: u32) -> u32 {
+    let hash = raw & HASH_BITS_MAX
+    if hash == 0 { ZERO_HASH } else { hash }
+}
+
+/// Whether all characters fit in one byte.
+pub fn is_only_8_bit<C: Unit + Copy>(s: [C]) -> bool {
+    if Unit.max_code<C>() <= 0xFF { return true }
+    let n = s.len()
+    let i: u64 = 0
+    while i + 8 <= n {
+        let bits: u32 = 0
+        for j in i..i + 8 { bits = bits | s[j].code() }
+        if bits > 0xFF { return false }
+        i += 8
+    }
+    while i < n {
+        if s[i].code() > 0xFF { return false }
+        i += 1
+    }
+    true
+}
+
+/// Hashes strings character by character, with the results of Jenkins's one-at-a-time hash.
+@derive(Copy)
+pub struct RunningStringHasher { running_hash: u32 }
+
+pub fn RunningStringHasher.new(seed: u32) -> RunningStringHasher { RunningStringHasher { running_hash: seed } }
+
+@overflow(wrap)
+pub fn RunningStringHasher.add_character(mut h: RunningStringHasher, c: u16) {
+    let r = h.running_hash + c.to_u32()
+    r += r << 10
+    h.running_hash = r ^ (r >> 6)
+}
+
+@overflow(wrap)
+pub fn RunningStringHasher.finalize(mut h: RunningStringHasher) -> u32 {
+    let r = h.running_hash
+    r += r << 3
+    r = r ^ (r >> 11)
+    r += r << 15
+    h.running_hash = r
+    convert_raw_hash_to_usable_hash(r)
+}
+
+/// The raw hash field of a string longer than `MAX_HASH_CALC_LENGTH`.
+pub fn get_trivial_hash(length: u64) -> u32 {
+    assert length > MAX_HASH_CALC_LENGTH && length <= HASH_BITS_MAX.to_u64()
+    create_hash_field_value(length.to_u32(), HASH_FIELD_TYPE_HASH)
+}
+
+/// Three rounds of xorshift and multiplication, which `unseed_array_index_value` undoes.
+@overflow(wrap)
+pub fn seed_array_index_value(value: u32, seed: v8.numbers.HashSeed) -> u32 {
+    let x = value
+    for m in [seed.m1, seed.m2, seed.m3] { x = ((x ^ (x >> ARRAY_INDEX_HASH_SHIFT)) * m) & ARRAY_INDEX_VALUE_MASK }
+    x ^ (x >> ARRAY_INDEX_HASH_SHIFT)
+}
+
+@overflow(wrap)
+pub fn unseed_array_index_value(value: u32, seed: v8.numbers.HashSeed) -> u32 {
+    let x = value
+    for m in [seed.m3_inv, seed.m2_inv, seed.m1_inv] { x = ((x ^ (x >> ARRAY_INDEX_HASH_SHIFT)) * m) & ARRAY_INDEX_VALUE_MASK }
+    x ^ (x >> ARRAY_INDEX_HASH_SHIFT)
+}
+
+/// The raw hash field of an array index with `length` digits: the length, the value's low 24 bits,
+/// and `HASH_FIELD_TYPE_INTEGER_INDEX`.
+pub fn make_array_index_hash(value: u32, length: u64, seed: v8.numbers.HashSeed) -> u32 {
+    assert length <= MAX_ARRAY_INDEX_SIZE
+    let v = if SEEDED_ARRAY_INDEX_HASH { seed_array_index_value(value, seed) } else { value }
+    ((v & ARRAY_INDEX_VALUE_MASK) << HASH_FIELD_TYPE_BITS) | (length.to_u32() << ARRAY_INDEX_LENGTH_SHIFT)
+}
+
+/// The array index in a raw hash field.
+pub fn decode_array_index_from_hash_field(raw_hash_field: u32, seed: v8.numbers.HashSeed) -> u32 {
+    let v = (raw_hash_field >> HASH_FIELD_TYPE_BITS) & ARRAY_INDEX_VALUE_MASK
+    if SEEDED_ARRAY_INDEX_HASH { unseed_array_index_value(v, seed) } else { v }
+}
+
+/// What a string of digits is.
+@derive(Copy, Eq)
+pub enum ParsedIndex {
+    /// Not a canonical integer up to 2^53 - 1.
+    None
+    /// At most 2^32 - 2.
+    ArrayIndex { value: u32 }
+    /// Larger than that.
+    IntegerIndex { value: u64 }
+}
+
+pub fn parse_index<C: Unit + Copy>(s: [C]) -> ParsedIndex {
+    let n = s.len()
+    if n == 0 || n > MAX_INTEGER_INDEX_SIZE { return .None }
+    let index: u64 = 0
+    for i in 0..n {
+        let d = s[i].code().wrapping_sub('0')
+        if d > 9 || (d == 0 && i == 0 && n > 1) { return .None }
+        index = 10 * index + d.to_u64()
+    }
+    if index <= MAX_ARRAY_INDEX { return .ArrayIndex { value: index.to_u32() } }
+    if index <= 9007199254740991 { return .IntegerIndex { value: index } }
+    .None
+}
+
+priv fn usable_rapid_hash<C: Unit + v8.third_party.rapidhash.HashUnit + Copy>(s: [C], seed: v8.numbers.HashSeed, one_byte: bool) -> u32 {
+    let len = if one_byte { s.len() } else { 2 * s.len() }
+    convert_raw_hash_to_usable_hash(v8.third_party.rapidhash.rapidhash(s, one_byte, len, seed.seed, seed.secrets).to_u32())
+}
+
+/// A string's raw hash field and whether its characters fit in one byte, or `.None` if that wasn't
+/// looked at.
+@derive(Copy, Eq)
+pub struct HashedString { raw_hash_field: u32, one_byte_content: Option<bool> }
+
+/// Hashes a string. One-byte and two-byte strings of the same characters hash the same.
+pub fn hash_sequential_string<C: Unit + v8.third_party.rapidhash.HashUnit + Copy>(s: [C], seed: v8.numbers.HashSeed) -> HashedString {
+    if s.len() > MAX_HASH_CALC_LENGTH { return HashedString { raw_hash_field: get_trivial_hash(s.len()), one_byte_content: .None } }
+    match parse_index(s) {
+        .ArrayIndex { value } => {
+            return HashedString { raw_hash_field: make_array_index_hash(value, s.len(), seed), one_byte_content: .Some(true) }
+        }
+        .IntegerIndex { .. } => {
+            let hash = create_hash_field_value(usable_rapid_hash(s, seed, true), HASH_FIELD_TYPE_INTEGER_INDEX)
+            // Don't let the hash look like a cached index: set a bit for a longer length.
+            if contains_cached_array_index(hash) { hash = hash | ((MAX_CACHED_ARRAY_INDEX_LENGTH + 1) << ARRAY_INDEX_LENGTH_SHIFT) }
+            return HashedString { raw_hash_field: hash, one_byte_content: .Some(true) }
+        }
+        .None => {}
+    }
+    let one_byte = is_only_8_bit(s)
+    HashedString { raw_hash_field: create_hash_field_value(usable_rapid_hash(s, seed, one_byte), HASH_FIELD_TYPE_HASH), one_byte_content: .Some(one_byte) }
+}
+
+test "array index hashes keep their value" {
+    for k in 0..200u64 {
+        let seed = v8.numbers.HashSeed.with_derived_secrets(k)
+        for i in 0..200u32 {
+            let v = i.wrapping_mul(0x9E37_79B9) & 0xFF_FFFF
+            assert unseed_array_index_value(seed_array_index_value(v, seed), seed) == v
+        }
+    }
+    let seed = v8.numbers.HashSeed.new(1)
+    let h = hash_sequential_string(b"1234567", seed)
+    assert contains_cached_array_index(h.raw_hash_field) && decode_array_index_from_hash_field(h.raw_hash_field, seed) == 1234567
+    assert parse_index(b"4294967294") == .ArrayIndex { value: 0xFFFF_FFFE }
+    assert parse_index(b"4294967295") == .IntegerIndex { value: 4294967295 }
+    assert parse_index(b"9007199254740991") == .IntegerIndex { value: 9007199254740991 }
+    assert parse_index(b"9007199254740992") == .None && parse_index(b"01") == .None
+}
