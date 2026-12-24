@@ -61,6 +61,31 @@
 - **Heap-free interfaces.** URI functions, number and BigInt parsing, JSON scanning and quoting work on slices and
   append to buffers. Whoever calls them flattens strings, throws the errors and allocates the results.
 - **The hash seed** is a value that the isolate owns, not a read-only root.
+- **JSON.** `JSON.parse` always uses the iterative parser. The strings of preallocated numbers are made when they are first asked for.
+
+## Strings, dates and regexps as builtins
+- **Intl is not ported** (todo). `toLocaleString` and its relatives give what Node gives for en-US, for Number, BigInt and Date, and only
+  without arguments that ask for something else: another locale or an option that needs Intl traps with "unimplemented". Temporal's
+  `toLocaleString` is that of a V8 built without Intl, which is `toString`. `toLocaleLowerCase` and `toLocaleUpperCase` ignore Turkish,
+  Azeri and Lithuanian rules.
+- **`localeCompare`** has no ICU. `src/strings/collation.blood` approximates the root collation: letters, accents, then case. Text outside Latin
+  scripts is compared by code point.
+- **Normalization and case mapping** use tables that `tools/strings/gen_unicode_text.py` makes from the UCD, where V8 asks ICU.
+- **String builder.** `StringBuilder` doubles its buffer; V8 makes a cons string of parts. `String.prototype.replace` of one character works
+  on the flat string, and names made by adding strings are internalized without the feedback cache.
+- **RegExp.** Patterns are always interpreted: there is no native regexp code and no tier-up. A replacement pattern is expanded for each match
+  instead of being compiled to parts. The code of the linear engine is not cached.
+
+## Temporal
+- V8 calls the Rust library `temporal_rs` and through it ICU4X. Neither is in the reference clone, so `src/temporal` implements the
+  proposal from its specification, with test262 and Node 26 as the judges of behaviour and of messages. `js-temporal-objects.cc` itself is ported.
+- An object has a ByteArray with the words of its value where V8 has a pointer to a Rust object. The time zone of a ZonedDateTime is a string next to it.
+  The instance types of the Temporal objects are at the end of the list.
+- Strings are parsed by the grammar of the specification, also where V8's status file expects a test to fail.
+- Time zones come from the system's TZif files, and their names and links from `tzdata.zi` and `zone.tab`, instead of ICU's `zoneinfo64`.
+- **Calendars.** The Chinese, the Korean and the Umm al-Qura years are tables that `tools/temporal/gen_calendar_tables.mjs` reads from Node, because
+  they follow astronomical data; outside of the tables and in the other calendars, arithmetic whose constants were checked against Node.
+  In the code a `Zone` carries the calendar of a ZonedDateTime.
 
 ## Front end (src/ast, src/parsing, src/strings, src/common/message-template.h)
 
@@ -154,7 +179,7 @@ Execution:
 - Interrupts are not polled and subjects cannot change representation during a match. The caller that owns the isolate has to add
   that when it exists; `MatchResult.Retry` is kept for it.
 - Atoms are searched with `v8.strings.StringSearch`, which is built for each search instead of kept in the isolate.
-- `RegExp` holds its own code. There is no compilation cache, no results cache and no tier-up, because all three live on the heap.
+- `RegExp` holds its own code. The compilation cache and the results cache are with the heap objects, in `src/objects/js_regexp.blood` and `src/builtins/regexp_match.blood`.
 - After a zero-length match at the end of a batch, `GlobalExecRunner` advances the index for every engine; V8 only does it for
   Irregexp and relies on the linear engine to do it.
 - The linear engine keeps thread state in pooled slots. The code fragments V8 passes as closures are the enum `NfaBody`.
@@ -223,7 +248,7 @@ information, no CET landing pads (`endbr64` emits nothing). Macros that exist on
   returns the stack pointer.
 - The defaults of `HeapLayout`, `IsolateLayout` and `RootLayout` repeat numbers of the runtime. `macro_assembler_layout_tests.blood` compares them.
 - Not connected yet: the heap does not allocate code objects from a `CodeRange`, the front end's scopes and literals do not become
-  heap objects (strings and BigInts do), and the regexp engine has no `JSRegExp`.
+  heap objects (strings and BigInts do).
 - The parser's strings are internalized when they are first asked for, not all at once after the parse.
 - Every BigInt operation has a `Processor` of its own, so the cached inverse of a divisor (`CachedMod`) does not last from one `%` to the next, and
   long operations are not interrupted.
