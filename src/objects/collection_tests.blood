@@ -1,0 +1,382 @@
+/// Tests of Map, Set, WeakMap, WeakSet and their iterators, of WeakRef and FinalizationRegistry.
+/// Cases from V8 test/unittests/objects/{weakmaps,weaksets,js-weak-refs}-unittest.cc and test/mjsunit/es6/{collections,collection-iterator}.js
+namespace v8
+
+fn new_collection(iso: Iso, slot: u64) -> Val needs { Rt } {
+    let c = new_js_object(iso, nc(iso, slot))
+    init_collection(iso, c)
+    c
+}
+/// What an iterator gives from here to its end.
+fn rest(iso: Iso, it: Val, values: bool) -> str needs { Rt } {
+    let out = ""
+    while collection_iterator_has_more(iso, it) {
+        out = "$out ${text_of(iso, collection_iterator_key(iso, it))}"
+        if values { out = "$out=${text_of(iso, collection_iterator_value(it))}" }
+        collection_iterator_move_next(it)
+    }
+    out
+}
+
+test "collection: Map and Set" { provide { std.Unsafe } { provide { Sys } {
+    with_realm(0) { iso =>
+        let m = new_collection(iso, NC_JS_MAP_FUN)
+        let s = new_collection(iso, NC_JS_SET_FUN)
+        let nan = new_number(iso, std.f64.NAN)
+        let o = new_object(iso)
+        for (k, v) in [(nan, 1i32), (new_heap_number(iso, -0.0), 2), (str(iso, "a"), 3), (o, 4), (iso.undefined(), 5), (smi(1), 6)] {
+            no_throw(iso, try js_map_set(iso, m, k, smi(v)))
+            no_throw(iso, try js_set_add(iso, s, k))
+        }
+        no_throw(iso, try js_map_set(iso, m, smi(0), smi(7)))
+        no_throw(iso, try js_set_add(iso, s, new_heap_number(iso, 1.0)))
+        assert js_collection_size(m) == 6 && js_collection_size(s) == 6
+        assert js_map_get(iso, m, new_number(iso, std.f64.NAN)) == smi(1)
+        assert js_map_get(iso, m, smi(0)) == smi(7) && js_map_get(iso, m, new_heap_number(iso, -0.0)) == smi(7)
+        assert js_map_get(iso, m, o) == smi(4) && js_map_get(iso, m, new_object(iso)) == iso.undefined()
+        assert js_collection_has(iso, s, new_heap_number(iso, 1.0)) && !js_collection_has(iso, s, str(iso, "1"))
+        // -0 is stored as 0.
+        let it = new_collection_iterator(iso, nc(iso, NC_MAP_KEY_VALUE_ITERATOR_MAP), collection_table(m), 0)
+        assert rest(iso, it, true) == " NaN=1 0=7 a=3 #<Object>=4 undefined=5 1=6"
+        assert js_collection_delete(iso, m, iso.undefined()) && !js_collection_delete(iso, m, iso.undefined())
+        assert js_collection_size(m) == 5
+        js_collection_clear(iso, m)
+        assert js_collection_size(m) == 0 && !js_collection_has(iso, m, o)
+    }
+} } }
+
+test "collection: iterators see changes made while iterating" { provide { std.Unsafe } { provide { Sys } {
+    with_realm(0) { iso =>
+        let s = new_collection(iso, NC_JS_SET_FUN)
+        for i in 0..5i32 { no_throw(iso, try js_set_add(iso, s, smi(i))) }
+        let it = new_collection_iterator(iso, nc(iso, NC_SET_VALUE_ITERATOR_MAP), collection_table(s), 0)
+        assert collection_iterator_has_more(iso, it)
+        collection_iterator_move_next(it)
+        // Deleted before and after the position, then added until the table is replaced.
+        assert js_collection_delete(iso, s, smi(0)) && js_collection_delete(iso, s, smi(2))
+        for i in 10..20i32 { no_throw(iso, try js_set_add(iso, s, smi(i))) }
+        assert it.f(JS_COLLECTION_ITERATOR_TABLE) != collection_table(s)
+        assert rest(iso, it, false) == " 1 3 4 10 11 12 13 14 15 16 17 18 19"
+        // Cleared and filled again: starts over with what is there now.
+        let again = new_collection_iterator(iso, nc(iso, NC_SET_VALUE_ITERATOR_MAP), collection_table(s), 0)
+        assert collection_iterator_has_more(iso, again)
+        collection_iterator_move_next(again)
+        js_collection_clear(iso, s)
+        no_throw(iso, try js_set_add(iso, s, smi(7)))
+        assert rest(iso, again, false) == " 7"
+        // Deleting so many that the table shrinks.
+        for i in 0..64i32 { no_throw(iso, try js_set_add(iso, s, smi(i))) }
+        let third = new_collection_iterator(iso, nc(iso, NC_SET_VALUE_ITERATOR_MAP), collection_table(s), 0)
+        for _ in 0..62 {
+            assert collection_iterator_has_more(iso, third)
+            assert js_collection_delete(iso, s, collection_iterator_key(iso, third))
+        }
+        assert rest(iso, third, false) == " 62 63"
+        assert oht_capacity(collection_table(s)) < 64
+    }
+} } }
+
+test "collection: WeakMapsTest.Weakness" { provide { std.Unsafe } { provide { Sys } {
+    with_realm(0) { iso =>
+        let roots = RootList.new(iso)
+        let m = roots.push(new_collection(iso, NC_JS_WEAK_MAP_FUN))
+        let k = roots.push(new_object(iso))
+        // Two chained entries, and a symbol.
+        let o = new_object(iso)
+        weak_collection_set(iso, roots.get(m), roots.get(k), o)
+        weak_collection_set(iso, roots.get(m), o, smi(23))
+        weak_collection_set(iso, roots.get(m), new_symbol(iso), smi(23))
+        assert ht_nof(collection_table(roots.get(m))) == 3
+        collect_garbage_without_stack(iso)
+        assert ht_nof(collection_table(roots.get(m))) == 2 && ht_nod(collection_table(roots.get(m))) == 1
+        let found = weak_collection_get(iso, roots.get(m), roots.get(k))
+        assert weak_collection_get(iso, roots.get(m), found) == smi(23)
+        roots.set(k, SMI_ZERO)
+        collect_garbage_without_stack(iso)
+        assert ht_nof(collection_table(roots.get(m))) == 0 && ht_nod(collection_table(roots.get(m))) == 3
+        roots.release(iso)
+    }
+} } }
+
+test "collection: WeakMapsTest.Shrinking and WeakSetsTest" { provide { std.Unsafe } { provide { Sys } {
+    with_realm(0) { iso =>
+        let roots = RootList.new(iso)
+        // V8 skips Shrinking, for the capacities in it, which are out of date.
+        for slot in [NC_JS_WEAK_MAP_FUN, NC_JS_WEAK_SET_FUN] {
+            let c = roots.push(new_collection(iso, slot))
+            for i in 0..32i32 { weak_collection_set(iso, roots.get(c), new_object(iso), if slot == NC_JS_WEAK_MAP_FUN { smi(i) } else { iso.boolean(true) }) }
+            assert hash_table_capacity(collection_table(roots.get(c))) >= 48
+            assert ht_nof(collection_table(roots.get(c))) == 32 && ht_nod(collection_table(roots.get(c))) == 0
+            collect_garbage_without_stack(iso)
+            assert ht_nof(collection_table(roots.get(c))) == 0 && ht_nod(collection_table(roots.get(c))) == 32
+        }
+        roots.release(iso)
+    }
+} } }
+
+test "collection: weak maps keep and drop entries in minor collections" { provide { std.Unsafe } { provide { Sys } {
+    with_realm(0) { iso =>
+        let roots = RootList.new(iso)
+        let m = roots.push(new_collection(iso, NC_JS_WEAK_MAP_FUN))
+        collect_garbage(iso, GC_FULL)
+        // WeakMapPromotionMarkCompact and WeakMapScavenge: the table is old, the keys and values are young.
+        let k = roots.push(new_object(iso))
+        weak_collection_set(iso, roots.get(m), roots.get(k), new_object(iso))
+        weak_collection_set(iso, roots.get(m), new_object(iso), new_object(iso))
+        for kind in [GC_MINOR, GC_FULL, GC_MINOR] {
+            iso.s(ISO_SKIP_STACK, 1)
+            collect_garbage(iso, kind)
+            iso.s(ISO_SKIP_STACK, 0)
+            verify_heap(iso, false)
+            assert is_js_receiver(weak_collection_get(iso, roots.get(m), roots.get(k)))
+            assert ht_nof(collection_table(roots.get(m))) == 1
+        }
+        assert weak_collection_delete(iso, roots.get(m), roots.get(k)) && !weak_collection_delete(iso, roots.get(m), roots.get(k))
+        assert weak_collection_get(iso, roots.get(m), roots.get(k)) == iso.the_hole()
+        weak_collection_set(iso, roots.get(m), roots.get(k), smi(9))
+        assert elements_text(iso, weak_collection_entries(iso, roots.get(m), 0)) == "#<Object>,9"
+        roots.release(iso)
+    }
+} } }
+
+test "collection: what can be held weakly" { provide { std.Unsafe } { provide { Sys } {
+    with_realm(0) { iso =>
+        let registered = new_symbol(iso)
+        registered.set_u32(SYMBOL_FLAGS, registered.u32_at(SYMBOL_FLAGS) | SYMBOL_IS_IN_PUBLIC_TABLE)
+        assert can_be_held_weakly(new_object(iso)) && can_be_held_weakly(new_symbol(iso)) && can_be_held_weakly(iso.root(R_TO_STRING_TAG_SYMBOL))
+        assert !can_be_held_weakly(registered) && !can_be_held_weakly(smi(1)) && !can_be_held_weakly(str(iso, "a")) && !can_be_held_weakly(iso.undefined())
+    }
+} } }
+
+// ---- WeakRef and FinalizationRegistry
+
+fn new_registry(iso: Iso) -> Val needs { Rt } {
+    let r = new_js_object(iso, nc(iso, NC_JS_FINALIZATION_REGISTRY_FUNCTION))
+    store_field(iso, r, JS_FINALIZATION_REGISTRY_NATIVE_CONTEXT, native_context(iso))
+    store_init(r, JS_FINALIZATION_REGISTRY_FLAGS, SMI_ZERO)
+    r
+}
+/// FinalizationRegistryRegister: the new cell, the head of the active ones.
+fn enroll(iso: Iso, registry: Val, target: Val, holdings: Val, token: Val) -> Val needs { Rt } {
+    finalization_registry_register(iso, registry, target, holdings, token)
+    registry.f(JS_FINALIZATION_REGISTRY_ACTIVE_CELLS)
+}
+/// VerifyWeakCellChain
+fn is_chain(iso: Iso, head: Val, cells: [Val], prev: u64, next: u64) -> bool needs { Rt } {
+    let at = head
+    let before = iso.undefined()
+    for c in cells {
+        if at != c || c.f(prev) != before { return false }
+        before = c
+        at = c.f(next)
+    }
+    at == iso.undefined()
+}
+fn active(iso: Iso, r: Val, cells: [Val]) -> bool needs { Rt } { is_chain(iso, r.f(JS_FINALIZATION_REGISTRY_ACTIVE_CELLS), cells, WEAK_CELL_PREV, WEAK_CELL_NEXT) }
+fn cleared(iso: Iso, r: Val, cells: [Val]) -> bool needs { Rt } { is_chain(iso, r.f(JS_FINALIZATION_REGISTRY_CLEARED_CELLS), cells, WEAK_CELL_PREV, WEAK_CELL_NEXT) }
+/// VerifyWeakCellKeyChain
+fn keyed(iso: Iso, r: Val, token: Val, cells: [Val]) -> bool needs { Rt } {
+    let m = r.f(JS_FINALIZATION_REGISTRY_KEY_MAP)
+    let hash = simple_or_existing_hash(iso, token)
+    if m == iso.undefined() || hash == NOT_FOUND { return cells.len() == 0 }
+    let head = simple_number_lookup(iso, m, hash.to_u32())
+    // A key without cells is not in the map.
+    if head == iso.the_hole() { return cells.len() == 0 }
+    is_chain(iso, head, cells, WEAK_CELL_KEY_LIST_PREV, WEAK_CELL_KEY_LIST_NEXT)
+}
+fn holdings_popped(iso: Iso, r: Val) -> Val needs { Rt } { pop_cleared_cell(iso, r).f(WEAK_CELL_HOLDINGS) }
+
+test "weak cells: register, with and without tokens" { provide { std.Unsafe } { provide { Sys } {
+    with_realm(0) { iso =>
+        let u = iso.undefined()
+        // TestRegister
+        let r = new_registry(iso)
+        let o = new_object(iso)
+        let c1 = enroll(iso, r, o, u, u)
+        assert active(iso, r, [c1]) && cleared(iso, r, [])
+        assert c1.f(WEAK_CELL_KEY_LIST_PREV) == u && c1.f(WEAK_CELL_KEY_LIST_NEXT) == u
+        let c2 = enroll(iso, r, o, u, u)
+        assert active(iso, r, [c2, c1]) && cleared(iso, r, [])
+        // TestRegisterWithKey
+        let q = new_registry(iso)
+        let t1 = new_object(iso)
+        let t2 = new_object(iso)
+        let d1 = enroll(iso, q, o, u, t1)
+        assert keyed(iso, q, t1, [d1]) && keyed(iso, q, t2, [])
+        let d2 = enroll(iso, q, o, u, t2)
+        assert keyed(iso, q, t1, [d1]) && keyed(iso, q, t2, [d2])
+        let d3 = enroll(iso, q, o, u, t1)
+        assert keyed(iso, q, t1, [d3, d1]) && keyed(iso, q, t2, [d2])
+        assert active(iso, q, [d3, d2, d1])
+    }
+} } }
+
+test "weak cells: nullify and pop" { provide { std.Unsafe } { provide { Sys } {
+    with_realm(0) { iso =>
+        let u = iso.undefined()
+        // TestWeakCellNullify1 and 2
+        for first in 0..2u64 {
+            let r = new_registry(iso)
+            let o = new_object(iso)
+            let c1 = enroll(iso, r, o, u, u)
+            let c2 = enroll(iso, r, o, u, u)
+            weak_cell_nullify(iso, if first == 0 { c1 } else { c2 })
+            assert finalization_registry_needs_cleanup(r)
+            assert if first == 0 { active(iso, r, [c2]) && cleared(iso, r, [c1]) } else { active(iso, r, [c1]) && cleared(iso, r, [c2]) }
+            weak_cell_nullify(iso, if first == 0 { c2 } else { c1 })
+            assert active(iso, r, []) && if first == 0 { cleared(iso, r, [c2, c1]) } else { cleared(iso, r, [c1, c2]) }
+        }
+        // TestJSFinalizationRegistryPopClearedCellHoldings1
+        let r = new_registry(iso)
+        let o = new_object(iso)
+        let c1 = enroll(iso, r, o, smi(1), u)
+        let c2 = enroll(iso, r, o, smi(2), u)
+        let c3 = enroll(iso, r, o, smi(3), u)
+        weak_cell_nullify(iso, c2)
+        weak_cell_nullify(iso, c3)
+        assert finalization_registry_needs_cleanup(r) && holdings_popped(iso, r) == smi(3)
+        assert c3.f(WEAK_CELL_PREV) == u && c3.f(WEAK_CELL_NEXT) == u
+        assert finalization_registry_needs_cleanup(r) && holdings_popped(iso, r) == smi(2)
+        assert c2.f(WEAK_CELL_PREV) == u && c2.f(WEAK_CELL_NEXT) == u && !finalization_registry_needs_cleanup(r)
+        weak_cell_nullify(iso, c1)
+        assert finalization_registry_needs_cleanup(r) && holdings_popped(iso, r) == smi(1) && !finalization_registry_needs_cleanup(r)
+        assert active(iso, r, []) && cleared(iso, r, [])
+        // TestJSFinalizationRegistryPopClearedCellHoldings2
+        let q = new_registry(iso)
+        let t = new_object(iso)
+        let d1 = enroll(iso, q, o, smi(1), t)
+        let d2 = enroll(iso, q, o, smi(2), t)
+        weak_cell_nullify(iso, d1)
+        weak_cell_nullify(iso, d2)
+        assert keyed(iso, q, t, [d2, d1])
+        assert holdings_popped(iso, q) == smi(2) && keyed(iso, q, t, [d1])
+        assert holdings_popped(iso, q) == smi(1) && keyed(iso, q, t, [])
+    }
+} } }
+
+test "weak cells: unregister" { provide { std.Unsafe } { provide { Sys } {
+    with_realm(0) { iso =>
+        let u = iso.undefined()
+        let o = new_object(iso)
+        let t1 = new_object(iso)
+        let t2 = new_object(iso)
+        // TestUnregisterActiveCells, TestUnregisterActiveAndClearedCells and TestRemoveUnregisterToken
+        for case in 0..3u64 {
+            let r = new_registry(iso)
+            let c1a = enroll(iso, r, o, u, t1)
+            let c1b = enroll(iso, r, o, u, t1)
+            let c2a = enroll(iso, r, o, u, t2)
+            let c2b = enroll(iso, r, o, u, t2)
+            assert active(iso, r, [c2b, c2a, c1b, c1a]) && cleared(iso, r, [])
+            if case == 0 {
+                assert finalization_registry_unregister(iso, r, t1)
+                assert keyed(iso, r, t1, []) && keyed(iso, r, t2, [c2b, c2a])
+                assert active(iso, r, [c2b, c2a]) && cleared(iso, r, [])
+                continue
+            }
+            weak_cell_nullify(iso, c2a)
+            assert active(iso, r, [c2b, c1b, c1a]) && cleared(iso, r, [c2a])
+            assert keyed(iso, r, t1, [c1b, c1a]) && keyed(iso, r, t2, [c2b, c2a])
+            if case == 1 {
+                assert finalization_registry_unregister(iso, r, t2)
+                assert active(iso, r, [c1b, c1a]) && cleared(iso, r, [])
+            } else {
+                assert finalization_registry_remove_unregister_token(iso, r, t2, true)
+                assert active(iso, r, [c2b, c1b, c1a]) && cleared(iso, r, [c2a])
+            }
+            assert keyed(iso, r, t1, [c1b, c1a]) && keyed(iso, r, t2, [])
+        }
+        // TestWeakCellUnregisterTwice, TestWeakCellUnregisterPopped, TestWeakCellUnregisterNonexistentKey
+        let r = new_registry(iso)
+        assert !finalization_registry_unregister(iso, r, t1)
+        let c = enroll(iso, r, o, u, t1)
+        assert active(iso, r, [c]) && keyed(iso, r, t1, [c])
+        assert finalization_registry_unregister(iso, r, t1) && !finalization_registry_unregister(iso, r, t1)
+        assert active(iso, r, []) && cleared(iso, r, []) && keyed(iso, r, t1, [])
+        weak_cell_nullify(iso, enroll(iso, r, o, smi(5), t1))
+        assert holdings_popped(iso, r) == smi(5) && keyed(iso, r, t1, [])
+        assert !finalization_registry_unregister(iso, r, t1) && active(iso, r, []) && cleared(iso, r, [])
+    }
+} } }
+
+test "weak refs: targets die, and are kept during a job" { provide { std.Unsafe } { provide { Sys } {
+    with_realm(0) { iso =>
+        let roots = RootList.new(iso)
+        let make = [GC_FULL, GC_MINOR]
+        for kind in make {
+            // TestJSWeakRef and TestJSWeakRefMinorGC. The target is not in the KeepDuringJob set.
+            let target = roots.push(new_object(iso))
+            let w = roots.push(new_js_object(iso, nc(iso, NC_JS_WEAK_REF_FUNCTION)))
+            store_field(iso, roots.get(w), JS_WEAK_REF_TARGET, roots.get(target))
+            collect_unseen(iso, kind)
+            assert roots.get(w).f(JS_WEAK_REF_TARGET) == roots.get(target)
+            roots.set(target, SMI_ZERO)
+            // An object that a minor collection marked is old then, and only a full one frees it.
+            collect_unseen(iso, GC_FULL)
+            assert roots.get(w).f(JS_WEAK_REF_TARGET) == iso.undefined()
+            assert weak_ref_deref(iso, roots.get(w)) == iso.undefined()
+        }
+        // A young target dies in a minor collection.
+        let young = roots.push(new_js_object(iso, nc(iso, NC_JS_WEAK_REF_FUNCTION)))
+        store_field(iso, roots.get(young), JS_WEAK_REF_TARGET, new_object(iso))
+        collect_unseen(iso, GC_MINOR)
+        assert roots.get(young).f(JS_WEAK_REF_TARGET) == iso.undefined()
+        // TestJSWeakRefKeepDuringJob
+        let w = roots.push(new_js_object(iso, nc(iso, NC_JS_WEAK_REF_FUNCTION)))
+        init_weak_ref(iso, roots.get(w), new_object(iso))
+        for _ in 0..2 {
+            collect_unseen(iso, GC_FULL)
+            assert is_js_receiver(weak_ref_deref(iso, roots.get(w)))
+            // deref puts it in the set again.
+            clear_kept_objects(iso)
+            assert is_js_receiver(weak_ref_deref(iso, roots.get(w)))
+        }
+        clear_kept_objects(iso)
+        collect_unseen(iso, GC_FULL)
+        assert weak_ref_deref(iso, roots.get(w)) == iso.undefined()
+        roots.release(iso)
+    }
+} } }
+/// A collection that does not look at the stack.
+fn collect_unseen(iso: Iso, kind: u64) needs { Rt } {
+    iso.s(ISO_SKIP_STACK, 1)
+    collect_garbage(iso, kind)
+    iso.s(ISO_SKIP_STACK, 0)
+    verify_heap(iso, false)
+}
+
+test "finalization registries: cleanup calls the callback" { provide { std.Unsafe } { provide { Sys } { provide { CallNatives } {
+    with_natives(0) { iso =>
+        let roots = RootList.new(iso)
+        let r = roots.push(new_registry(iso))
+        let f = roots.push(recorder(iso, iso.undefined()))
+        store_field(iso, roots.get(r), JS_FINALIZATION_REGISTRY_CLEANUP, roots.get(f))
+        let kept = roots.push(new_object(iso))
+        let token = roots.push(new_object(iso))
+        // UnregisterTokenHeapVerifier: two dead targets with the same token.
+        finalization_registry_register(iso, roots.get(r), new_object(iso), smi(1), roots.get(token))
+        finalization_registry_register(iso, roots.get(r), new_object(iso), smi(2), roots.get(token))
+        finalization_registry_register(iso, roots.get(r), roots.get(kept), smi(3), iso.undefined())
+        // A registry whose targets live is not scheduled.
+        let other = roots.push(new_registry(iso))
+        finalization_registry_register(iso, roots.get(other), roots.get(kept), smi(4), new_object(iso))
+        collect_unseen(iso, GC_FULL)
+        assert finalization_registry_needs_cleanup(roots.get(r)) && !finalization_registry_needs_cleanup(roots.get(other))
+        // The dead token of the other registry's cell is gone, and the cell is not.
+        assert roots.get(other).f(JS_FINALIZATION_REGISTRY_ACTIVE_CELLS).f(WEAK_CELL_UNREGISTER_TOKEN) == iso.undefined()
+        roots.set(token, SMI_ZERO)
+        collect_unseen(iso, GC_FULL)
+        let due = dequeue_dirty_finalization_registry(iso)
+        assert due == roots.get(r) && dequeue_dirty_finalization_registry(iso) == iso.undefined()
+        finalization_registry_set_scheduled(due, false)
+        no_throw(iso, try finalization_registry_cleanup(iso, due))
+        assert calls(iso, roots.get(f)) == 2 && !finalization_registry_needs_cleanup(due)
+        roots.set(kept, SMI_ZERO)
+        collect_unseen(iso, GC_FULL)
+        assert dequeue_dirty_finalization_registry(iso) != iso.undefined()
+        // Holdings are what the callback gets.
+        no_throw(iso, try finalization_registry_cleanup(iso, roots.get(r)))
+        assert calls(iso, roots.get(f)) == 3 && argument(iso, roots.get(f), 0) == smi(3)
+        roots.release(iso)
+    }
+} } } }
