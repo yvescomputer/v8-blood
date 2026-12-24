@@ -43,6 +43,8 @@
   correctly rounded, so the path makes no difference to their results. Node 26 has V8 14.6, from
   before that change: it differs by up to 4 units in the last place for some arguments. LLVM libc's error handling (errno, floating-point
   exceptions) and rounding modes other than to nearest are left out.
+- **pow.** By default V8 calls `std::pow` of the platform's library, whose results depend on the platform. Here it is always the pow of LLVM libc, which V8
+  takes with `--no-use-std-math-pow`. It can differ in the last place.
 - **BigInt.** The digits are 64 bits wide; there is no 32-bit configuration. Functions take slices, and a
   `Processor` owns scratch memory and the interrupt check, a function pointer instead of `Platform`. Karatsuba's
   recursion levels own their buffers instead of sharing one.
@@ -149,8 +151,13 @@ Behaviour that is left out or done elsewhere:
 
 ## Exceptions and d8 (`src/execution/message_object.blood`, `src/d8`, `src/extensions`)
 - A `JSMessageObject` is a FixedArray, and there is one message listener.
-- d8 has no Worker, so there is one isolate and one thread, and no `os`, `d8.dom`, `d8.serializer`, `d8.profiler`, `d8.log`, FastCAPI functions, interceptors,
-  `performance.measureMemory` or interactive shell. What needs a Worker traps with "unimplemented: Worker".
+- d8 has no `d8.profiler`, `d8.log`, FastCAPI functions, objects with interceptors, `os.system` or interactive shell. `console.profile` and
+  `gc({ type: 'major-snapshot' })` trap.
+- The isolate of a worker lives until the isolate that made it ends; V8 frees it with its JavaScript object.
+- `performance.measureMemory` infers the native context of an object from its map only, so more memory counts as shared and the ranges are wider than V8's.
+  Every request makes one collection of its own.
+- The serializer reads and writes objects property by property. Shared objects, shared strings and WebAssembly objects cannot be cloned.
+- A stack that `console.trace` prints shows every builtin as a `BuiltinExitFrame`, without the name in V8's list of builtins.
 - Access checks know the security tokens of realms and the policies of `d8.test`'s objects. The functions of d8 themselves do not check their receiver.
 - An external string has a copy of its characters, which it owns, and no resource object. Strings in the young generation can be externalized.
 - With `--mock-arraybuffer-allocator` a big buffer has 64 KB, as in V8; `--multi-mapped-mock-allocator` is not there.
@@ -188,7 +195,8 @@ Behaviour that is left out or done elsewhere:
   a task ran, before its microtasks, which gives the order that V8 has with a platform that posts during the collection.
 - A minor collection keeps what survived one collection; V8 needs two. With --handle-weak-ref-weakly-in-minor-gc d8's minor
   collection is a full one.
-- There is one thread: Atomics works with plain loads and stores, `Atomics.wait` can only time out, and there are no workers.
+- All waiters of `Atomics.wait` and `Atomics.waitAsync` in the process are in one list in the order in which they came; V8 has a list for each location.
+  Isolates share the state of the process by the address of a block, which a new isolate gets from the one that made it.
 - Builtins that V8 has twice (C++ and Torque, or fast and slow path with the same result) are here once.
 - Closures that promise builtins make (V8's Torque contexts) are builtin functions whose context holds the same slots.
 - Base64 and hex are decoded by the portable loops of simdutf, which V8 takes from third_party.
@@ -222,8 +230,8 @@ Stack depth: V8 compares the native stack pointer with a limit. Here:
 
 Execution:
 - The interpreter runs on u32 words; the bytecode is checked once when it is loaded instead of at each access.
-- Interrupts are not polled and subjects cannot change representation during a match. The caller that owns the isolate has to add
-  that when it exists; `MatchResult.Retry` is kept for it.
+- A match asks every 1024 backtracks whether it is to terminate. Other interrupts wait until it ends, and subjects cannot change representation
+  during a match, so nothing returns `MatchResult.Retry`.
 - Atoms are searched with `v8.strings.StringSearch`, which is built for each search instead of kept in the isolate.
 - `RegExp` holds its own code. The compilation cache and the results cache are with the heap objects, in `src/objects/js_regexp.blood` and `src/builtins/regexp_match.blood`.
 - After a zero-length match at the end of a batch, `GlobalExecRunner` advances the index for every engine; V8 only does it for

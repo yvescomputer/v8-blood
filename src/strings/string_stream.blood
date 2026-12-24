@@ -132,21 +132,24 @@ fn StringStream.print_mentioned_objects(mut s: StringStream) needs { Rt } {
         i += 1
     }
 }
-/// PrintFunction: the name under which a function is found on the receiver, and its own name if that is another
+/// PrintFunction and PrintPrototype: the name under which a function is found on the receiver, and its own name if that is another
 fn StringStream.print_function(mut s: StringStream, f: Val, receiver: Val) needs { Rt } {
     let iso = s.iso
     let own = sfi_name(iso, function_shared(f))
     let name = own
-    let print_own = !is_js_object(receiver)
-    let h = receiver
-    while is_js_object(h) {
-        let key = slow_reverse_lookup(iso, h, f)
-        if key != iso.undefined() {
-            print_own = str_len(own) != 0 && !(is_string(key) && string_equals_no_gc(own, key))
-            name = key
-            break
+    let print_own = false
+    // A derived constructor has the hole as its receiver before super().
+    if is_null_or_undefined(iso, receiver) || receiver == iso.the_hole() || has_type(receiver, JS_PROXY_TYPE) { print_own = true } else {
+        let h = if is_js_object(receiver) { receiver } else { map_prototype(prototype_chain_root_map(iso, if receiver.is_smi() { iso.root(R_HEAP_NUMBER_MAP) } else { receiver.map() })) }
+        while is_js_object(h) {
+            let key = slow_reverse_lookup(iso, h, f)
+            if key != iso.undefined() {
+                print_own = str_len(own) != 0 && !(is_string(key) && string_equals_no_gc(own, key))
+                name = key
+                break
+            }
+            h = map_prototype(h.map())
         }
-        h = map_prototype(h.map())
     }
     s.print_name(name)
     if print_own {
@@ -155,16 +158,79 @@ fn StringStream.print_function(mut s: StringStream, f: Val, receiver: Val) needs
         s.add(")")
     }
 }
-/// JSReceiver::SlowReverseLookup: the name of a property with this value, or undefined
+/// JSObject::SlowReverseLookup: the name of a property whose value is this heap object, or undefined
 fn slow_reverse_lookup(iso: Iso, o: Val, value: Val) -> Val needs { Rt } {
     let m = o.map()
-    if map_is_dictionary(m) { return iso.undefined() }
+    if map_is_dictionary(m) {
+        let global = has_type(o, JS_GLOBAL_OBJECT_TYPE)
+        let d = if global { global_dictionary(o) } else { property_dictionary(iso, o) }
+        let shape = if global { SHAPE_GLOBAL_DICTIONARY } else { SHAPE_NAME_DICTIONARY }
+        for e in 0..hash_table_capacity(d) {
+            let k = ht_key(d, shape, e)
+            if !ht_is_key(iso, k) { continue }
+            if (if global { gd_cell(d, e).f(PROPERTY_CELL_VALUE) } else { nd_value(d, e) }) == value { return if global { gd_cell(d, e).f(PROPERTY_CELL_NAME) } else { k } }
+        }
+        return iso.undefined()
+    }
     let d = map_descriptors(m)
     for i in 0..map_own_descriptors(m) {
         let details = da_details(d, i)
         if details.kind() == KIND_DATA && (if details.location() == LOCATION_FIELD { raw_field(iso, o, details) == value } else { da_value(d, i) == value.strong() }) { return da_key(d, i) }
     }
     iso.undefined()
+}
+
+// ---- the stack
+
+/// Isolate::PrintStack with kPrintStackConcise, JavaScriptFrame::Print and BuiltinExitFrame::Print of src/execution: every frame in a line.
+/// All builtins show as the C++ ones do in V8, because there is one kind of frame for them, and without the name in V8's list of builtins.
+pub fn print_stack(iso: Iso) -> str needs { Rt } {
+    let fp = iso.g(ISO_FRAME)
+    if fp == 0 { return "" }
+    let s = StringStream.new(iso, 1 << 20, false)
+    s.add("\n==== JS stack trace =========================================\n\n")
+    let index = 0u64
+    while fp != 0 {
+        let f = Val { bits: ld(fp - FRAME_FUNCTION) }
+        let kind = Val { bits: ld(fp + FRAME_RETURN) }.usmi().to_u32()
+        if kind & FRAME_TAIL_CALLS != 0 {
+            fp = ld(fp)
+            continue
+        }
+        let builtin = kind & FRAME_BUILTIN != 0
+        let receiver = Val { bits: ld(fp + FRAME_ARGUMENTS) }
+        let number = "$index"
+        while number.len() < 5 { number = " $number" }
+        s.add("$number: ")
+        if builtin { s.add("BuiltinExitFrame ") }
+        if kind & FRAME_CONSTRUCT != 0 { s.add("new ") }
+        s.print_function(f, receiver)
+        if !builtin {
+            s.add(" [${address_text(f)}]")
+            let script = function_shared(f).f(SHARED_FUNCTION_INFO_SCRIPT)
+            if has_type(script, SCRIPT_TYPE) {
+                ensure_source_positions(iso, function_shared(f))
+                let code = Val { bits: ld(fp - FRAME_BYTECODE_ARRAY) }
+                let offset = Val { bits: ld(fp - FRAME_BYTECODE_OFFSET) }.usmi()
+                let line = script_position_info(iso, script, bytecode_source_position(iso, code, offset), true).line + 1
+                s.add(" [")
+                s.print_name(script.f(SCRIPT_NAME))
+                s.add(":$line] [bytecode=${address_text(code)} offset=$offset]")
+            }
+        }
+        s.add("(this=")
+        s.print_object(receiver)
+        let argc = Val { bits: ld(fp - FRAME_ARGC) }.usmi()
+        for i in 1..argc + 1 {
+            s.add(",")
+            s.print_object(Val { bits: ld(fp + FRAME_ARGUMENTS + i * 8) })
+        }
+        s.add(")\n")
+        index += 1
+        fp = ld(fp)
+    }
+    s.add("=====================\n\n")
+    s.text()
 }
 
 /// ShortPrint
