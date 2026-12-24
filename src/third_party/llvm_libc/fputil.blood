@@ -1,0 +1,278 @@
+/// Port of LLVM libc src/__support/FPUtil/double_double.h, multiply_add.h, nearest_integer.h, polyeval.h, dyadic_float.h (128 bits), which V8 uses through src/base/ieee754.cc
+///
+/// This is the code path without fused multiply-add, as in V8's x64 builds, for rounding to nearest
+/// and without errno and floating-point exceptions. Products are never fused, so that results don't
+/// depend on the platform.
+namespace v8.third_party.llvm_libc
+
+/// The unevaluated sum of two doubles.
+@derive(Copy)
+priv struct DoubleDouble { lo: f64, hi: f64 }
+
+/// Entry `i` of a flat table of double-doubles.
+@inline(always)
+priv fn dd_at(t: [f64], i: u64) -> DoubleDouble { DoubleDouble { lo: t[2 * i], hi: t[2 * i + 1] } }
+
+/// `a + b` exactly, for |a| >= |b| or a = 0.
+@inline(always)
+priv fn exact_add(a: f64, b: f64) -> DoubleDouble {
+    let hi = a + b
+    let t = hi - a
+    DoubleDouble { hi, lo: b - t }
+}
+
+/// `a + b` exactly.
+@inline(always)
+priv fn exact_add_any(a: f64, b: f64) -> DoubleDouble {
+    let hi = a + b
+    let t1 = hi - a
+    let t2 = hi - t1
+    let t3 = b - t1
+    let t4 = a - t2
+    DoubleDouble { hi, lo: t3 + t4 }
+}
+
+/// `a + b`, for |a| >= |b|.
+@inline(always)
+priv fn dd_add(a: DoubleDouble, b: DoubleDouble) -> DoubleDouble {
+    let r = exact_add(a.hi, b.hi)
+    let lo = a.lo + b.lo
+    exact_add(r.hi, r.lo + lo)
+}
+
+@inline(always)
+priv fn dd_add_any(a: DoubleDouble, b: DoubleDouble) -> DoubleDouble {
+    let r = exact_add_any(a.hi, b.hi)
+    let lo = a.lo + b.lo
+    exact_add_any(r.hi, r.lo + lo)
+}
+
+/// `a + b`, for |a| >= |b|.
+@inline(always)
+priv fn dd_add_f(a: DoubleDouble, b: f64) -> DoubleDouble {
+    let r = exact_add(a.hi, b)
+    exact_add(r.hi, r.lo + a.lo)
+}
+
+@inline(always)
+priv fn f_add_dd(a: f64, b: DoubleDouble) -> DoubleDouble {
+    let r = exact_add(a, b.hi)
+    exact_add(r.hi, r.lo + b.lo)
+}
+
+/// 2^27 + 1 and 2^28 + 1: Veltkamp's constants that split off 26 and 25 high bits.
+priv const SPLIT_27: f64 = 134217729.0
+priv const SPLIT_28: f64 = 268435457.0
+
+@inline(always)
+priv fn split_by(a: f64, c: f64) -> DoubleDouble {
+    let t1 = c * a
+    let t2 = a - t1
+    let hi = t1 + t2
+    DoubleDouble { hi, lo: a - hi }
+}
+
+/// `a * b` by Dekker's algorithm, where `s` is `a` split and `c` splits `b`.
+@inline(always)
+priv fn exact_mult_split(s: DoubleDouble, a: f64, b: f64, c: f64) -> DoubleDouble {
+    let bs = split_by(b, c)
+    let hi = a * b
+    let t1 = s.hi * bs.hi - hi
+    let t2 = s.hi * bs.lo + t1
+    let t3 = s.lo * bs.hi + t2
+    DoubleDouble { hi, lo: s.lo * bs.lo + t3 }
+}
+
+/// `a * b` exactly, if nothing underflows.
+@inline(always)
+priv fn exact_mult(a: f64, b: f64) -> DoubleDouble { exact_mult_split(split_by(a, SPLIT_27), a, b, SPLIT_27) }
+
+@inline(always)
+priv fn quick_mult_f(a: f64, b: DoubleDouble) -> DoubleDouble {
+    let r = exact_mult(a, b.hi)
+    DoubleDouble { hi: r.hi, lo: a * b.lo + r.lo }
+}
+
+/// `a * b`, where `c` splits `b.hi`.
+@inline(always)
+priv fn quick_mult_by(a: DoubleDouble, b: DoubleDouble, c: f64) -> DoubleDouble {
+    let r = exact_mult_split(split_by(a.hi, SPLIT_27), a.hi, b.hi, c)
+    let t1 = a.hi * b.lo + r.lo
+    DoubleDouble { hi: r.hi, lo: a.lo * b.hi + t1 }
+}
+
+@inline(always)
+priv fn quick_mult(a: DoubleDouble, b: DoubleDouble) -> DoubleDouble { quick_mult_by(a, b, SPLIT_27) }
+
+/// `a * b + c`, for |c| >= |a * b|.
+@inline(always)
+priv fn dd_multiply_add(a: DoubleDouble, b: DoubleDouble, c: DoubleDouble) -> DoubleDouble { dd_add(c, quick_mult(a, b)) }
+
+/// `a / b`.
+@inline
+priv fn dd_div(a: DoubleDouble, b: DoubleDouble) -> DoubleDouble {
+    let q = 1.0 / b.hi
+    let hi = a.hi * q
+    let p_hi = exact_mult(b.hi, -hi)
+    let p_lo = exact_mult(b.lo, -hi)
+    let e_hi = (a.hi + p_hi.hi) + p_hi.lo
+    let e_lo = (a.lo + p_lo.hi) + p_lo.lo
+    DoubleDouble { hi, lo: q * (e_hi + e_lo) }
+}
+
+/// The nearest integer, to even for ties, of |x| < 2^53.
+@inline(always)
+priv fn nearest_integer(x: f64) -> f64 {
+    if x < 0.0 { (x - 4503599627370496.0) + 4503599627370496.0 } else { (x + 4503599627370496.0) - 4503599627370496.0 }
+}
+
+@inline(always)
+priv fn biased_exponent(bits: u64) -> i32 { ((bits >> 52) & 0x7FF).to_i32() }
+
+/// Masks a double's bits.
+@inline(always)
+priv fn fp_and(x: f64, mask: u64) -> f64 { f64.from_bits(x.to_bits() & mask) }
+
+priv const EXP_BIAS: i32 = 1023
+priv const FRACTION_MASK: u64 = 0xF_FFFF_FFFF_FFFF
+priv const SIGN_MASK: u64 = 0x8000_0000_0000_0000
+priv const INF_BITS: u64 = 0x7FF0_0000_0000_0000
+
+/// (-1)^neg * mantissa * 2^exponent with a 128-bit mantissa, whose top bit is set unless it is 0.
+@derive(Copy)
+priv struct Dyadic { neg: bool, exponent: i32, hi: u64, lo: u64 }
+
+/// Entry `i` of a flat table of dyadic floats.
+@inline
+priv fn dyadic_at(t: [u64], i: u64) -> Dyadic {
+    let w = t[3 * i]
+    Dyadic { neg: (w >> 63) != 0, exponent: w.to_u32().to_i32(), hi: t[3 * i + 1], lo: t[3 * i + 2] }
+}
+
+priv fn dyadic_normalize(d: Dyadic) -> Dyadic {
+    if d.hi == 0 {
+        if d.lo == 0 { return d }
+        let s = d.lo.leading_zeros()
+        return Dyadic { neg: d.neg, exponent: d.exponent - 64 - s.to_i32(), hi: d.lo << s, lo: 0 }
+    }
+    let s = d.hi.leading_zeros()
+    if s == 0 { return d }
+    Dyadic { neg: d.neg, exponent: d.exponent - s.to_i32(), hi: (d.hi << s) | (d.lo >> (64 - s)), lo: d.lo << s }
+}
+
+priv fn dyadic(x: f64) -> Dyadic {
+    let bits = x.to_bits()
+    let e = biased_exponent(bits)
+    let m = bits & FRACTION_MASK
+    if e == 0 { e = 1 } else { m = m | (1u64 << 52) }
+    dyadic_normalize(Dyadic { neg: (bits >> 63) != 0, exponent: e - EXP_BIAS - 52, hi: 0, lo: m })
+}
+
+@inline
+priv fn dyadic_neg(d: Dyadic) -> Dyadic { Dyadic { neg: !d.neg, exponent: d.exponent, hi: d.hi, lo: d.lo } }
+
+/// `d * 2^n`.
+@inline
+priv fn mul_pow_2(d: Dyadic, n: i32) -> Dyadic { Dyadic { neg: d.neg, exponent: d.exponent + n, hi: d.hi, lo: d.lo } }
+
+priv fn Dyadic.shift_right(d: Dyadic, s: u64) -> Dyadic {
+    let exponent = d.exponent + s.to_i32()
+    if s >= 128 { return Dyadic { neg: d.neg, exponent, hi: 0, lo: 0 } }
+    if s >= 64 { return Dyadic { neg: d.neg, exponent, hi: 0, lo: d.hi >> (s - 64) } }
+    if s == 0 { return d }
+    Dyadic { neg: d.neg, exponent, hi: d.hi >> s, lo: (d.lo >> s) | (d.hi << (64 - s)) }
+}
+
+/// The 128-bit sum and its carry.
+@inline
+priv fn add_128(ah: u64, al: u64, bh: u64, bl: u64) -> (u64, u64, u64) {
+    let lo = al.wrapping_add(bl)
+    let c: u64 = if lo < al { 1 } else { 0 }
+    let t = ah.wrapping_add(bh)
+    let hi = t.wrapping_add(c)
+    (hi, lo, if t < ah || hi < t { 1u64 } else { 0u64 })
+}
+
+@inline
+priv fn sub_128(ah: u64, al: u64, bh: u64, bl: u64) -> (u64, u64) {
+    (ah.wrapping_sub(bh).wrapping_sub(if al < bl { 1u64 } else { 0u64 }), al.wrapping_sub(bl))
+}
+
+/// `a + b`, truncating what doesn't fit in the larger number's mantissa.
+priv fn quick_add(a0: Dyadic, b0: Dyadic) -> Dyadic {
+    if (a0.hi | a0.lo) == 0 { return b0 }
+    if (b0.hi | b0.lo) == 0 { return a0 }
+    let a = a0
+    let b = b0
+    if a.exponent > b.exponent {
+        b = b.shift_right((a.exponent - b.exponent).to_u64())
+    } else if b.exponent > a.exponent {
+        a = a.shift_right((b.exponent - a.exponent).to_u64())
+    }
+    if a.neg == b.neg {
+        let (hi, lo, carry) = add_128(a.hi, a.lo, b.hi, b.lo)
+        if carry != 0 { return Dyadic { neg: a.neg, exponent: a.exponent + 1, hi: (hi >> 1) | SIGN_MASK, lo: (lo >> 1) | (hi << 63) } }
+        return Dyadic { neg: a.neg, exponent: a.exponent, hi, lo }
+    }
+    let (hi, lo) = if a.hi > b.hi || (a.hi == b.hi && a.lo >= b.lo) { sub_128(a.hi, a.lo, b.hi, b.lo) } else { sub_128(b.hi, b.lo, a.hi, a.lo) }
+    let neg = if a.hi > b.hi || (a.hi == b.hi && a.lo >= b.lo) { a.neg } else { b.neg }
+    dyadic_normalize(Dyadic { neg, exponent: a.exponent, hi, lo })
+}
+
+priv fn quick_sub(a: Dyadic, b: Dyadic) -> Dyadic { quick_add(a, dyadic_neg(b)) }
+
+/// `a * b`, ignoring the product of the mantissas' low words.
+priv fn quick_mul(a: Dyadic, b: Dyadic) -> Dyadic {
+    let neg = a.neg != b.neg
+    let exponent = a.exponent + b.exponent + 128
+    if (a.hi | a.lo) == 0 || (b.hi | b.lo) == 0 { return Dyadic { neg, exponent, hi: 0, lo: 0 } }
+    let p = a.lo.mul_wide(b.hi)
+    let q = a.hi.mul_wide(b.lo)
+    let t = p.hi.wrapping_add(q.hi)
+    let c1: u64 = if t < p.hi { 1 } else { 0 }
+    let l = p.lo.wrapping_add(q.lo)
+    if l < p.lo {
+        t = t.wrapping_add(1)
+        if t == 0 { c1 += 1 }
+    }
+    let h = a.hi.mul_wide(b.hi)
+    let lo = h.lo.wrapping_add(t)
+    let hi = h.hi.wrapping_add(c1).wrapping_add(if lo < t { 1u64 } else { 0u64 })
+    if (hi >> 63) == 0 { return Dyadic { neg, exponent: exponent - 1, hi: (hi << 1) | (lo >> 63), lo: lo << 1 } }
+    Dyadic { neg, exponent, hi, lo }
+}
+
+/// `c + a * b`.
+priv fn dyadic_multiply_add(a: Dyadic, b: Dyadic, c: Dyadic) -> Dyadic { quick_add(c, quick_mul(a, b)) }
+
+/// The polynomial whose coefficients are the entries of `t`, by Horner's scheme.
+priv fn dyadic_polyeval(x: Dyadic, t: [u64]) -> Dyadic {
+    let i = t.len() / 3 - 1
+    let r = dyadic_at(t, i)
+    while i > 0 {
+        i -= 1
+        r = dyadic_multiply_add(x, r, dyadic_at(t, i))
+    }
+    r
+}
+
+/// The nearest double.
+priv fn dyadic_to_f64(d: Dyadic) -> f64 {
+    let sign: u64 = if d.neg { SIGN_MASK } else { 0 }
+    if (d.hi | d.lo) == 0 { return f64.from_bits(sign) }
+    let e = d.exponent + 127 + EXP_BIAS
+    if e > 2 * EXP_BIAS { return f64.from_bits(sign | INF_BITS) }
+    // Bits of `hi` to drop; more if the result is subnormal.
+    let shift: i32 = 11
+    if e <= 0 {
+        shift = 12 - e
+        e = 1
+    }
+    if shift > 64 { return f64.from_bits(sign) }
+    let s = shift.to_u64()
+    let m = if s == 64 { 0u64 } else { d.hi >> s }
+    let rest = if s == 64 { d.hi } else { d.hi << (64 - s) }
+    if rest > SIGN_MASK || (rest == SIGN_MASK && (d.lo != 0 || (m & 1) != 0)) { m += 1 }
+    // The implicit bit, if there, adds 1 to the exponent; so does a carry out of the mantissa.
+    f64.from_bits(sign | (((e - 1).to_u64() << 52) + m))
+}

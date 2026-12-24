@@ -1,0 +1,147 @@
+/// Port of LLVM libc src/__support/frac128.h, src/__support/frac256.h, src/__support/big_int.h (what those need)
+///
+/// Unsigned fixed-point numbers. Where the binary point is depends on the user; a product keeps the
+/// high half of the words, approximately: products that only matter for the carry are left out.
+namespace v8.third_party.llvm_libc
+
+@derive(Copy)
+priv struct U128 { lo: u64, hi: u64 }
+
+@inline
+priv fn u128_at(t: [u64], i: u64) -> U128 { U128 { lo: t[2 * i], hi: t[2 * i + 1] } }
+
+@inline
+priv fn u128_add(a: U128, b: U128) -> U128 {
+    let (hi, lo, _c) = add_128(a.hi, a.lo, b.hi, b.lo)
+    U128 { lo, hi }
+}
+
+@inline
+priv fn u128_sub(a: U128, b: U128) -> U128 {
+    let (hi, lo) = sub_128(a.hi, a.lo, b.hi, b.lo)
+    U128 { lo, hi }
+}
+
+@inline
+priv fn u128_not(a: U128) -> U128 { U128 { lo: ~a.lo, hi: ~a.hi } }
+
+priv fn u128_shr(a: U128, s: u64) -> U128 {
+    if s >= 128 { return U128 { lo: 0, hi: 0 } }
+    if s >= 64 { return U128 { lo: a.hi >> (s - 64), hi: 0 } }
+    if s == 0 { return a }
+    U128 { lo: (a.lo >> s) | (a.hi << (64 - s)), hi: a.hi >> s }
+}
+
+/// `a << s` for s < 64.
+priv fn u128_shl(a: U128, s: u64) -> U128 {
+    if s == 0 { return a }
+    U128 { lo: a.lo << s, hi: (a.hi << s) | (a.lo >> (64 - s)) }
+}
+
+@inline
+priv fn u128_mul(a: U128, b: U128) -> U128 {
+    let p = a.lo.mul_wide(b.hi)
+    let q = a.hi.mul_wide(b.lo)
+    let (thi, _tlo, c) = add_128(p.hi, p.lo, q.hi, q.lo)
+    let h = a.hi.mul_wide(b.hi)
+    let (hi, lo, _c) = add_128(h.hi, h.lo, c, thi)
+    U128 { lo, hi }
+}
+
+@inline
+priv fn mul_hi(a: u64, b: u64) -> u64 { a.mul_wide(b).hi }
+
+/// The polynomial with the coefficients `t`, by Horner's scheme.
+priv fn u128_polyeval(x: U128, t: [u64]) -> U128 {
+    let i = t.len() / 2 - 1
+    let r = u128_at(t, i)
+    while i > 0 {
+        i -= 1
+        r = u128_add(u128_mul(x, r), u128_at(t, i))
+    }
+    r
+}
+
+/// The exact product of three words and one.
+priv fn mul_3x1(a: [u64; 3], b: u64) -> [u64; 4] {
+    let r = [0u64; 4]
+    let carry: u64 = 0
+    for i in 0..3u64 {
+        let w = a[i].mul_wide(b)
+        let lo = w.lo.wrapping_add(carry)
+        carry = w.hi + (if lo < carry { 1u64 } else { 0u64 })
+        r[i] = lo
+    }
+    r[3] = carry
+    r
+}
+
+@derive(Copy)
+priv struct U256 { w: [u64; 4] }
+
+priv fn u256_at(t: [u64], i: u64) -> U256 { U256 { w: [t[4 * i], t[4 * i + 1], t[4 * i + 2], t[4 * i + 3]] } }
+
+priv fn u256_add(a: U256, b: U256) -> U256 {
+    let r = [0u64; 4]
+    let carry: u64 = 0
+    for i in 0..4u64 {
+        let s = a.w[i].wrapping_add(b.w[i])
+        let c: u64 = if s < a.w[i] { 1 } else { 0 }
+        let t = s.wrapping_add(carry)
+        carry = c + (if t < s { 1u64 } else { 0u64 })
+        r[i] = t
+    }
+    U256 { w: r }
+}
+
+priv fn u256_sub(a: U256, b: U256) -> U256 {
+    // a + ~b + 1
+    u256_add(u256_add(a, U256 { w: [~b.w[0], ~b.w[1], ~b.w[2], ~b.w[3]] }), U256 { w: [1, 0, 0, 0] })
+}
+
+/// `a >> s` for s <= 64.
+priv fn u256_shr(a: U256, s: u64) -> U256 {
+    if s == 0 { return a }
+    if s == 64 { return U256 { w: [a.w[1], a.w[2], a.w[3], 0] } }
+    let l = 64 - s
+    U256 { w: [(a.w[0] >> s) | (a.w[1] << l), (a.w[1] >> s) | (a.w[2] << l), (a.w[2] >> s) | (a.w[3] << l), a.w[3] >> s] }
+}
+
+priv fn u256_mul(a: U256, b: U256) -> U256 {
+    let r = [0u64; 4]
+    // Three words that accumulate the products of one weight.
+    let s0: u64 = 0
+    let s1: u64 = 0
+    let s2: u64 = 0
+    for i in 3..7u64 {
+        if i > 3 {
+            s0 = s1
+            s1 = s2
+            s2 = 0
+        }
+        for j in i - 3..4 {
+            let p = a.w[j].mul_wide(b.w[i - j])
+            let (hi, lo, c) = add_128(s1, s0, p.hi, p.lo)
+            s0 = lo
+            s1 = hi
+            s2 += c
+        }
+        if i > 3 { r[i - 4] = s0 }
+    }
+    r[3] = s1
+    U256 { w: r }
+}
+
+test "fractions multiply like integers" {
+    // (2^128 - 1)^2 and (2^256 - 1)^2 without their low halves
+    let m = ~0u64
+    let p = u128_mul(U128 { lo: m, hi: m }, U128 { lo: m, hi: m })
+    assert p.hi == m && p.lo >= m - 1
+    let q = u256_mul(U256 { w: [m; 4] }, U256 { w: [m; 4] })
+    assert q.w[3] == m && q.w[2] == m && q.w[1] == m && q.w[0] >= m - 3
+    let half = U256 { w: [0, 0, 0, 1u64 << 63] }
+    let x = U256 { w: [5, 7, 11, 13] }
+    assert u256_mul(x, half).w == u256_shr(x, 1).w
+    let d = u256_sub(x, U256 { w: [6, 0, 0, 0] })
+    assert d.w == [m, 6, 11, 13]
+}

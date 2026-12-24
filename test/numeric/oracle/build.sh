@@ -1,0 +1,12 @@
+#!/bin/sh
+# Builds the C++ originals as separate programs that the differential tests compare with.
+# usage: build.sh <v8 checkout> <llvm-libc checkout>     (output: out/oracle/)
+set -e
+here=$(dirname "$(readlink -f "$0")")
+out=$here/../../../out/oracle
+mkdir -p "$out/inc/src/base"
+# The two headers of V8 that rapidhash includes, reduced to what it uses.
+printf '#pragma once\n#define DCHECK_EQ(a, b) ((void)0)\n#define DCHECK(a) ((void)0)\n' > "$out/inc/src/base/logging.h"
+printf '#pragma once\nnamespace v8::base::bits { inline int CountPopulation(unsigned long long x) { return __builtin_popcountll(x); } }\n' > "$out/inc/src/base/bits.h"
+clang++ -std=c++20 -O2 -I"$out/inc" -I"$1" "$here/hash.cc" -o "$out/hash"
+clang++ -std=c++20 -O2 -DLIBC_NAMESPACE=__llvm_libc_v8 -I"$2" "$here/libm.cc" -o "$out/libm"
