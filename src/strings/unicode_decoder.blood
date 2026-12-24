@@ -1,0 +1,151 @@
+/// Port of V8 src/strings/unicode-decoder.h, src/strings/unicode-decoder.cc
+namespace v8.strings
+
+/// The narrowest form a UTF-8 string decodes to.
+@derive(Copy, Eq, Show) pub enum Encoding { Ascii, Latin1, Utf16, Invalid }
+
+/// Which byte sequences a decoder takes: `Lossy` replaces bad ones with U+FFFD, `Strict` refuses them, and `Wtf8`
+/// takes lone surrogates too.
+@derive(Copy, Eq) pub enum Utf8Variant { Lossy, Strict, Wtf8 }
+
+/// What a UTF-8 string will decode to: measure first, then allocate and decode.
+@derive(Copy) pub struct Utf8Decoder {
+    pub encoding: Encoding
+    /// The index of the first byte above 0x7F, or the length.
+    pub non_ascii_start: u64
+    /// The length in UTF-16 code units.
+    pub utf16_length: u64
+    pub variant: Utf8Variant
+}
+
+/// The index of the first byte above 0x7F, or the length.
+pub fn non_ascii_start(chars: [u8]) -> u64 {
+    for i in 0..chars.len() {
+        if chars[i] > 0x7F { return i }
+    }
+    chars.len()
+}
+
+fn step(variant: Utf8Variant, byte: u8, mut state: u8, mut current: u32) -> () {
+    if variant == .Wtf8 {
+        wtf8_dfa_decode(byte, mut state, mut current)
+        // Both automata share one accept state here, so that the loops need not care.
+        if state == kWtf8Accept { state = kUtf8Accept }
+    } else {
+        utf8_dfa_decode(byte, mut state, mut current)
+    }
+}
+
+pub fn Utf8Decoder.new(data: [u8], variant: Utf8Variant) -> Utf8Decoder {
+    let start = non_ascii_start(data)
+    let d = Utf8Decoder { encoding: .Ascii, non_ascii_start: start, utf16_length: start, variant }
+    if start == data.len() { return d }
+    let one_byte = true
+    let state = kUtf8Accept
+    let current: u32 = 0
+    let previous: u32 = 0
+    let cursor = start
+    while cursor < data.len() {
+        let b = data[cursor]
+        if b < 0x80 && state == kUtf8Accept {
+            previous = b.to_u32()
+            d.utf16_length += 1
+            cursor += 1
+            continue
+        }
+        let previous_state = state
+        let dfa_state = if variant == .Wtf8 && state == kUtf8Accept { kWtf8Accept } else { state }
+        step(variant, b, mut dfa_state, mut current)
+        state = dfa_state
+        if state == kUtf8Reject {
+            if variant != .Lossy {
+                d.encoding = .Invalid
+                return d
+            }
+            state = kUtf8Accept
+            one_byte = false
+            d.utf16_length += 1
+            previous = kBadChar
+            current = 0
+            // A byte that failed to continue a sequence is tried again.
+            if previous_state != kUtf8Accept { continue }
+        } else if state == kUtf8Accept {
+            if variant == .Wtf8 && is_surrogate_pair(previous, current) {
+                d.encoding = .Invalid
+                return d
+            }
+            one_byte = one_byte && current <= kMaxLatin1
+            d.utf16_length += if current > kMaxNonSurrogateCharCode { 2 } else { 1 }
+            previous = current
+            current = 0
+        }
+        cursor += 1
+    }
+    if state == kUtf8Accept {
+        d.encoding = if one_byte { .Latin1 } else { .Utf16 }
+    } else if variant == .Lossy {
+        d.encoding = .Utf16
+        d.utf16_length += 1
+    } else {
+        d.encoding = .Invalid
+    }
+    d
+}
+
+pub fn Utf8Decoder.is_invalid(d: Utf8Decoder) -> bool { d.encoding == .Invalid }
+pub fn Utf8Decoder.is_ascii(d: Utf8Decoder) -> bool { d.encoding == .Ascii }
+pub fn Utf8Decoder.is_one_byte(d: Utf8Decoder) -> bool { d.encoding == .Ascii || d.encoding == .Latin1 }
+
+/// Decodes the same data into UTF-16.
+pub fn Utf8Decoder.decode_utf16(d: Utf8Decoder, data: [u8]) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity<u16>(d.utf16_length)
+    let state = kUtf8Accept
+    let current: u32 = 0
+    let cursor: u64 = 0
+    while cursor < data.len() {
+        let b = data[cursor]
+        if b < 0x80 && state == kUtf8Accept {
+            out.push(b.to_u16())
+            cursor += 1
+            continue
+        }
+        let previous_state = state
+        let dfa_state = if d.variant == .Wtf8 && state == kUtf8Accept { kWtf8Accept } else { state }
+        step(d.variant, b, mut dfa_state, mut current)
+        state = dfa_state
+        if state == kUtf8Reject {
+            state = kUtf8Accept
+            out.push(0xFFFD)
+            current = 0
+            if previous_state != kUtf8Accept { continue }
+        } else if state == kUtf8Accept {
+            if current <= kMaxNonSurrogateCharCode {
+                out.push(current.to_u16())
+            } else {
+                out.push(lead_surrogate(current))
+                out.push(trail_surrogate(current))
+            }
+            current = 0
+        }
+        cursor += 1
+    }
+    if state != kUtf8Accept { out.push(0xFFFD) }
+    out
+}
+
+/// Decodes the same data into Latin-1; the encoding must be `Ascii` or `Latin1`.
+pub fn Utf8Decoder.decode_latin1(d: Utf8Decoder, data: [u8]) -> Vec<u8> requires d.is_one_byte() {
+    let out: Vec<u8> = Vec.with_capacity<u8>(d.utf16_length)
+    let i: u64 = 0
+    while i < data.len() {
+        let b = data[i]
+        if b < 0x80 {
+            out.push(b)
+            i += 1
+        } else {
+            out.push((((b & 3) << 6) | (data[i + 1] & 0x3F)))
+            i += 2
+        }
+    }
+    out
+}

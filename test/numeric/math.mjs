@@ -42,7 +42,19 @@ const one = {
 const SPECIAL = [0, -0, Infinity, -Infinity, NaN, 1, -1, 5e-324, -5e-324, Number.MAX_VALUE, -Number.MAX_VALUE, 0.5, -0.5, 2, -2, 3, -3, 2 ** 53, -(2 ** 53), 2 ** 31];
 const base = () => pick([randomDouble, () => rand() * 10, () => 1 + uniform(2 ** -int(50)), () => int(100), () => 2 ** (int(200) - 100), () => -int(20), () => pick(SPECIAL)])();
 const exponent = () => pick([randomDouble, () => uniform(300), () => uniform(3), () => int(60) - 30, () => (int(60) - 30) / 2, () => uniform(1e6), () => pick(SPECIAL)])();
-const two = { atan2: () => [any(), pick([any, any, () => pick(SPECIAL)])()], pow: () => [base(), exponent()] };
+const two = { atan2: () => [any(), pick([any, any, () => pick(SPECIAL)])()], pow: () => pick([() => [base(), exponent()], powHard])() };
+// Results at the ends of the range, subnormal results, exact ones and those halfway between two numbers.
+const powHard = () => {
+  const x = pick([() => rand() * 10, () => 1 + uniform(2 ** -int(40)), () => 2 ** (int(200) - 100) * (1 + rand())])();
+  switch (int(6)) {
+    case 0: return [x, 1024 / Math.log2(x) * (1 + uniform(2 ** -int(50)))];
+    case 1: return [x, -(1022 + 54 * rand()) / Math.log2(x)];
+    case 2: return [x, -1074.5 / Math.log2(x) * (1 + uniform(2 ** -int(50)))];
+    case 3: return [(int(1000) + 1) * 2 ** (int(40) - 20), int(36)];
+    case 4: { const n = int(500) + 1, k = int(5) + 1; return [n ** 2 * 2 ** (2 * (int(20) - 10)), int(16) + pick([0.5, 0.25, 0.75, 0.125])]; }
+    default: return [near(1), uniform(2 ** int(60))];
+  }
+};
 
 function run(name, args) {
   if (only.length && !only.includes(name)) return;

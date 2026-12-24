@@ -1,0 +1,274 @@
+/// Port of LLVM libc src/__support/math/pow_accurate_128.h, pow_accurate_256.h
+namespace v8.third_party.llvm_libc
+
+/// A floating-point number of 256 bits: (-1)^neg * m * 2^exponent.
+@derive(Copy)
+priv struct Dyadic256 { neg: bool, exponent: i32, m: U256 }
+
+/// 1.mant * r1 * r2 = 1 + dx: gives dx in units of 2^-65, r1's index and k2.
+priv fn log2_range_reduce(mant: u64) -> (i64, u64, i32) {
+    let m = mant | (1u64 << 52)
+    let idx1 = (mant + (1u64 << 47)) >> 48
+    let d1 = (m * RD_SMALL_K[idx1].to_u64()).to_i64() - (1i64 << 58)
+    let k2 = (d1 + (1i64 << 50)) >> 51
+    // The first difference is small though its terms may not be.
+    let d = d1.wrapping_mul(128).wrapping_sub(k2.wrapping_mul(1i64 << 58))
+    (d - d1 * k2, idx1, k2.to_i32())
+}
+
+/// a * b, whose lowest word comes separately from the four others.
+priv fn mul_4x1(a: U256, b: u64) -> (u64, U256) {
+    let r = [0u64; 4]
+    let carry: u64 = 0
+    let low: u64 = 0
+    for i in 0..4u64 {
+        let p = a.w[i].mul_wide(b)
+        let lo = p.lo.wrapping_add(carry)
+        carry = p.hi + (if lo < carry { 1u64 } else { 0u64 })
+        if i == 0 { low = lo } else { r[i - 1] = lo }
+    }
+    r[3] = carry
+    (low, U256 { w: r })
+}
+
+priv fn u256_double(a: U256) -> U256 { u256_add(a, a) }
+
+/// `m` lacks at most one bit to be normalized.
+priv fn normalize_1bit(neg: bool, exponent: i32, m: U256) -> Dyadic256 {
+    if (m.w[3] >> 63) != 0 { return Dyadic256 { neg, exponent, m } }
+    Dyadic256 { neg, exponent: exponent - 1, m: u256_double(m) }
+}
+
+/// e + log2_m, where log2_m is in units of 2^-255.
+priv fn combine_log2(e: i32, log2_m: U256) -> Dyadic256 {
+    let neg = e < 0
+    let m = if neg { (-e - 1).to_u64() } else { e.to_u64() }
+    let frac = if neg { u256_sub(U256 { w: [0, 0, 0, SIGN_MASK] }, log2_m) } else { log2_m }
+    if m == 0 {
+        let lz = frac.w[3].leading_zeros()
+        return Dyadic256 { neg, exponent: -255 - lz.to_i32(), m: u256_shl(frac, lz) }
+    }
+    let bw = 64 - m.leading_zeros()
+    let r = u256_shr(frac, bw - 1)
+    r.w[3] |= m << (64 - bw)
+    Dyadic256 { neg, exponent: -256 + bw.to_i32(), m: r }
+}
+
+/// `a << s` for s < 64.
+priv fn u256_shl(a: U256, s: u64) -> U256 {
+    if s == 0 { return a }
+    let r = 64 - s
+    U256 { w: [a.w[0] << s, (a.w[1] << s) | (a.w[0] >> r), (a.w[2] << s) | (a.w[1] >> r), (a.w[3] << s) | (a.w[2] >> r)] }
+}
+
+priv fn dyadic256_of_int(x: i32) -> Dyadic256 {
+    let m = x.to_i64().abs().to_u64()
+    let lz = m.leading_zeros()
+    Dyadic256 { neg: x < 0, exponent: 63 - lz.to_i32() - 255, m: U256 { w: [0, 0, 0, m << lz] } }
+}
+
+/// Whether e + log2(r1 * r2) is zero, so that the logarithm is that of 1 + dx alone.
+priv fn log2_is_near_zero(e: i32, idx1: u64, k2: i32) -> bool { k2 == 0 && ((e == 0 && idx1 == 0) || (e == -1 && idx1 == 16)) }
+
+/// log2(2^e * 1.mant) in 128 bits, of which it leaves the lower half of the 256 zero.
+priv fn log2_f128(e: i32, mant: u64) -> Dyadic256 {
+    if mant == 0 { return dyadic256_of_int(e) }
+    let (dx, idx1, k2) = log2_range_reduce(mant)
+    let neg = dx < 0
+    let abs_dx = dx.abs().to_u64()
+    let y64 = abs_dx >> 1
+    let y = U128 { lo: abs_dx << 63, hi: y64 }
+    let p64 = LOG2_POLY_128[15]
+    let k: u64 = 7
+    while k > 0 {
+        k -= 1
+        let py = mul_hi(p64, y64)
+        let c = LOG2_POLY_128[2 * k + 1]
+        p64 = if neg { c.wrapping_add(py) } else { c.wrapping_sub(py) }
+    }
+    let p = U128 { lo: 0, hi: p64 }
+    k = 8
+    while k > 0 {
+        k -= 1
+        let py = u128_mul(p, y)
+        let c = U128 { lo: LOG2_POLY_256[4 * k + 2], hi: LOG2_POLY_256[4 * k + 3] }
+        p = if neg { u128_add(c, py) } else { u128_sub(c, py) }
+    }
+    let lz = abs_dx.leading_zeros()
+    let log2_1p = u128_mul(U128 { lo: 0, hi: abs_dx << lz }, p)
+    if log2_is_near_zero(e, idx1, k2) {
+        return normalize_1bit(neg, -256 - lz.to_i32(), U256 { w: [0, 0, log2_1p.lo, log2_1p.hi] })
+    }
+    log2_1p = u128_shr(log2_1p, lz + 1)
+    let i2 = (k2 + 4).to_u64()
+    let log2_r = u128_add(
+        U128 { lo: LOG2_R1_FRAC256[4 * idx1 + 2], hi: LOG2_R1_FRAC256[4 * idx1 + 3] },
+        U128 { lo: LOG2_R2_FRAC256[4 * i2 + 2], hi: LOG2_R2_FRAC256[4 * i2 + 3] },
+    )
+    let m = if neg { u128_sub(log2_r, log2_1p) } else { u128_add(log2_r, log2_1p) }
+    let r = combine_log2(e, U256 { w: [0, 0, m.lo, m.hi] })
+    // In 128 bits, what the shift moves out is lost.
+    r.m.w[1] = 0
+    r
+}
+
+priv fn log2_f256(e: i32, mant: u64) -> Dyadic256 {
+    if mant == 0 { return dyadic256_of_int(e) }
+    let (dx, idx1, k2) = log2_range_reduce(mant)
+    let neg = dx < 0
+    let abs_dx = dx.abs().to_u64()
+    let y64 = abs_dx >> 1
+    let y128 = U128 { lo: abs_dx << 63, hi: y64 }
+    let y = U256 { w: [0, 0, y128.lo, y128.hi] }
+    let p64 = LOG2_POLY_64[11]
+    let k: u64 = 11
+    while k > 0 {
+        k -= 1
+        let py = mul_hi(p64, y64)
+        p64 = if neg { LOG2_POLY_64[k].wrapping_add(py) } else { LOG2_POLY_64[k].wrapping_sub(py) }
+    }
+    let p128 = U128 { lo: 0, hi: p64 }
+    k = 9
+    while k > 0 {
+        k -= 1
+        let py = u128_mul(p128, y128)
+        let c = u128_at(LOG2_POLY_128, k)
+        p128 = if neg { u128_add(c, py) } else { u128_sub(c, py) }
+    }
+    let p = U256 { w: [0, 0, p128.lo, p128.hi] }
+    k = 8
+    while k > 0 {
+        k -= 1
+        let py = u256_mul(p, y)
+        let c = u256_at(LOG2_POLY_256, k)
+        p = if neg { u256_add(c, py) } else { u256_sub(c, py) }
+    }
+    let lz = abs_dx.leading_zeros()
+    let log2_1p = u256_mul(U256 { w: [0, 0, 0, abs_dx << lz] }, p)
+    if log2_is_near_zero(e, idx1, k2) { return normalize_1bit(neg, -256 - lz.to_i32(), log2_1p) }
+    log2_1p = u256_shr(log2_1p, lz + 1)
+    let log2_r = u256_add(u256_at(LOG2_R1_FRAC256, idx1), u256_at(LOG2_R2_FRAC256, (k2 + 4).to_u64()))
+    combine_log2(e, if neg { u256_sub(log2_r, log2_1p) } else { u256_add(log2_r, log2_1p) })
+}
+
+/// 2^z for 2^-54 <= |z| < 2^11.
+priv fn exp2_f256(z: Dyadic256) -> Dyadic256 {
+    let e = z.exponent + 255
+    let int_z: i32 = 0
+    let frac = z.m
+    if e >= 0 {
+        int_z = (z.m.w[3] >> (63 - e).to_u64()).to_i32()
+        frac = u256_shl(z.m, e.to_u64())
+        frac.w[3] &= ~SIGN_MASK
+    } else {
+        frac = u256_shr(z.m, (-e).to_u64())
+    }
+    // 2^z = 2^hi * 2^-f, in units of 2^-255
+    let hi = -int_z
+    let f = frac
+    if !z.neg {
+        if (frac.w[0] | frac.w[1] | frac.w[2] | frac.w[3]) == 0 {
+            hi = int_z
+        } else {
+            hi = int_z + 1
+            f = u256_sub(U256 { w: [0, 0, 0, SIGN_MASK] }, frac)
+        }
+    }
+    let q = f.w[3] >> 47
+    let p2 = 15512 + ((q * 4561) >> 16)
+    let p1 = 45462 + ((q * p2) >> 16)
+    let idx1 = (q * p1 + (1u64 << 27)) >> 28
+    let rem_hi = f.w[3].wrapping_sub(LOG2_R1_FRAC256[4 * idx1 + 3]).to_i64()
+    let k2 = std.num.min(std.num.max(((rem_hi >> 32) * 5814539 + (1i64 << 46)) >> 47, -4), 4)
+    let log2_r = u256_add(u256_at(LOG2_R1_FRAC256, idx1), u256_at(LOG2_R2_FRAC256, (k2 + 4).to_u64()))
+    let us = u256_sub(log2_r, f)
+    let neg = (us.w[3] >> 63) != 0
+    let u = u256_double(if neg { u256_sub(U256 { w: [0; 4] }, us) } else { us })
+    let u128 = U128 { lo: u.w[2], hi: u.w[3] }
+    let p128 = u128_at(POW_EXP2_POLY_128, 9)
+    let i: u64 = 9
+    while i > 0 {
+        i -= 1
+        let pu = u128_mul(p128, u128)
+        let c = u128_at(POW_EXP2_POLY_128, i)
+        p128 = if neg { u128_sub(c, pu) } else { u128_add(c, pu) }
+    }
+    let p = U256 { w: [0, 0, p128.lo, p128.hi] }
+    i = 10
+    while i > 0 {
+        i -= 1
+        let pu = u256_mul(p, u)
+        let c = u256_at(EXP2_POLY_256, i)
+        p = if neg { u256_sub(c, pu) } else { u256_add(c, pu) }
+    }
+    let t = u256_mul(u, p)
+    let m = U256 { w: [0, 0, 0, (RD_SMALL_K[idx1].to_u64() * (128 - k2).to_u64()) << 50] }
+    let mt = u256_mul(m, t)
+    normalize_1bit(false, hi - 255, if neg { u256_sub(m, mt) } else { u256_add(m, mt) })
+}
+
+priv fn pow_accurate_256(y_neg: bool, exp_y: i32, mant_y: u64, a: PowArgs) -> Dyadic {
+    let log2_x = log2_f256(a.e, a.mant)
+    let (low, m) = mul_4x1(log2_x.m, mant_y)
+    let z = Dyadic256 { neg: y_neg != log2_x.neg, exponent: log2_x.exponent + exp_y + 1, m }
+    if (m.w[3] >> 63) == 0 {
+        z.exponent -= 1
+        z.m = u256_shl(m, 1)
+        z.m.w[0] |= low >> 63
+    }
+    let r = exp2_f256(z)
+    let sticky: u64 = if (r.m.w[0] | r.m.w[1]) != 0 { 1 } else { 0 }
+    Dyadic { neg: a.is_neg, exponent: r.exponent + 128, hi: r.m.w[3], lo: r.m.w[2] | sticky }
+}
+
+@cold
+priv fn pow_accurate(a: PowArgs) -> f64 {
+    if a.e == 0 && a.mant == 0 { return if a.is_neg { -1.0 } else { 1.0 } }
+    let overflow = if a.is_neg { -std.f64.INFINITY } else { std.f64.INFINITY }
+    let y_bits = a.y.to_bits()
+    let y_neg = (y_bits >> 63) != 0
+    let exp_y = biased_exponent(y_bits) - EXP_BIAS
+    let mant_y = normalized_mantissa(a.y)
+    let log2_x = log2_f128(a.e, a.mant)
+    let (_low, m) = mul_4x1(log2_x.m, mant_y)
+    let z = Dyadic { neg: y_neg != log2_x.neg, exponent: log2_x.exponent + 128 + exp_y + 1, hi: m.w[3], lo: m.w[2] }
+    let msb = z.hi >> 63
+    let z_exp = z.exponent + 126 + msb.to_i32()
+    if z_exp >= 10 {
+        let int_z = if z_exp > 10 { 2048 } else { z.hi >> (52 + msb) }
+        if !z.neg && int_z >= 1025 { return overflow }
+        if z.neg && int_z >= 1076 { return if a.is_neg { -0.0 } else { 0.0 } }
+    }
+    if z_exp <= -55 {
+        // The result is strictly between 1 and its neighbour.
+        return dyadic_to_f64(if z.neg {
+            Dyadic { neg: a.is_neg, exponent: -128, hi: ~0u64, lo: ~0u64 }
+        } else {
+            Dyadic { neg: a.is_neg, exponent: -127, hi: SIGN_MASK, lo: 1 }
+        })
+    }
+    let r = exp2_dyadic(z, m.w[1])
+    r.neg = a.is_neg
+    let e = r.exponent + 127
+    if e >= 1024 { return overflow }
+    // Whether the result is so near to where the rounding changes that 128 bits can't tell.
+    let is_candidate = true
+    if e >= -1022 {
+        let frac_hi = (r.hi << 54) | (r.lo >> 10)
+        let eps10 = 8 + (1u64 << (if exp_y > 4 { (exp_y - 4).to_u64() } else { 0u64 }))
+        is_candidate = frac_hi.wrapping_add(eps10) < (eps10 << 1)
+    }
+    if is_candidate {
+        match pow_exact(a) {
+            .Some((exact_m, exact_exp)) => {
+                let l = 64 - exact_m.leading_zeros()
+                r.exponent = exact_exp + l.to_i32() - 128
+                r.hi = exact_m << (64 - l)
+                r.lo = 0
+            }
+            .None => { r = pow_accurate_256(y_neg, exp_y, mant_y, a) }
+        }
+    }
+    if r.exponent + 127 >= 1024 { return overflow }
+    dyadic_to_f64(r)
+}

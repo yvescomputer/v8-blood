@@ -1,0 +1,120 @@
+/// Port of LLVM libc src/__support/math/atan.h, atan2.h, atan_utils.h
+///
+/// These have no accurate pass: the results aren't always correctly rounded.
+namespace v8.third_party.llvm_libc
+
+@inline
+priv fn atan_eval(x: DoubleDouble) -> DoubleDouble {
+    let sq = x.hi * x.hi
+    let c0 = sq * 0.2 - 0.3333333333333333
+    let c1 = sq * 0.1111111111111111 - 0.14285714285714285
+    let x3 = sq * x.hi
+    let x4 = sq * sq
+    let d0 = x4 * c1 + c0
+    let d1 = (x4 - sq) * x.lo + x.lo
+    DoubleDouble { lo: x3 * d0 + d1, hi: x.hi }
+}
+
+pub fn atan(x: f64) -> f64 {
+    let x_d = x.abs()
+    let x_exp = biased_exponent(x.to_bits()) - EXP_BIAS
+    let sign = std.f64.copysign(1.0, x)
+    if x_exp < 0 {
+        if x_exp < -26 { return x }
+        // atan(x) = atan(k) + atan((x - k) / (1 + x * k)) where k = idx/64
+        let i = nearest_integer(64.0 * x_d)
+        let k = i * 0.015625
+        let den_hi = x_d * k + 1.0
+        let prod = exact_mult(x_d, k)
+        let den = DoubleDouble { lo: ((1.0 - den_hi) + prod.hi) + prod.lo, hi: den_hi }
+        let p = atan_eval(dd_div(DoubleDouble { lo: 0.0, hi: x_d - k }, den))
+        let a = dd_at(ATAN_I, i.to_u64())
+        let c0 = exact_add(a.hi, p.hi)
+        let c1 = c0.lo + (a.lo + p.lo)
+        return sign * (c0.hi + c1)
+    }
+    if x_exp >= 53 {
+        if x.is_nan() { return x }
+        return sign * PI_OVER_TWO_DD.hi + sign * PI_OVER_TWO_DD.lo
+    }
+    // atan(x) = pi/2 - atan(1/x)
+    let i = nearest_integer(64.0 * (1.0 / x_d))
+    let k = i * 0.015625
+    let den = exact_add(x_d, k)
+    let num_hi = 1.0 - x_d * k
+    let prod = exact_mult(x_d, k)
+    let num = DoubleDouble { lo: ((1.0 - num_hi) - prod.hi) - prod.lo, hi: num_hi }
+    let p = atan_eval(dd_div(num, den))
+    let a = dd_at(ATAN_I, i.to_u64())
+    let c0 = exact_add(-PI_OVER_TWO_DD.hi, a.hi)
+    let c1 = exact_add(c0.hi, p.hi)
+    let c2 = c1.lo + (c0.lo + p.lo) + (a.lo + -PI_OVER_TWO_DD.lo)
+    -sign * (c1.hi + c2)
+}
+
+/// Signed zeros, infinities and their combinations, by the class of each number.
+@cold
+priv fn atan2_special(y: f64, x: f64) -> f64 {
+    let x_neg = (x.to_bits() >> 63) != 0
+    let r = if y.is_infinite() && x.is_infinite() {
+        if x_neg {
+            DoubleDouble { lo: 9.184850993605148e-17, hi: 2.356194490192345 }
+        } else {
+            DoubleDouble { lo: 3.061616997868383e-17, hi: 0.7853981633974483 }
+        }
+    } else if y.is_infinite() || (x == 0.0 && y != 0.0) {
+        PI_OVER_TWO_DD
+    } else if x_neg {
+        PI_DD
+    } else {
+        DoubleDouble { lo: 0.0, hi: 0.0 }
+    }
+    let s = std.f64.copysign(1.0, y)
+    s * r.hi + s * r.lo
+}
+
+pub fn atan2(y: f64, x: f64) -> f64 {
+    let x_neg = (x.to_bits() >> 63) != 0
+    let y_neg = (y.to_bits() >> 63) != 0
+    let recip = x.abs().to_bits() < y.abs().to_bits()
+    let (num, den) = if recip { (x.abs(), y.abs()) } else { (y.abs(), x.abs()) }
+    let min_exp = biased_exponent(num.to_bits())
+    let max_exp = biased_exponent(den.to_bits())
+    if max_exp > 0x7FF - 128 || min_exp < 128 {
+        if x.is_nan() || y.is_nan() { return std.f64.NAN }
+        if x == 0.0 || y == 0.0 || x.is_infinite() || y.is_infinite() { return atan2_special(y, x) }
+        let scale_up = min_exp < 128
+        let scale_down = max_exp > 0x7FF - 128
+        if scale_up {
+            num *= 1.8446744073709552e+19
+            if !scale_down { den *= 1.8446744073709552e+19 }
+        } else {
+            den *= 5.421010862427522e-20
+            num *= 5.421010862427522e-20
+        }
+        min_exp = biased_exponent(num.to_bits())
+        max_exp = biased_exponent(den.to_bits())
+    }
+    let sign: f64 = if (x_neg != y_neg) != recip { -1.0 } else { 1.0 }
+    // What to add to atan(num / den).
+    let c = if recip {
+        if x_neg { PI_OVER_TWO_DD } else { DoubleDouble { lo: -PI_OVER_TWO_DD.lo, hi: -PI_OVER_TWO_DD.hi } }
+    } else if x_neg {
+        DoubleDouble { lo: -PI_DD.lo, hi: -PI_DD.hi }
+    } else if y_neg {
+        DoubleDouble { lo: -0.0, hi: -0.0 }
+    } else {
+        DoubleDouble { lo: 0.0, hi: 0.0 }
+    }
+    if max_exp - min_exp > 54 { return sign * c.hi + sign * (c.lo + num / den) }
+    let i = nearest_integer(64.0 * num / den)
+    let k = i * 0.015625
+    let num_k = exact_mult(num, k)
+    let den_k = exact_mult(den, k)
+    let num_dd = exact_add(num - den_k.hi, -den_k.lo)
+    let den_dd = exact_add(den, num_k.hi)
+    den_dd.lo += num_k.lo
+    let p = atan_eval(dd_div(num_dd, den_dd))
+    let r = dd_add(c, dd_add(dd_at(ATAN_I, i.to_u64()), p))
+    r.hi * sign + r.lo * sign
+}
