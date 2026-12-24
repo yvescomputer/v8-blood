@@ -1,0 +1,60 @@
+/// Copying properties from one object to another (Object.assign, spread, rest), and private names.
+/// Port of V8 src/objects/js-objects.cc (SetOrCopyDataProperties, CheckPrivateNameStore, AddPrivateField) and
+/// src/runtime/runtime-object.cc (private member stores)
+namespace v8
+
+/// JSReceiver::SetOrCopyDataProperties with PropertiesEnumerationMode::kEnumerationOrder. With `use_set`, properties are assigned
+/// (Object.assign), else created. Keys that are the same value as one of `excluded` are left out.
+pub fn copy_data_properties(iso: Iso, target: Val, source: Val, excluded: [Val], use_set: bool) needs { Rt } fails { JsThrow } {
+    if source.is_smi() || (!is_js_receiver(source) && !(is_string(source) && str_len(source) > 0)) { return }
+    let from = to_object(iso, source, NO_VAL)?
+    // The order of the fast path is the order of the keys here: indices, strings, then symbols.
+    let keys = collect_keys(iso, from, true, ALL_PROPERTIES, false, false, false)?
+    if !has_type(from, JS_PROXY_TYPE) && !has_fast_properties(from) && !has_type(target, JS_PROXY_TYPE) && has_fast_properties(target) && map_is_extensible(target.map()) && !is_js_global_proxy(target) {
+        // Many properties would only be added until the map cannot hold more.
+        let n = fa_len(keys)
+        if n > MAX_NUMBER_OF_DESCRIPTORS { normalize_properties(iso, target, CLEAR_INOBJECT_PROPERTIES, n, false) }
+    }
+    for i in 0..fa_len(keys) {
+        let name = fa_get(keys, i)
+        if is_excluded(excluded, name) { continue }
+        let k = key_of_value(iso, name)
+        let d = own_property_descriptor(iso, from, k)?
+        if d is .Some(x) {
+            if !x.enumerable() { continue }
+            let v = get_property(iso, from, k)?
+            if use_set { let _ = set_property(iso, target, k, v, .Throw)? } else { let _ = create_data_property(iso, target, k, v, .Throw)? }
+        }
+    }
+    keep_alive(keys)
+}
+/// HasExcludedProperty
+fn is_excluded(excluded: [Val], name: Val) -> bool needs { Rt } {
+    for i in 0..excluded.len() { if same_value(excluded[i], name) { return true } }
+    false
+}
+
+/// JSReceiver::CheckPrivateNameStore. `l` is an own lookup of a private name. Whether the store may go ahead.
+pub fn Lookup.check_private_store(l: Lookup, define: bool) -> bool needs { Rt } fails { JsThrow } {
+    let name = l.name
+    if l.state == .Data {
+        if !define { return true }
+        return failure(l.iso, .ByLanguageMode, if is_private_brand(name) { .InvalidPrivateBrandReinitialization } else { .InvalidPrivateFieldReinitialization }, [name])?
+    }
+    check(l.state == .NotFound, "a private name can only be a data property")
+    if define { return true }
+    failure(l.iso, .ByLanguageMode, .InvalidPrivateMemberWrite, [name.f(SYMBOL_DESCRIPTION)])?
+}
+/// Object::SetProperty of a private name with its check: `o.#x = v`
+pub fn set_private_member(iso: Iso, o: Val, name: Val, v: Val) -> bool needs { Rt } fails { JsThrow } {
+    let l = lookup_own(iso, o, Key { name: name, index: NO_INDEX })
+    if !l.check_private_store(false)? { return false }
+    l.set(v, .Throw)?
+}
+/// JSReceiver::AddPrivateField with its check: the field initializer of `#x`
+pub fn define_private_field(iso: Iso, o: Val, name: Val, v: Val) -> bool needs { Rt } fails { JsThrow } {
+    let l = lookup_own(iso, o, Key { name: name, index: NO_INDEX })
+    if !l.check_private_store(true)? { return false }
+    l.transition_and_write(v, NONE)
+    true
+}

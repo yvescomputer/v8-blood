@@ -1,0 +1,68 @@
+/// Checks that an object agrees with its map: fields with their representations, elements with their kind, array length with elements.
+/// Port of V8 src/diagnostics/objects-debug.cc (JSObjectVerify, JSArrayVerify)
+namespace v8
+
+fn verify_js_object(iso: Iso, o: Val) needs { Rt } {
+    let m = o.map()
+    let elements = o.f(JS_OBJECT_ELEMENTS)
+    // The object is being made, or an elements transition is under way.
+    if elements.is_smi() || o.f(JS_RECEIVER_PROPERTIES_OR_HASH) == NO_VAL { return }
+    if map_is_dictionary(m) {
+        check(has_type(o.f(JS_RECEIVER_PROPERTIES_OR_HASH), if is_js_global_object(o) { GLOBAL_DICTIONARY_TYPE } else { NAME_DICTIONARY_TYPE }), "slow properties are a dictionary")
+    } else {
+        verify_fast_properties(iso, o, m)
+    }
+    if has_type(o, JS_ARRAY_TYPE) { verify_js_array(iso, o, elements) }
+    let kind = map_elements_kind(m)
+    if elements != iso.empty_fixed_array() {
+        if is_double_kind(kind) { check(has_type(elements, FIXED_DOUBLE_ARRAY_TYPE), "double elements") }
+        if is_smi_or_object_kind(kind) { check(has_type(elements, FIXED_ARRAY_TYPE), "tagged elements") }
+        if kind == DICTIONARY_ELEMENTS { check(has_type(elements, NUMBER_DICTIONARY_TYPE), "dictionary elements") }
+    }
+    if is_smi_kind(kind) && has_type(elements, FIXED_ARRAY_TYPE) {
+        for i in 0..fa_len(elements) {
+            let v = fa_get(elements, i)
+            check(v.is_smi() || v == iso.the_hole(), "small integer elements")
+        }
+    }
+}
+fn verify_fast_properties(iso: Iso, o: Val, m: Val) needs { Rt } {
+    let store = o.f(JS_RECEIVER_PROPERTIES_OR_HASH)
+    let room = if has_type(store, PROPERTY_ARRAY_TYPE) { pa_len(store) } else { 0 }
+    let next = next_free_field_location(m)
+    if !next.in_object {
+        let used = next.offset - FIRST_OUT_OF_OBJECT_OFFSET_IN_WORDS
+        // While a field is added, the bigger array comes before the map that knows it, or the other way round.
+        let expected = used + map_unused_property_fields(m)
+        check(expected == room || expected == room + FIELDS_ADDED || expected + FIELDS_ADDED == room, "the property array has the map's size")
+    } else {
+        check(room == 0 || room == FIELDS_ADDED, "no property array while there are unused in-object fields")
+        check(next.offset - map_inobject_start_in_words(m) + map_unused_property_fields(m) == map_inobject_properties(m), "unused in-object fields")
+    }
+    let d = map_descriptors(m)
+    for i in 0..map_own_descriptors(m) {
+        let x = da_details(d, i)
+        if x.location() != LOCATION_FIELD { continue }
+        check(!x.is_accessor(), "fields hold data")
+        if !x.is_in_object() && x.offset_in_words() - FIRST_OUT_OF_OBJECT_OFFSET_IN_WORDS >= room { continue }
+        let v = raw_field(iso, o, x)
+        if v == iso.root(R_UNINITIALIZED_VALUE) { continue }
+        match x.representation() {
+            REP_SMI => check(v.is_smi(), "a small integer field"),
+            REP_DOUBLE => check(has_type(v, HEAP_NUMBER_TYPE), "a double field"),
+            REP_HEAP_OBJECT => {
+                check(v.is_heap(), "a heap object field")
+                // The class may have died if it is no longer the value's map, so "no type" is fine here.
+                let t = da_field_type(d, i)
+                if is_map(t) && map_is_stable(t) { check(map_is_deprecated(m) || v.map() == t, "the field's class") }
+            }
+            _ => (),
+        }
+    }
+}
+fn verify_js_array(iso: Iso, a: Val, elements: Val) needs { Rt } {
+    let n = a.f(JS_ARRAY_LENGTH)
+    check(is_number(n), "an array length is a number")
+    let kind = map_elements_kind(a.map())
+    if n.is_smi() && (is_fast_kind(kind) || is_any_nonextensible_kind(kind)) { check(n.usmi() <= fa_len(elements) || elements == iso.empty_fixed_array(), "array length and elements") } else { check(kind == DICTIONARY_ELEMENTS, "long arrays are slow") }
+}

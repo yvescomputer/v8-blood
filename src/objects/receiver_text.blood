@@ -1,0 +1,242 @@
+/// What objects are called: class names, constructor names, function source text, and the string an error message shows for a receiver.
+/// Port of V8 src/objects/js-objects.cc (class_name, GetConstructorName), src/objects/js-function.cc (JSFunction::ToString),
+/// src/objects/shared-function-info.cc (GetSourceCodeHarmony), src/objects/objects.cc (NoSideEffectsToString of receivers)
+namespace v8
+
+fn append_ascii(mut out: Vec<u16>, s: str) { for b in std.bytes.of_str(s) { out.push(b.to_u16()) } }
+/// Appends at most `cap` characters. IncrementalStringBuilder::AppendStringCapped cuts a longer string and adds "<...>".
+fn append_capped(iso: Iso, mut out: Vec<u16>, s: Val, cap: u64) needs { Rt } {
+    let f = flatten(iso, s)
+    let c = flat_chars(f)
+    if c.len <= cap { for i in 0..c.len { out.push(c.at(i)) } } else {
+        for i in 0..cap { out.push(c.at(i)) }
+        append_ascii(mut out, "<...>")
+    }
+    keep_alive(f)
+}
+fn append_whole(iso: Iso, mut out: Vec<u16>, s: Val) needs { Rt } { append_capped(iso, mut out, s, STRING_MAX_LENGTH) }
+
+/// JSReceiver::class_name
+pub fn class_name(iso: Iso, o: Val) -> Val needs { Rt } {
+    let t = instance_type(o)
+    if is_js_function(o) || t == JS_BOUND_FUNCTION_TYPE || t == JS_WRAPPED_FUNCTION_TYPE { return iso.root(R_CAP_FUNCTION_STRING) }
+    match t {
+        JS_ARGUMENTS_OBJECT_TYPE => return iso.root(R_CAP_ARGUMENTS_STRING),
+        JS_ARRAY_TYPE => return iso.root(R_ARRAY_STRING),
+        JS_ARRAY_BUFFER_TYPE => return new_string(iso, if buffer_flag(o, BUFFER_IS_SHARED) { "SharedArrayBuffer" } else { "ArrayBuffer" }),
+        JS_ARRAY_ITERATOR_TYPE => return new_string(iso, "Array Iterator"),
+        JS_DATE_TYPE => return new_string(iso, "Date"),
+        JS_ERROR_TYPE => return iso.root(R_CAP_ERROR_STRING),
+        JS_GENERATOR_OBJECT_TYPE | JS_ASYNC_FUNCTION_OBJECT_TYPE | JS_ASYNC_GENERATOR_OBJECT_TYPE => return new_string(iso, "Generator"),
+        JS_MAP_TYPE => return new_string(iso, "Map"),
+        JS_MAP_KEY_ITERATOR_TYPE | JS_MAP_KEY_VALUE_ITERATOR_TYPE | JS_MAP_VALUE_ITERATOR_TYPE => return new_string(iso, "Map Iterator"),
+        JS_PROXY_TYPE => return iso.root(if map_is_callable(o.map()) { R_CAP_FUNCTION_STRING } else { R_CAP_OBJECT_STRING }),
+        JS_REG_EXP_TYPE => return new_string(iso, "RegExp"),
+        JS_SET_TYPE => return iso.root(R_CAP_SET_STRING),
+        JS_SET_KEY_VALUE_ITERATOR_TYPE | JS_SET_VALUE_ITERATOR_TYPE => return new_string(iso, "Set Iterator"),
+        JS_TYPED_ARRAY_TYPE => {
+            let r = typed_array_name_root(js_elements_kind(o))
+            if r != 0 { return iso.root(r) }
+        }
+        JS_WEAK_MAP_TYPE => return new_string(iso, "WeakMap"),
+        JS_WEAK_SET_TYPE => return new_string(iso, "WeakSet"),
+        JS_PRIMITIVE_WRAPPER_TYPE => {
+            let v = o.f(JS_PRIMITIVE_WRAPPER_VALUE)
+            if is_number(v) { return iso.root(R_CAP_NUMBER_STRING) }
+            if is_string(v) { return iso.root(R_CAP_STRING_STRING) }
+            return match instance_type(v) {
+                ODDBALL_TYPE => iso.root(R_CAP_BOOLEAN_STRING),
+                BIG_INT_TYPE => iso.root(R_CAP_BIGINT_STRING),
+                SYMBOL_TYPE => iso.root(R_CAP_SYMBOL_STRING),
+                SCRIPT_TYPE => iso.root(R_CAP_SCRIPT_STRING),
+                _ => fatal<Val>("class name of a wrapper around an internal object"),
+            }
+        }
+        _ => (),
+    }
+    iso.root(R_CAP_OBJECT_STRING)
+}
+/// Root index of "Int8Array" and so on; 0 for the kinds of resizable buffers, whose objects V8 calls "Object" here.
+fn typed_array_name_root(kind: u8) -> u64 {
+    match kind {
+        UINT8_ELEMENTS => R_UINT8ARRAY_STRING,
+        INT8_ELEMENTS => R_INT8ARRAY_STRING,
+        UINT16_ELEMENTS => R_UINT16ARRAY_STRING,
+        INT16_ELEMENTS => R_INT16ARRAY_STRING,
+        UINT32_ELEMENTS => R_UINT32ARRAY_STRING,
+        INT32_ELEMENTS => R_INT32ARRAY_STRING,
+        BIGUINT64_ELEMENTS => R_BIGUINT64ARRAY_STRING,
+        BIGINT64_ELEMENTS => R_BIGINT64ARRAY_STRING,
+        FLOAT16_ELEMENTS => R_FLOAT16ARRAY_STRING,
+        FLOAT32_ELEMENTS => R_FLOAT32ARRAY_STRING,
+        FLOAT64_ELEMENTS => R_FLOAT64ARRAY_STRING,
+        UINT8_CLAMPED_ELEMENTS => R_UINT8CLAMPEDARRAY_STRING,
+        _ => 0,
+    }
+}
+
+fn valid_constructor_name(iso: Iso, name: Val) -> bool needs { Rt } { str_len(name) != 0 && !string_equals(iso, name, iso.root(R_CAP_OBJECT_STRING)) }
+/// GetTemplateClassName, or NO_VAL
+fn template_class_name(iso: Iso, constructor: Val) -> Val needs { std.Unsafe } {
+    if !has_type(constructor, FUNCTION_TEMPLATE_INFO_TYPE) { return NO_VAL }
+    let n = constructor.f(FUNCTION_TEMPLATE_INFO_CLASS_NAME)
+    if n == iso.undefined() { NO_VAL } else { n }
+}
+/// GetConstructorHelper. The constructor is NO_VAL if only a name is known.
+pub struct ConstructorInfo { pub constructor: Val, pub name: Val }
+pub fn find_constructor(iso: Iso, o: Val) -> ConstructorInfo needs { Rt } {
+    let m = o.map()
+    // If the object was instantiated simply with base == new.target, the constructor on the map provides the most accurate name.
+    if !has_type(o, JS_PROXY_TYPE) && map_bits2(m, MAP_NEW_TARGET_IS_BASE) {
+        let t = instance_type(o)
+        let c = if t == JS_GENERATOR_OBJECT_TYPE || t == JS_ASYNC_GENERATOR_OBJECT_TYPE { o.f(JS_GENERATOR_OBJECT_FUNCTION) } else { map_constructor(m) }
+        let from_template = template_class_name(iso, c)
+        if from_template != NO_VAL { return ConstructorInfo { constructor: NO_VAL, name: from_template } }
+        if is_js_function(c) && !map_is_prototype(m) {
+            // Prototype maps' constructor points at the function they are the prototype of.
+            let name = function_debug_name(iso, c)
+            if valid_constructor_name(iso, name) { return ConstructorInfo { constructor: c, name: name } }
+        }
+    }
+    let behind_global_proxy = false
+    let current = o
+    while is_js_receiver(current) && !has_type(current, JS_PROXY_TYPE) {
+        let tag = get_own_data(iso, o, current, R_TO_STRING_TAG_SYMBOL)
+        if is_string(tag) { return ConstructorInfo { constructor: NO_VAL, name: tag } }
+        if behind_global_proxy {
+            let name = template_class_name(iso, map_constructor(current.map()))
+            if name != NO_VAL { return ConstructorInfo { constructor: NO_VAL, name: name } }
+        }
+        if current != o {
+            let c = get_own_data(iso, o, current, R_CONSTRUCTOR_STRING)
+            if is_js_function(c) {
+                let name = sfi_debug_name(iso, function_shared(c))
+                if valid_constructor_name(iso, name) { return ConstructorInfo { constructor: c, name: name } }
+            }
+        }
+        behind_global_proxy = is_js_global_proxy(current)
+        current = map_prototype(current.map())
+    }
+    ConstructorInfo { constructor: NO_VAL, name: class_name(iso, o) }
+}
+fn get_own_data(iso: Iso, receiver: Val, holder: Val, name_root: u64) -> Val needs { Rt } {
+    let l = lookup_from(iso, receiver, key_of_name(iso, iso.root(name_root)), holder, true)
+    l.get_data()
+}
+/// JSReceiver::GetConstructorName
+pub fn constructor_name(iso: Iso, o: Val) -> Val needs { Rt } { find_constructor(iso, o).name }
+
+// ---- functions as text
+
+fn native_code_text(iso: Iso, name: Val) -> Val needs { Rt } {
+    let out: Vec<u16> = []
+    append_ascii(mut out, "function ")
+    append_whole(iso, mut out, name)
+    append_ascii(mut out, "() { [native code] }")
+    new_string_utf16(iso, out)
+}
+/// JSFunction::ToString, JSBoundFunction::ToString and JSWrappedFunction::ToString
+pub fn function_to_string(iso: Iso, f: Val) -> Val needs { Rt } {
+    if !is_js_function(f) { return iso.root(R_FUNCTION_NATIVE_CODE_STRING) }
+    let s = function_shared(f)
+    if !sfi_is_user_javascript(iso, s) { return native_code_text(iso, sfi_name(iso, s)) }
+    let source = s.f(SHARED_FUNCTION_INFO_SCRIPT).f(SCRIPT_SOURCE)
+    if is_class_constructor(sfi_kind(s)) {
+        // The source range of a class is not the one of its constructor.
+        let positions = get_data_property(iso, f, iso.root(R_CLASS_POSITIONS_SYMBOL))
+        if has_type(positions, CLASS_POSITIONS_TYPE) { return substring(iso, source, positions.f(CLASS_POSITIONS_START).usmi(), positions.f(CLASS_POSITIONS_END).usmi()) }
+    }
+    let start = sfi_start_position(iso, s)
+    let end = sfi_end_position(iso, s)
+    let token_offset = s.u16_at(SHARED_FUNCTION_INFO_FUNCTION_TOKEN_OFFSET)
+    if !is_string(source) || start == end || token_offset == FUNCTION_TOKEN_OUT_OF_RANGE { return native_code_text(iso, sfi_name(iso, s)) }
+    // SharedFunctionInfo::GetSourceCodeHarmony
+    let text = substring(iso, source, (start - token_offset.to_i32()).to_u64(), end.to_u64())
+    if sfi_syntax_kind(s) != SYNTAX_WRAPPED { return text }
+    let out: Vec<u16> = []
+    append_ascii(mut out, "function ")
+    append_whole(iso, mut out, sfi_name(iso, s))
+    out.push(40)
+    let args = s.f(SHARED_FUNCTION_INFO_SCRIPT).f(SCRIPT_EVAL_FROM_SHARED_OR_WRAPPED_ARGUMENTS)
+    for i in 0..fa_len(args) {
+        if i > 0 { append_ascii(mut out, ", ") }
+        append_whole(iso, mut out, fa_get(args, i))
+    }
+    append_ascii(mut out, ") {\n")
+    append_whole(iso, mut out, text)
+    append_ascii(mut out, "\n}")
+    if out.len() > STRING_MAX_LENGTH { return new_string(iso, "<too long to print>") }
+    new_string_utf16(iso, out)
+}
+/// SharedFunctionInfo::IsUserJavaScript
+pub fn sfi_is_user_javascript(iso: Iso, s: Val) -> bool needs { std.Unsafe } {
+    let script = s.f(SHARED_FUNCTION_INFO_SCRIPT)
+    script != iso.undefined() && script.f(SCRIPT_SCRIPT_TYPE).usmi() == SCRIPT_TYPE_NORMAL
+}
+
+// ---- receivers in messages
+
+fn string_or_empty(iso: Iso, v: Val) -> Val needs { std.Unsafe } { if is_string(v) { v } else { iso.root(R_EMPTY_STRING) } }
+/// NoSideEffectsErrorToString
+fn error_to_message_string(iso: Iso, e: Val) -> Val needs { Rt } {
+    let name = string_or_empty(iso, get_data_property(iso, e, iso.root(R_NAME_STRING)))
+    let message = string_or_empty(iso, get_data_property(iso, e, iso.root(R_MESSAGE_STRING)))
+    if str_len(name) == 0 { return message }
+    if str_len(message) == 0 { return name }
+    let suffix = "<a very large string>"
+    let out: Vec<u16> = []
+    if str_len(name) + std.num.min(22, str_len(message)) + 2 > STRING_MAX_LENGTH {
+        append_whole(iso, mut out, substring(iso, name, 0, str_len(name) - 22 - 7))
+        append_ascii(mut out, "... : $suffix")
+    } else {
+        append_whole(iso, mut out, name)
+        append_ascii(mut out, ": ")
+        if out.len() + str_len(message) <= STRING_MAX_LENGTH { append_whole(iso, mut out, message) } else { append_ascii(mut out, suffix) }
+    }
+    new_string_utf16(iso, out)
+}
+/// The name of a bound function; empty if it is too long.
+fn message_bound_name(iso: Iso, f: Val) -> Val needs { Rt } {
+    match try bound_function_name(iso, f) {
+        .Ok(name) => name,
+        .Err(_) => {
+            clear_exception(iso)
+            iso.root(R_EMPTY_STRING)
+        }
+    }
+}
+/// Object::NoSideEffectsToString for a receiver that is not a proxy
+fn receiver_to_message_string(iso: Iso, o: Val) -> Val needs { Rt } {
+    if is_js_function(o) || has_type(o, JS_BOUND_FUNCTION_TYPE) || has_type(o, JS_WRAPPED_FUNCTION_TYPE) {
+        let text = function_to_string(iso, o)
+        let n = str_len(text)
+        if n <= 128 { return text }
+        let out: Vec<u16> = []
+        append_whole(iso, mut out, substring(iso, text, 0, 111))
+        append_ascii(mut out, "...<omitted>...")
+        append_whole(iso, mut out, substring(iso, text, n - 2, n))
+        return new_string_utf16(iso, out)
+    }
+    let to_string = get_data_property(iso, o, iso.root(R_TOSTRING_STRING))
+    let native = iso.root(R_CURRENT_CONTEXT).is_heap()
+    // When internally formatting error objects, use a side-effects-free version of Error.prototype.toString.
+    if lookup_own(iso, o, key_of_name(iso, iso.root(R_ERROR_STACK_SYMBOL))).is_found() || (native && to_string == nc(iso, NC_ERROR_TO_STRING)) { return error_to_message_string(iso, o) }
+    if is_js_function(to_string) && sfi_data(function_shared(to_string)) == smi_u(BUILTIN_OBJECT_PROTOTYPE_TO_STRING) {
+        let c = get_data_property(iso, o, iso.root(R_CONSTRUCTOR_STRING))
+        let name = if is_js_function(c) { function_name(iso, c) } else if has_type(c, JS_BOUND_FUNCTION_TYPE) { message_bound_name(iso, c) } else { iso.root(R_EMPTY_STRING) }
+        if str_len(name) != 0 {
+            let out: Vec<u16> = []
+            append_ascii(mut out, "#<")
+            append_capped(iso, mut out, name, 1000)
+            out.push(62)
+            return new_string_utf16(iso, out)
+        }
+    }
+    // At this point, the input is either none of the above or a JSReceiver: Object.prototype.toString without its side effects.
+    let tag = get_data_property(iso, o, iso.root(R_TO_STRING_TAG_SYMBOL))
+    let out: Vec<u16> = []
+    append_ascii(mut out, "[object ")
+    append_capped(iso, mut out, if is_string(tag) { tag } else { class_name(iso, o) }, 1000)
+    out.push(93)
+    new_string_utf16(iso, out)
+}
