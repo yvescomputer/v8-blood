@@ -1,0 +1,212 @@
+/// Allocation: a linear area refilled from the free lists, large objects on pages of their own, and the write barrier.
+/// Port of V8 src/heap/heap-allocator.cc, src/heap/main-allocator.cc, src/heap/large-spaces.cc, src/heap/heap-write-barrier.cc
+namespace v8
+
+const YOUNG_LIMIT: u64 = 0x100_0000
+const INITIAL_OLD_LIMIT: u64 = 0x400_0000
+const DEFAULT_MAX_HEAP: u64 = 0x1_0000_0000
+
+pub fn init_heap(iso: Iso) needs { Rt } {
+    init_region(iso)
+    reset_free_list(iso)
+    iso.s(ISO_YOUNG_LIMIT, YOUNG_LIMIT)
+    iso.s(ISO_OLD_LIMIT, INITIAL_OLD_LIMIT)
+    iso.s(ISO_MAX_HEAP, DEFAULT_MAX_HEAP)
+}
+
+/// Raw storage of `size` bytes (a multiple of 8), as a tagged pointer. The caller writes the map and every tagged field before it
+/// allocates again. May collect garbage; every live object must be reachable from a root, the native stack or a RootList.
+@inline(always)
+@overflow(wrap)
+pub fn allocate_raw(iso: Iso, size: u64) -> Val needs { Rt } {
+    let top = iso.g(ISO_TOP)
+    let end = top + size
+    if end <= iso.g(ISO_LIMIT) {
+        iso.s(ISO_TOP, end)
+        return at(top)
+    }
+    allocate_slow(iso, size)
+}
+
+@cold
+@overflow(wrap)
+pub fn allocate_slow(iso: Iso, size: u64) -> Val needs { Rt } {
+    check(iso.g(ISO_IN_GC) == 0, "allocation during garbage collection")
+    let stress = iso.g(ISO_STRESS_INTERVAL)
+    if iso.g(ISO_NO_GC_DEPTH) == 0 {
+        if stress != 0 {
+            let left = iso.g(ISO_STRESS_COUNTDOWN)
+            if left <= 1 {
+                iso.s(ISO_STRESS_COUNTDOWN, stress)
+                // Three young collections, then a full one.
+                collect_garbage(iso, if iso.g(ISO_GC_EPOCH) & 3 == 3 { GC_FULL } else { GC_MINOR })
+            } else {
+                iso.s(ISO_STRESS_COUNTDOWN, left - 1)
+            }
+        } else if iso.g(ISO_YOUNG_BYTES) + size > iso.g(ISO_YOUNG_LIMIT) && iso.g(ISO_YOUNG_BYTES) != 0 {
+            let full = iso.g(ISO_LIVE_BYTES) + iso.g(ISO_YOUNG_BYTES) + iso.g(ISO_EXTERNAL_BYTES) > iso.g(ISO_OLD_LIMIT)
+            collect_garbage(iso, if full { GC_FULL } else { GC_MINOR })
+        }
+    }
+    if size > MAX_REGULAR_OBJECT_SIZE { return allocate_large(iso, size) }
+    if iso.g(ISO_TOP) + size > iso.g(ISO_LIMIT) || stress != 0 {
+        let top = iso.g(ISO_TOP)
+        // In stress mode the area is always closed after one object, so that every allocation comes here.
+        free_linear_area(iso)
+        refill_linear_area(iso, size)
+        let _ = top
+    }
+    let p = iso.g(ISO_TOP)
+    iso.s(ISO_TOP, p + size)
+    if stress != 0 { free_linear_area(iso) }
+    at(p)
+}
+
+/// MainAllocator::FreeLinearAllocationArea: gives the unused part back, so that the page can be walked.
+pub fn free_linear_area(iso: Iso) needs { std.Unsafe } {
+    let top = iso.g(ISO_TOP)
+    let limit = iso.g(ISO_LIMIT)
+    iso.s(ISO_TOP, 0)
+    iso.s(ISO_LIMIT, 0)
+    if top < limit {
+        iso.s(ISO_YOUNG_BYTES, iso.g(ISO_YOUNG_BYTES) - (limit - top))
+        let m = pm(iso, page_of(iso, top))
+        st(m + PM_ALLOCATED, ld(m + PM_ALLOCATED) - (limit - top))
+        free_block(iso, top, limit - top)
+    }
+}
+
+fn refill_linear_area(iso: Iso, size: u64) needs { Rt } {
+    let node = free_list_allocate(iso, size)
+    if node == 0 {
+        if (iso.g(ISO_LIVE_BYTES) + iso.g(ISO_YOUNG_BYTES)) > iso.g(ISO_MAX_HEAP) { heap_limit_reached(iso) }
+        let page = allocate_pages(iso, 1)
+        let m = pm(iso, page)
+        fill_words(m, 0, PAGE_META_SIZE / 8)
+        st(m + PM_KIND, PAGE_NORMAL)
+        free_block(iso, page_start(iso, page), PAGE_SIZE)
+        node = free_list_allocate(iso, size)
+        check(node != 0, "a fresh page has room")
+    }
+    let bytes = node_size(node)
+    let m = pm(iso, page_of(iso, node))
+    st(m + PM_YOUNG, 1)
+    st(m + PM_ALLOCATED, ld(m + PM_ALLOCATED) + bytes)
+    iso.s(ISO_YOUNG_BYTES, iso.g(ISO_YOUNG_BYTES) + bytes)
+    iso.s(ISO_TOP, node)
+    iso.s(ISO_LIMIT, node + bytes)
+}
+
+@cold
+fn heap_limit_reached(iso: Iso) needs { Rt } {
+    if iso.g(ISO_NO_GC_DEPTH) == 0 {
+        collect_garbage(iso, GC_FULL)
+        if iso.g(ISO_LIVE_BYTES) + iso.g(ISO_YOUNG_BYTES) <= iso.g(ISO_MAX_HEAP) { return }
+    }
+    let _ = fatal<u64>("FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory")
+}
+
+/// LargeObjectSpace::AllocateRaw
+fn allocate_large(iso: Iso, size: u64) -> Val needs { Rt } {
+    let pages = (size + PAGE_SIZE - 1) >> PAGE_BITS
+    if iso.g(ISO_LIVE_BYTES) + iso.g(ISO_YOUNG_BYTES) + size > iso.g(ISO_MAX_HEAP) { heap_limit_reached(iso) }
+    let page = allocate_pages(iso, pages)
+    for i in page..page + pages {
+        fill_words(pm(iso, i), 0, PAGE_META_SIZE / 8)
+        st(pm(iso, i) + PM_KIND, PAGE_LARGE_TAIL)
+    }
+    let m = pm(iso, page)
+    st(m + PM_KIND, PAGE_LARGE)
+    st(m + PM_YOUNG, 1)
+    st(m + PM_ALLOCATED, size)
+    st(m + PM_LARGE_SIZE, size)
+    st(m + PM_LARGE_PAGES, pages)
+    iso.s(ISO_YOUNG_BYTES, iso.g(ISO_YOUNG_BYTES) + size)
+    // The rest of the last page is not part of any object and is never walked.
+    at(page_start(iso, page))
+}
+
+/// Runs `body` with collections switched off (AlwaysAllocateScope).
+@inline(always)
+pub fn without_gc<T>(iso: Iso, body: () -> T) -> T needs { Rt } {
+    iso.s(ISO_NO_GC_DEPTH, iso.g(ISO_NO_GC_DEPTH) + 1)
+    let r = body()
+    iso.s(ISO_NO_GC_DEPTH, iso.g(ISO_NO_GC_DEPTH) - 1)
+    r
+}
+
+// ---- stores
+
+/// Stores a strong tagged field with the write barrier.
+@inline(always)
+@overflow(wrap)
+pub fn store_field(iso: Iso, host: Val, off: u64, v: Val) needs { Rt } {
+    st(host.bits + off - 1, v.bits)
+    if v.bits & 1 == 1 && is_marked(iso, host) { barrier_slow(iso, host, v) }
+}
+
+/// Stores a field of an object that was allocated since the last possible collection, or a value that needs no barrier: a Smi,
+/// or a read-only root.
+@inline(always)
+@overflow(wrap)
+pub fn store_init(host: Val, off: u64, v: Val) needs { std.Unsafe } { st(host.bits + off - 1, v.bits) }
+
+@inline(always)
+pub fn store_maybe_weak_field(iso: Iso, host: Val, off: u64, v: MaybeVal) needs { Rt } {
+    host.set_u64(off, v.bits)
+    if v.is_heap() && is_marked(iso, host) { barrier_slow(iso, host, v.val()) }
+}
+
+/// WriteBarrier::ForEphemeronHashTable. The remembered set holds whole objects, so the table is revisited like any other host.
+@inline(always)
+pub fn store_ephemeron_key(iso: Iso, table: Val, off: u64, key: Val) needs { Rt } { store_field(iso, table, off, key) }
+
+/// GenerationalBarrierSlow: `host` is old. Remembers it if `v` is young.
+@cold
+fn barrier_slow(iso: Iso, host: Val, v: Val) needs { Rt } { if !is_marked(iso, v) { remember(iso, host) } }
+
+fn remember(iso: Iso, host: Val) needs { Rt } {
+    if try_set_bit(iso, REMEMBERED_BITS, host) { rv_push(iso.addr + ISO_REMEMBERED, host.bits) }
+}
+
+/// WriteBarrier::ForRange, after a bulk copy into `host`.
+pub fn barrier_range(iso: Iso, host: Val) needs { Rt } { if is_marked(iso, host) { remember(iso, host) } }
+
+// ---- root lists
+
+/// Strong roots held by Blood code across allocations (V8's PersistentHandles). `release` it when done.
+@derive(Copy)
+pub struct RootList { priv addr: u64 }
+
+pub fn RootList.new(iso: Iso) -> RootList needs { Rt } {
+    let r = RootList { addr: page_map(4096) }
+    rv_push(iso.addr + ISO_ROOT_LISTS, r.addr)
+    r
+}
+pub fn RootList.push(r: RootList, v: Val) -> u64 needs { Rt } {
+    rv_push(r.addr, v.bits)
+    rv_len(r.addr) - 1
+}
+pub fn RootList.get(r: RootList, i: u64) -> Val needs { Rt } {
+    check(i < rv_len(r.addr), "RootList index")
+    Val { bits: rv_get(r.addr, i) }
+}
+pub fn RootList.set(r: RootList, i: u64, v: Val) needs { Rt } {
+    check(i < rv_len(r.addr), "RootList index")
+    rv_set(r.addr, i, v.bits)
+}
+pub fn RootList.len(r: RootList) -> u64 needs { std.Unsafe } { rv_len(r.addr) }
+pub fn RootList.truncate(r: RootList, n: u64) needs { std.Unsafe } { if n < rv_len(r.addr) { st(r.addr + 8, n) } }
+pub fn RootList.release(r: RootList, iso: Iso) needs { Rt } {
+    let lists = iso.addr + ISO_ROOT_LISTS
+    let n = rv_len(lists)
+    for i in 0..n {
+        if rv_get(lists, i) == r.addr {
+            rv_set(lists, i, rv_get(lists, n - 1))
+            let _ = rv_pop(lists)
+            break
+        }
+    }
+    rv_free(r.addr)
+    let _ = Sys.munmap(r.addr, 4096)
+}

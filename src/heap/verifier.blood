@@ -1,0 +1,113 @@
+/// The heap verifier: every page is iterable, every tagged slot points at the start of an object, and every pointer from an old
+/// object to a young one is remembered.
+/// Port of V8 src/heap/heap-verifier.cc, src/objects/objects-debug.cc (the checks that do not depend on one class)
+namespace v8
+
+/// Checks the whole heap and stops the process at the first fault. `generational` also checks the remembered set, which only
+/// holds between collections.
+pub fn verify_heap(iso: Iso, generational: bool) needs { Rt } {
+    walk_objects(iso) { v => let _ = try_set_bit(iso, START_BITS, v) }
+    walk_objects(iso) { v => verify_object(iso, v, generational) }
+    verify_roots(iso)
+    walk_objects(iso) { v => clear_bit(iso, START_BITS, v) }
+}
+
+/// HeapObjectIterator without filtering: every object, live or not, on every page. No allocation inside `f`.
+@overflow(wrap)
+pub fn walk_objects(iso: Iso, f: (Val) -> ()) needs { Rt } {
+    let p: u64 = 0
+    while p < iso.g(ISO_PAGES_END) {
+        let m = pm(iso, p)
+        let kind = ld(m + PM_KIND)
+        if kind == PAGE_LARGE {
+            f(at(page_start(iso, p)))
+            p += ld(m + PM_LARGE_PAGES)
+            continue
+        }
+        if kind == PAGE_NORMAL {
+            let o = page_start(iso, p)
+            let end = o + PAGE_SIZE
+            while o < end {
+                let v = at(o)
+                check(v.map().is_heap(), "object without a map")
+                let size = object_size(v)
+                check(size != 0 && o + size <= end, "object size")
+                let t = v.map().u16_at(MAP_INSTANCE_TYPE)
+                if t != FREE_SPACE_TYPE && t != FILLER_TYPE { f(v) }
+                o += size
+            }
+        }
+        p += 1
+    }
+}
+
+fn is_object_start(iso: Iso, v: Val) -> bool needs { std.Unsafe } {
+    v.bits & 7 == 1 && v.addr() - iso.g(ISO_REGION) < iso.g(ISO_PAGES_END) << PAGE_BITS && has_bit(iso, START_BITS, v)
+}
+
+@cold
+fn bad_slot(iso: Iso, host: Val, off: u64, bits: u64, what: str) needs { Rt } {
+    let t = host.map().u16_at(MAP_INSTANCE_TYPE)
+    let _ = fatal<u64>("heap verifier: $what: ${instance_type_name(t)} at ${host.addr()} offset $off holds $bits")
+}
+
+fn verify_slot(iso: Iso, host: Val, off: u64, weak_allowed: bool, old: bool) needs { Rt } {
+    let m = host.mf(off)
+    if m.is_smi() {
+        if m.bits & 0xffff_ffff != 0 { bad_slot(iso, host, off, m.bits, "malformed Smi") }
+        return
+    }
+    if m.is_cleared() {
+        if !weak_allowed { bad_slot(iso, host, off, m.bits, "cleared reference in a strong slot") }
+        return
+    }
+    if !m.is_strong() && !weak_allowed { bad_slot(iso, host, off, m.bits, "weak reference in a strong slot") }
+    if !is_object_start(iso, m.val()) { bad_slot(iso, host, off, m.bits, "not an object") }
+    if old && !is_marked(iso, m.val()) { bad_slot(iso, host, off, m.bits, "old object with an unremembered young value") }
+    if in_read_only_space(iso, host) && !in_read_only_space(iso, m.val()) { bad_slot(iso, host, off, m.bits, "read-only object points out") }
+}
+
+fn verify_object(iso: Iso, v: Val, generational: bool) needs { Rt } {
+    let map = v.map()
+    if !is_object_start(iso, map) || map.u16_at(MAP_INSTANCE_TYPE) != MAP_TYPE { bad_slot(iso, v, 0, map.bits, "map word") }
+    let old = generational && is_marked(iso, v) && !has_bit(iso, REMEMBERED_BITS, v)
+    if old && !is_marked(iso, map) { bad_slot(iso, v, 0, map.bits, "old object with an unremembered young map") }
+    let b = body_of(v)
+    let i = b.a0
+    while i < b.a1 { verify_slot(iso, v, i, false, old); i += 8 }
+    i = b.b0
+    while i < b.b1 { verify_slot(iso, v, i, false, old); i += 8 }
+    i = b.w0
+    while i < b.w1 { verify_slot(iso, v, i, true, old); i += 8 }
+    match map.u8_at(MAP_VISITOR_ID) {
+        VIS_JS_WEAK_REF => verify_slot(iso, v, JS_WEAK_REF_TARGET, false, old),
+        VIS_WEAK_CELL => {
+            verify_slot(iso, v, WEAK_CELL_TARGET, false, old)
+            verify_slot(iso, v, WEAK_CELL_UNREGISTER_TOKEN, false, old)
+        }
+        VIS_EPHEMERON_HASH_TABLE => {
+            i = b.a1
+            while i < object_size(v) { verify_slot(iso, v, i, false, old); i += 8 }
+        }
+        VIS_MAP => verify_map(iso, v),
+        VIS_STRUCT => if is_js_object_type(map.u16_at(MAP_INSTANCE_TYPE)) { verify_js_object(iso, v) },
+        VIS_DESCRIPTOR_ARRAY => verify_descriptor_array(iso, v),
+        _ => (),
+    }
+}
+
+fn verify_root(iso: Iso, bits: u64, what: str) needs { Rt } {
+    let v = Val { bits: bits }
+    if v.is_heap() && !is_object_start(iso, v) { let _ = fatal<u64>("heap verifier: root $what is not an object") }
+}
+
+fn verify_roots(iso: Iso) needs { Rt } {
+    for i in 0..ROOT_TABLE_SIZE { verify_root(iso, iso.root(i).bits, "$i") }
+    let p = iso.g(ISO_REGISTERS_BASE)
+    while p < iso.g(ISO_REGISTERS_TOP) { verify_root(iso, ld(p), "register at $p"); p += 8 }
+    let lists = iso.addr + ISO_ROOT_LISTS
+    for i in 0..rv_len(lists) {
+        let l = rv_get(lists, i)
+        for j in 0..rv_len(l) { verify_root(iso, rv_get(l, j), "RootList entry $j") }
+    }
+}

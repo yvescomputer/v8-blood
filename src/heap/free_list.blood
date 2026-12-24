@@ -1,0 +1,238 @@
+/// Segregated free lists: 24 size classes, each a list of per-page categories.
+/// Port of V8 src/heap/free-list.cc, src/heap/free-list.h, src/objects/free-space.h
+namespace v8
+
+pub const FREE_LIST_CATEGORIES: u64 = 24
+const LAST_CATEGORY: u64 = 23
+const MIN_BLOCK_SIZE: u64 = 24
+const PRECISE_CATEGORY_MAX_SIZE: u64 = 256
+const CATEGORIES_MIN: [u64; 24] = [
+    24, 32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192, 208, 224, 240, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536,
+]
+const FAST_PATH_FIRST_CATEGORY: u64 = 18
+const FAST_PATH_START: u64 = 2048
+const TINY_OBJECT_MAX_SIZE: u64 = 128
+const FAST_PATH_OFFSET: u64 = 1920
+const FAST_PATH_FALLBACK_TINY: u64 = 15
+
+// The free list in the isolate block: category heads, next_nonempty_category (25), then the counters.
+const FL_HEADS: u64 = ISO_FREE_LIST
+const FL_NEXT_NONEMPTY: u64 = ISO_FREE_LIST + 192
+const FL_AVAILABLE: u64 = ISO_FREE_LIST + 400
+const FL_WASTED: u64 = ISO_FREE_LIST + 408
+
+// A category in the page metadata: available bytes, first node (address), neighbours in the free list, its type.
+const CAT_AVAILABLE: u64 = 0
+const CAT_TOP: u64 = 8
+const CAT_PREV: u64 = 16
+const CAT_NEXT: u64 = 24
+
+@inline(always)
+@overflow(wrap)
+fn category(iso: Iso, page: u64, type_: u64) -> u64 needs { std.Unsafe } { pm(iso, page) + PM_CATEGORIES + type_ * 32 }
+
+/// FreeList::ResetCache
+fn reset_free_list(iso: Iso) needs { std.Unsafe } {
+    for i in 0..FREE_LIST_CATEGORIES {
+        iso.s(FL_HEADS + i * 8, 0)
+        iso.s(FL_NEXT_NONEMPTY + i * 8, FREE_LIST_CATEGORIES)
+    }
+    iso.s(FL_NEXT_NONEMPTY + FREE_LIST_CATEGORIES * 8, FREE_LIST_CATEGORIES)
+    iso.s(FL_AVAILABLE, 0)
+    iso.s(FL_WASTED, 0)
+}
+
+/// SelectFreeListCategoryType
+pub fn select_category(size: u64) -> u64 {
+    if size <= PRECISE_CATEGORY_MAX_SIZE {
+        if size < CATEGORIES_MIN[1] { return 0 }
+        return (size >> 4) - 1
+    }
+    let cat: u64 = 15
+    while cat < LAST_CATEGORY {
+        if size < CATEGORIES_MIN[cat + 1] { return cat }
+        cat += 1
+    }
+    LAST_CATEGORY
+}
+
+/// SelectFastAllocationFreeListCategoryType: a category all of whose blocks are big enough, with room for more objects.
+pub fn select_fast_category(size: u64) -> u64 {
+    if size >= CATEGORIES_MIN[LAST_CATEGORY] { return LAST_CATEGORY }
+    let wanted = size + FAST_PATH_OFFSET
+    let cat = FAST_PATH_FIRST_CATEGORY
+    while cat < LAST_CATEGORY {
+        if wanted <= CATEGORIES_MIN[cat] { return cat }
+        cat += 1
+    }
+    LAST_CATEGORY
+}
+
+@inline(always)
+fn next_nonempty(iso: Iso, cat: u64) -> u64 needs { std.Unsafe } { iso.g(FL_NEXT_NONEMPTY + cat * 8) }
+
+fn update_cache_after_addition(iso: Iso, cat: u64) needs { std.Unsafe } {
+    let i = cat + 1
+    while i > 0 && next_nonempty(iso, i - 1) > cat {
+        i -= 1
+        iso.s(FL_NEXT_NONEMPTY + i * 8, cat)
+    }
+}
+
+fn update_cache_after_removal(iso: Iso, cat: u64) needs { std.Unsafe } {
+    let next = next_nonempty(iso, cat + 1)
+    let i = cat + 1
+    while i > 0 && next_nonempty(iso, i - 1) == cat {
+        i -= 1
+        iso.s(FL_NEXT_NONEMPTY + i * 8, next)
+    }
+}
+
+fn is_linked(iso: Iso, c: u64, type_: u64) -> bool needs { std.Unsafe } {
+    ld(c + CAT_PREV) != 0 || ld(c + CAT_NEXT) != 0 || iso.g(FL_HEADS + type_ * 8) == c
+}
+
+/// FreeList::AddCategory
+fn add_category(iso: Iso, c: u64, type_: u64) needs { std.Unsafe } {
+    if ld(c + CAT_TOP) == 0 { return }
+    let top = iso.g(FL_HEADS + type_ * 8)
+    if top != 0 { st(top + CAT_PREV, c) }
+    st(c + CAT_NEXT, top)
+    iso.s(FL_HEADS + type_ * 8, c)
+    iso.s(FL_AVAILABLE, iso.g(FL_AVAILABLE) + ld(c + CAT_AVAILABLE))
+    update_cache_after_addition(iso, type_)
+}
+
+/// FreeList::RemoveCategory
+fn remove_category(iso: Iso, c: u64, type_: u64) needs { std.Unsafe } {
+    if !is_linked(iso, c, type_) { return }
+    iso.s(FL_AVAILABLE, iso.g(FL_AVAILABLE) - ld(c + CAT_AVAILABLE))
+    let prev = ld(c + CAT_PREV)
+    let next = ld(c + CAT_NEXT)
+    if iso.g(FL_HEADS + type_ * 8) == c { iso.s(FL_HEADS + type_ * 8, next) }
+    if prev != 0 { st(prev + CAT_NEXT, next) }
+    if next != 0 { st(next + CAT_PREV, prev) }
+    st(c + CAT_NEXT, 0)
+    st(c + CAT_PREV, 0)
+    if iso.g(FL_HEADS + type_ * 8) == 0 { update_cache_after_removal(iso, type_) }
+}
+
+/// FreeList::EvictFreeListItems: forgets every free block of the page.
+fn evict_free_list_items(iso: Iso, page: u64) needs { std.Unsafe } {
+    for t in 0..FREE_LIST_CATEGORIES {
+        let c = category(iso, page, t)
+        remove_category(iso, c, t)
+        st(c + CAT_AVAILABLE, 0)
+        st(c + CAT_TOP, 0)
+    }
+}
+
+/// Heap::CreateFillerObjectAt: makes [addr, addr+size) iterable.
+@overflow(wrap)
+pub fn create_filler(iso: Iso, addr: u64, size: u64) needs { std.Unsafe } {
+    if size == 0 { return }
+    if size == 8 {
+        st(addr, iso.root(R_ONE_POINTER_FILLER_MAP).bits)
+    } else if size == 16 {
+        st(addr, iso.root(R_TWO_POINTER_FILLER_MAP).bits)
+        st(addr + 8, 0)
+    } else {
+        st(addr, iso.root(R_FREE_SPACE_MAP).bits)
+        st(addr + FREE_SPACE_BLOCK_SIZE, size << 32)
+        st(addr + FREE_SPACE_NEXT, 0)
+    }
+}
+
+/// FreeList::Free. Writes the filler and links the block if it is big enough to be useful.
+fn free_block(iso: Iso, addr: u64, size: u64) needs { std.Unsafe } {
+    if size == 0 { return }
+    create_filler(iso, addr, size)
+    let page = page_of(iso, addr)
+    if size < MIN_BLOCK_SIZE {
+        let m = pm(iso, page)
+        st(m + PM_WASTED, ld(m + PM_WASTED) + size)
+        iso.s(FL_WASTED, iso.g(FL_WASTED) + size)
+        return
+    }
+    let t = select_category(size)
+    let c = category(iso, page, t)
+    st(addr + FREE_SPACE_NEXT, ld(c + CAT_TOP))
+    st(c + CAT_TOP, addr)
+    st(c + CAT_AVAILABLE, ld(c + CAT_AVAILABLE) + size)
+    if is_linked(iso, c, t) { iso.s(FL_AVAILABLE, iso.g(FL_AVAILABLE) + size) } else { add_category(iso, c, t) }
+}
+
+@inline(always)
+fn node_size(addr: u64) -> u64 needs { std.Unsafe } { ld(addr + FREE_SPACE_BLOCK_SIZE) >> 32 }
+
+/// TryFindNodeIn: the first block of the first category, if it is big enough.
+fn try_find_node(iso: Iso, type_: u64, minimum: u64) -> u64 needs { std.Unsafe } {
+    let c = iso.g(FL_HEADS + type_ * 8)
+    if c == 0 { return 0 }
+    let node = ld(c + CAT_TOP)
+    let size = node_size(node)
+    if size < minimum { return 0 }
+    take_node(iso, c, type_, node, 0, size)
+    node
+}
+
+fn take_node(iso: Iso, c: u64, type_: u64, node: u64, prev: u64, size: u64) needs { std.Unsafe } {
+    let next = ld(node + FREE_SPACE_NEXT)
+    if prev == 0 { st(c + CAT_TOP, next) } else { st(prev + FREE_SPACE_NEXT, next) }
+    st(c + CAT_AVAILABLE, ld(c + CAT_AVAILABLE) - size)
+    iso.s(FL_AVAILABLE, iso.g(FL_AVAILABLE) - size)
+    if ld(c + CAT_TOP) == 0 { remove_category(iso, c, type_) }
+}
+
+/// SearchForNodeInList: first fit over every category of the type.
+fn search_for_node(iso: Iso, type_: u64, minimum: u64) -> u64 needs { std.Unsafe } {
+    let c = iso.g(FL_HEADS + type_ * 8)
+    while c != 0 {
+        let next = ld(c + CAT_NEXT)
+        let prev: u64 = 0
+        let node = ld(c + CAT_TOP)
+        while node != 0 {
+            let size = node_size(node)
+            if size >= minimum {
+                take_node(iso, c, type_, node, prev, size)
+                return node
+            }
+            prev = node
+            node = ld(node + FREE_SPACE_NEXT)
+        }
+        c = next
+    }
+    0
+}
+
+/// FreeList::Allocate for the mutator: a block of at least `size` bytes, or 0. The block's own size is in its header.
+fn free_list_allocate(iso: Iso, size: u64) -> u64 needs { std.Unsafe } {
+    let first = select_fast_category(size)
+    let t = next_nonempty(iso, first)
+    while t <= LAST_CATEGORY {
+        let node = try_find_node(iso, t, size)
+        if node != 0 { return node }
+        t = next_nonempty(iso, t + 1)
+    }
+    if size <= TINY_OBJECT_MAX_SIZE {
+        t = next_nonempty(iso, FAST_PATH_FALLBACK_TINY)
+        while t < FAST_PATH_FIRST_CATEGORY {
+            let node = try_find_node(iso, t, size)
+            if node != 0 { return node }
+            t = next_nonempty(iso, t + 1)
+        }
+        first = FAST_PATH_FALLBACK_TINY
+    }
+    let node = search_for_node(iso, LAST_CATEGORY, size)
+    if node != 0 { return node }
+    t = next_nonempty(iso, select_category(size))
+    while t < first {
+        let n = try_find_node(iso, t, size)
+        if n != 0 { return n }
+        t = next_nonempty(iso, t + 1)
+    }
+    0
+}
+
+/// FreeList::Available
+pub fn free_list_available(iso: Iso) -> u64 needs { std.Unsafe } { iso.g(FL_AVAILABLE) }

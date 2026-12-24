@@ -1,0 +1,262 @@
+/// Pages of the isolate's reserved region, their side tables, and object sizes.
+/// Port of V8 src/heap/memory-chunk.h, src/heap/normal-page.h, src/heap/marking.h, src/heap/memory-allocator.cc,
+/// src/objects/heap-object.cc (SizeFromMap)
+namespace v8
+
+pub const PAGE_BITS: u64 = 18
+pub const PAGE_SIZE: u64 = 0x4_0000
+/// kMaxRegularHeapObjectSize. Bigger objects get pages of their own.
+pub const MAX_REGULAR_OBJECT_SIZE: u64 = 0x2_0000
+pub const REGION_SIZE: u64 = 0x4_0000_0000
+const MAX_PAGES: u64 = 0x1_0000
+/// One bit per 8 bytes of the region.
+const BITMAP_SIZE: u64 = 0x1000_0000
+/// The remembered-set bits follow the mark bits; the verifier's object-start bits follow those.
+const REMEMBERED_BITS: u64 = 0x1000_0000
+const START_BITS: u64 = 0x2000_0000
+const PAGE_META_SIZE: u64 = 1024
+const CARDS_PER_PAGE: u64 = 512
+const CARD_SIZE: u64 = 512
+
+const PAGE_FREE: u64 = 0
+const PAGE_NORMAL: u64 = 1
+const PAGE_LARGE: u64 = 2
+const PAGE_LARGE_TAIL: u64 = 3
+
+// Fields of a page's metadata.
+const PM_KIND: u64 = 0
+/// Something was allocated here since the last collection.
+const PM_YOUNG: u64 = 8
+/// Read-only: always marked, never swept.
+const PM_SEALED: u64 = 16
+const PM_ALLOCATED: u64 = 24
+const PM_WASTED: u64 = 32
+const PM_LARGE_SIZE: u64 = 40
+const PM_LARGE_PAGES: u64 = 48
+const PM_CARD_EPOCH: u64 = 56
+const PM_CATEGORIES: u64 = 128
+
+pub fn init_region(iso: Iso) needs { Rt } {
+    iso.s(ISO_REGION, (page_map(REGION_SIZE + PAGE_SIZE) + PAGE_SIZE - 1) & 0xffff_ffff_fffc_0000)
+    iso.s(ISO_REGION_SIZE, REGION_SIZE)
+    iso.s(ISO_MARK_BITS, page_map(BITMAP_SIZE * 3))
+    iso.s(ISO_PAGE_META, page_map(MAX_PAGES * PAGE_META_SIZE))
+    iso.s(ISO_CARDS, page_map(MAX_PAGES * CARDS_PER_PAGE * 2))
+}
+
+pub fn free_region(iso: Iso) needs { Rt } {
+    let _ = Sys.munmap(iso.g(ISO_REGION), REGION_SIZE)
+    let _ = Sys.munmap(iso.g(ISO_MARK_BITS), BITMAP_SIZE * 3)
+    let _ = Sys.munmap(iso.g(ISO_PAGE_META), MAX_PAGES * PAGE_META_SIZE)
+    let _ = Sys.munmap(iso.g(ISO_CARDS), MAX_PAGES * CARDS_PER_PAGE * 2)
+}
+
+@inline(always)
+@overflow(wrap)
+fn page_start(iso: Iso, page: u64) -> u64 needs { std.Unsafe } { iso.g(ISO_REGION) + (page << PAGE_BITS) }
+@inline(always)
+@overflow(wrap)
+fn page_of(iso: Iso, addr: u64) -> u64 needs { std.Unsafe } { (addr - iso.g(ISO_REGION)) >> PAGE_BITS }
+@inline(always)
+@overflow(wrap)
+fn pm(iso: Iso, page: u64) -> u64 needs { std.Unsafe } { iso.g(ISO_PAGE_META) + page * PAGE_META_SIZE }
+
+// ---- mark bits
+
+/// Whether the object survived a collection (it is old), or was reached in the one that runs.
+@inline(always)
+@overflow(wrap)
+pub fn is_marked(iso: Iso, v: Val) -> bool needs { std.Unsafe } {
+    let i = (v.bits - iso.g(ISO_REGION)) >> 3
+    (ld(iso.g(ISO_MARK_BITS) + ((i >> 6) << 3)) >> (i & 63)) & 1 == 1
+}
+
+/// MarkingState::TryMark
+@inline(always)
+@overflow(wrap)
+fn try_mark(iso: Iso, v: Val) -> bool needs { std.Unsafe } {
+    let i = (v.bits - iso.g(ISO_REGION)) >> 3
+    let word = iso.g(ISO_MARK_BITS) + ((i >> 6) << 3)
+    let old = ld(word)
+    let bit = 1 << (i & 63)
+    if old & bit != 0 { return false }
+    st(word, old | bit)
+    true
+}
+
+/// Sets a bit of the remembered or start bitmap; false if it was set.
+@overflow(wrap)
+fn try_set_bit(iso: Iso, table: u64, v: Val) -> bool needs { std.Unsafe } {
+    let i = (v.bits - iso.g(ISO_REGION)) >> 3
+    let word = iso.g(ISO_MARK_BITS) + table + ((i >> 6) << 3)
+    let old = ld(word)
+    let bit = 1 << (i & 63)
+    st(word, old | bit)
+    old & bit == 0
+}
+
+@overflow(wrap)
+fn clear_bit(iso: Iso, table: u64, v: Val) needs { std.Unsafe } {
+    let i = (v.bits - iso.g(ISO_REGION)) >> 3
+    let word = iso.g(ISO_MARK_BITS) + table + ((i >> 6) << 3)
+    st(word, ld(word) & ((1 << (i & 63)) ^ std.u64.MAX))
+}
+
+@overflow(wrap)
+fn has_bit(iso: Iso, table: u64, v: Val) -> bool needs { std.Unsafe } {
+    let i = (v.bits - iso.g(ISO_REGION)) >> 3
+    (ld(iso.g(ISO_MARK_BITS) + table + ((i >> 6) << 3)) >> (i & 63)) & 1 == 1
+}
+
+// ---- page allocation
+
+/// First page of a run of `n` free pages.
+@cold
+fn allocate_pages(iso: Iso, n: u64) -> u64 needs { Rt } {
+    let end = iso.g(ISO_PAGES_END)
+    let run: u64 = 0
+    let first_free = std.u64.MAX
+    let p = iso.g(ISO_FREE_PAGE_HINT)
+    while p < end {
+        if ld(pm(iso, p) + PM_KIND) == PAGE_FREE {
+            if first_free == std.u64.MAX { first_free = p }
+            run += 1
+            if run == n {
+                if n == 1 { iso.s(ISO_FREE_PAGE_HINT, p + 1) }
+                return p + 1 - n
+            }
+        } else {
+            run = 0
+        }
+        p += 1
+    }
+    if first_free == std.u64.MAX { iso.s(ISO_FREE_PAGE_HINT, end - run) }
+    let start = end - run
+    if start + n > MAX_PAGES { return fatal<u64>("Fatal JavaScript out of memory: heap region exhausted") }
+    iso.s(ISO_PAGES_END, start + n)
+    start
+}
+
+fn release_pages(iso: Iso, page: u64, n: u64, unmap: bool) needs { Rt } {
+    for i in page..page + n {
+        st(pm(iso, i) + PM_KIND, PAGE_FREE)
+        st(pm(iso, i) + PM_YOUNG, 0)
+        st(pm(iso, i) + PM_ALLOCATED, 0)
+        fill_words(mark_words(iso, i), 0, PAGE_SIZE / 512)
+    }
+    if unmap { let _ = Sys.madvise(page_start(iso, page), n * PAGE_SIZE, 4) }
+    if page < iso.g(ISO_FREE_PAGE_HINT) { iso.s(ISO_FREE_PAGE_HINT, page) }
+}
+
+/// The page's part of the mark bitmap: 512 words.
+@inline(always)
+@overflow(wrap)
+fn mark_words(iso: Iso, page: u64) -> u64 needs { std.Unsafe } { iso.g(ISO_MARK_BITS) + page * (PAGE_SIZE / 64) }
+
+// ---- object sizes
+
+/// HeapObject::Size
+@inline(always)
+@overflow(wrap)
+pub fn object_size(v: Val) -> u64 needs { Rt } {
+    let map = v.map()
+    let words = map.u8_at(MAP_INSTANCE_SIZE_IN_WORDS).to_u64()
+    if words != 0 { words * 8 } else { variable_object_size(v, map.u16_at(MAP_INSTANCE_TYPE)) }
+}
+
+@overflow(wrap)
+fn variable_object_size(v: Val, t: u16) -> u64 needs { Rt } {
+    if t < FIRST_NONSTRING_TYPE {
+        let len = v.u32_at(STRING_LENGTH).to_u64()
+        return align8(STRING_SIZE + if t & ONE_BYTE_STRING_TAG != 0 { len } else { len * 2 })
+    }
+    if t >= FIRST_FIXED_ARRAY_TYPE && t <= LAST_FIXED_ARRAY_TYPE {
+        let len = v.u32_at(FIXED_ARRAY_BASE_LENGTH).to_u64() * 8
+        return if t == SLOPPY_ARGUMENTS_ELEMENTS_TYPE { SLOPPY_ARGUMENTS_ELEMENTS_SIZE + len } else { FIXED_ARRAY_BASE_SIZE + len }
+    }
+    if t >= FIRST_CONTEXT_TYPE && t <= LAST_CONTEXT_TYPE { return CONTEXT_SIZE + v.f(CONTEXT_LENGTH).usmi() * 8 }
+    match t {
+        FIXED_DOUBLE_ARRAY_TYPE | WEAK_FIXED_ARRAY_TYPE | WEAK_HOMOMORPHIC_FIXED_ARRAY_TYPE | TRANSITION_ARRAY_TYPE =>
+            FIXED_ARRAY_BASE_SIZE + v.u32_at(FIXED_ARRAY_BASE_LENGTH).to_u64() * 8,
+        BYTE_ARRAY_TYPE => align8(FIXED_ARRAY_BASE_SIZE + v.u32_at(FIXED_ARRAY_BASE_LENGTH).to_u64()),
+        PROPERTY_ARRAY_TYPE => PROPERTY_ARRAY_SIZE + (v.f(PROPERTY_ARRAY_LENGTH_AND_HASH).usmi() & 0x3ff) * 8,
+        DESCRIPTOR_ARRAY_TYPE => DESCRIPTOR_ARRAY_SIZE + v.u16_at(DESCRIPTOR_ARRAY_NUMBER_OF_ALL_DESCRIPTORS).to_u64() * 24,
+        FREE_SPACE_TYPE => v.f(FREE_SPACE_BLOCK_SIZE).usmi(),
+        BIG_INT_TYPE => BIG_INT_SIZE + (v.u32_at(BIG_INT_BITFIELD).to_u64() >> 1) * 8,
+        ARRAY_LIST_TYPE | WEAK_ARRAY_LIST_TYPE => ARRAY_LIST_SIZE + v.u32_at(ARRAY_LIST_CAPACITY).to_u64() * 8,
+        FEEDBACK_VECTOR_TYPE => FEEDBACK_VECTOR_SIZE + v.u32_at(FEEDBACK_VECTOR_LENGTH).to_u64() * 8,
+        FEEDBACK_METADATA_TYPE => feedback_metadata_size(
+            v.u32_at(FEEDBACK_METADATA_SLOT_COUNT).to_u64(),
+            v.u32_at(FEEDBACK_METADATA_CREATE_CLOSURE_SLOT_COUNT).to_u64(),
+        ),
+        BYTECODE_ARRAY_TYPE => align8(BYTECODE_ARRAY_SIZE + v.f(BYTECODE_ARRAY_LENGTH).usmi()),
+        SCOPE_INFO_TYPE => FIXED_ARRAY_BASE_SIZE + v.u32_at(SCOPE_INFO_SLOT_COUNT).to_u64() * 8,
+        SCRIPT_CONTEXT_TABLE_TYPE => SCRIPT_CONTEXT_TABLE_SIZE + v.u32_at(SCRIPT_CONTEXT_TABLE_CAPACITY).to_u64() * 8,
+        PREPARSE_DATA_TYPE => align8(PREPARSE_DATA_SIZE + v.u32_at(PREPARSE_DATA_DATA_LENGTH).to_u64())
+            + v.u32_at(PREPARSE_DATA_CHILDREN_LENGTH).to_u64() * 8,
+        _ => fatal<u64>("object of variable size with type ${instance_type_name(t)} ($t)"),
+    }
+}
+
+/// FeedbackMetadata::SizeFor: slot kinds, six per 32-bit word, then a 16-bit parameter count per closure.
+@overflow(wrap)
+pub fn feedback_metadata_size(slots: u64, closures: u64) -> u64 { align8(FEEDBACK_METADATA_SIZE + (slots + 5) / 6 * 4 + closures * 2) }
+
+/// The tagged slots of an object: two ranges of strong slots and one that may hold weak references. Offsets from its start.
+@derive(Copy)
+pub struct Body { pub a0: u64, pub a1: u64, pub b0: u64, pub b1: u64, pub w0: u64, pub w1: u64 }
+
+@inline(always)
+fn strong_body(from: u64, to: u64) -> Body { Body { a0: from, a1: to, b0: 0, b1: 0, w0: 0, w1: 0 } }
+@inline(always)
+fn weak_body(from: u64, to: u64) -> Body { Body { a0: 0, a1: 0, b0: 0, b1: 0, w0: from, w1: to } }
+
+/// The body descriptors of src/objects/objects-body-descriptors-inl.h. Weak target slots of WeakRefs and WeakCells and the
+/// entries of ephemeron tables are not in it.
+@overflow(wrap)
+pub fn body_of(v: Val) -> Body needs { Rt } {
+    let map = v.map()
+    let id = map.u8_at(MAP_VISITOR_ID)
+    if id == VIS_DATA { return strong_body(0, 0) }
+    let size = object_size(v)
+    match id {
+        VIS_STRUCT | VIS_CONTEXT | VIS_NATIVE_CONTEXT => strong_body(8, size),
+        VIS_FIXED_ARRAY | VIS_ARRAY_LIST | VIS_FROM_16 | VIS_SYMBOL | VIS_PROPERTY_ARRAY | VIS_SCRIPT_CONTEXT_TABLE => strong_body(16, size),
+        VIS_WEAK_FIXED_ARRAY | VIS_WEAK_ARRAY_LIST | VIS_TRANSITION_ARRAY => weak_body(16, size),
+        VIS_ODDBALL => strong_body(ODDBALL_TO_STRING, ODDBALL_SIZE),
+        VIS_MAP => Body {
+            a0: MAP_PROTOTYPE, a1: MAP_TRANSITIONS_OR_PROTOTYPE_INFO, b0: 0, b1: 0, w0: MAP_TRANSITIONS_OR_PROTOTYPE_INFO, w1: MAP_SIZE,
+        },
+        VIS_DESCRIPTOR_ARRAY => Body {
+            a0: DESCRIPTOR_ARRAY_ENUM_CACHE, a1: DESCRIPTOR_ARRAY_SIZE, b0: 0, b1: 0, w0: DESCRIPTOR_ARRAY_SIZE, w1: size,
+        },
+        VIS_EPHEMERON_HASH_TABLE => strong_body(16, 16 + HASH_TABLE_ELEMENTS_START_INDEX * 8),
+        VIS_WEAK_STRUCT => weak_body(8, size),
+        VIS_JS_RAW_AT_24 | VIS_JS_WEAK_REF => Body { a0: 8, a1: 24, b0: 32, b1: size, w0: 0, w1: 0 },
+        VIS_WEAK_CELL => Body { a0: 8, a1: WEAK_CELL_TARGET, b0: WEAK_CELL_PREV, b1: WEAK_CELL_SIZE, w0: 0, w1: 0 },
+        VIS_JS_ARRAY_BUFFER => Body {
+            a0: 8, a1: 24, b0: JS_ARRAY_BUFFER_SIZE, b1: size, w0: JS_ARRAY_BUFFER_VIEWS_OR_DETACH_KEY, w1: JS_ARRAY_BUFFER_RAW_BYTE_LENGTH,
+        },
+        VIS_JS_ARRAY_BUFFER_VIEW => Body {
+            a0: 8, a1: 24, b0: JS_ARRAY_BUFFER_VIEW_BUFFER, b1: JS_ARRAY_BUFFER_VIEW_BIT_FIELD, w0: JS_DATA_VIEW_SIZE, w1: size,
+        },
+        VIS_JS_TYPED_ARRAY => Body {
+            a0: 8, a1: 24, b0: JS_ARRAY_BUFFER_VIEW_BUFFER, b1: JS_ARRAY_BUFFER_VIEW_BIT_FIELD, w0: JS_TYPED_ARRAY_BASE_POINTER, w1: size,
+        },
+        VIS_FEEDBACK_VECTOR => Body {
+            a0: FEEDBACK_VECTOR_SHARED_FUNCTION_INFO, a1: FEEDBACK_VECTOR_SIZE, b0: 0, b1: 0, w0: FEEDBACK_VECTOR_SIZE, w1: size,
+        },
+        VIS_FIRST_FIELD => strong_body(8, 16),
+        VIS_TWO_FIELDS => strong_body(8, 24),
+        VIS_BYTECODE_ARRAY => strong_body(8, BYTECODE_ARRAY_FRAME_SIZE),
+        VIS_SHARED_FUNCTION_INFO => strong_body(8, SHARED_FUNCTION_INFO_LENGTH),
+        VIS_UNCOMPILED_DATA_WITH_PREPARSE_DATA => Body {
+            a0: 8, a1: 16, b0: UNCOMPILED_DATA_WITH_PREPARSE_DATA_PREPARSE_DATA, b1: UNCOMPILED_DATA_WITH_PREPARSE_DATA_SIZE, w0: 0, w1: 0,
+        },
+        VIS_PREPARSE_DATA => strong_body(align8(PREPARSE_DATA_SIZE + v.u32_at(PREPARSE_DATA_DATA_LENGTH).to_u64()), size),
+        VIS_JS_PROXY => strong_body(8, JS_PROXY_FLAGS),
+        VIS_CODE => strong_body(CODE_DEOPTIMIZATION_DATA, CODE_FLAGS),
+        VIS_ALLOCATION_SITE => strong_body(8, ALLOCATION_SITE_PRETENURE_DATA),
+        _ => fatal<Body>("no body descriptor for visitor id $id"),
+    }
+}
