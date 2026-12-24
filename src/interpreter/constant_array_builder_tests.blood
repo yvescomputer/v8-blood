@@ -1,0 +1,127 @@
+/// Port of V8 test/unittests/interpreter/constant-array-builder-unittest.cc. Where V8 looks at the FixedArray, these look at the entries.
+namespace v8
+
+fn smi_at(c: ConstantArrayBuilder, i: u64) -> Option<i32> { if c.at(i) is .Some(.Smi { value }) { .Some(value) } else { .None } }
+fn number_at(c: ConstantArrayBuilder, i: u64) -> f64 { if c.at(i) is .Some(.HeapNumber { bits }) { f64.from_bits(bits) } else { -1.0 } }
+fn commit(mut c: ConstantArrayBuilder, value: u64) -> u64 {
+    let scale = c.create_reserved_entry(.Single)
+    c.commit_reserved_entry(scale, value.to_i32())
+}
+
+test "constant pool: every entry of 8 and 16 bits" {
+    let c = new_constant_array_builder()
+    for i in 0..65536u64 { assert c.insert_number(i.to_f64() + 0.5) == i }
+    assert c.size() == 65536
+    for i in 0..65536u64 { assert number_at(c, i) == i.to_f64() + 0.5 }
+}
+test "constant pool: many reservations" {
+    let c = new_constant_array_builder()
+    for i in 0..37373u64 { let _ = commit(mut c, i) }
+    assert c.size() == 37373
+    for i in 0..37373u64 { assert smi_at(c, i) == .Some(i.to_i32()) }
+}
+test "constant pool: reservations of 8 bits" {
+    for reserved in [1u64, 3, 9, 27, 81, 243] {
+        let c = new_constant_array_builder()
+        for _ in 0..reserved { assert c.create_reserved_entry(.Single) == .Single }
+        for i in 0..512u64 {
+            let _ = commit(mut c, i)
+            assert c.size() == (if i + reserved < 256 { i + 1 } else { i + reserved + 1 })
+        }
+        // Commit reserved entries with duplicates and check size does not change.
+        let duplicates = std.num.min(reserved, 256 - reserved)
+        for i in 0..duplicates {
+            let _ = c.commit_reserved_entry(.Single, i.to_i32())
+            assert c.size() == reserved + 512
+        }
+        // Now make reservations, and commit them with unique entries.
+        for _ in 0..duplicates { assert c.create_reserved_entry(.Single) == .Single }
+        for i in 0..duplicates { assert c.commit_reserved_entry(.Single, (512 + i).to_i32()) == 256 - reserved + i }
+        for _ in 0..reserved - duplicates { c.discard_reserved_entry(.Single) }
+        for i in 0..256 - reserved { assert smi_at(c, i) == .Some(i.to_i32()) }
+        for i in 256u64..512 + reserved { assert smi_at(c, i) == .Some((i - reserved).to_i32()) }
+    }
+}
+test "constant pool: reservations of 16 bits" {
+    for reserved in [1u64, 3, 9, 27, 81, 243] {
+        let c = new_constant_array_builder()
+        for i in 0..256u64 {
+            let _ = commit(mut c, i)
+            assert c.size() == i + 1
+        }
+        for _ in 0..reserved { assert c.create_reserved_entry(.Single) == .Double }
+        for _ in 0..reserved { c.discard_reserved_entry(.Double) }
+        for i in 0..reserved + 256 {
+            assert c.create_reserved_entry(.Single) == .Double
+            let _ = c.commit_reserved_entry(.Double, i.to_i32())
+            assert c.size() == std.num.max(256, i + 1)
+        }
+        for i in 0..reserved + 256 { assert smi_at(c, i) == .Some(i.to_i32()) }
+    }
+}
+test "constant pool: a gap is filled by a commit of 8 bits" {
+    let c = new_constant_array_builder()
+    for _ in 0..256 {
+        assert c.create_reserved_entry(.Single) == .Single
+        assert c.size() == 0
+    }
+    for i in 0..256u64 {
+        let _ = commit(mut c, i)
+        assert c.size() == i + 257
+    }
+    for i in 0..256u64 {
+        let _ = c.commit_reserved_entry(.Single, i.to_i32())
+        assert c.size() == 512
+    }
+    for i in 0..256u64 { assert smi_at(c, i) == .Some(i.to_i32()) && smi_at(c, 256 + i) == .Some(i.to_i32()) }
+}
+test "constant pool: a gap stays when the reservation is discarded" {
+    let c = new_constant_array_builder()
+    for _ in 0..256 { let _ = c.create_reserved_entry(.Single) }
+    for i in 0..256u64 { assert c.insert_number(i.to_f64() + 0.5) == 256 + i }
+    for i in 0..256u64 {
+        c.discard_reserved_entry(.Single)
+        let _ = c.insert_number(i.to_f64() + 0.5)
+        assert c.size() == 512
+    }
+    for i in 0..256u64 { assert number_at(c, 256 + i) == i.to_f64() + 0.5 && c.at(i) is .None }
+}
+test "constant pool: holes of unused reservations" {
+    let c = new_constant_array_builder()
+    for _ in 0..128 { assert c.create_reserved_entry(.Single) == .Single }
+    // Values are placed before the reserved entries in the same slice.
+    for i in 0..128u64 { assert c.insert_number(i.to_f64() + 0.5) == i }
+    // The next value is pushed into the next slice.
+    assert c.insert_number(256.5) == 256
+    for _ in 0..128 { c.discard_reserved_entry(.Single) }
+    assert c.size() == 257
+    for i in 128u64..256 { assert c.at(i) is .None }
+    assert c.at(127) is .Some(_) && c.at(256) is .Some(_)
+}
+test "constant pool: reservations at all scales" {
+    let c = new_constant_array_builder()
+    for i in 0..131072u64 { assert c.create_reserved_entry(.Single) == (if i < 256 { OperandScale.Single } else if i < 65536 { .Double } else { .Quadruple }) }
+    assert c.commit_reserved_entry(.Single, 1) == 0
+    assert c.commit_reserved_entry(.Double, 2) == 256
+    assert c.commit_reserved_entry(.Quadruple, 3) == 65536
+    assert c.size() == 65537
+    for i in 0..65537u64 { assert smi_at(c, i) == (match i { 0 => .Some(1), 256 => .Some(2), 65536 => .Some(3), _ => .None }) }
+}
+test "constant pool: deferred entries" {
+    let c = new_constant_array_builder()
+    for i in 0..65536u64 {
+        if i % 2 == 0 { assert c.insert_deferred() == i } else { let _ = c.insert_smi(i.to_i32()) }
+    }
+    assert c.size() == 65536
+    for i in 0..65536u64 { if i % 2 == 0 { assert c.at(i) is .Some(.Deferred) } else { assert smi_at(c, i) == .Some(i.to_i32()) } }
+}
+test "constant pool: jump tables share their numbers but do not take the place of others" {
+    let c = new_constant_array_builder()
+    let seven = c.insert_smi(7)
+    let t = c.insert_jump_table(2)
+    c.set_jump_table_smi(t, 7)
+    c.set_jump_table_smi(t + 1, 8)
+    assert c.insert_smi(7) == seven && c.insert_smi(8) == t + 1
+    assert c.insert_number(0.0) != c.insert_number(-0.0)
+    assert c.insert_number(f64.from_bits(0x7ff8000000000000)) == c.insert_singleton(.NaN)
+}
