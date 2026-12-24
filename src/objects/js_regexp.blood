@@ -9,6 +9,8 @@ namespace v8
 pub const REGEXP_ATOM: Val = SMI_ZERO
 const REGEXP_IRREGEXP: u64 = 1
 const REGEXP_EXPERIMENTAL: u64 = 2
+/// A bit of IrRegExpData::Bits
+const IS_LINEAR_EXECUTABLE: i32 = 1
 /// Words before the code: has_quick_check, mask, value, 8 words of rejected characters, padding
 const CODE_HEADER: u64 = 12
 
@@ -50,7 +52,7 @@ pub fn regexp_capture_names(data: Val) -> Val needs { std.Unsafe } { data.f(REG_
 /// JSRegExp::StringFromFlags
 pub fn regexp_flags_string(iso: Iso, bits: u32) -> Val needs { Rt } { intern(iso, (v8.regexp.Flags { bits: bits }).show_str()) }
 /// JSRegExp::FlagsFromString
-fn regexp_flags_from_string(iso: Iso, s0: Val) -> Option<v8.regexp.Flags> needs { Rt } {
+pub fn regexp_flags_from_string(iso: Iso, s0: Val) -> Option<v8.regexp.Flags> needs { Rt } {
     // A longer flags string cannot be valid.
     if str_len(s0) > 9 { return .None }
     let s = flatten(iso, s0)
@@ -72,21 +74,22 @@ fn throw_malformed_regexp<T>(iso: Iso, source: Val, flags: v8.regexp.Flags, erro
 }
 
 /// RegExp::Compile: the data for a pattern, from the compilation cache if it has been compiled before.
-pub fn regexp_compile(iso: Iso, source0: Val, flags: v8.regexp.Flags) -> Val needs { Rt } fails { JsThrow } {
+pub fn regexp_compile(iso: Iso, source0: Val, flags: v8.regexp.Flags, backtrack_limit: u32) -> Val needs { Rt } fails { JsThrow } {
     let source = flatten(iso, source0)
     if iso.root(R_REGEXP_REGISTRY) == iso.undefined() { iso.set_root(R_REGEXP_REGISTRY, new_fixed_array(iso, COMPILATION_CACHE_SIZE)) }
     let cache = iso.root(R_REGEXP_REGISTRY)
     let slot = (name_hash(iso, source) + flags.bits.to_u64()) % COMPILATION_CACHE_SIZE
     let cached = fa_get(cache, slot)
-    if cached != iso.undefined() && cached.f(REG_EXP_DATA_FLAGS) == smi_u(flags.bits.to_u64()) && string_equals(iso, cached.f(REG_EXP_DATA_SOURCE), source) { return cached }
+    // The code differs when a backtrack limit is set.
+    if backtrack_limit == 0 && cached != iso.undefined() && cached.f(REG_EXP_DATA_FLAGS) == smi_u(flags.bits.to_u64()) && string_equals(iso, cached.f(REG_EXP_DATA_SOURCE), source) { return cached }
     let units = flat_chars(source).to_units()
     keep_alive(source)
-    let re = match (try v8.regexp.RegExp.compile(units, flags, regexp_config(iso), 0)) {
+    let re = match (try v8.regexp.RegExp.compile(units, flags, regexp_config(iso), backtrack_limit)) {
         .Ok(r) => r,
         .Err(e) => return throw_malformed_regexp<Val>(iso, source, flags, e)?,
     }
     let data = new_struct(iso, R_REG_EXP_DATA_MAP, REG_EXP_DATA_SIZE)
-    for offset in [REG_EXP_DATA_BYTECODE, REG_EXP_DATA_UC16_BYTECODE, REG_EXP_DATA_CODE, REG_EXP_DATA_UC16_CODE, REG_EXP_DATA_CAPTURE_NAME_MAP, REG_EXP_DATA_TICKS_UNTIL_TIER_UP] { store_init(data, offset, SMI_ZERO) }
+    for offset in [REG_EXP_DATA_BYTECODE, REG_EXP_DATA_UC16_BYTECODE, REG_EXP_DATA_CODE, REG_EXP_DATA_UC16_CODE, REG_EXP_DATA_CAPTURE_NAME_MAP, REG_EXP_DATA_TICKS_UNTIL_TIER_UP, REG_EXP_DATA_BIT_FIELD] { store_init(data, offset, SMI_ZERO) }
     let tag: u64 = match re.engine {
         .Atom => 0,
         .Irregexp => 1,
@@ -110,7 +113,8 @@ pub fn regexp_compile(iso: Iso, source0: Val, flags: v8.regexp.Flags) -> Val nee
         }
         store_field(iso, data, REG_EXP_DATA_CAPTURE_NAME_MAP, names)
     }
-    fa_set(iso, iso.root(R_REGEXP_REGISTRY), slot, data)
+    store_init(data, REG_EXP_DATA_BIT_FIELD, smi(if re.is_linear_executable { IS_LINEAR_EXECUTABLE } else { 0 }))
+    if backtrack_limit == 0 { fa_set(iso, iso.root(R_REGEXP_REGISTRY), slot, data) }
     data
 }
 
@@ -118,7 +122,7 @@ pub fn regexp_compile(iso: Iso, source0: Val, flags: v8.regexp.Flags) -> Val nee
 fn regexp_of_data(iso: Iso, data: Val) -> v8.regexp.RegExp needs { Rt } {
     v8.regexp.RegExp.for_code(
         flat_chars(data.f(REG_EXP_DATA_SOURCE)).to_units(), v8.regexp.Flags { bits: data.f(REG_EXP_DATA_FLAGS).usmi().to_u32() }, regexp_config(iso)
-        regexp_capture_count(data).to_i32(), data.f(REG_EXP_DATA_BACKTRACK_LIMIT).usmi().to_u32()
+        regexp_capture_count(data).to_i32(), data.f(REG_EXP_DATA_BACKTRACK_LIMIT).usmi().to_u32(), data.f(REG_EXP_DATA_BIT_FIELD).smi() == IS_LINEAR_EXECUTABLE
     )
 }
 /// RegExpImpl::EnsureCompiledIrregexp: the code for subjects like `c`. The code depends on a sample of the subject.
@@ -142,6 +146,8 @@ fn regexp_code(iso: Iso, data: Val, c: Chars) -> Val needs { Rt } fails { JsThro
     store_field(iso, data, offset, code)
     let registers = std.num.max(data.f(REG_EXP_DATA_MAX_REGISTER_COUNT).usmi(), re.max_register_count.to_u64())
     store_field(iso, data, REG_EXP_DATA_MAX_REGISTER_COUNT, smi_u(registers))
+    // SetBacktrackAndExperimentalFallback
+    store_field(iso, data, REG_EXP_DATA_BACKTRACK_LIMIT, smi_u(re.backtrack_limit.to_u64()))
     code
 }
 /// The filters in the header of a code array.
@@ -206,6 +212,19 @@ pub fn regexp_exec_raw(iso: Iso, data: Val, subject: Val, index: u64, mut out: [
     }
 }
 /// ExperimentalRegExp::OneshotExec. The code of the linear engine is not kept.
+/// RegExpData::QuickCheckRejects: no match can start at the start of this one-byte string.
+pub fn regexp_quick_check_rejects(iso: Iso, data: Val, s: Val) -> bool needs { Rt } {
+    let code = data.f(REG_EXP_DATA_BYTECODE)
+    if data.f(REG_EXP_DATA_TYPE_TAG).usmi() != REGEXP_IRREGEXP || code == SMI_ZERO { return false }
+    let at = byte_array_data(code)
+    if ld32(at) == 0 { return false }
+    let q = code_filters(at)
+    let c = flat_chars(s)
+    let r = with_bytes(c.addr, c.len, |bytes| v8.regexp.quick_check_rejects(q, bytes, 0))
+    keep_alive(s)
+    keep_alive(code)
+    r
+}
 fn regexp_exec_linear(iso: Iso, data: Val, subject: Val, from: i32, mut out: [i32]) -> u64 needs { Rt } fails { JsThrow } {
     let re = regexp_of_data(iso, data)
     let c = flat_chars(subject)
@@ -324,8 +343,8 @@ pub fn advance_string_index(s: Val, index: u64, unicode: bool) -> u64 needs { Rt
 pub fn has_initial_regexp_map(iso: Iso, rx: Val) -> bool needs { std.Unsafe } { rx.map() == function_initial_map(nc(iso, NC_REGEXP_FUNCTION)) }
 
 /// JSRegExp::Initialize with parsed flags: compiles `source` into the regexp `rx`, which may have been initialized before.
-fn regexp_initialize_with(iso: Iso, rx: Val, source: Val, flags: v8.regexp.Flags) needs { Rt } fails { JsThrow } {
-    let data = regexp_compile(iso, source, flags)?
+fn regexp_initialize_with(iso: Iso, rx: Val, source: Val, flags: v8.regexp.Flags, backtrack_limit: u32) needs { Rt } fails { JsThrow } {
+    let data = regexp_compile(iso, source, flags, backtrack_limit)?
     store_field(iso, rx, JS_REG_EXP_DATA, data)
     store_field(iso, rx, JS_REG_EXP_SOURCE, data.f(REG_EXP_DATA_ESCAPED_SOURCE))
     store_field(iso, rx, JS_REG_EXP_FLAGS, smi_u(flags.bits.to_u64()))
@@ -334,7 +353,7 @@ fn regexp_initialize_with(iso: Iso, rx: Val, source: Val, flags: v8.regexp.Flags
 /// JSRegExp::Initialize
 pub fn regexp_initialize(iso: Iso, rx: Val, source: Val, flags_string: Val) needs { Rt } fails { JsThrow } {
     match regexp_flags_from_string(iso, flags_string) {
-        .Some(flags) => regexp_initialize_with(iso, rx, source, flags)?,
+        .Some(flags) => regexp_initialize_with(iso, rx, source, flags, 0)?,
         .None => throw(iso, new_error(iso, NC_SYNTAX_ERROR_FUNCTION, .InvalidRegExpFlags, [flags_string]))?,
     }
 }
@@ -345,9 +364,10 @@ fn new_empty_regexp(iso: Iso, map: Val) -> Val needs { Rt } {
     rx
 }
 /// JSRegExp::New: for regexp literals, whose flags are known.
-pub fn new_js_regexp(iso: Iso, source: Val, flag_bits: u32) -> Val needs { Rt } fails { JsThrow } {
+pub fn new_js_regexp(iso: Iso, source: Val, flag_bits: u32) -> Val needs { Rt } fails { JsThrow } { new_js_regexp_with_limit(iso, source, flag_bits, 0)? }
+pub fn new_js_regexp_with_limit(iso: Iso, source: Val, flag_bits: u32, backtrack_limit: u32) -> Val needs { Rt } fails { JsThrow } {
     let rx = new_empty_regexp(iso, function_initial_map(nc(iso, NC_REGEXP_FUNCTION)))
-    regexp_initialize_with(iso, rx, source, v8.regexp.Flags { bits: flag_bits })?
+    regexp_initialize_with(iso, rx, source, v8.regexp.Flags { bits: flag_bits }, backtrack_limit)?
     rx
 }
 /// RegExpCreate: `pattern` is any value.
