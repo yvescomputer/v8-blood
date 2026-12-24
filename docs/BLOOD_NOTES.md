@@ -69,6 +69,13 @@ What the stages so far ran into, with the way around it.
 - A field of `p` cannot be passed to a method that takes `mut p` (`aliased_call_arguments`): copy it to a local first.
 - `Vec.pop` fails with `NotFound`. There is no `while let`: `while expr is .Some(x)`. A search loop is `for .. { break x } else { y }`.
 
+- `std.os.args()` leaves out the program's own name. `std.Map.get` fails with `NotFound`.
+- `provide { std.Unsafe }` can only be opened by `main`, a test, or an `@export`/`@c_fn` function. A new thread starts in such a function.
+- A parameter of type `() -> bool` takes a closure that uses effects of the caller. Pure code (the regexp interpreter) asks for interrupts that way.
+- `try` cannot stand before an `if { .. }`, and `.None` in a branch needs a variable with a type.
+- A range that ends in a struct literal, `1..Val { bits: x }.usmi()`, does not parse before the `{` of a loop: use a local.
+- Every file of `namespace v8` shares its names: before a merge, `blood check --all-errors` lists the names that two branches both added.
+
 ## Raw memory and the collector
 - There is no public function that makes a slice from an address. `src/base/views.blood` has the way around: an `@indirect` service operation whose closure
   parameter takes a slice is called by C with a pointer and a length, and the "C" is a `@c_fn` that passes on the address it got.
