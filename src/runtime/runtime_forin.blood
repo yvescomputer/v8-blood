@@ -1,4 +1,88 @@
-/// The runtime functions of V8 src/runtime/runtime-forin.cc. Nothing of them is ported yet.
+/// for-in loops.
+/// Port of V8 src/runtime/runtime-forin.cc and src/builtins/builtins-forin-gen.cc
+///
+/// The keys of the enumerator are either a map, whose enum cache has them, or a FixedArray. V8's ForInEnumeratorHolder is left out:
+/// it saves the strings of indices.
 namespace v8
 
-pub fn install_forin_runtime(iso: Iso) needs { Rt } {}
+// ForInFeedback
+const FOR_IN_ENUM_CACHE_KEYS_AND_INDICES: u64 = 1
+const FOR_IN_ENUM_CACHE_KEYS: u64 = 3
+const FOR_IN_ANY: u64 = 7
+
+/// CheckEnumCache and CheckPrototypeEnumCache: the enum cache of the map has all keys.
+fn enum_cache_is_usable(iso: Iso, o: Val) -> bool needs { std.Unsafe } {
+    let p = o
+    if !is_js_object(o) || is_special_receiver_type(instance_type(o)) || map_enum_length(o.map()) == NO_ENUM_CACHE { return false }
+    loop {
+        // An empty array may have a store with room.
+        let e = js_elements(p)
+        if e != iso.empty_fixed_array() && e != iso.root(R_EMPTY_SLOW_ELEMENT_DICTIONARY) && !(is_js_array(p) && js_array_len(p) == 0) { return false }
+        p = map_prototype(p.map())
+        if p == iso.null() { return true }
+        if map_enum_length(p.map()) != 0 || !is_js_object(p) { return false }
+    }
+}
+/// ForInEnumerate: a map or a FixedArray
+pub fn for_in_enumerate(iso: Iso, o: Val) -> Val needs { Rt } fails { JsThrow } {
+    if enum_cache_is_usable(iso, o) { return o.map() }
+    if is_js_object(o) { make_prototypes_fast(iso, o, true) }
+    let keys = for_in_keys(iso, o)?
+    // Now the cache may be there.
+    if enum_cache_is_usable(iso, o) { o.map() } else { keys }
+}
+/// ForInPrepare: the keys, their number and the feedback
+pub fn for_in_prepare(enumerator: Val) -> (Val, u64, u64) needs { Rt } {
+    if !is_map(enumerator) { return (enumerator, fa_len(enumerator), FOR_IN_ANY) }
+    let cache = map_descriptors(enumerator).f(DESCRIPTOR_ARRAY_ENUM_CACHE)
+    let n = map_enum_length(enumerator)
+    (cache.f(ENUM_CACHE_KEYS), n, if n <= fa_len(cache.f(ENUM_CACHE_INDICES)) { FOR_IN_ENUM_CACHE_KEYS_AND_INDICES } else { FOR_IN_ENUM_CACHE_KEYS })
+}
+/// ForInNextSlow: the key, or undefined if the property is gone.
+pub fn for_in_next(iso: Iso, o: Val, index: Val, cache_type: Val, array: Val, v: Val, slot: u64) -> Val needs { Rt } fails { JsThrow } {
+    let key = fa_get(array, index.usmi())
+    if o.map() == cache_type { return key }
+    if v != iso.undefined() { or_feedback(v, slot, FOR_IN_ANY) }
+    for_in_filter(iso, o, key)?
+}
+/// HasEnumerableProperty: the key, or undefined if it must not be visited. Whether the property is enumerable was found out before, but
+/// a proxy is asked again.
+pub fn for_in_filter(iso: Iso, o: Val, key: Val) -> Val needs { Rt } fails { JsThrow } {
+    let l = lookup(iso, o, key_from(iso, key)?)
+    loop {
+        match l.state {
+            .JsProxy => {
+                let p = l.holder
+                match own_property_descriptor(iso, p, l.key())? {
+                    .Some(d) => return if d.attributes() & DONT_ENUM != 0 { iso.undefined() } else { l.get_name() },
+                    .None => {
+                        let next = get_prototype(iso, p)?
+                        return if next == iso.null() { iso.undefined() } else { for_in_filter(iso, next, key)? }
+                    }
+                }
+            }
+            .ModuleNamespace => return if l.attributes()? == ABSENT { iso.undefined() } else { l.get_name() },
+            .Accessor | .Data => return l.get_name(),
+            _ => return iso.undefined(),
+        }
+    }
+}
+/// The field that GetEnumeratedKeyedProperty loads, with the enum cache of the object's map; NO_VAL if the cache has no fields.
+pub fn enumerated_field(iso: Iso, o: Val, index: u64) -> Val needs { Rt } {
+    let indices = map_descriptors(o.map()).f(DESCRIPTOR_ARRAY_ENUM_CACHE).f(ENUM_CACHE_INDICES)
+    if index >= fa_len(indices) { return NO_VAL }
+    // LoadFieldByIndex
+    let i = fa_get(indices, index).smi()
+    let word = i >> 1
+    let v = if word >= 0 { o.f(JS_OBJECT_SIZE + word.to_u32().to_u64() * 8) } else { pa_get(property_array(iso, o), (-word - 1).to_u32().to_u64()) }
+    if i & 1 == 1 { new_heap_number(iso, v.f64_at(HEAP_NUMBER_VALUE)) } else { v }
+}
+
+fn runtime_for_in_enumerate(iso: Iso, a: RuntimeArgs) -> Val needs { Rt } fails { JsThrow } { for_in_enumerate(iso, a.arg(0))? }
+fn runtime_for_in_has_property(iso: Iso, a: RuntimeArgs) -> Val needs { Rt } fails { JsThrow } { iso.boolean(for_in_filter(iso, a.arg(0), a.arg(1))? != iso.undefined()) }
+
+pub fn install_forin_runtime(iso: Iso) needs { Rt } {
+    let e = entry_id()
+    set_runtime_function(iso, RT_FOR_IN_ENUMERATE, Sys.runtime_entry(e, |i, move a| js(i, try runtime_for_in_enumerate(i, a))))
+    set_runtime_function(iso, RT_FOR_IN_HAS_PROPERTY, Sys.runtime_entry(e, |i, move a| js(i, try runtime_for_in_has_property(i, a))))
+}

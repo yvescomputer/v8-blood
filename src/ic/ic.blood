@@ -1,0 +1,380 @@
+/// What happens when an inline cache has no handler for an access: the access with a full lookup, and the handler for the next time.
+/// Port of V8 src/ic/ic.cc: class IC, LoadIC, LoadGlobalIC and KeyedLoadIC. The stores are in store_ic.blood.
+///
+/// The handler comes from a lookup of its own before the access. V8 uses one lookup for both, which does the same but once.
+/// Handlers for proxies (fast_proxy_ic), interceptors, API accessors and access checks are left out: nothing makes such objects, and
+/// proxies are done by the ordinary lookup.
+namespace v8
+
+pub struct Ic {
+    iso: Iso,
+    vector: Val,
+    slot: u64,
+    kind: u32,
+    state: u32,
+    /// lookup_start_object_map
+    map: Val,
+    vector_set: bool,
+}
+pub fn new_ic(iso: Iso, fv: Val, slot: u64, kind: u32) -> Ic needs { std.Unsafe } {
+    let state = if fv == iso.undefined() { IC_NO_FEEDBACK } else { feedback_ic_state(iso, fv, slot, kind) }
+    Ic { iso: iso, vector: fv, slot: slot, kind: kind, state: state, map: NO_VAL, vector_set: false }
+}
+fn Ic.is_keyed(c: Ic) -> bool { c.kind == SLOT_LOAD_KEYED || c.kind == SLOT_SET_KEYED_SLOPPY || c.kind == SLOT_SET_KEYED_STRICT || c.kind == SLOT_STORE_IN_ARRAY_LITERAL || c.kind == SLOT_DEFINE_KEYED_OWN }
+fn Ic.is_global(c: Ic) -> bool { is_global_ic_kind(c.kind) }
+fn Ic.is_load(c: Ic) -> bool { c.kind == SLOT_LOAD_PROPERTY || c.kind == SLOT_LOAD_KEYED || c.kind == SLOT_LOAD_GLOBAL_INSIDE_TYPEOF || c.kind == SLOT_LOAD_GLOBAL_NOT_INSIDE_TYPEOF }
+fn Ic.is_define_own(c: Ic) -> bool { c.kind == SLOT_DEFINE_NAMED_OWN || c.kind == SLOT_DEFINE_KEYED_OWN }
+fn Ic.uses_feedback(c: Ic) -> bool { c.state != IC_NO_FEEDBACK }
+fn Ic.stub_cache(c: Ic) -> u64 { if c.is_load() { ISO_LOAD_STUB_CACHE } else if c.is_define_own() { ISO_DEFINE_OWN_STUB_CACHE } else { ISO_STORE_STUB_CACHE } }
+
+/// The handler that the feedback has for the current map
+fn Ic.existing_handler(c: Ic) -> MaybeVal needs { std.Unsafe } {
+    for x in feedback_maps(c.iso, c.vector, c.slot) { if x.map == c.map { return x.handler } }
+    CLEARED
+}
+/// IC::UpdateState with ShouldRecomputeHandler: a handler that was found but missed is out of date.
+fn Ic.update_state(mut c: Ic, o: Val, name: Val) needs { Rt } {
+    if c.state != IC_MONOMORPHIC && c.state != IC_POLYMORPHIC { return }
+    let iso = c.iso
+    c.map = map_of(iso, o)
+    if !is_name(name) || is_null_or_undefined(iso, o) { return }
+    if c.is_keyed() && feedback_name(c.vector, c.slot) != name { return }
+    let recompute = false
+    if c.is_global() { recompute = true } else if !c.existing_handler().is_cleared() { recompute = true } else if is_js_object_type(map_type(c.map)) {
+        let maps = feedback_maps(iso, c.vector, c.slot)
+        if maps.len() > 0 { recompute = map_is_deprecated(maps[0].map) || is_more_general_kind_transition(map_elements_kind(maps[0].map), map_elements_kind(c.map)) }
+    }
+    if recompute { c.state = IC_RECOMPUTE_HANDLER }
+}
+/// MigrateDeprecated
+fn migrate_deprecated(iso: Iso, o: Val) -> bool needs { Rt } {
+    if !is_js_object(o) || !map_is_deprecated(o.map()) { return false }
+    migrate_instance(iso, o)
+    true
+}
+fn Ic.configure(mut c: Ic, name: Val, maps: Vec<MapAndHandler>) needs { Rt } {
+    if c.is_global() { configure_global_handler(c.iso, c.vector, c.slot, maps[0].handler) } else { configure_maps(c.iso, c.vector, c.slot, if c.is_keyed() { name } else { NO_VAL }, maps) }
+    c.vector_set = true
+}
+/// IC::ConfigureVectorState(MEGAMORPHIC, key)
+fn Ic.configure_megamorphic(mut c: Ic, key: Val) needs { Rt } {
+    let property = is_name(key) && (!c.is_keyed() || c.state == IC_UNINITIALIZED || feedback_key_type(c.iso, c.vector, c.slot) == CHECK_PROPERTY)
+    let _ = configure_megamorphic(c.iso, c.vector, c.slot, if property { CHECK_PROPERTY } else { CHECK_ELEMENT })
+    c.vector_set = true
+}
+/// IC::IsTransitionOfMonomorphicTarget
+fn is_transition_of_target(iso: Iso, source: Val, target: Val) -> bool needs { Rt } {
+    if map_is_abandoned_prototype(source) || !is_more_general_kind_transition(map_elements_kind(source), map_elements_kind(target)) { return false }
+    find_elements_kind_transitioned_map(iso, source, [target]) == target
+}
+/// IC::UpdatePolymorphicIC
+fn Ic.update_polymorphic(mut c: Ic, name: Val, handler: MaybeVal) -> bool needs { Rt } {
+    let iso = c.iso
+    if c.is_keyed() && c.state != IC_RECOMPUTE_HANDLER && feedback_name(c.vector, c.slot) != name { return false }
+    let maps = feedback_maps(iso, c.vector, c.slot)
+    let deprecated: u64 = 0
+    let overwrite = NOT_FOUND
+    for i in 0..maps.len() {
+        let m = maps[i].map
+        if map_is_deprecated(m) { deprecated += 1 } else if m == c.map {
+            // The same handler again: something else is wrong with it.
+            if maps[i].handler == handler && c.state != IC_RECOMPUTE_HANDLER { return false }
+            // If the receiver type is already in the polymorphic IC, this indicates there was a prototype chain failure. In that case,
+            // just overwrite the handler.
+            if map_is_dictionary(m) && map_type(m) != JS_PROXY_TYPE { return false }
+            overwrite = i
+        } else if overwrite == NOT_FOUND && is_transition_of_target(iso, m, c.map) { overwrite = i }
+    }
+    let valid = maps.len() - deprecated - (if overwrite != NOT_FOUND { 1 } else { 0 })
+    if valid >= MAX_POLYMORPHIC_MAP_COUNT || deprecated >= MAX_POLYMORPHIC_MAP_COUNT { return false }
+    if maps.len() == 0 && c.state != IC_MONOMORPHIC && c.state != IC_POLYMORPHIC { return false }
+    let new = MapAndHandler { map: c.map, handler: handler }
+    if valid == 0 {
+        c.configure(name, [new])
+        return true
+    }
+    if c.is_keyed() && feedback_name(c.vector, c.slot) != name { return false }
+    if overwrite != NOT_FOUND { maps[overwrite] = new } else { maps.push(new) }
+    c.configure(name, maps)
+    true
+}
+/// IC::SetCache. The handler is reachable from nothing else until it is in the feedback.
+fn Ic.set_cache(mut c: Ic, name: Val, handler: MaybeVal) needs { Rt } {
+    if c.state == IC_UNINITIALIZED || ((c.state == IC_RECOMPUTE_HANDLER || c.state == IC_MONOMORPHIC) && c.is_global()) { return c.configure(name, [MapAndHandler { map: c.map, handler: handler }]) }
+    if c.state != IC_MEGAMORPHIC {
+        if c.update_polymorphic(name, handler) { return }
+        if !c.is_keyed() || c.state == IC_RECOMPUTE_HANDLER {
+            // CopyICToMegamorphicCache
+            for x in feedback_maps(c.iso, c.vector, c.slot) { stub_cache_set(c.iso, c.stub_cache(), name, x.map, x.handler) }
+        }
+        c.configure_megamorphic(name)
+    }
+    stub_cache_set(c.iso, c.stub_cache(), name, c.map, handler)
+    c.vector_set = true
+}
+
+// ---- LoadIC
+
+/// LoadIC::Load. `name` is unique. The receiver differs from `o` for super properties.
+fn Ic.load(mut c: Ic, o: Val, name: Val, receiver: Val) -> Val needs { Rt } fails { JsThrow } {
+    let iso = c.iso
+    if is_null_or_undefined(iso, o) {
+        if c.uses_feedback() {
+            c.map = o.map()
+            c.set_cache(name, handler_smi(LH_SLOW))
+        }
+        return throw_load_from_null_or_undefined<Val>(iso, o, name)?
+    }
+    if c.uses_feedback() {
+        c.update_state(o, name)
+        if migrate_deprecated(iso, o) { c.update_state(o, name) }
+        make_prototypes_fast(iso, o, true)
+        c.map = map_of(iso, o)
+        let l = lookup_from(iso, receiver, key_of_name(iso, name), o, false)
+        if l.is_found() || c.kind != SLOT_LOAD_GLOBAL_NOT_INSIDE_TYPEOF { c.update_load_cache(mut l, name) }
+    }
+    let l = lookup_from(iso, receiver, key_of_name(iso, name), o, false)
+    if !l.is_found() && c.kind == SLOT_LOAD_GLOBAL_NOT_INSIDE_TYPEOF { return reference_error<Val>(iso, .NotDefined, [name])? }
+    l.get(c.is_global())?
+}
+/// LoadGlobalIC::Load
+fn Ic.load_global(mut c: Ic, name: Val) -> Val needs { Rt } fails { JsThrow } {
+    let iso = c.iso
+    let global = global_object(iso)
+    if is_string(name) {
+        let x = script_context_table_lookup(iso, nc(iso, NC_SCRIPT_CONTEXT_TABLE), name)
+        if x.context_index != NOT_FOUND {
+            let context = sct_get(nc(iso, NC_SCRIPT_CONTEXT_TABLE), x.context_index)
+            if ctx_get(context, x.slot_index) == iso.root(R_TDZ_HOLE_VALUE) { return reference_error<Val>(iso, .AccessedUninitializedVariable, [name])? }
+            if c.uses_feedback() && !configure_lexical_variable(iso, c.vector, c.slot, x.context_index, x.slot_index, is_immutable_mode(x.info.mode()) && !x.is_repl_mode) {
+                c.map = global.map()
+                c.set_cache(name, handler_smi(LH_SLOW))
+            }
+            return context_load(iso, context, x.slot_index)
+        }
+    }
+    c.load(global, name, nc(iso, NC_GLOBAL_PROXY))?
+}
+/// LoadIC::UpdateCaches
+fn Ic.update_load_cache(mut c: Ic, mut l: Lookup, name: Val) needs { Rt } {
+    let iso = c.iso
+    if !l.is_found() {
+        return c.set_cache(name, if is_any_private_name(name) { handler_smi(LH_SLOW) } else { load_non_existent(iso, c.map) })
+    }
+    if l.state == .ModuleNamespace { return }
+    if c.is_global() {
+        if l.state == .JsProxy { return c.set_cache(name, handler_smi(LH_SLOW)) }
+        if l.state == .Data && l.holder == l.start {
+            configure_property_cell(iso, c.vector, c.slot, l.property_cell())
+            c.vector_set = true
+            return
+        }
+    }
+    let handler = c.load_handler(l, name)
+    c.set_cache(name, handler)
+}
+/// LoadIC::ComputeHandler
+fn Ic.load_handler(c: Ic, l: Lookup, name: Val) -> MaybeVal needs { Rt } {
+    let iso = c.iso
+    let o = l.start
+    let slow = handler_smi(LH_SLOW)
+    if !l.is_element() {
+        if name == iso.root(R_LENGTH_STRING) {
+            if is_string(o) { return handler_smi(LH_CODE | (LC_STRING_LENGTH << 6)) }
+            if is_string_wrapper(o) { return handler_smi(LH_CODE | (LC_STRING_WRAPPER_LENGTH << 6)) }
+        }
+        if is_js_function(o) && l.holder == o {
+            if name == iso.root(R_PROTOTYPE_STRING) && has_prototype_slot(o) && !has_type(o.f(JS_FUNCTION_WITH_PROTOTYPE_PROTOTYPE_OR_INITIAL_MAP), TUPLE2_TYPE) { return handler_smi(LH_CODE | (LC_FUNCTION_PROTOTYPE << 6)) }
+            if name == iso.root(R_NAME_STRING) && l.state == .Accessor && has_fast_properties(o) && l.value() == iso.root(R_FUNCTION_NAME_ACCESSOR) { return handler_smi(LH_CODE | (LC_FUNCTION_NAME << 6)) }
+        }
+    }
+    let own = l.holder == o
+    match l.state {
+        .Accessor => {
+            // Accessors::IsJSObjectFieldAccessor
+            if map_type(c.map) == JS_ARRAY_TYPE && own && name == iso.root(R_LENGTH_STRING) && !map_is_dictionary(c.map) { return handler_smi(LH_FIELD | ((JS_ARRAY_LENGTH / 8).to_u32() << LH_FIELD_OFFSET_SHIFT) | LH_FIELD_IN_OBJECT) }
+            if l.is_element() { return slow }
+            let a = l.value()
+            if !has_type(a, ACCESSOR_PAIR_TYPE) {
+                // Native data property: AccessorInfo
+                if !has_fast_properties(l.holder) { return slow }
+                return if own { handler_smi(LH_NATIVE_DATA_PROPERTY) } else { load_from_prototype(iso, c.map, LH_NATIVE_DATA_PROPERTY, l.holder.weak()) }
+            }
+            let getter = a.f(ACCESSOR_PAIR_GETTER)
+            if !is_callable_js_function(getter) { return slow }
+            if has_fast_properties(l.holder) { return if own { a.weak() } else { load_from_prototype(iso, c.map, LH_ACCESSOR_FROM_PROTOTYPE, getter.weak()) } }
+            if is_js_global_object(l.holder) { return load_from_prototype(iso, c.map, LH_GLOBAL, l.property_cell().weak()) }
+            if own { handler_smi(LH_NORMAL) } else { load_from_prototype(iso, c.map, LH_NORMAL, l.holder.weak()) }
+        }
+        .Data => {
+            if l.is_element() { return slow }
+            if map_is_dictionary(l.holder.map()) {
+                if is_js_global_object(l.holder) { return load_from_prototype(iso, c.map, LH_GLOBAL, l.property_cell().weak()) }
+                return if own { handler_smi(LH_NORMAL) } else { load_from_prototype(iso, c.map, LH_NORMAL, l.holder.weak()) }
+            }
+            if l.details.location() != LOCATION_FIELD {
+                // A constant in the descriptor
+                let v = l.value()
+                return if own { slow } else { load_from_prototype(iso, c.map, LH_CONSTANT_FROM_PROTOTYPE, if v.is_smi() { v.strong() } else { v.weak() }) }
+            }
+            let config = load_field_handler(l.details)
+            if own { return handler_smi(config) }
+            if l.details.constness() == CONST {
+                let v = l.value()
+                if is_string(v) && !is_internalized(v) { return load_from_prototype(iso, c.map, config, l.holder.weak()) }
+                // A HeapNumber from a double field is new: only the field holds it.
+                if l.details.representation() != REP_DOUBLE { return load_from_prototype(iso, c.map, LH_CONSTANT_FROM_PROTOTYPE, if v.is_smi() { v.strong() } else { v.weak() }) }
+            }
+            load_from_prototype(iso, c.map, config, l.holder.weak())
+        }
+        .TypedArrayIndexNotFound => handler_smi(LH_NON_EXISTENT),
+        .JsProxy => if is_private_internal(name) { slow } else if own { handler_smi(LH_PROXY) } else { load_from_prototype(iso, c.map, LH_PROXY, l.holder.weak()) },
+        _ => slow,
+    }
+}
+
+// ---- KeyedLoadIC
+
+enum IcKey {
+    Index(i64)
+    Name(Val)
+    Other
+}
+/// TryConvertKey
+fn convert_ic_key(iso: Iso, key: Val) -> IcKey needs { Rt } {
+    if key.is_smi() { return .Index(key.smi().to_i64()) }
+    if is_heap_number(key) {
+        let x = number_value(key)
+        if !(x >= -9007199254740991.0) || x > 9007199254740991.0 || x.trunc() != x { return .Other }
+        return .Index(x.to_i64())
+    }
+    if is_string(key) {
+        let s = internalize_string(iso, key)
+        let k = key_of_name(iso, s)
+        if k.index != NO_INDEX && k.index < 0xffff_ffff { return if k.index <= 0x7fff_ffff { .Index(k.index.to_i64()) } else { .Other } }
+        return .Name(s)
+    }
+    if is_symbol(key) { return .Name(key) }
+    if key == iso.undefined() || key == iso.null() || is_boolean(iso, key) { return .Name(key.f(ODDBALL_TO_STRING)) }
+    .Other
+}
+/// KeyedLoadIC::Load
+fn Ic.keyed_load(mut c: Ic, o: Val, key: Val) -> Val needs { Rt } fails { JsThrow } {
+    let iso = c.iso
+    c.update_state(o, key)
+    if migrate_deprecated(iso, o) { return runtime_get_property(iso, o, key)? }
+    match convert_ic_key(iso, key) {
+        .Name(name) => {
+            let r = c.load(o, name, o)?
+            if c.uses_feedback() && !c.vector_set { c.configure_megamorphic(key) }
+            r
+        }
+        .Index(i) => {
+            if !c.uses_feedback() || !(is_js_receiver(o) || is_string(o)) || has_type(o, JS_PRIMITIVE_WRAPPER_TYPE) || is_js_global_proxy(o) || i < 0 && !is_js_typed_array(o) || i > MAX_ELEMENT_INDEX.to_i64() && !is_js_typed_array(o) {
+                let r = runtime_get_property(iso, o, key)?
+                if c.uses_feedback() && !c.vector_set { c.configure_megamorphic(key) }
+                return r
+            }
+            let index = if i < 0 { std.u64.MAX } else { i.to_u64() }
+            let l = lookup(iso, o, key_from(iso, key)?)
+            let r = l.get(false)?
+            c.update_load_element(o, new_keyed_load_mode(iso, o, index, l.is_found()))
+            if !c.vector_set { c.configure_megamorphic(key) }
+            r
+        }
+        .Other => {
+            let r = runtime_get_property(iso, o, key)?
+            if c.uses_feedback() { c.configure_megamorphic(key) }
+            r
+        }
+    }
+}
+/// Runtime::GetObjectProperty
+pub fn runtime_get_property(iso: Iso, o: Val, key: Val) -> Val needs { Rt } fails { JsThrow } {
+    if is_null_or_undefined(iso, o) { return throw_load_from_null_or_undefined<Val>(iso, o, key)? }
+    get_property(iso, o, key_from(iso, key)?)?
+}
+/// AllowConvertHoleElementToUndefined
+fn may_read_holes(iso: Iso, m: Val) -> bool needs { std.Unsafe } {
+    let t = map_type(m)
+    if t == JS_TYPED_ARRAY_TYPE { return true }
+    if !is_protector_intact(iso, R_NO_ELEMENTS_PROTECTOR) { return false }
+    if t < FIRST_NONSTRING_TYPE { return true }
+    is_js_object_type(t) && is_js_receiver(map_prototype(m)) && is_in_array_prototype_chain(map_prototype(m).map())
+}
+/// Map::IsMapInArrayPrototypeChain
+pub fn is_in_array_prototype_chain(m: Val) -> bool needs { std.Unsafe } {
+    let t = map_type(m)
+    if t == JS_OBJECT_PROTOTYPE_TYPE { return true }
+    if t != JS_ARRAY_TYPE { return false }
+    let native = map_native_context(m)
+    native.is_heap() && is_native_context(native) && ctx_get(native, NC_INITIAL_ARRAY_PROTOTYPE).map() == m
+}
+/// IsOutOfBoundsAccess
+fn is_out_of_bounds_access(o: Val, index: u64) -> bool needs { Rt } {
+    if is_js_array(o) { return index >= js_array_len(o) }
+    if is_js_typed_array(o) { return index >= typed_length(o) }
+    if is_js_object(o) { return js_elements(o).is_heap() && index >= fa_len(js_elements(o)) }
+    is_string(o) && index >= str_len(o)
+}
+/// GetNewKeyedLoadMode, as the bits of the handler
+fn new_keyed_load_mode(iso: Iso, o: Val, index: u64, found: bool) -> u32 needs { Rt } {
+    let m = o.map()
+    if !may_read_holes(iso, m) { return 0 }
+    let kind = map_elements_kind(m)
+    let holes = kind == HOLEY_ELEMENTS
+    if !found {
+        if is_out_of_bounds_access(o, index) { return LH_ALLOW_OUT_OF_BOUNDS | (if holes { LH_ALLOW_HOLE } else { 0 }) }
+        holes = is_holey_kind(kind)
+    }
+    if holes { LH_ALLOW_HOLE } else { 0 }
+}
+/// KeyedLoadIC::LoadElementHandler
+fn element_load_handler(iso: Iso, m: Val, mode: u32) -> MaybeVal needs { std.Unsafe } {
+    let t = map_type(m)
+    if t < FIRST_NONSTRING_TYPE { return handler_smi(LH_INDEXED_STRING | (mode & LH_ALLOW_OUT_OF_BOUNDS)) }
+    if t == JS_PROXY_TYPE { return handler_smi(LH_PROXY) }
+    if !is_js_receiver_type(t) || map_bits1(m, MAP_IS_ACCESS_CHECK_NEEDED) { return handler_smi(LH_SLOW) }
+    let kind = map_elements_kind(m)
+    if is_sloppy_arguments_kind(kind) { return handler_smi(LH_CODE | (LC_SLOPPY_ARGUMENTS << 6)) }
+    if kind == NO_ELEMENTS || is_string_wrapper_kind(kind) { return handler_smi(LH_SLOW) }
+    handler_smi(load_element_handler(kind, t == JS_ARRAY_TYPE, mode))
+}
+/// LoadHandler::GetKeyedAccessLoadMode
+fn handler_load_mode(h: MaybeVal) -> u32 {
+    if !h.is_smi() { return 0 }
+    let config = h.val().usmi().to_u32()
+    if config & H_KIND_MASK == LH_ELEMENT || config & H_KIND_MASK == LH_INDEXED_STRING { config & (LH_ALLOW_OUT_OF_BOUNDS | LH_ALLOW_HOLE) } else { 0 }
+}
+/// GetUpdatedLoadModeForMap
+fn updated_load_mode(iso: Iso, m: Val, old: u32, new: u32) -> u32 needs { std.Unsafe } {
+    if !may_read_holes(iso, m) { return 0 }
+    let both = old | new
+    if is_holey_kind(map_elements_kind(m)) { both } else { both & LH_ALLOW_OUT_OF_BOUNDS }
+}
+/// IC::CanUpdateElementIC
+fn Ic.can_update_element(c: Ic) -> bool needs { std.Unsafe } { c.state == IC_UNINITIALIZED || ((c.state == IC_MONOMORPHIC || c.state == IC_POLYMORPHIC) && feedback_key_type(c.iso, c.vector, c.slot) == CHECK_ELEMENT) }
+/// KeyedLoadIC::UpdateLoadElement
+fn Ic.update_load_element(mut c: Ic, o: Val, mode: u32) needs { Rt } {
+    if !c.can_update_element() { return }
+    let iso = c.iso
+    let m = o.map()
+    let maps = feedback_maps(iso, c.vector, c.slot)
+    for x in maps { if map_type(x.map) == JS_PRIMITIVE_WRAPPER_TYPE || map_type(x.map) == JS_PROXY_TYPE { return } }
+    if maps.len() == 0 || (c.state == IC_MONOMORPHIC && is_js_object(o) && is_more_general_kind_transition(map_elements_kind(maps[0].map), map_elements_kind(m))) {
+        return c.configure(NO_VAL, [MapAndHandler { map: m, handler: element_load_handler(iso, m, mode) }])
+    }
+    let old_mode: u32 = 0
+    let known = false
+    for x in maps { if x.map == m { known = true } }
+    if known || map_is_deprecated(m) {
+        for x in maps { if x.map == m { old_mode = handler_load_mode(x.handler) } }
+        // AllowedHandlerChange
+        if mode | old_mode == old_mode { return }
+    } else { maps.push(MapAndHandler { map: m, handler: CLEARED }) }
+    if maps.len() > MAX_POLYMORPHIC_MAP_COUNT { return }
+    // LoadElementPolymorphicHandlers. A map whose elements kind changes to one of the others has a handler that works without the change.
+    let out: Vec<MapAndHandler> = Vec.new()
+    for x in maps { if !map_is_deprecated(x.map) { out.push(MapAndHandler { map: x.map, handler: element_load_handler(iso, x.map, updated_load_mode(iso, x.map, handler_load_mode(x.handler), mode | old_mode)) }) } }
+    c.configure(NO_VAL, if out.len() == 0 { [MapAndHandler { map: m, handler: element_load_handler(iso, m, mode) }] } else { out })
+}

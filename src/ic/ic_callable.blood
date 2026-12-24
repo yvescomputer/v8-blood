@@ -1,0 +1,120 @@
+/// What call, construct and instanceof bytecodes note about their targets.
+/// Port of V8 src/builtins/ic-callable.tq and src/ic/unary-op-assembler.cc (Generate_TypeOf), src/ic/binary-op-assembler.cc
+/// (AddStringConstantInternalize)
+///
+/// A call slot's second entry is a Smi: the speculation mode in bits 0 and 1, whether the first entry is the receiver of
+/// Function.prototype.apply in bit 2, the call count from bit 3.
+namespace v8
+
+const CALL_CONTENT_RECEIVER: u64 = 1 << 34
+const CALL_COUNT_ONE: u64 = 1 << 35
+
+@inline(always)
+@overflow(wrap)
+fn increment_call_count(v: Val, slot: u64) needs { std.Unsafe } {
+    let at = v.addr() + FEEDBACK_VECTOR_SIZE + 8 + slot * 8
+    st(at, ld(at) + CALL_COUNT_ONE)
+}
+/// CollectCallFeedback. `receiver_at` is the address of the receiver, 0 if it is undefined.
+@inline(always)
+pub fn record_call(iso: Iso, fp: u64, f: Val, slot: u64, receiver_at: u64) needs { Rt } {
+    let v = frame_vector(fp)
+    if v == iso.undefined() { return }
+    increment_call_count(v, slot)
+    if feedback_get(v, slot).bits != f.bits | 2 { record_call_target(iso, v, f, slot, if receiver_at == 0 { iso.undefined() } else { Val { bits: ld(receiver_at) } }) }
+}
+/// The same for builtins, which have the feedback vector at hand.
+pub fn collect_call_feedback(iso: Iso, v: Val, slot: u64, f: Val, receiver: Val) needs { Rt } {
+    if v == iso.undefined() { return }
+    increment_call_count(v, slot)
+    if feedback_get(v, slot).bits != f.bits | 2 { record_call_target(iso, v, f, slot, receiver) }
+}
+@inline(never)
+fn record_call_target(iso: Iso, v: Val, f: Val, slot: u64, receiver: Val) needs { Rt } {
+    let old = feedback_get(v, slot)
+    if old == iso.root(R_MEGAMORPHIC_SYMBOL).strong() { return }
+    let apply = f == nc(iso, NC_FUNCTION_PROTOTYPE_APPLY)
+    let flags = v.addr() + FEEDBACK_VECTOR_SIZE + 8 + slot * 8
+    if old == iso.root(R_UNINITIALIZED_SYMBOL).strong() || old.is_cleared() {
+        // If cleared, we have a new chance to become monomorphic.
+        let content = if apply { CALL_CONTENT_RECEIVER } else { 0 }
+        st(flags, ld(flags) & ~CALL_CONTENT_RECEIVER | content)
+        initialize_call_target(iso, v, slot, if apply { receiver } else { f })
+        return
+    }
+    if ld(flags) & CALL_CONTENT_RECEIVER != 0 && apply {
+        // Stay monomorphic based on the receiver.
+        if old.bits == receiver.bits | 2 { return }
+        st(flags, ld(flags) & ~CALL_CONTENT_RECEIVER)
+        initialize_call_target(iso, v, slot, f)
+        return
+    }
+    // Try the feedback cell that closures of the same function share.
+    if is_js_function(f) {
+        let cell = f.f(JS_FUNCTION_FEEDBACK_CELL)
+        if old.val() == cell { return }
+        if is_js_function(old.val()) && old.val().f(JS_FUNCTION_FEEDBACK_CELL) == cell {
+            feedback_set(iso, v, slot, cell.weak())
+            return
+        }
+    }
+    feedback_set(iso, v, slot, iso.root(R_MEGAMORPHIC_SYMBOL).strong())
+}
+/// TryInitializeAsMonomorphic
+fn initialize_call_target(iso: Iso, v: Val, slot: u64, target: Val) needs { Rt } {
+    let f = target
+    while has_type(f, JS_BOUND_FUNCTION_TYPE) { f = f.f(JS_BOUND_FUNCTION_BOUND_TARGET_FUNCTION) }
+    let ok = is_js_function(f) && context_native_context(f.f(JS_FUNCTION_CONTEXT)) == native_context(iso)
+    feedback_set(iso, v, slot, if ok { target.weak() } else { iso.root(R_MEGAMORPHIC_SYMBOL).strong() })
+}
+/// CollectInstanceOfFeedback: the call count is not incremented.
+pub fn collect_instance_of_feedback(iso: Iso, v: Val, slot: u64, callable: Val) needs { Rt } {
+    let old = feedback_get(v, slot)
+    if old.bits == callable.bits | 2 || old == iso.root(R_MEGAMORPHIC_SYMBOL).strong() { return }
+    if old == iso.root(R_UNINITIALIZED_SYMBOL).strong() || old.is_cleared() { initialize_call_target(iso, v, slot, callable) } else { feedback_set(iso, v, slot, iso.root(R_MEGAMORPHIC_SYMBOL).strong()) }
+}
+/// CollectConstructFeedback, without the allocation sites of Array calls: there are no allocation mementos.
+pub fn collect_construct_feedback(iso: Iso, v: Val, slot: u64, new_target: Val) needs { Rt } {
+    increment_call_count(v, slot)
+    collect_instance_of_feedback(iso, v, slot, new_target)
+}
+
+// ---- typeof
+
+const TYPE_OF_SMI: u64 = 1
+const TYPE_OF_NUMBER: u64 = 3
+const TYPE_OF_FUNCTION: u64 = 4
+const TYPE_OF_STRING: u64 = 8
+const TYPE_OF_ANY: u64 = 15
+
+pub fn type_of_feedback(iso: Iso, v: Val) -> u64 needs { std.Unsafe } {
+    if v.is_smi() { return TYPE_OF_SMI }
+    let t = instance_type(v)
+    if t < FIRST_NONSTRING_TYPE { TYPE_OF_STRING } else if t == HEAP_NUMBER_TYPE { TYPE_OF_NUMBER } else if is_js_function_type(t) { TYPE_OF_FUNCTION } else { TYPE_OF_ANY }
+}
+
+// ---- computed property names: `a[constant + x]`
+
+/// Generate_AddStringConstantInternalizeWithFeedback. `right_is_constant`: which operand is the string constant.
+pub fn add_string_constant_internalize(iso: Iso, v: Val, slot: u64, a: Val, b: Val, right_is_constant: u8) -> Val needs { Rt } fails { JsThrow } {
+    let constant = if right_is_constant != 0 { b } else { a }
+    let other = if right_is_constant != 0 { a } else { b }
+    if v != iso.undefined() {
+        or_feedback(v, slot, if is_string(other) { FB_STRING.to_u64() } else { FB_ANY.to_u64() })
+        if is_string(other) && is_internalized(other) {
+            let cache = feedback_get(v, slot + 1)
+            if cache != iso.root(R_UNINITIALIZED_SYMBOL).strong() {
+                let r = simple_name_lookup(iso, cache.val(), other)
+                if r != iso.the_hole() { return r }
+            }
+        }
+    } else { return add_values(iso, a, b)? }
+    // According to spec we first have to do ToPrimitive and only then ToString.
+    let s = if is_string(other) { other } else { to_string(iso, to_primitive(iso, other, .Default)?)? }
+    s = internalize_string(iso, s)
+    let sum = internalize_string(iso, add_values(iso, if right_is_constant != 0 { s } else { constant }, if right_is_constant != 0 { constant } else { s })?)
+    let cache = feedback_get(v, slot + 1)
+    let table = if cache == iso.root(R_UNINITIALIZED_SYMBOL).strong() { new_simple_name_dictionary(iso, 1) } else { cache.val() }
+    feedback_set(iso, v, slot + 1, simple_name_set(iso, table, s, sum).strong())
+    sum
+}

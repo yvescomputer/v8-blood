@@ -1,0 +1,322 @@
+/// Descriptions of literals in constant pools: objects, arrays, classes and template objects.
+/// Port of V8 src/objects/literal-objects.h, src/objects/literal-objects.cc
+namespace v8
+
+// ---- ObjectBoilerplateDescription: a fixed array with the size of the backing store, the flags, and pairs of a name and a value
+
+/// ObjectBoilerplateDescription::New
+pub fn new_object_boilerplate(iso: Iso, properties: u64, backing_store_size: u64) -> Val needs { Rt } {
+    let d = new_tagged_array(iso, R_OBJECT_BOILERPLATE_DESCRIPTION_MAP, properties * 2 + 2, iso.undefined())
+    fa_init(d, 0, smi_u(backing_store_size))
+    fa_init(d, 1, SMI_ZERO)
+    d
+}
+/// Number of boilerplate properties and properties with computed names.
+pub fn obd_backing_store_size(d: Val) -> u64 needs { std.Unsafe } { fa_get(d, 0).usmi() }
+/// ObjectLiteral::Flags
+pub fn obd_flags(d: Val) -> u64 needs { std.Unsafe } { fa_get(d, 1).usmi() }
+pub fn obd_set_flags(d: Val, flags: u64) needs { std.Unsafe } { fa_init(d, 1, smi_u(flags)) }
+/// boilerplate_properties_count
+pub fn obd_len(d: Val) -> u64 needs { std.Unsafe } { (fa_len(d) - 2) / 2 }
+/// An internalized string or a number
+pub fn obd_name(d: Val, i: u64) -> Val needs { std.Unsafe } { fa_get(d, 2 + i * 2) }
+/// The value; the uninitialized oddball if it is not known at compile time.
+pub fn obd_value(d: Val, i: u64) -> Val needs { std.Unsafe } { fa_get(d, 3 + i * 2) }
+pub fn obd_set(iso: Iso, d: Val, i: u64, name: Val, value: Val) needs { Rt } {
+    fa_set(iso, d, 2 + i * 2, name)
+    fa_set(iso, d, 3 + i * 2, value)
+}
+
+// ---- ArrayBoilerplateDescription
+
+pub fn new_array_boilerplate(iso: Iso, kind: u8, elements: Val) -> Val needs { Rt } {
+    let d = new_struct(iso, R_ARRAY_BOILERPLATE_DESCRIPTION_MAP, ARRAY_BOILERPLATE_DESCRIPTION_SIZE)
+    store_init(d, ARRAY_BOILERPLATE_DESCRIPTION_FLAGS, smi_u(kind.to_u64()))
+    store_init(d, ARRAY_BOILERPLATE_DESCRIPTION_CONSTANT_ELEMENTS, elements)
+    d
+}
+pub fn array_boilerplate_kind(d: Val) -> u8 needs { std.Unsafe } { d.f(ARRAY_BOILERPLATE_DESCRIPTION_FLAGS).usmi().to_u8() }
+pub fn array_boilerplate_elements(d: Val) -> Val needs { std.Unsafe } { d.f(ARRAY_BOILERPLATE_DESCRIPTION_CONSTANT_ELEMENTS) }
+
+// ---- ClassBoilerplate
+
+// ClassBoilerplate::ValueKind
+pub const CLASS_DATA: u64 = 0
+pub const CLASS_GETTER: u64 = 1
+pub const CLASS_SETTER: u64 = 2
+pub const CLASS_AUTO_ACCESSOR: u64 = 3
+// The arguments of Runtime::kDefineClass
+pub const CLASS_CONSTRUCTOR_ARGUMENT: u64 = 1
+pub const CLASS_PROTOTYPE_ARGUMENT: u64 = 2
+pub const CLASS_FIRST_DYNAMIC_ARGUMENT: u64 = 3
+const MINIMUM_CLASS_PROPERTIES: u64 = 6
+const MINIMUM_PROTOTYPE_PROPERTIES: u64 = 1
+
+/// ComputedEntryFlags: the value kind in the low 2 bits, then the index of the key among the arguments.
+pub fn class_computed_entry(kind: u64, key_index: u64) -> Val { smi_u(kind | (key_index << 2)) }
+
+fn class_enumeration_index(value_index: u64) -> u32 { (value_index + MINIMUM_CLASS_PROPERTIES).to_u32() }
+
+/// SetAccessorPlaceholderIndices
+fn set_accessor_placeholders(pair: Val, kind: u64, index: u64) needs { std.Unsafe } {
+    if kind == CLASS_GETTER || kind == CLASS_AUTO_ACCESSOR { store_init(pair, ACCESSOR_PAIR_GETTER, smi_u(index)) }
+    if kind == CLASS_SETTER { store_init(pair, ACCESSOR_PAIR_SETTER, smi_u(index)) }
+    if kind == CLASS_AUTO_ACCESSOR { store_init(pair, ACCESSOR_PAIR_SETTER, smi_u(index + 1)) }
+}
+fn new_placeholder_pair(iso: Iso, kind: u64, index: u64) -> Val needs { Rt } {
+    let pair = new_accessor_pair(iso, iso.null(), iso.null())
+    set_accessor_placeholders(pair, kind, index)
+    pair
+}
+/// Descriptor::DataConstant and Descriptor::AccessorConstant
+fn constant_descriptor(iso: Iso, name: Val, value: Val, attributes: u32) -> Descriptor needs { Rt } {
+    let accessor = has_type(value, ACCESSOR_PAIR_TYPE) || has_type(value, ACCESSOR_INFO_TYPE)
+    let details = if accessor { descriptor_details(KIND_ACCESSOR, attributes, CONST, REP_TAGGED) } else { descriptor_details(KIND_DATA, attributes, CONST, optimal_rep(iso, value)) }
+    Descriptor { key: name, value: value.strong(), details: details }
+}
+/// AddToDescriptorArrayTemplate
+fn add_to_descriptor_template(iso: Iso, d: Val, name: Val, kind: u64, index: u64) needs { Rt } {
+    let i = da_search(iso, d, name, da_len(d))
+    if i == NOT_FOUND {
+        let value = if kind == CLASS_DATA { smi_u(index) } else { new_placeholder_pair(iso, kind, index) }
+        da_append(iso, d, constant_descriptor(iso, name, value, DONT_ENUM))
+        return
+    }
+    if kind == CLASS_DATA {
+        let x = constant_descriptor(iso, name, smi_u(index), DONT_ENUM)
+        da_set(iso, d, i, name, x.value, x.details)
+        return
+    }
+    let pair = da_strong_value(d, i)
+    if has_type(pair, ACCESSOR_PAIR_TYPE) {
+        set_accessor_placeholders(pair, kind, index)
+    } else {
+        let x = constant_descriptor(iso, name, new_placeholder_pair(iso, kind, index), DONT_ENUM)
+        da_set(iso, d, i, name, x.value, x.details)
+    }
+}
+
+/// NameDictionary::AddNoUpdateNextEnumerationIndex. There is room.
+fn nd_add_no_update(iso: Iso, d: Val, name: Val, value: Val, details: Details) needs { Rt } {
+    let i = ht_index(SHAPE_NAME_DICTIONARY, ht_find_insertion_entry(iso, d, SHAPE_NAME_DICTIONARY, name_hash(iso, name)))
+    fa_set(iso, d, i, name)
+    fa_set(iso, d, i + 1, value)
+    fa_init(d, i + 2, details.to_smi())
+    ht_set_nof(d, ht_nof(d) + 1)
+    check(ht_has_capacity(hash_table_capacity(d), ht_nof(d), 0, 0), "the dictionary of a class has room")
+}
+
+/// GetExistingValueIndex: the argument an accessor comes from, or -1.
+fn existing_value_index(v: Val) -> i64 { if v.is_smi() { v.usmi().to_i64() } else { -1 } }
+
+@derive(Copy)
+struct TemplateEntry { iso: Iso, dictionary: Val, elements: bool, entry: u64 }
+fn TemplateEntry.set(t: TemplateEntry, x: Details) needs { Rt } { if t.elements { num_set_details(t.dictionary, t.entry, x) } else { nd_set_details(t.dictionary, t.entry, x) } }
+fn TemplateEntry.put(t: TemplateEntry, v: Val) needs { Rt } { if t.elements { num_set_value(t.iso, t.dictionary, t.entry, v) } else { nd_set_value(t.iso, t.dictionary, t.entry, v) } }
+
+/// AddToDictionaryTemplate for a NameDictionary (`elements` false: `name` counts) or a NumberDictionary (`element` counts).
+fn add_to_dictionary_template(iso: Iso, d: Val, elements: bool, name: Val, element: u32, key_index: u64, kind: u64, value: u64) needs { Rt } {
+    let e = if elements { num_find(iso, d, element) } else { nd_find(iso, d, name) }
+    let order = if elements { 0 } else { class_enumeration_index(key_index) }
+    let data = dictionary_details(KIND_DATA, DONT_ENUM, MUTABLE)
+    let accessor = dictionary_details(KIND_ACCESSOR, DONT_ENUM, MUTABLE)
+    if e == NOT_FOUND {
+        // Entry not found, add new one.
+        let details = if kind == CLASS_DATA { data } else { accessor }.with_index(order)
+        let v = if kind == CLASS_DATA { smi_u(value) } else { new_placeholder_pair(iso, kind, value) }
+        if elements {
+            let same = num_add(iso, d, element, v, details)
+            check(same == d, "the dictionary of a class has room")
+            num_update_max_key(iso, d, element, iso.undefined())
+            num_set_requires_slow(d)
+        } else { nd_add_no_update(iso, d, name, v, details) }
+        return
+    }
+    // Entry found, update it.
+    let old_details = if elements { num_details(d, e) } else { nd_details(d, e) }
+    let old_order = old_details.dictionary_index()
+    let old = if elements { num_value(d, e) } else { nd_value(d, e) }
+    let at = TemplateEntry { iso: iso, dictionary: d, elements: elements, entry: e }
+    let key = key_index.to_i64()
+    if kind == CLASS_DATA {
+        // Computed value is a normal method.
+        if has_type(old, ACCESSOR_PAIR_TYPE) {
+            let getter = existing_value_index(old.f(ACCESSOR_PAIR_GETTER))
+            let setter = existing_value_index(old.f(ACCESSOR_PAIR_SETTER))
+            // At least one of the accessors must already be defined.
+            if getter < key && setter < key {
+                // Either both getter and setter were defined before the computed method or just one of them was defined before while the other one was
+                // not defined yet, so overwrite property to kData.
+                at.set(data.with_index(old_order))
+                at.put(smi_u(value))
+            } else if getter != -1 && getter < key {
+                // The getter was defined before the computed method and then it was overwritten by the current computed method which in turn was
+                // later overwritten by the setter method. So we clear the getter.
+                store_field(iso, old, ACCESSOR_PAIR_GETTER, iso.null())
+            } else if setter != -1 && setter < key {
+                // The other way around.
+                store_field(iso, old, ACCESSOR_PAIR_SETTER, iso.null())
+            } else if !elements {
+                // One of the following cases holds: the computed method was defined before the accessors. It is overwritten, but its place in the
+                // enumeration order is the one that counts.
+                at.set(old_details.with_index(order))
+            }
+        } else if !old.is_smi() || existing_value_index(old) < key {
+            // Overwrite existing value if it was defined before the computed one (AccessorInfo "length" and "name" properties are always defined before).
+            at.set(data.with_index(old_order))
+            at.put(smi_u(value))
+        } else if !elements {
+            // The computed value was overwritten later, so update the enumeration order only.
+            at.set(data.with_index(order))
+        }
+        return
+    }
+    // Computed value is an accessor.
+    if has_type(old, ACCESSOR_PAIR_TYPE) {
+        // Update respective component of existing AccessorPair.
+        let getter = existing_value_index(old.f(ACCESSOR_PAIR_GETTER))
+        let setter = existing_value_index(old.f(ACCESSOR_PAIR_SETTER))
+        let updated = true
+        if kind == CLASS_AUTO_ACCESSOR {
+            // Update the getter and setter only if they were defined before the auto accessor.
+            if getter < key && setter < key {
+                set_accessor_placeholders(old, kind, value)
+            } else if getter < key {
+                set_accessor_placeholders(old, CLASS_GETTER, value)
+            } else if setter < key {
+                set_accessor_placeholders(old, CLASS_SETTER, value + 1)
+            } else { updated = false }
+        } else if (if kind == CLASS_GETTER { getter } else { setter }) < key {
+            set_accessor_placeholders(old, kind, value)
+        } else { updated = false }
+        // The enumeration order index must correspond to the order of the first definition.
+        if !updated && !elements { at.set(accessor.with_index(order)) }
+    } else if !old.is_smi() || existing_value_index(old) < key {
+        // Overwrite the existing data property because it was defined before the computed accessor property.
+        let pair = new_placeholder_pair(iso, kind, value)
+        at.set(accessor.with_index(old_order))
+        at.put(pair)
+    } else if !elements {
+        // The computed accessor property was overwritten by a data property.
+        at.set(data.with_index(order))
+    }
+}
+/// ClassBoilerplate::AddToPropertiesTemplate
+pub fn class_add_to_properties(iso: Iso, d: Val, name: Val, key_index: u64, kind: u64, value: u64) needs { Rt } { add_to_dictionary_template(iso, d, false, name, 0, key_index, kind, value) }
+/// ClassBoilerplate::AddToElementsTemplate
+pub fn class_add_to_elements(iso: Iso, d: Val, element: u32, key_index: u64, kind: u64, value: u64) needs { Rt } { add_to_dictionary_template(iso, d, true, iso.undefined(), element, key_index, kind, value) }
+
+/// ObjectDescriptor: the members of the constructor or of the prototype. The heap objects are in `store`, a fixed array: properties,
+/// elements, computed properties.
+@derive(Copy)
+struct ClassMembers {
+    slack: u64
+    properties: u64 = 0
+    elements: u64 = 0
+    computed: u64 = 0
+    next_index: u32 = 1
+    current_computed: u64 = 0
+    store: Val
+}
+fn ClassMembers.is_dictionary(m: ClassMembers) -> bool { m.computed > 0 || m.properties + m.slack > MAX_NUMBER_OF_DESCRIPTORS }
+fn ClassMembers.create_templates(m: ClassMembers, iso: Iso) needs { Rt } {
+    let n = m.properties + m.slack
+    fa_set(iso, m.store, 0, if m.is_dictionary() { new_name_dictionary(iso, n + m.computed) } else { new_descriptor_array(iso, 0, n) })
+    fa_set(iso, m.store, 1, if m.elements + m.computed > 0 { new_number_dictionary(iso, m.elements + m.computed) } else { iso.root(R_EMPTY_SLOW_ELEMENT_DICTIONARY) })
+    fa_set(iso, m.store, 2, new_fixed_array(iso, m.computed))
+}
+fn ClassMembers.add_constant(mut m: ClassMembers, iso: Iso, name: Val, value: Val, attributes: u32) needs { Rt } {
+    let d = fa_get(m.store, 0)
+    if m.is_dictionary() {
+        let details = dictionary_details(if has_type(value, ACCESSOR_INFO_TYPE) { KIND_ACCESSOR } else { KIND_DATA }, attributes, MUTABLE)
+        nd_add_no_update(iso, d, name, value, details.with_index(m.next_index))
+        m.next_index += 1
+    } else { da_append(iso, d, constant_descriptor(iso, name, value, attributes)) }
+}
+fn ClassMembers.update_next_index(mut m: ClassMembers, value_index: u64) { m.next_index = class_enumeration_index(value_index) + 1 }
+fn ClassMembers.add_named(mut m: ClassMembers, iso: Iso, name: Val, kind: u64, value_index: u64) needs { Rt } {
+    let d = fa_get(m.store, 0)
+    if m.is_dictionary() {
+        m.update_next_index(value_index)
+        class_add_to_properties(iso, d, name, value_index, kind, value_index)
+    } else { add_to_descriptor_template(iso, d, name, kind, value_index) }
+}
+fn ClassMembers.add_computed(mut m: ClassMembers, kind: u64, key_index: u64) needs { std.Unsafe } {
+    m.update_next_index(key_index + 1)
+    fa_init(fa_get(m.store, 2), m.current_computed, class_computed_entry(kind, key_index))
+    m.current_computed += 1
+}
+fn ClassMembers.finalize(m: ClassMembers) needs { std.Unsafe } {
+    if m.is_dictionary() { fa_init(fa_get(m.store, 0), DICT_NEXT_ENUMERATION_INDEX, smi_u(m.next_index.to_u64())) }
+}
+
+/// ClassBoilerplate::New. `names` has the strings of the parse.
+pub fn new_class_boilerplate(iso: Iso, a: v8.ast.Ast, names: Val, node: v8.ast.NodeId, l: v8.ast.ClassLiteralData) -> Val needs { Rt } {
+    // The two parts of a boilerplate: static members (of the constructor) and instance members (of the prototype)
+    let statics = ClassMembers { slack: MINIMUM_CLASS_PROPERTIES, store: new_fixed_array(iso, 3) }
+    let instance = ClassMembers { slack: MINIMUM_PROTOTYPE_PROPERTIES, store: new_fixed_array(iso, 3) }
+    let n = l.public_members.len.to_u64()
+    for i in 0..n {
+        let p = a.class_properties[a.list_at(l.public_members, i).to_u64()]
+        let m = if p.is_static { statics } else { instance }
+        if p.is_computed_name { if p.kind != .Field { m.computed += 1 } } else if a.is_property_name(p.key) { m.properties += 1 } else { m.elements += 1 }
+        if p.is_static { statics = m } else { instance = m }
+    }
+    // Initialize class object template.
+    statics.create_templates(iso)
+    statics.add_constant(iso, iso.root(R_LENGTH_STRING), iso.root(R_FUNCTION_LENGTH_ACCESSOR), DONT_ENUM | READ_ONLY)
+    statics.add_constant(iso, iso.root(R_NAME_STRING), iso.root(R_FUNCTION_NAME_ACCESSOR), DONT_ENUM | READ_ONLY)
+    statics.add_constant(iso, iso.root(R_PROTOTYPE_STRING), iso.root(R_FUNCTION_PROTOTYPE_ACCESSOR), DONT_ENUM | DONT_DELETE | READ_ONLY)
+    let positions = new_struct(iso, R_CLASS_POSITIONS_MAP, CLASS_POSITIONS_SIZE)
+    store_init(positions, CLASS_POSITIONS_START, smi(a.pos(node)))
+    store_init(positions, CLASS_POSITIONS_END, smi(l.end_position))
+    statics.add_constant(iso, iso.root(R_CLASS_POSITIONS_SYMBOL), positions, DONT_ENUM)
+    // Initialize prototype object template.
+    instance.create_templates(iso)
+    instance.add_constant(iso, iso.root(R_CONSTRUCTOR_STRING), smi_u(CLASS_CONSTRUCTOR_ARGUMENT), DONT_ENUM)
+    // Fill in class boilerplate.
+    let argument = CLASS_FIRST_DYNAMIC_ARGUMENT
+    for i in 0..n {
+        let p = a.class_properties[a.list_at(l.public_members, i).to_u64()]
+        let value_index = argument
+        let kind = CLASS_DATA
+        match p.kind {
+            .Method => {}
+            .Getter => kind = CLASS_GETTER
+            .Setter => kind = CLASS_SETTER
+            .Field => {
+                if p.is_computed_name { argument += 1 }
+                continue
+            }
+            .AutoAccessor => {
+                kind = CLASS_AUTO_ACCESSOR
+                argument += 1
+            }
+        }
+        let m = if p.is_static { statics } else { instance }
+        if p.is_computed_name {
+            // Computed name and value indices.
+            argument += 2
+            m.add_computed(kind, value_index)
+        } else {
+            argument += 1
+            if a.as_array_index(p.key) is .Some(index) {
+                class_add_to_elements(iso, fa_get(m.store, 1), index, value_index, kind, value_index)
+            } else { m.add_named(iso, ast_string(iso, names, a.strings, a.string_literal(p.key)), kind, value_index) }
+        }
+        if p.is_static { statics = m } else { instance = m }
+    }
+    statics.finalize()
+    instance.finalize()
+    let r = new_struct(iso, R_CLASS_BOILERPLATE_MAP, CLASS_BOILERPLATE_SIZE)
+    store_init(r, CLASS_BOILERPLATE_ARGUMENTS_COUNT, smi_u(argument))
+    store_init(r, CLASS_BOILERPLATE_STATIC_PROPERTIES_TEMPLATE, fa_get(statics.store, 0))
+    store_init(r, CLASS_BOILERPLATE_STATIC_ELEMENTS_TEMPLATE, fa_get(statics.store, 1))
+    store_init(r, CLASS_BOILERPLATE_STATIC_COMPUTED_PROPERTIES, fa_get(statics.store, 2))
+    store_init(r, CLASS_BOILERPLATE_INSTANCE_PROPERTIES_TEMPLATE, fa_get(instance.store, 0))
+    store_init(r, CLASS_BOILERPLATE_INSTANCE_ELEMENTS_TEMPLATE, fa_get(instance.store, 1))
+    store_init(r, CLASS_BOILERPLATE_INSTANCE_COMPUTED_PROPERTIES, fa_get(instance.store, 2))
+    keep_alive(statics.store)
+    keep_alive(instance.store)
+    r
+}

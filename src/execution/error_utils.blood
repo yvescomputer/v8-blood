@@ -1,148 +1,62 @@
-/// Makes errors and formats their stack traces.
-/// Port of ErrorUtils of V8 src/execution/messages.cc and of Accessors::ErrorStackGetter and ErrorStackSetter of src/builtins/accessors.cc
+/// The errors whose messages have the source text of what went wrong: "x.y is not a function".
+/// Port of ErrorUtils in V8 src/execution/messages.cc
 namespace v8
 
-/// ErrorUtils::Construct
-pub fn construct_error(iso: Iso, target: Val, new_target: Val, message: Val, options: Val, mode: FrameSkipMode, caller: Val) -> Val needs { Rt } fails { JsThrow } {
-    let e = new_js_object_from_any_map(iso, derived_map(iso, target, if is_js_receiver(new_target) { new_target } else { target })?)
-    if message != iso.undefined() {
-        let text = to_string(iso, message)?
-        let _ = set_own_property(iso, e, key_of_name(iso, iso.root(R_MESSAGE_STRING)), text, DONT_ENUM)?
-        if flag(iso, FLAG_USE_ORIGINAL_MESSAGE_FOR_STACK_TRACE) { let _ = set_own_property(iso, e, key_of_name(iso, iso.root(R_ERROR_MESSAGE_SYMBOL)), text, DONT_ENUM)? }
-    }
-    if is_js_receiver(options) {
-        let cause = key_of_name(iso, iso.root(R_CAUSE_STRING))
-        if has_property(iso, options, cause)? {
-            let v = get_property(iso, options, cause)?
-            let _ = set_own_property(iso, e, cause, v, DONT_ENUM)?
-        }
-    }
-    capture_error_stack(iso, e, mode, caller)?
-    e
+/// CallPrinter::ErrorHint
+pub enum ErrorHint {
+    None
+    NormalIterator
+    AsyncIterator
+    CallAndNormalIterator
+    CallAndAsyncIterator
 }
-/// ErrorUtils::Construct for the error constructors: the trace starts below the constructor of the class.
-pub fn construct_error_from_builtin(iso: Iso, a: Args, message: Val, options: Val) -> Val needs { Rt } fails { JsThrow } {
-    let new_target = a.new_target()
-    if is_js_function(new_target) { construct_error(iso, a.target(), new_target, message, options, .SkipUntilSeen, new_target)? } else { construct_error(iso, a.target(), new_target, message, options, .SkipFirst, iso.undefined())? }
-}
+/// What RenderCallSite finds out about the source at the current position.
+pub struct CallSite { pub text: Val, pub hint: ErrorHint, pub is_destructuring: bool, pub property: Val }
 
-/// GetStringPropertyOrDefault
-fn string_property_or(iso: Iso, o: Val, name: u64, otherwise: u64) -> Val needs { Rt } fails { JsThrow } {
-    let v = get_named(iso, o, iso.root(name))?
-    if v == iso.undefined() { iso.root(otherwise) } else { to_string(iso, v)? }
-}
-/// ErrorUtils::ToString. With `original_message` the message is the one that the error was made with.
-pub fn error_to_string(iso: Iso, o: Val, original_message: bool) -> Val needs { Rt } fails { JsThrow } {
-    if !is_js_receiver(o) { return type_error<Val>(iso, .IncompatibleMethodReceiver, [intern(iso, "Error.prototype.toString"), o])? }
-    let name = string_property_or(iso, o, R_NAME_STRING, R_CAP_ERROR_STRING)?
-    let message = NO_VAL
-    if original_message {
-        let l = lookup_own(iso, o, key_of_name(iso, iso.root(R_ERROR_MESSAGE_SYMBOL)))
-        if l.is_found() {
-            let v = l.get_data()
-            message = if v == iso.undefined() { iso.root(R_EMPTY_STRING) } else { to_string(iso, v)? }
-        }
-    }
-    if message == NO_VAL { message = string_property_or(iso, o, R_MESSAGE_STRING, R_EMPTY_STRING)? }
-    if str_len(name) == 0 { return message }
-    if str_len(message) == 0 { return name }
-    let b = StringBuilder.new()
-    b.push_string(iso, name)?
-    b.push_text(iso, ": ")?
-    b.push_string(iso, message)?
-    b.finish(iso)
-}
+/// RenderCallSite. CallPrinter is not ported yet, so that the value is always described by its type.
+pub fn render_call_site(iso: Iso, v: Val) -> CallSite needs { Rt } { CallSite { text: default_call_site(iso, v), hint: .None, is_destructuring: false, property: NO_VAL } }
 
-// ---- the stack property
+/// ErrorUtils::NewIteratorError
+pub fn new_iterator_error(iso: Iso, v: Val) -> Val needs { Rt } {
+    let site = render_call_site(iso, v)
+    match site.hint {
+        .None => new_error(iso, NC_TYPE_ERROR_FUNCTION, .NotIterableNoSymbolLoad, [site.text, iso.root(R_ITERATOR_SYMBOL)]),
+        .NormalIterator => new_error(iso, NC_TYPE_ERROR_FUNCTION, .NotIterable, [site.text]),
+        .AsyncIterator => new_error(iso, NC_TYPE_ERROR_FUNCTION, .NotAsyncIterable, [site.text]),
+        .CallAndNormalIterator => new_error(iso, NC_TYPE_ERROR_FUNCTION, .NotCallableOrIterable, [site.text]),
+        .CallAndAsyncIterator => new_error(iso, NC_TYPE_ERROR_FUNCTION, .NotCallableOrAsyncIterable, [site.text]),
+    }
+}
+/// ErrorUtils::NewCalledNonCallableError
+pub fn new_called_non_callable_error(iso: Iso, v: Val) -> Val needs { Rt } {
+    let site = render_call_site(iso, v)
+    match site.hint {
+        .None => new_error(iso, NC_TYPE_ERROR_FUNCTION, .CalledNonCallable, [site.text]),
+        .NormalIterator => new_error(iso, NC_TYPE_ERROR_FUNCTION, .NotIterable, [site.text]),
+        .AsyncIterator => new_error(iso, NC_TYPE_ERROR_FUNCTION, .NotAsyncIterable, [site.text]),
+        .CallAndNormalIterator => new_error(iso, NC_TYPE_ERROR_FUNCTION, .NotCallableOrIterable, [site.text]),
+        .CallAndAsyncIterator => new_error(iso, NC_TYPE_ERROR_FUNCTION, .NotCallableOrAsyncIterable, [site.text]),
+    }
+}
+pub fn throw_called_non_callable<T>(iso: Iso, v: Val) -> T needs { Rt } fails { JsThrow } {
+    throw(iso, new_called_non_callable_error(iso, v))?
+    fail JsThrow {}
+}
+/// ErrorUtils::NewConstructedNonConstructable
+pub fn throw_not_constructor<T>(iso: Iso, v: Val) -> T needs { Rt } fails { JsThrow } { type_error<T>(iso, .NotConstructor, [render_call_site(iso, v).text])? }
 
-/// GetStackFrames: the CallSite objects that Error.prepareStackTrace gets
-fn stack_frame_objects(iso: Iso, raw: Val) -> Val needs { Rt } fails { JsThrow } {
-    let n = fa_len(raw) / CALL_SITE_FIELDS
-    let sites = new_fixed_array(iso, n)
-    for i in 0..n {
-        let info = call_site_from_raw(iso, raw, i)
-        let site = new_js_object(iso, nc(iso, NC_CALLSITE_FUNCTION))
-        let _ = set_own_property(iso, site, key_of_name(iso, iso.root(R_CALL_SITE_INFO_SYMBOL)), info, DONT_ENUM)?
-        fa_set(iso, sites, i, site)
+/// ErrorUtils::ThrowLoadFromNullOrUndefined. `key` is NO_VAL if there is none.
+pub fn throw_load_from_null_or_undefined<T>(iso: Iso, o: Val, key: Val) -> T needs { Rt } fails { JsThrow } {
+    let name = if key == NO_VAL || is_string(key) { key } else { no_side_effects_to_string(iso, key) }
+    let site = render_call_site(iso, o)
+    if site.is_destructuring {
+        if name == NO_VAL { name = site.property }
+        return if name != NO_VAL { type_error<T>(iso, .NonCoercibleWithProperty, [name, site.text, o])? } else { type_error<T>(iso, .NonCoercible, [site.text, o])? }
     }
-    new_js_array_with_elements(iso, sites, PACKED_ELEMENTS, n)
-}
-/// Appends what threw while something was formatted.
-fn append_thrown(iso: Iso, mut b: StringBuilder, end: str) needs { Rt } fails { JsThrow } {
-    let e = take_exception(iso)?
-    let r = try error_to_string(iso, e, true)
-    if r is .Ok(text) {
-        b.push_text(iso, "<error: ")?
-        b.push_string(iso, text)?
-        return b.push_text(iso, end)?
+    if key == NO_VAL { return type_error<T>(iso, .NonObjectPropertyLoad, [o])? }
+    if key == iso.root(R_ITERATOR_SYMBOL) {
+        throw(iso, new_iterator_error(iso, o))?
+        fail JsThrow {}
     }
-    let _ = take_exception(iso)?
-    b.push_text(iso, "<error>")?
+    type_error<T>(iso, .NonObjectPropertyLoadWithProperty, [o, name])?
 }
-/// ErrorUtils::FormatStackTrace
-pub fn format_stack_trace(iso: Iso, error: Val, raw: Val) -> Val needs { Rt } fails { JsThrow } {
-    let native = map_native_context(error.map())
-    if iso.g(ISO_FORMATTING_STACK_TRACE) == 0 && !has_stack_overflow(iso) && is_native_context(native) {
-        // A user's Error.prepareStackTrace makes the value itself.
-        let constructor = ctx_get(native, NC_ERROR_FUNCTION)
-        let prepare = get_named(iso, constructor, intern(iso, "prepareStackTrace"))?
-        if is_js_function(prepare) {
-            iso.s(ISO_FORMATTING_STACK_TRACE, 1)
-            let r = try prepare_stack_trace(iso, prepare, constructor, error, raw)
-            iso.s(ISO_FORMATTING_STACK_TRACE, 0)
-            return r?
-        }
-    }
-    let b = StringBuilder.new()
-    let header = try error_to_string(iso, error, true)
-    if header is .Ok(text) { b.push_string(iso, text)? } else { append_thrown(iso, mut b, ">")? }
-    for i in 0..fa_len(raw) / CALL_SITE_FIELDS {
-        b.push_text(iso, "\n    at ")?
-        let site = call_site_from_raw(iso, raw, i)
-        if failed(try append_call_site(iso, mut b, site)) { append_thrown(iso, mut b, "<error>")? }
-    }
-    b.finish(iso)
-}
-fn prepare_stack_trace(iso: Iso, prepare: Val, constructor: Val, error: Val, raw: Val) -> Val needs { Rt } fails { JsThrow } {
-    let sites = stack_frame_objects(iso, raw)?
-    let shown = if has_type(error, JS_GLOBAL_OBJECT_TYPE) { error.f(JS_GLOBAL_OBJECT_GLOBAL_PROXY) } else { error }
-    call(iso, prepare, constructor, [shown, sites])?
-}
-/// ErrorUtils::GetFormattedStack. The trace is formatted when it is first asked for.
-pub fn formatted_stack(iso: Iso, o: Val) -> Val needs { Rt } fails { JsThrow } {
-    let k = key_of_name(iso, iso.root(R_ERROR_STACK_SYMBOL))
-    let l = lookup_own(iso, o, k)
-    if !l.is_found() { return iso.undefined() }
-    let stack = l.get_data()
-    if !has_type(stack, FIXED_ARRAY_TYPE) { return stack }
-    let formatted = format_stack_trace(iso, o, stack)?
-    let _ = set_property(iso, o, k, formatted, .Throw)?
-    formatted
-}
-/// Accessors::ErrorStackGetter
-pub fn error_stack_getter(iso: Iso, receiver: Val) -> Val needs { Rt } fails { JsThrow } { if is_js_receiver(receiver) && !has_type(receiver, JS_PROXY_TYPE) { formatted_stack(iso, receiver)? } else { iso.undefined() } }
-/// Accessors::ErrorStackSetter and ErrorUtils::SetFormattedStack: does nothing for objects without a trace.
-pub fn error_stack_setter(iso: Iso, receiver: Val, v: Val) -> Val needs { Rt } fails { JsThrow } {
-    if is_js_receiver(receiver) && !has_type(receiver, JS_PROXY_TYPE) {
-        let k = key_of_name(iso, iso.root(R_ERROR_STACK_SYMBOL))
-        let l = lookup_own(iso, receiver, k)
-        if l.is_found() { let _ = set_property(iso, receiver, k, v, .Throw)? }
-    }
-    iso.undefined()
-}
-/// ErrorUtils::CaptureStackTrace: gives an object the `stack` accessor and a trace.
-pub fn capture_stack_trace(iso: Iso, o: Val, mode: FrameSkipMode, caller: Val) needs { Rt } fails { JsThrow } {
-    let name = iso.root(R_STACK_STRING)
-    // "stack" and the private symbol go in together, so frozen objects are refused here.
-    if !js_object_is_extensible(o) { return type_error<()>(iso, .DefineDisallowed, [name])? }
-    let pair = error_stack_accessors(native_context(iso))
-    let d = PropertyDescriptor.new()
-    d.set_enumerable(false)
-    d.set_configurable(true)
-    d.getter = pair.f(ACCESSOR_PAIR_GETTER)
-    d.setter = pair.f(ACCESSOR_PAIR_SETTER)
-    let _ = define_own_property(iso, o, key_of_name(iso, name), d, .Throw)?
-    capture_error_stack(iso, o, mode, caller)?
-}
-/// The accessors of `stack`: the third descriptor of the maps that InstallError makes.
-fn error_stack_accessors(native: Val) -> Val needs { std.Unsafe } { da_strong_value(map_descriptors(function_initial_map(ctx_get(native, NC_ERROR_FUNCTION))), 2) }

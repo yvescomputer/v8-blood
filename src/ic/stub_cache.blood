@@ -1,0 +1,58 @@
+/// The cache of handlers for megamorphic accesses: from a name and a map to a handler.
+/// Port of V8 src/ic/stub-cache.cc
+///
+/// The two tables are native memory that the collector doesn't know. Every collection empties them.
+namespace v8
+
+pub const ISO_LOAD_STUB_CACHE: u64 = 752
+pub const ISO_STORE_STUB_CACHE: u64 = 760
+pub const ISO_DEFINE_OWN_STUB_CACHE: u64 = 768
+/// Whether anything was put in a cache since the last collection
+const ISO_STUB_CACHES_USED: u64 = 776
+
+const PRIMARY_ENTRIES: u64 = 4096
+const SECONDARY_ENTRIES: u64 = 1024
+/// Name, map, handler, and one word so that an index is a shift
+const STUB_ENTRY_SIZE: u64 = 32
+const STUB_CACHE_BYTES: u64 = (PRIMARY_ENTRIES + SECONDARY_ENTRIES) * STUB_ENTRY_SIZE
+
+pub fn init_stub_caches(iso: Iso) needs { Rt } { for c in [ISO_LOAD_STUB_CACHE, ISO_STORE_STUB_CACHE, ISO_DEFINE_OWN_STUB_CACHE] { iso.s(c, page_map(STUB_CACHE_BYTES)) } }
+/// StubCache::Clear, called by the collector
+pub fn clear_stub_caches(iso: Iso) needs { std.Unsafe } {
+    if iso.g(ISO_STUB_CACHES_USED) == 0 { return }
+    iso.s(ISO_STUB_CACHES_USED, 0)
+    for c in [ISO_LOAD_STUB_CACHE, ISO_STORE_STUB_CACHE, ISO_DEFINE_OWN_STUB_CACHE] { fill_words(iso.g(c), 0, STUB_CACHE_BYTES / 8) }
+}
+
+/// StubCache::PrimaryOffset
+@inline(always)
+@overflow(wrap)
+fn stub_primary(table: u64, name: Val, m: Val) -> u64 needs { std.Unsafe } { table + ((((m.bits ^ (m.bits >> 12)) >> 3) + (name.u32_at(NAME_RAW_HASH_FIELD) >> 2).to_u64()) & (PRIMARY_ENTRIES - 1)) * STUB_ENTRY_SIZE }
+/// StubCache::SecondaryOffset
+@inline(always)
+@overflow(wrap)
+fn stub_secondary(table: u64, name: Val, m: Val) -> u64 needs { std.Unsafe } { table + (PRIMARY_ENTRIES + (((name.bits >> 3) + (m.bits >> 3) + (m.bits >> 13)) & (SECONDARY_ENTRIES - 1))) * STUB_ENTRY_SIZE }
+
+/// StubCache::Set. A primary entry that is replaced goes to the secondary table.
+pub fn stub_cache_set(iso: Iso, cache: u64, name: Val, m: Val, handler: MaybeVal) needs { std.Unsafe } {
+    let table = iso.g(cache)
+    iso.s(ISO_STUB_CACHES_USED, 1)
+    let p = stub_primary(table, name, m)
+    if ld(p) != 0 {
+        let s = stub_secondary(table, Val { bits: ld(p) }, Val { bits: ld(p + 8) })
+        for i in 0..3 { st(s + i * 8, ld(p + i * 8)) }
+    }
+    st(p, name.bits)
+    st(p + 8, m.bits)
+    st(p + 16, handler.bits)
+}
+/// AccessorAssembler::TryProbeStubCache: the handler, or CLEARED
+@inline(always)
+pub fn stub_cache_get(iso: Iso, cache: u64, name: Val, m: Val) -> MaybeVal needs { std.Unsafe } {
+    let table = iso.g(cache)
+    let p = stub_primary(table, name, m)
+    if ld(p) == name.bits && ld(p + 8) == m.bits { return MaybeVal { bits: ld(p + 16) } }
+    let s = stub_secondary(table, name, m)
+    if ld(s) == name.bits && ld(s + 8) == m.bits { return MaybeVal { bits: ld(s + 16) } }
+    CLEARED
+}
