@@ -1,0 +1,259 @@
+/// Tests of promises, the microtask queue, async functions and async generators, with functions of the runtime in place of JavaScript.
+/// The expected logs are those of Node 26 for the same calls.
+namespace v8
+
+/// A function that writes "tag:argument" to `log`. It returns `v`, or throws it.
+fn log_and_give(iso: Iso, log: Val, tag: str, v: Val, throws: bool) -> Val needs { Rt } {
+    let f = create_builtin_function(iso, str(iso, tag), Sys.entry(entry_id(), |i, a| js(i, try record(i, a))), 1, false)
+    put(iso, f, "log", log)
+    put(iso, f, "tag", str(iso, tag))
+    put(iso, f, "result", v)
+    put(iso, f, "throws", iso.boolean(throws))
+    f
+}
+fn log_as(iso: Iso, log: Val, tag: str) -> Val needs { Rt } { log_and_give(iso, log, tag, iso.undefined(), false) }
+fn record(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let f = a.target()
+    write_log(iso, look(iso, f, "log"), "${text_of(iso, look(iso, f, "tag"))}:${text_of(iso, a.arg(iso, 0))}")
+    if look(iso, f, "throws") == iso.boolean(true) { throw(iso, look(iso, f, "result"))? }
+    look(iso, f, "result")
+}
+fn write_log(iso: Iso, log: Val, s: str) needs { Rt } { let _ = no_throw(iso, try array_push(iso, log, [str(iso, s)])) }
+fn new_log(iso: Iso) -> Val needs { Rt } { new_js_array(iso, PACKED_ELEMENTS, 0, 0) }
+/// Runs the microtasks and gives what was written, which is then forgotten.
+fn drained(iso: Iso, log: Val) -> str needs { Rt } {
+    no_throw(iso, try perform_microtask_checkpoint(iso))
+    let s = ""
+    for i in 0..js_array_len(log) { s = if i == 0 { text_of(iso, element(iso, log, i)) } else { "$s ${text_of(iso, element(iso, log, i))}" } }
+    let _ = no_throw(iso, try set_property(iso, log, key(iso, "length"), SMI_ZERO, .Throw))
+    s
+}
+fn promise_ctor(iso: Iso) -> Val needs { std.Unsafe } { nc(iso, NC_PROMISE_FUNCTION) }
+fn then(iso: Iso, p: Val, args: [Val]) -> Val needs { Rt } { no_throw(iso, try invoke(iso, p, "then", args)) }
+fn resolved(iso: Iso, v: Val) -> Val needs { Rt } { no_throw(iso, try invoke(iso, promise_ctor(iso), "resolve", [v])) }
+fn rejected(iso: Iso, v: Val) -> Val needs { Rt } { no_throw(iso, try invoke(iso, promise_ctor(iso), "reject", [v])) }
+
+test "promise: the order of jobs" { provide { std.Unsafe } { provide { Sys } {
+    assert with_realm(7) { iso =>
+        let log = new_log(iso)
+        let p = resolved(iso, smi(1))
+        let r = then(iso, then(iso, p, [log_and_give(iso, log, "a", smi(2), false)]), [log_as(iso, log, "b")])
+        let _ = no_throw(iso, try invoke(iso, r, "finally", [log_as(iso, log, "f")]))
+        let _ = then(iso, p, [log_as(iso, log, "c")])
+        let _ = no_throw(iso, try call(iso, nc(iso, NC_GLOBAL_QUEUE_MICROTASK_FUN), iso.undefined(), [log_as(iso, log, "m")]))
+        r = then(iso, rejected(iso, str(iso, "no")), [log_as(iso, log, "x")])
+        r = no_throw(iso, try invoke(iso, r, "catch", [log_and_give(iso, log, "d", smi(3), false)]))
+        let _ = then(iso, r, [log_as(iso, log, "e")])
+        assert drained(iso, log) == "a:1 c:1 m:undefined b:2 d:no f:undefined e:3"
+        assert microtask_count(iso) == 0 && drained(iso, log) == ""
+    }
+} } }
+
+test "promise: thenables take longer" { provide { std.Unsafe } { provide { Sys } {
+    assert with_realm(7) { iso =>
+        let log = new_log(iso)
+        // A "then" that calls resolve(7), reject(8) and resolve(9)
+        let t = new_object(iso)
+        put(iso, t, "log", log)
+        put(iso, t, "then", create_builtin_function(iso, str(iso, "then"), Sys.entry(entry_id(), |i, a| js(i, try settle_often(i, a))), 2, true))
+        let _ = then(iso, resolved(iso, t), [log_as(iso, log, "t")])
+        let p = resolved(iso, smi(0))
+        for tag in ["1", "2", "3"] { p = then(iso, p, [log_as(iso, log, tag)]) }
+        let c = no_throw(iso, try invoke(iso, promise_ctor(iso), "withResolvers", []))
+        let _ = no_throw(iso, try invoke(iso, c, "resolve", [resolved(iso, smi(5))]))
+        let _ = then(iso, look(iso, c, "promise"), [log_as(iso, log, "q")])
+        assert drained(iso, log) == "then 1:0 t:7 2:undefined 3:undefined q:5"
+    }
+} } }
+fn settle_often(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    write_log(iso, look(iso, a.receiver(), "log"), "then")
+    let _ = call(iso, a.arg(iso, 0), iso.undefined(), [smi(7)])?
+    let _ = call(iso, a.arg(iso, 1), iso.undefined(), [smi(8)])?
+    call(iso, a.arg(iso, 0), iso.undefined(), [smi(9)])?
+}
+
+test "promise: what handlers throw" { provide { std.Unsafe } { provide { Sys } {
+    assert with_realm(7) { iso =>
+        let log = new_log(iso)
+        let ctor = promise_ctor(iso)
+        let p = no_throw(iso, try construct(iso, ctor, [log_and_give(iso, new_log(iso), "executor", str(iso, "x"), true)], ctor))
+        let _ = no_throw(iso, try invoke(iso, p, "catch", [log_as(iso, log, "a")]))
+        p = then(iso, resolved(iso, smi(1)), [log_and_give(iso, log, "b", str(iso, "y"), true)])
+        let _ = no_throw(iso, try invoke(iso, p, "catch", [log_as(iso, log, "c")]))
+        p = no_throw(iso, try invoke(iso, resolved(iso, smi(1)), "finally", [log_and_give(iso, log, "g", str(iso, "z"), true)]))
+        let _ = no_throw(iso, try invoke(iso, p, "catch", [log_as(iso, log, "h")]))
+        p = no_throw(iso, try invoke(iso, rejected(iso, str(iso, "k")), "finally", [log_and_give(iso, log, "i", smi(9), false)]))
+        let _ = then(iso, p, [log_as(iso, log, "no"), log_as(iso, log, "j")])
+        let c = no_throw(iso, try invoke(iso, ctor, "withResolvers", []))
+        let _ = no_throw(iso, try invoke(iso, c, "resolve", [look(iso, c, "promise")]))
+        let _ = no_throw(iso, try invoke(iso, look(iso, c, "promise"), "catch", [log_as(iso, log, "self")]))
+        assert drained(iso, log) == "a:x b:1 g:undefined i:undefined self:TypeError: Chaining cycle detected for promise #<Promise> c:y h:z j:k"
+    }
+} } }
+
+/// An iterator over `values`, which is its own iterable. Its method "return" logs "closed".
+fn iterable_of(iso: Iso, log: Val, values: [Val]) -> Val needs { Rt } {
+    let e = entry_id()
+    let o = new_object(iso)
+    put(iso, o, "list", js_array_from(iso, values))
+    put(iso, o, "at", SMI_ZERO)
+    put(iso, o, "log", log)
+    let itself = create_builtin_function(iso, str(iso, "itself"), Sys.entry(e, |i, a| a.receiver()), 0, true)
+    let _ = no_throw(iso, try set_property(iso, o, key_of_name(iso, iso.root(R_ITERATOR_SYMBOL)), itself, .Throw))
+    put(iso, o, "next", create_builtin_function(iso, str(iso, "next"), Sys.entry(e, |i, a| next_of_list(i, a.receiver())), 0, true))
+    put(iso, o, "return", create_builtin_function(iso, str(iso, "return"), Sys.entry(e, |i, a| list_closed(i, a.receiver())), 0, true))
+    o
+}
+fn next_of_list(iso: Iso, o: Val) -> Val needs { Rt } {
+    let list = look(iso, o, "list")
+    let at = look(iso, o, "at").usmi()
+    if at == js_array_len(list) { return new_iterator_result(iso, iso.undefined(), true) }
+    put(iso, o, "at", smi_u(at + 1))
+    new_iterator_result(iso, element(iso, list, at), false)
+}
+fn list_closed(iso: Iso, o: Val) -> Val needs { Rt } {
+    write_log(iso, look(iso, o, "log"), "closed")
+    new_object(iso)
+}
+/// Calls a static method of Promise and logs what comes out.
+fn combined(iso: Iso, log: Val, name: str, args: [Val], tag: str) -> Val needs { Rt } {
+    let p = no_throw(iso, try invoke(iso, promise_ctor(iso), name, args))
+    let _ = then(iso, p, [log_as(iso, log, tag), log_as(iso, log, "$tag!")])
+    p
+}
+test "promise: combinators" { provide { std.Unsafe } { provide { Sys } {
+    assert with_realm(11) { iso =>
+        let log = new_log(iso)
+        let ctor = promise_ctor(iso)
+        let t = new_object(iso)
+        put(iso, t, "then", create_builtin_function(iso, str(iso, "then"), Sys.entry(entry_id(), |i, a| js(i, try call(i, a.arg(i, 0), i.undefined(), [smi(3)]))), 2, true))
+        let all = combined(iso, log, "all", [js_array_from(iso, [smi(1), resolved(iso, smi(2)), t])], "all")
+        let empty = combined(iso, log, "all", [new_log(iso)], "empty")
+        let _ = combined(iso, log, "all", [js_array_from(iso, [smi(1), rejected(iso, str(iso, "bad"))])], "rej")
+        let settled = combined(iso, log, "allSettled", [js_array_from(iso, [smi(1), rejected(iso, str(iso, "e"))])], "settled")
+        let _ = combined(iso, log, "any", [iterable_of(iso, log, [rejected(iso, smi(1)), resolved(iso, smi(2))])], "any")
+        let none = combined(iso, log, "any", [iterable_of(iso, log, [rejected(iso, smi(1)), rejected(iso, smi(2))])], "none")
+        let _ = combined(iso, log, "race", [iterable_of(iso, log, [no_throw(iso, try new_promise(iso)), resolved(iso, smi(4))])], "race")
+        let _ = combined(iso, log, "all", [smi(5)], "it")
+        let _ = combined(iso, log, "try", [log_and_give(iso, log, "f", smi(3), false), smi(6)], "try")
+        let _ = combined(iso, log, "try", [log_and_give(iso, log, "g", str(iso, "tt"), true)], "try")
+        assert drained(iso, log) == "f:6 g:undefined empty:#<Array> it!:TypeError: number 5 is not iterable (cannot read property Symbol(Symbol.iterator)) try:3 try!:tt rej!:bad settled:#<Array> any:2 none!:AggregateError: All promises were rejected race:4 all:#<Array>"
+        assert js_array_len(promise_result(all)) == 3 && js_array_len(promise_result(empty)) == 0
+        let s = promise_result(settled)
+        assert text_of(iso, look(iso, element(iso, s, 0), "status")) == "fulfilled" && look(iso, element(iso, s, 0), "value") == smi(1)
+        assert text_of(iso, look(iso, element(iso, s, 1), "status")) == "rejected" && text_of(iso, look(iso, element(iso, s, 1), "reason")) == "e"
+        let errors = look(iso, promise_result(none), "errors")
+        assert element(iso, errors, 0) == smi(1) && element(iso, errors, 1) == smi(2) && js_array_len(errors) == 2
+        assert attributes_of(iso, promise_result(none), "errors") == DONT_ENUM
+        // The same without the fast path for arrays, and with a "resolve" that throws, which closes the iterator.
+        for name in ["all", "allSettled"] {
+            let p = combined(iso, log, name, [iterable_of(iso, log, [resolved(iso, smi(1)), smi(2)])], name)
+            assert drained(iso, log) == "$name:#<Array>" && js_array_len(promise_result(p)) == 2
+        }
+        put(iso, ctor, "resolve", log_and_give(iso, log, "resolve", str(iso, "oh"), true))
+        for name in ["all", "allSettled", "any", "race"] {
+            let _ = combined(iso, log, name, [iterable_of(iso, log, [smi(1), smi(2)])], name)
+            assert drained(iso, log) == "resolve:1 closed $name!:oh"
+        }
+    }
+} } }
+
+test "promise: errors of the constructor and the methods" { provide { std.Unsafe } { provide { Sys } {
+    assert with_realm(7) { iso =>
+        let c = promise_ctor(iso)
+        let u = iso.undefined()
+        assert thrown(iso, try call(iso, c, u, [])) == "TypeError: Promise constructor cannot be invoked without 'new'"
+        assert thrown(iso, try construct(iso, c, [smi(1)], c)) == "TypeError: Promise resolver 1 is not a function"
+        for (name, message) in [
+            ("resolve", "PromiseResolve"), ("reject", "PromiseReject"), ("all", "Promise.all"), ("allSettled", "Promise.allSettled"),
+            ("any", "Promise.any"), ("race", "Promise.race"), ("withResolvers", "Promise.withResolvers"), ("try", "Promise.try"),
+        ] { assert thrown(iso, try call(iso, look(iso, c, name), smi(1), [])) == "TypeError: $message called on non-object" }
+        let proto = function_prototype(c)
+        assert thrown(iso, try call(iso, look(iso, proto, "then"), smi(3), [])) == "TypeError: Method Promise.prototype.then called on incompatible receiver 3"
+        assert thrown(iso, try call(iso, look(iso, proto, "finally"), smi(3), [])) == "TypeError: Promise.prototype.finally called on non-object"
+        assert thrown(iso, try invoke(iso, c, "withResolvers", [])) == "" && thrown(iso, try call(iso, look(iso, c, "withResolvers"), new_object(iso), [])) == "TypeError: #<Object> is not a constructor"
+        // Constructors that treat the executor badly: one gives it numbers, the other calls it twice.
+        assert thrown(iso, try call(iso, look(iso, c, "resolve"), bad_constructor(iso, 1), [smi(1)])) == "TypeError: Promise resolve or reject function is not callable"
+        assert thrown(iso, try call(iso, look(iso, c, "resolve"), bad_constructor(iso, 2), [smi(1)])) == "TypeError: Promise executor has already been invoked with non-undefined arguments"
+        assert joined(iso, no_throw(iso, try own_property_keys(iso, c))) == "length,name,prototype,all,allSettled,any,race,resolve,reject,withResolvers,try,Symbol(Symbol.species)"
+    }
+} } }
+fn bad_constructor(iso: Iso, times: i32) -> Val needs { Rt } {
+    let f = create_constructor(iso, str(iso, "Bad"), JS_OBJECT_TYPE, JS_OBJECT_SIZE, 0, iso.the_hole(), Sys.entry(entry_id(), |i, a| js(i, try bad_executor_call(i, a))), 1)
+    put(iso, f, "times", smi(times))
+    f
+}
+fn bad_executor_call(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    for _ in 0..look(iso, a.target(), "times").smi() { let _ = call(iso, a.arg(iso, 0), iso.undefined(), [smi(1), smi(2)])? }
+    new_object(iso)
+}
+
+// ---- hooks and the queue
+
+fn count_hook(iso: Iso, kind: i32, promise: Val, parent: Val) -> Val needs { Rt } {
+    let log = look(iso, nc(iso, NC_GLOBAL_PROXY), "log")
+    write_log(iso, log, "$kind${if is_js_promise(parent) { "p" } else { "" }}")
+    iso.undefined()
+}
+test "promise: hooks and rejections" { provide { std.Unsafe } { provide { Sys } {
+    assert with_realm(7) { iso =>
+        let log = new_log(iso)
+        put(iso, nc(iso, NC_GLOBAL_PROXY), "log", log)
+        let e = entry_id()
+        set_promise_reject_callback(iso, Sys.runtime_entry(e, |i, move a| count_hook(i, 10 + a.smi(1), a.arg(0), a.arg(2))))
+        let p = rejected(iso, smi(1))
+        assert drained(iso, log) == "10" && !promise_has_handler(p) && is_protector_intact(iso, R_PROMISE_HOOK_PROTECTOR)
+        let _ = then(iso, p, [])
+        // The promise of then() is rejected by the job, and nobody handles that either.
+        assert drained(iso, log) == "11 10" && promise_has_handler(p)
+        set_promise_reject_callback(iso, 0)
+        set_promise_hook(iso, Sys.runtime_entry(e, |i, move a| count_hook(i, a.smi(0), a.arg(1), a.arg(2))))
+        let _ = then(iso, resolved(iso, smi(1)), [log_as(iso, log, "f")])
+        assert drained(iso, log) == "0 1 0p 2 f:1 1 3" && !is_protector_intact(iso, R_PROMISE_HOOK_PROTECTOR)
+        set_promise_hook(iso, 0)
+        // Hooks of the context are JavaScript functions.
+        let native = native_context(iso)
+        set_context_promise_hooks(iso, native, log_as(iso, log, "init"), log_as(iso, log, "before"), log_as(iso, log, "after"), log_as(iso, log, "resolve"))
+        let _ = then(iso, resolved(iso, smi(1)), [log_as(iso, log, "f")])
+        assert drained(iso, log) == "init:#<Promise> resolve:#<Promise> init:#<Promise> before:#<Promise> f:1 resolve:#<Promise> after:#<Promise>"
+        let u = iso.undefined()
+        set_context_promise_hooks(iso, native, u, u, u, u)
+        assert !needs_any_promise_hooks(iso)
+    }
+} } }
+test "microtasks: the ring buffer grows, and exceptions don't stop it" { provide { std.Unsafe } { provide { Sys } {
+    assert with_realm(7) { iso =>
+        let log = new_log(iso)
+        put(iso, nc(iso, NC_GLOBAL_PROXY), "log", log)
+        let e = entry_id()
+        set_message_callback(iso, Sys.runtime_entry(e, |i, move a| js(i, try log_uncaught(i, a.arg(0)))))
+        let q = nc(iso, NC_GLOBAL_QUEUE_MICROTASK_FUN)
+        let u = iso.undefined()
+        // So that the buffer doesn't start at 0 when it grows.
+        for _ in 0..5 { let _ = no_throw(iso, try call(iso, q, u, [log_as(iso, log, "x")])) }
+        assert drained(iso, log) == "x:undefined x:undefined x:undefined x:undefined x:undefined"
+        let want = ""
+        for i in 0i32..20 {
+            let _ = no_throw(iso, try call(iso, q, u, [log_and_give(iso, log, "$i", smi(i), i == 3)]))
+            want = "$want${if i == 0 { "" } else { " " }}$i:undefined${if i == 3 { " uncaught:3" } else { "" }}"
+        }
+        assert microtask_count(iso) == 20 && drained(iso, log) == want
+        assert thrown(iso, try call(iso, q, u, [smi(1)])) == "TypeError: 1 is not a function"
+        // An embedder's callback, and one for when the queue is done.
+        add_microtasks_completed_callback(iso, Sys.runtime_entry(e, |i, move a| count_hook(i, a.smi(0), a.arg(0), a.arg(0))), 42)
+        enqueue_microtask_callback(iso, Sys.runtime_entry(e, |i, move a| count_hook(i, a.smi(0), a.arg(0), a.arg(0))), smi(7))
+        assert drained(iso, log) == "7 42" && drained(iso, log) == "42"
+        // Nothing runs while the policy says no.
+        iso.s(ISO_MICROTASKS_POLICY, MICROTASKS_SCOPED)
+        no_throw(iso, try with_microtasks_scope(iso, |i| {
+            let _ = no_throw(i, try call(i, q, u, [log_as(i, log, "s")]))
+            no_throw(i, try perform_microtask_checkpoint(i))
+            assert js_array_len(log) == 0
+        }))
+        assert js_array_len(log) == 2
+    }
+} } }
+fn log_uncaught(iso: Iso, e: Val) -> Val needs { Rt } fails { JsThrow } {
+    write_log(iso, look(iso, nc(iso, NC_GLOBAL_PROXY), "log"), "uncaught:${text_of(iso, e)}")
+    iso.undefined()
+}

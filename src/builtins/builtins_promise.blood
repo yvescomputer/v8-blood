@@ -1,4 +1,184 @@
-/// The builtins of Promise. Nothing of them is ported yet; V8 has them in builtins-promise-gen.cc, promise-*.tq of src/builtins.
+/// Promise: the constructor, resolve, reject, try, withResolvers, race, and then, catch and finally.
+/// Port of V8 src/builtins/promise-constructor.tq, promise-resolve.tq, promise-then.tq, promise-finally.tq, promise-try.tq,
+/// promise-withresolvers.tq, promise-race.tq, and the Promise part of Genesis::InitializeGlobal (src/init/bootstrapper.cc)
+///
+/// Of BranchIfAccessCheckFailed nothing is here: without API access checks every executor may be called.
 namespace v8
 
-pub fn install_promise_builtins(iso: Iso, native: Val, global: Val) needs { Rt } {}
+pub fn install_promise_builtins(iso: Iso, native: Val, global: Val) needs { Rt } {
+    let e = entry_id()
+    define_promise_closures(iso)
+    define_promise_all_closures(iso)
+    define_promise_any_closures(iso)
+    define_internal_closure(iso, CL_PROMISE_THROWER_FINALLY, Sys.entry(e, |i, a| js(i, try promise_thrower_finally(i))), 0)
+    define_internal_closure(iso, CL_PROMISE_VALUE_THUNK_FINALLY, Sys.entry(e, |i, a| closure_slot(i, 0)), 0)
+    define_internal_closure(iso, CL_PROMISE_THEN_FINALLY, Sys.entry(e, |i, a| js(i, try promise_then_or_catch_finally(i, a, CL_PROMISE_VALUE_THUNK_FINALLY))), 1)
+    define_internal_closure(iso, CL_PROMISE_CATCH_FINALLY, Sys.entry(e, |i, a| js(i, try promise_then_or_catch_finally(i, a, CL_PROMISE_THROWER_FINALLY))), 1)
+
+    let f = install_constructor(iso, global, iso.root(R_CAP_PROMISE_STRING), JS_PROMISE_TYPE, JS_PROMISE_SIZE, 0, iso.the_hole(), Sys.entry(e, |i, a| js(i, try promise_constructor(i, a))), 1)
+    install_intrinsic(iso, f, NC_PROMISE_FUNCTION)
+    install_species_getter(iso, f)
+    ctx_set(iso, native, NC_PROMISE_ALL, install_function(iso, f, "all", Sys.entry(e, |i, a| js(i, try promise_all(i, a))), 1, true))
+    ctx_set(iso, native, NC_PROMISE_ALL_SETTLED, install_function(iso, f, "allSettled", Sys.entry(e, |i, a| js(i, try promise_all_settled(i, a))), 1, true))
+    ctx_set(iso, native, NC_PROMISE_ANY, install_function(iso, f, "any", Sys.entry(e, |i, a| js(i, try promise_any(i, a))), 1, true))
+    let _ = install_function(iso, f, "race", Sys.entry(e, |i, a| js(i, try promise_race(i, a))), 1, true)
+    let _ = install_function(iso, f, "resolve", Sys.entry(e, |i, a| js(i, try promise_resolve_trampoline(i, a))), 1, true)
+    let _ = install_function(iso, f, "reject", Sys.entry(e, |i, a| js(i, try promise_reject(i, a))), 1, true)
+    ctx_set(iso, native, NC_PROMISE_WITHRESOLVERS_RESULT_MAP, create_result_map(iso, native, [iso.root(R_PROMISE_STRING), iso.root(R_RESOLVE_STRING), iso.root(R_REJECT_STRING)]))
+    let _ = install_function(iso, f, "withResolvers", Sys.entry(e, |i, a| js(i, try promise_with_resolvers(i, a))), 0, true)
+    let _ = install_function(iso, f, "try", Sys.entry(e, |i, a| js(i, try promise_try(i, a))), 1, false)
+    set_constructor_instance_type(f, JS_PROMISE_CONSTRUCTOR_TYPE)
+
+    let prototype = function_prototype(f)
+    ctx_set(iso, native, NC_PROMISE_PROTOTYPE, prototype)
+    install_to_string_tag(iso, prototype, "Promise")
+    ctx_set(iso, native, NC_PROMISE_THEN, install_function(iso, prototype, "then", Sys.entry(e, |i, a| js(i, try promise_prototype_then(i, a))), 2, true))
+    let _ = install_function(iso, prototype, "catch", Sys.entry(e, |i, a| js(i, try promise_prototype_catch(i, a))), 1, true)
+    let _ = install_function(iso, prototype, "finally", Sys.entry(e, |i, a| js(i, try promise_prototype_finally(i, a))), 1, true)
+    make_prototypes_fast(iso, prototype, true)
+    prototype.map().set_u16(MAP_INSTANCE_TYPE, JS_PROMISE_PROTOTYPE_TYPE)
+
+    ctx_set(iso, native, NC_GLOBAL_QUEUE_MICROTASK_FUN, create_builtin_function(iso, intern(iso, "queueMicrotask"), Sys.entry(e, |i, a| js(i, try global_queue_microtask(i, a))), 1, true))
+    if flag(iso, FLAG_JS_AWAIT_DICTIONARY) {
+        let _ = install_function(iso, f, "allKeyed", Sys.entry(e, |i, a| js(i, try promise_all_keyed(i, a))), 1, true)
+        let _ = install_function(iso, f, "allSettledKeyed", Sys.entry(e, |i, a| js(i, try promise_all_settled_keyed(i, a))), 1, true)
+    }
+}
+/// The receiver, which has to be an object: Cast<JSReceiver>(receiver) otherwise ThrowTypeError(kCalledOnNonObject)
+pub fn receiver_object(iso: Iso, a: Args, method: str) -> Val needs { Rt } fails { JsThrow } {
+    let r = a.receiver()
+    if is_js_receiver(r) { r } else { type_error<Val>(iso, .CalledOnNonObject, [intern(iso, method)])? }
+}
+
+/// PromiseConstructor
+fn promise_constructor(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    if !a.is_construct(iso) { return type_error<Val>(iso, .PromiseNewTargetUndefined, [])? }
+    let executor = a.arg(iso, 0)
+    if !is_callable(executor) { return type_error<Val>(iso, .ResolverNotAFunction, [executor])? }
+    let promise_function = nc(iso, NC_PROMISE_FUNCTION)
+    let p = NO_VAL
+    if a.new_target() == promise_function { p = new_promise(iso)? } else {
+        p = new_js_object_from_map(iso, derived_map(iso, promise_function, a.new_target())?)
+        init_promise(p)
+        run_promise_hook_init(iso, p, iso.undefined())?
+    }
+    let f = new_resolving_functions(iso, p)
+    if failed(try call(iso, executor, iso.undefined(), [f.resolve, f.reject])) {
+        let e = take_exception(iso)?
+        let _ = call(iso, f.reject, iso.undefined(), [e])?
+    }
+    p
+}
+/// PromiseResolveTrampoline
+fn promise_resolve_trampoline(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let r = receiver_object(iso, a, "PromiseResolve")?
+    promise_resolve(iso, r, a.arg(iso, 0))?
+}
+/// PromiseReject
+fn promise_reject(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let r = receiver_object(iso, a, "PromiseReject")?
+    let reason = a.arg(iso, 0)
+    if r == nc(iso, NC_PROMISE_FUNCTION) {
+        let p = new_settled_promise(iso, PROMISE_REJECTED, reason)?
+        promise_reject_event_from_stack(iso, p, reason)?
+        return p
+    }
+    let c = new_promise_capability(iso, r)?
+    let _ = call(iso, capability_reject(c), iso.undefined(), [reason])?
+    capability_promise(c)
+}
+/// Runtime_PromiseRejectEventFromStack
+pub fn promise_reject_event_from_stack(iso: Iso, p: Val, value: Val) needs { Rt } fails { JsThrow } {
+    run_promise_hook_resolve(iso, p)?
+    if !promise_has_handler(p) { report_promise_reject(iso, p, value, PROMISE_REJECT_WITH_NO_HANDLER)? }
+}
+/// PromiseWithResolvers
+fn promise_with_resolvers(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let r = receiver_object(iso, a, "Promise.withResolvers")?
+    let c = new_promise_capability(iso, r)?
+    let o = new_js_object_from_map(iso, nc(iso, NC_PROMISE_WITHRESOLVERS_RESULT_MAP))
+    store_init(o, JS_OBJECT_SIZE, capability_promise(c))
+    store_init(o, JS_OBJECT_SIZE + 8, capability_resolve(c))
+    store_init(o, JS_OBJECT_SIZE + 16, capability_reject(c))
+    o
+}
+/// PromiseTry
+fn promise_try(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let r = receiver_object(iso, a, "Promise.try")?
+    let late = flag(iso, FLAG_JS_PR_3883)
+    let c = if late { NO_VAL } else { new_promise_capability(iso, r)? }
+    match try call(iso, a.arg(iso, 0), iso.undefined(), a.rest(1)) {
+        .Ok(v) => {
+            if late { return promise_resolve(iso, r, v)? }
+            let _ = call(iso, capability_resolve(c), iso.undefined(), [v])?
+        }
+        .Err(_) => {
+            let e = take_exception(iso)?
+            if late { c = new_promise_capability(iso, r)? }
+            let _ = call(iso, capability_reject(c), iso.undefined(), [e])?
+        }
+    }
+    capability_promise(c)
+}
+/// PromiseRace
+fn promise_race(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let constructor = receiver_object(iso, a, "Promise.race")?
+    let c = new_promise_capability(iso, constructor)?
+    if failed(try race(iso, constructor, c, a.arg(iso, 0))) {
+        let e = take_exception(iso)?
+        let _ = call(iso, capability_reject(c), iso.undefined(), [e])?
+    }
+    capability_promise(c)
+}
+fn race(iso: Iso, constructor: Val, c: Val, iterable: Val) needs { Rt } fails { JsThrow } {
+    let resolve = get_promise_resolve(iso, constructor)?
+    let it = get_iterator(iso, iterable)?
+    while true {
+        let v = iterator_step_value(iso, it)?
+        if v == NO_VAL { return }
+        if failed(try race_step(iso, constructor, c, resolve, v)) { return iterator_close_on_exception<()>(iso, it.object)? }
+    }
+}
+fn race_step(iso: Iso, constructor: Val, c: Val, resolve: Val, v: Val) needs { Rt } fails { JsThrow } {
+    let p = call_promise_resolve(iso, constructor, resolve, v)?
+    let then = get_named(iso, p, iso.root(R_THEN_STRING))?
+    let _ = call(iso, then, p, [capability_resolve(c), capability_reject(c)])?
+}
+
+// ---- Promise.prototype
+
+/// PromisePrototypeThen
+fn promise_prototype_then(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let p = a.receiver()
+    if !is_js_promise(p) { return type_error<Val>(iso, .IncompatibleMethodReceiver, [intern(iso, "Promise.prototype.then"), p])? }
+    let promise_function = nc(iso, NC_PROMISE_FUNCTION)
+    let constructor = if is_promise_species_intact(iso, p) { promise_function } else { species_constructor(iso, p, promise_function)? }
+    let result = if constructor == promise_function { new_promise_with_parent(iso, p)? } else { new_promise_capability(iso, constructor)? }
+    let u = iso.undefined()
+    perform_promise_then(iso, p, if is_callable(a.arg(iso, 0)) { a.arg(iso, 0) } else { u }, if is_callable(a.arg(iso, 1)) { a.arg(iso, 1) } else { u }, result)?
+    if constructor == promise_function { result } else { capability_promise(result) }
+}
+/// PromisePrototypeCatch
+fn promise_prototype_catch(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } { invoke_then(iso, a.receiver(), [iso.undefined(), a.arg(iso, 0)])? }
+/// PromisePrototypeFinally
+fn promise_prototype_finally(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let r = receiver_object(iso, a, "Promise.prototype.finally")?
+    let constructor = nc(iso, NC_PROMISE_FUNCTION)
+    if !is_js_promise(r) || !is_promise_species_intact(iso, r) { constructor = species_constructor(iso, r, constructor)? }
+    let on_finally = a.arg(iso, 0)
+    if !is_callable(on_finally) { return invoke_then(iso, r, [on_finally, on_finally])? }
+    let c = new_closure_context(iso, [on_finally, constructor])
+    let then_finally = new_internal_closure(iso, CL_PROMISE_THEN_FINALLY, c)
+    invoke_then(iso, r, [then_finally, new_internal_closure(iso, CL_PROMISE_CATCH_FINALLY, c)])?
+}
+/// PromiseThenFinally and PromiseCatchFinally, which differ in what the promise does after the callback's: give the value or throw it.
+fn promise_then_or_catch_finally(iso: Iso, a: Args, after: u64) -> Val needs { Rt } fails { JsThrow } {
+    let r = call(iso, closure_slot(iso, 0), iso.undefined(), [])?
+    let p = promise_resolve(iso, closure_slot(iso, 1), r)?
+    invoke_then(iso, p, [new_internal_closure(iso, after, new_closure_context(iso, [a.arg(iso, 0)]))])?
+}
+/// PromiseThrowerFinally
+fn promise_thrower_finally(iso: Iso) -> Val needs { Rt } fails { JsThrow } {
+    throw(iso, closure_slot(iso, 0))?
+    iso.undefined()
+}

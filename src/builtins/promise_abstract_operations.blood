@@ -1,0 +1,338 @@
+/// What promises are made of: capabilities, resolving functions, reactions, and the jobs that settle them.
+/// Port of V8 src/builtins/promise-abstract-operations.tq, promise-misc.tq, promise-resolve.tq, promise-jobs.tq,
+/// promise-reaction-job.tq and the JSPromise functions of src/objects/objects.cc
+///
+/// V8 has two of FulfillPromise, RejectPromise, ResolvePromise and TriggerPromiseReactions, in Torque and in C++ for when hooks are on.
+/// They do the same in the same order, and there is one of each here.
+namespace v8
+
+// JSPromise::Flags
+pub const PROMISE_PENDING: u32 = 0
+pub const PROMISE_FULFILLED: u32 = 1
+pub const PROMISE_REJECTED: u32 = 2
+const PROMISE_STATUS_MASK: u32 = 3
+const PROMISE_HAS_HANDLER: u32 = 1 << 3
+const PROMISE_IS_SILENT: u32 = 1 << 4
+
+@inline(always)
+pub fn is_js_promise(v: Val) -> bool needs { std.Unsafe } { has_type(v, JS_PROMISE_TYPE) }
+fn promise_flags(p: Val) -> u32 needs { std.Unsafe } { p.f(JS_PROMISE_FLAGS).usmi().to_u32() }
+fn promise_set_flags(p: Val, flags: u32) needs { std.Unsafe } { store_init(p, JS_PROMISE_FLAGS, smi_u(flags.to_u64())) }
+/// JSPromise::status
+pub fn promise_status(p: Val) -> u32 needs { std.Unsafe } { promise_flags(p) & PROMISE_STATUS_MASK }
+/// JSPromise::result, of a settled promise
+pub fn promise_result(p: Val) -> Val needs { std.Unsafe } { p.f(JS_PROMISE_REACTIONS_OR_RESULT) }
+pub fn promise_has_handler(p: Val) -> bool needs { std.Unsafe } { promise_flags(p) & PROMISE_HAS_HANDLER != 0 }
+pub fn promise_set_has_handler(p: Val) needs { std.Unsafe } { promise_set_flags(p, promise_flags(p) | PROMISE_HAS_HANDLER) }
+pub fn promise_is_silent(p: Val) -> bool needs { std.Unsafe } { promise_flags(p) & PROMISE_IS_SILENT != 0 }
+pub fn promise_set_is_silent(p: Val) needs { std.Unsafe } { promise_set_flags(p, promise_flags(p) | PROMISE_IS_SILENT) }
+
+/// PromiseInit
+fn init_promise(p: Val) needs { std.Unsafe } {
+    store_init(p, JS_PROMISE_REACTIONS_OR_RESULT, SMI_ZERO)
+    promise_set_flags(p, PROMISE_PENDING)
+}
+/// NewJSPromise(parent): `parent` is for the hooks, a promise or undefined.
+pub fn new_promise_with_parent(iso: Iso, parent: Val) -> Val needs { Rt } fails { JsThrow } {
+    let p = new_js_object_from_map(iso, function_initial_map(nc(iso, NC_PROMISE_FUNCTION)))
+    init_promise(p)
+    run_promise_hook_init(iso, p, parent)?
+    p
+}
+/// NewJSPromise()
+pub fn new_promise(iso: Iso) -> Val needs { Rt } fails { JsThrow } { new_promise_with_parent(iso, iso.undefined())? }
+/// NewJSPromise(status, result): a promise that is settled from the start.
+pub fn new_settled_promise(iso: Iso, status: u32, result: Val) -> Val needs { Rt } fails { JsThrow } {
+    let p = new_js_object_from_map(iso, function_initial_map(nc(iso, NC_PROMISE_FUNCTION)))
+    store_init(p, JS_PROMISE_REACTIONS_OR_RESULT, result)
+    promise_set_flags(p, status)
+    run_promise_hook_init(iso, p, iso.undefined())?
+    p
+}
+
+// ---- settling
+
+/// ExtractHandlerContextInternal: NO_VAL if the handler has none.
+fn extract_handler_context(handler: Val) -> Val needs { std.Unsafe } {
+    let h = handler
+    while h.is_heap() {
+        match instance_type(h) {
+            JS_BOUND_FUNCTION_TYPE => h = h.f(JS_BOUND_FUNCTION_BOUND_TARGET_FUNCTION),
+            JS_PROXY_TYPE => h = h.f(JS_PROXY_TARGET),
+            JS_GENERATOR_OBJECT_TYPE | JS_ASYNC_FUNCTION_OBJECT_TYPE | JS_ASYNC_GENERATOR_OBJECT_TYPE => return h.f(JS_GENERATOR_OBJECT_CONTEXT),
+            _ => return if is_js_function(h) { h.f(JS_FUNCTION_CONTEXT) } else { NO_VAL },
+        }
+    }
+    NO_VAL
+}
+/// ExtractHandlerContext(primary, secondary)
+fn handler_context(iso: Iso, primary: Val, secondary: Val) -> Val needs { std.Unsafe } {
+    let c = extract_handler_context(primary)
+    if c != NO_VAL { return c }
+    c = extract_handler_context(secondary)
+    if c != NO_VAL { c } else { iso.root(R_CURRENT_CONTEXT) }
+}
+/// TriggerPromiseReactions, with MorphAndEnqueuePromiseReaction: the reactions become jobs, first come first served.
+fn trigger_promise_reactions(iso: Iso, reactions: Val, argument: Val, fulfill: bool) needs { Rt } {
+    let current = reactions
+    let reversed = SMI_ZERO
+    while current != SMI_ZERO {
+        let next = current.f(PROMISE_REACTION_NEXT)
+        store_field(iso, current, PROMISE_REACTION_NEXT, reversed)
+        reversed = current
+        current = next
+    }
+    current = reversed
+    while current != SMI_ZERO {
+        let task = current
+        current = task.f(PROMISE_REACTION_NEXT)
+        let on_fulfill = task.f(PROMISE_REACTION_FULFILL_HANDLER)
+        let on_reject = task.f(PROMISE_REACTION_REJECT_HANDLER)
+        let context = if fulfill { handler_context(iso, on_fulfill, on_reject) } else { handler_context(iso, on_reject, on_fulfill) }
+        // The job has the size of the reaction, and the handler of a fulfilled promise and the capability are where they were.
+        store_field(iso, task, 0, iso.root(if fulfill { R_PROMISE_FULFILL_REACTION_JOB_TASK_MAP } else { R_PROMISE_REJECT_REACTION_JOB_TASK_MAP }))
+        store_field(iso, task, PROMISE_REACTION_JOB_TASK_ARGUMENT, argument)
+        store_field(iso, task, PROMISE_REACTION_JOB_TASK_CONTEXT, context)
+        if !fulfill { store_field(iso, task, PROMISE_REACTION_JOB_TASK_HANDLER, on_reject) }
+        enqueue_microtask(iso, task)
+    }
+}
+fn settle(iso: Iso, p: Val, value: Val, status: u32) -> Val needs { Rt } {
+    check(promise_status(p) == PROMISE_PENDING, "only a pending promise settles")
+    let reactions = p.f(JS_PROMISE_REACTIONS_OR_RESULT)
+    store_field(iso, p, JS_PROMISE_REACTIONS_OR_RESULT, value)
+    promise_set_flags(p, promise_flags(p) | status)
+    reactions
+}
+/// FulfillPromise
+pub fn fulfill_promise(iso: Iso, p: Val, value: Val) needs { Rt } fails { JsThrow } {
+    run_context_promise_hook_resolve(iso, p)?
+    let reactions = settle(iso, p, value, PROMISE_FULFILLED)
+    trigger_promise_reactions(iso, reactions, value, true)
+}
+/// RejectPromise. The debug event of V8's third parameter is for a debugger, which there is not.
+pub fn reject_promise(iso: Iso, p: Val, reason: Val) needs { Rt } fails { JsThrow } {
+    iso.set_root(R_PENDING_MESSAGE, iso.the_hole())
+    run_promise_hook_resolve(iso, p)?
+    let reactions = settle(iso, p, reason, PROMISE_REJECTED)
+    if !promise_has_handler(p) { report_promise_reject(iso, p, reason, PROMISE_REJECT_WITH_NO_HANDLER)? }
+    trigger_promise_reactions(iso, reactions, reason, false)
+}
+/// ResolvePromise
+pub fn resolve_promise(iso: Iso, p: Val, resolution: Val) needs { Rt } fails { JsThrow } {
+    run_isolate_promise_hook_resolve(iso, p)?
+    if p == resolution { return reject_promise(iso, p, new_error(iso, NC_TYPE_ERROR_FUNCTION, .PromiseCyclic, [resolution]))? }
+    if !is_js_receiver(resolution) { return fulfill_promise(iso, p, resolution)? }
+    let m = resolution.map()
+    let then = NO_VAL
+    if is_protector_intact(iso, R_PROMISE_THEN_PROTECTOR) {
+        // An iterator result has no "then", and neither has Object.prototype.
+        if m == nc(iso, NC_ITERATOR_RESULT_MAP) { return fulfill_promise(iso, p, resolution)? }
+        if instance_type(resolution) == JS_PROMISE_TYPE && map_prototype(m) == nc(iso, NC_PROMISE_PROTOTYPE) { then = nc(iso, NC_PROMISE_THEN) }
+    }
+    if then == NO_VAL {
+        match try get_named(iso, resolution, iso.root(R_THEN_STRING)) {
+            .Ok(t) => then = t,
+            .Err(_) => {
+                let e = take_exception(iso)?
+                return reject_promise(iso, p, e)?
+            }
+        }
+        if !is_callable(then) { return fulfill_promise(iso, p, resolution)? }
+    }
+    enqueue_microtask(iso, new_thenable_job(iso, p, resolution, then))
+}
+/// NewPromiseResolveThenableJobTask
+fn new_thenable_job(iso: Iso, p: Val, thenable: Val, then: Val) -> Val needs { Rt } {
+    let t = new_struct(iso, R_PROMISE_RESOLVE_THENABLE_JOB_TASK_MAP, PROMISE_RESOLVE_THENABLE_JOB_TASK_SIZE)
+    store_init(t, MICROTASK_CONTINUATION_PRESERVED_EMBEDDER_DATA, async_root(iso, ASYNC_ROOT_EMBEDDER_DATA))
+    store_init(t, PROMISE_RESOLVE_THENABLE_JOB_TASK_CONTEXT, context_native_context(handler_context(iso, then, then)))
+    store_init(t, PROMISE_RESOLVE_THENABLE_JOB_TASK_PROMISE_TO_RESOLVE, p)
+    store_init(t, PROMISE_RESOLVE_THENABLE_JOB_TASK_THENABLE, thenable)
+    store_init(t, PROMISE_RESOLVE_THENABLE_JOB_TASK_THEN, then)
+    t
+}
+
+// ---- capabilities
+
+/// CreatePromiseCapability
+fn new_capability(iso: Iso, promise: Val, resolve: Val, reject: Val) -> Val needs { Rt } {
+    let c = new_struct(iso, R_PROMISE_CAPABILITY_MAP, PROMISE_CAPABILITY_SIZE)
+    store_init(c, PROMISE_CAPABILITY_PROMISE, promise)
+    store_init(c, PROMISE_CAPABILITY_RESOLVE, resolve)
+    store_init(c, PROMISE_CAPABILITY_REJECT, reject)
+    c
+}
+pub fn capability_promise(c: Val) -> Val needs { std.Unsafe } { c.f(PROMISE_CAPABILITY_PROMISE) }
+pub fn capability_resolve(c: Val) -> Val needs { std.Unsafe } { c.f(PROMISE_CAPABILITY_RESOLVE) }
+pub fn capability_reject(c: Val) -> Val needs { std.Unsafe } { c.f(PROMISE_CAPABILITY_REJECT) }
+
+/// PromiseResolvingFunctions
+@derive(Copy)
+pub struct ResolvingFunctions { pub resolve: Val, pub reject: Val }
+/// CreatePromiseResolvingFunctions. Their context has the promise, or undefined once one of them was called.
+pub fn new_resolving_functions(iso: Iso, promise: Val) -> ResolvingFunctions needs { Rt } {
+    let c = new_closure_context(iso, [promise])
+    let resolve = new_internal_closure(iso, CL_PROMISE_DEFAULT_RESOLVE, c)
+    ResolvingFunctions { resolve: resolve, reject: new_internal_closure(iso, CL_PROMISE_DEFAULT_REJECT, c) }
+}
+/// The promise that a resolving function is for, which it takes, or undefined.
+fn take_unresolved_promise(iso: Iso) -> Val needs { Rt } {
+    let p = closure_slot(iso, 0)
+    if p != iso.undefined() { set_closure_slot(iso, 0, iso.undefined()) }
+    p
+}
+/// PromiseCapabilityDefaultResolve
+fn promise_default_resolve(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let p = take_unresolved_promise(iso)
+    if p != iso.undefined() { resolve_promise(iso, p, a.arg(iso, 0))? }
+    iso.undefined()
+}
+/// PromiseCapabilityDefaultReject
+fn promise_default_reject(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let p = take_unresolved_promise(iso)
+    if p != iso.undefined() { reject_promise(iso, p, a.arg(iso, 0))? }
+    iso.undefined()
+}
+/// NewPromiseCapability
+pub fn new_promise_capability(iso: Iso, constructor: Val) -> Val needs { Rt } fails { JsThrow } {
+    if !is_constructor(constructor) { return type_error<Val>(iso, .NotConstructor, [constructor])? }
+    if constructor == nc(iso, NC_PROMISE_FUNCTION) {
+        let p = new_promise(iso)?
+        let f = new_resolving_functions(iso, p)
+        return new_capability(iso, p, f.resolve, f.reject)
+    }
+    let u = iso.undefined()
+    let c = new_capability(iso, u, u, u)
+    let executor = new_internal_closure(iso, CL_PROMISE_GET_CAPABILITIES_EXECUTOR, new_closure_context(iso, [c]))
+    let p = construct(iso, constructor, [executor], constructor)?
+    store_field(iso, c, PROMISE_CAPABILITY_PROMISE, p)
+    if !is_callable(capability_resolve(c)) || !is_callable(capability_reject(c)) { return type_error<Val>(iso, .PromiseNonCallable, [])? }
+    c
+}
+/// PromiseGetCapabilitiesExecutor
+fn promise_get_capabilities_executor(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let c = closure_slot(iso, 0)
+    if capability_resolve(c) != iso.undefined() || capability_reject(c) != iso.undefined() { return type_error<Val>(iso, .PromiseExecutorAlreadyInvoked, [])? }
+    store_field(iso, c, PROMISE_CAPABILITY_RESOLVE, a.arg(iso, 0))
+    store_field(iso, c, PROMISE_CAPABILITY_REJECT, a.arg(iso, 1))
+    iso.undefined()
+}
+/// PromiseResolve(constructor, value)
+pub fn promise_resolve(iso: Iso, constructor: Val, value: Val) -> Val needs { Rt } fails { JsThrow } {
+    let promise_function = nc(iso, NC_PROMISE_FUNCTION)
+    if is_js_promise(value) {
+        if promise_function == constructor && map_prototype(value.map()) == nc(iso, NC_PROMISE_PROTOTYPE) && is_protector_intact(iso, R_PROMISE_SPECIES_PROTECTOR) { return value }
+        if get_named(iso, value, iso.root(R_CONSTRUCTOR_STRING))? == constructor { return value }
+    }
+    if promise_function == constructor {
+        let p = new_promise(iso)?
+        resolve_promise(iso, p, value)?
+        return p
+    }
+    let c = new_promise_capability(iso, constructor)?
+    let _ = call(iso, capability_resolve(c), iso.undefined(), [value])?
+    capability_promise(c)
+}
+/// GetPromiseResolve: undefined stands for the original Promise.resolve.
+pub fn get_promise_resolve(iso: Iso, constructor: Val) -> Val needs { Rt } fails { JsThrow } {
+    if constructor == nc(iso, NC_PROMISE_FUNCTION) && is_protector_intact(iso, R_PROMISE_RESOLVE_PROTECTOR) { return iso.undefined() }
+    let f = get_named(iso, constructor, iso.root(R_RESOLVE_STRING))?
+    if is_callable(f) { f } else { type_error<Val>(iso, .CalledNonCallable, [iso.root(R_RESOLVE_STRING)])? }
+}
+/// CallResolve
+pub fn call_promise_resolve(iso: Iso, constructor: Val, resolve: Val, value: Val) -> Val needs { Rt } fails { JsThrow } {
+    if resolve == iso.undefined() { promise_resolve(iso, constructor, value)? } else { call(iso, resolve, constructor, [value])? }
+}
+
+// ---- reactions
+
+fn new_reaction_job(iso: Iso, fulfill: bool, context: Val, argument: Val, handler: Val, promise_or_capability: Val) -> Val needs { Rt } {
+    let t = new_struct(iso, if fulfill { R_PROMISE_FULFILL_REACTION_JOB_TASK_MAP } else { R_PROMISE_REJECT_REACTION_JOB_TASK_MAP }, PROMISE_REACTION_JOB_TASK_SIZE)
+    store_init(t, MICROTASK_CONTINUATION_PRESERVED_EMBEDDER_DATA, async_root(iso, ASYNC_ROOT_EMBEDDER_DATA))
+    store_init(t, PROMISE_REACTION_JOB_TASK_ARGUMENT, argument)
+    store_init(t, PROMISE_REACTION_JOB_TASK_CONTEXT, context)
+    store_init(t, PROMISE_REACTION_JOB_TASK_HANDLER, handler)
+    store_init(t, PROMISE_REACTION_JOB_TASK_PROMISE_OR_CAPABILITY, promise_or_capability)
+    t
+}
+/// AsyncAwaitNonThenableFastPath: runs the handler, a function or a generator to resume, with a value that is there already.
+pub fn enqueue_fulfilled_job(iso: Iso, value: Val, handler: Val, promise: Val) needs { Rt } {
+    enqueue_microtask(iso, new_reaction_job(iso, true, handler_context(iso, handler, handler), value, handler, promise))
+}
+/// PerformPromiseThenImpl. A handler is callable, undefined, or a generator to resume; the last argument is a promise, a capability or
+/// undefined.
+pub fn perform_promise_then(iso: Iso, p: Val, on_fulfilled: Val, on_rejected: Val, promise_or_capability: Val) needs { Rt } fails { JsThrow } {
+    if promise_status(p) == PROMISE_PENDING {
+        let r = new_struct(iso, R_PROMISE_REACTION_MAP, PROMISE_REACTION_SIZE)
+        store_init(r, PROMISE_REACTION_CONTINUATION_PRESERVED_EMBEDDER_DATA, async_root(iso, ASYNC_ROOT_EMBEDDER_DATA))
+        store_init(r, PROMISE_REACTION_NEXT, p.f(JS_PROMISE_REACTIONS_OR_RESULT))
+        store_init(r, PROMISE_REACTION_FULFILL_HANDLER, on_fulfilled)
+        store_init(r, PROMISE_REACTION_REJECT_HANDLER, on_rejected)
+        store_init(r, PROMISE_REACTION_PROMISE_OR_CAPABILITY, promise_or_capability)
+        store_field(iso, p, JS_PROMISE_REACTIONS_OR_RESULT, r)
+    } else if promise_status(p) == PROMISE_FULFILLED {
+        enqueue_microtask(iso, new_reaction_job(iso, true, handler_context(iso, on_fulfilled, on_rejected), promise_result(p), on_fulfilled, promise_or_capability))
+    } else {
+        let job = new_reaction_job(iso, false, handler_context(iso, on_rejected, on_fulfilled), promise_result(p), on_rejected, promise_or_capability)
+        if !promise_has_handler(p) { report_promise_reject(iso, p, iso.undefined(), PROMISE_HANDLER_ADDED_AFTER_REJECT)? }
+        enqueue_microtask(iso, job)
+    }
+    promise_set_has_handler(p)
+}
+/// IsPromiseThenLookupChainIntact
+pub fn is_promise_then_intact(iso: Iso, v: Val) -> bool needs { std.Unsafe } { is_js_promise(v) && map_prototype(v.map()) == nc(iso, NC_PROMISE_PROTOTYPE) && is_protector_intact(iso, R_PROMISE_THEN_PROTECTOR) }
+/// IsPromiseSpeciesLookupChainIntact, for a JSPromise
+pub fn is_promise_species_intact(iso: Iso, p: Val) -> bool needs { std.Unsafe } { map_prototype(p.map()) == nc(iso, NC_PROMISE_PROTOTYPE) && is_protector_intact(iso, R_PROMISE_SPECIES_PROTECTOR) }
+/// InvokeThen
+pub fn invoke_then(iso: Iso, receiver: Val, args: [Val]) -> Val needs { Rt } fails { JsThrow } {
+    let then = if is_promise_then_intact(iso, receiver) { nc(iso, NC_PROMISE_THEN) } else { get_named(iso, receiver, iso.root(R_THEN_STRING))? }
+    call(iso, then, receiver, args)?
+}
+
+// ---- jobs
+
+/// PromiseResolveThenableJob
+pub fn promise_resolve_thenable_job(iso: Iso, p: Val, thenable: Val, then: Val) needs { Rt } fails { JsThrow } {
+    if then == nc(iso, NC_PROMISE_THEN) && is_js_promise(thenable) && !needs_any_promise_hooks(iso) && is_promise_species_intact(iso, thenable) {
+        return perform_promise_then(iso, thenable, iso.undefined(), iso.undefined(), p)?
+    }
+    let f = new_resolving_functions(iso, p)
+    if failed(try call(iso, then, thenable, [f.resolve, f.reject])) {
+        let e = take_exception(iso)?
+        let _ = call(iso, f.reject, iso.undefined(), [e])?
+    }
+}
+/// PromiseReactionJob, for a promise that was fulfilled or rejected with `argument`
+pub fn promise_reaction_job(iso: Iso, argument: Val, handler: Val, promise_or_capability: Val, fulfill: bool) needs { Rt } fails { JsThrow } {
+    if handler == iso.undefined() { return if fulfill { fulfill_reaction_job(iso, promise_or_capability, argument)? } else { reject_reaction_job(iso, promise_or_capability, argument)? } }
+    if is_js_generator(handler) { return resume_awaiting_generator(iso, handler, argument, fulfill)? }
+    match try call(iso, handler, iso.undefined(), [argument]) {
+        .Ok(r) => fulfill_reaction_job(iso, promise_or_capability, r)?,
+        .Err(_) => {
+            let e = take_exception(iso)?
+            reject_reaction_job(iso, promise_or_capability, e)?
+        }
+    }
+}
+/// RejectPromiseReactionJob
+fn reject_reaction_job(iso: Iso, promise_or_capability: Val, reason: Val) needs { Rt } fails { JsThrow } {
+    if promise_or_capability == iso.undefined() { return }
+    if is_js_promise(promise_or_capability) { return reject_promise(iso, promise_or_capability, reason)? }
+    let _ = call(iso, capability_reject(promise_or_capability), iso.undefined(), [reason])?
+}
+/// FuflfillPromiseReactionJob
+fn fulfill_reaction_job(iso: Iso, promise_or_capability: Val, result: Val) needs { Rt } fails { JsThrow } {
+    if promise_or_capability == iso.undefined() { return }
+    if is_js_promise(promise_or_capability) { return resolve_promise(iso, promise_or_capability, result)? }
+    if failed(try call(iso, capability_resolve(promise_or_capability), iso.undefined(), [result])) {
+        let e = take_exception(iso)?
+        reject_reaction_job(iso, promise_or_capability, e)?
+    }
+}
+pub fn define_promise_closures(iso: Iso) needs { Rt } {
+    let e = entry_id()
+    define_internal_closure(iso, CL_PROMISE_DEFAULT_RESOLVE, Sys.entry(e, |i, a| js(i, try promise_default_resolve(i, a))), 1)
+    define_internal_closure(iso, CL_PROMISE_DEFAULT_REJECT, Sys.entry(e, |i, a| js(i, try promise_default_reject(i, a))), 1)
+    define_internal_closure(iso, CL_PROMISE_GET_CAPABILITIES_EXECUTOR, Sys.entry(e, |i, a| js(i, try promise_get_capabilities_executor(i, a))), 2)
+}

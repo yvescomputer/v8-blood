@@ -1,0 +1,185 @@
+/// Array.prototype.join, toString and toLocaleString, and joining for typed arrays.
+/// Port of V8 src/builtins/array-join.tq, and JSArray::ArrayJoinConcatToSequentialString of src/objects/objects.cc
+namespace v8
+
+/// Buffer: the parts of the result, in a list that the collector sees. A string has one separator before it unless it comes first or
+/// after a positive number, which stands for that many separators; a negative number repeats the string before it.
+@derive(Copy)
+struct JoinBuffer { parts: ValueList, separator: Val, length: u64, one_byte: bool, last: Val }
+
+fn new_join_buffer(iso: Iso, separator: Val) -> JoinBuffer needs { std.Unsafe } {
+    JoinBuffer { parts: new_value_list(iso), separator: separator, length: 0, one_byte: str_is_one_byte(separator), last: NO_VAL }
+}
+fn JoinBuffer.add_length(mut b: JoinBuffer, iso: Iso, n: u64) needs { Rt } fails { JsThrow } {
+    b.length += n
+    if b.length > STRING_MAX_LENGTH { let _ = throw_string_too_long(iso)? }
+}
+fn JoinBuffer.add_separators(mut b: JoinBuffer, iso: Iso, n: u64, write: bool) needs { Rt } fails { JsThrow } {
+    let width = str_len(b.separator)
+    if n == 0 || width == 0 { return }
+    b.add_length(iso, if n > STRING_MAX_LENGTH { n } else { n * width })?
+    if write {
+        b.parts.add(iso, smi_u(n))
+        b.last = NO_VAL
+    }
+}
+fn JoinBuffer.add(mut b: JoinBuffer, iso: Iso, s: Val, separators: u64) needs { Rt } fails { JsThrow } {
+    b.add_separators(iso, separators, b.parts.len == 0 || separators > 1)?
+    b.add_length(iso, str_len(s))?
+    if s == b.last {
+        // RepeatLast
+        let i = b.parts.len - 1
+        let top = fa_get(b.parts.array, i)
+        if top.is_smi() { fa_init(b.parts.array, i, smi(top.smi() - 1)) } else { b.parts.add(iso, smi(-1)) }
+    } else {
+        b.parts.add(iso, s)
+        b.last = s
+    }
+    b.one_byte = b.one_byte && str_is_one_byte(s)
+}
+/// BufferJoin
+fn JoinBuffer.finish(b: JoinBuffer, iso: Iso) -> Val needs { Rt } {
+    if b.length == 0 { return iso.root(R_EMPTY_STRING) }
+    if b.parts.len == 1 && !fa_get(b.parts.array, 0).is_smi() { return fa_get(b.parts.array, 0) }
+    let separator = flatten(iso, b.separator)
+    let r = if b.one_byte { new_raw_one_byte_string(iso, b.length) } else { new_raw_two_byte_string(iso, b.length) }
+    let w = JoinWriter { at: seq_string_data(r), one_byte: b.one_byte }
+    let after_separators = true
+    let last = NO_VAL
+    for i in 0..b.parts.len {
+        let p = fa_get(b.parts.array, i)
+        if p.is_smi() {
+            if p.smi() > 0 { for _ in 0..p.usmi() { w.write(separator) } } else {
+                for _ in 0..(0 - p.smi()).to_u64() {
+                    w.write(separator)
+                    w.write(last)
+                }
+            }
+            after_separators = p.smi() > 0
+            continue
+        }
+        if !after_separators { w.write(separator) }
+        w.write(p)
+        last = p
+        after_separators = false
+    }
+    check(w.at == seq_string_data(r) + if b.one_byte { b.length } else { b.length * 2 }, "the length of a joined string")
+    r
+}
+struct JoinWriter { at: u64, one_byte: bool }
+fn JoinWriter.write(mut w: JoinWriter, s: Val) needs { Rt } {
+    let n = str_len(s)
+    write_to_flat(s, w.at, w.one_byte, 0, n)
+    w.at += if w.one_byte { n } else { n * 2 }
+}
+
+/// JoinStackPush: false if the object is being joined already.
+fn join_stack_push(iso: Iso, o: Val) -> bool needs { Rt } {
+    let native = native_context(iso)
+    let stack = ctx_get(native, NC_ARRAY_JOIN_STACK)
+    if stack == iso.undefined() {
+        stack = new_fixed_array_with_holes(iso, MIN_JOIN_STACK_SIZE)
+        ctx_set(iso, native, NC_ARRAY_JOIN_STACK, stack)
+    }
+    let n = fa_len(stack)
+    for i in 0..n {
+        let x = fa_get(stack, i)
+        if x == iso.the_hole() {
+            fa_set(iso, stack, i, o)
+            return true
+        }
+        if x == o { return false }
+    }
+    // StoreAndGrowFixedArray
+    let grown = new_fixed_array_with_holes(iso, new_elements_capacity(n))
+    fa_copy(iso, grown, 0, stack, 0, n)
+    fa_set(iso, grown, n, o)
+    ctx_set(iso, native, NC_ARRAY_JOIN_STACK, grown)
+    true
+}
+/// JSArray::kMinJoinStackSize
+const MIN_JOIN_STACK_SIZE: u64 = 2
+/// JoinStackPop
+fn join_stack_pop(iso: Iso, o: Val) needs { Rt } {
+    let native = native_context(iso)
+    let stack = ctx_get(native, NC_ARRAY_JOIN_STACK)
+    for i in 0..fa_len(stack) {
+        if fa_get(stack, i) != o { continue }
+        if i == 0 && fa_len(stack) > MIN_JOIN_STACK_SIZE { ctx_set(iso, native, NC_ARRAY_JOIN_STACK, new_fixed_array_with_holes(iso, MIN_JOIN_STACK_SIZE)) } else { fa_set(iso, stack, i, iso.the_hole()) }
+        return
+    }
+    check(false, "the object is on the join stack")
+}
+
+/// The arguments of toLocaleString, or none for join.
+@derive(Copy)
+pub struct JoinLocale { pub on: bool, pub locales: Val, pub options: Val }
+/// ConvertToLocaleString. As in V8 with internationalization, the arguments are always passed on.
+fn element_to_locale_string(iso: Iso, v: Val, l: JoinLocale) -> Val needs { Rt } fails { JsThrow } {
+    if is_null_or_undefined(iso, v) { return iso.root(R_EMPTY_STRING) }
+    let f = get_named(iso, v, intern(iso, "toLocaleString"))?
+    if !is_callable(f) { return throw_called_non_callable<Val>(iso, f)? }
+    let r = call(iso, f, v, [l.locales, l.options])?
+    to_string(iso, r)?
+}
+/// ArrayJoinImpl
+fn join_elements(iso: Iso, o: Val, n: u64, separator: Val, l: JoinLocale) -> Val needs { Rt } fails { JsThrow } {
+    let b = new_join_buffer(iso, separator)
+    if is_js_array(o) && js_array_len(o) == n && is_dictionary_kind(js_elements_kind(o)) && ht_nof(js_elements(o)) == 0 && has_array_prototype(iso, o) && is_protector_intact(iso, R_NO_ELEMENTS_PROTECTOR) {
+        b.add_separators(iso, n - 1, true)?
+        return b.finish(iso)
+    }
+    let fast = fast_map(iso, o)
+    let typed = is_js_typed_array(o)
+    let separators: u64 = 0
+    for k in 0..n {
+        if k > 0 { separators += 1 }
+        // LoadJoinElement
+        let v = if fast.holds(iso, o) && js_array_len(o) == n { fast_element(iso, o, k) } else if typed {
+            if k < typed_length(o) { typed_get(iso, o, k) } else { iso.undefined() }
+        } else { get_at(iso, o, k)? }
+        if v == iso.the_hole() || is_null_or_undefined(iso, v) { continue }
+        let s = if l.on { element_to_locale_string(iso, v, l)? } else if is_string(v) { v } else if is_number(v) { number_to_string(iso, v) } else { to_string(iso, v)? }
+        if str_len(s) == 0 { continue }
+        b.add(iso, s, separators)?
+        separators = 0
+    }
+    b.add_separators(iso, separators, true)?
+    b.finish(iso)
+}
+/// CycleProtectedArrayJoin: an object that contains itself gives an empty string there.
+pub fn cycle_protected_join(iso: Iso, o: Val, n: u64, separator: Val, l: JoinLocale) -> Val needs { Rt } fails { JsThrow } {
+    let width = str_len(separator)
+    if width > 0 && n > 1 && (n - 1 > STRING_MAX_LENGTH || (n - 1) * width > STRING_MAX_LENGTH) { return throw_string_too_long(iso)? }
+    if n == 0 || !join_stack_push(iso, o) { return iso.root(R_EMPTY_STRING) }
+    let r = try join_elements(iso, o, n, separator, l)
+    join_stack_pop(iso, o)
+    r?
+}
+/// The separator that an argument of join gives
+pub fn join_separator(iso: Iso, v: Val) -> Val needs { Rt } fails { JsThrow } { if v == iso.undefined() { new_string(iso, ",") } else { to_string(iso, v)? } }
+/// https://tc39.es/ecma262/#sec-array.prototype.join
+fn array_join(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let o = to_object(iso, a.receiver(), NO_VAL)?
+    let n = array_like_length(iso, o)?
+    if n > MAX_ARRAY_LENGTH { return type_error<Val>(iso, .InvalidArrayLength, [])? }
+    let separator = join_separator(iso, a.arg(iso, 0))?
+    if n == 0 { return iso.root(R_EMPTY_STRING) }
+    stack_check(iso)?
+    cycle_protected_join(iso, o, n, separator, JoinLocale { on: false, locales: iso.undefined(), options: iso.undefined() })?
+}
+/// https://tc39.es/ecma262/#sec-array.prototype.tolocalestring
+fn array_to_locale_string(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let o = to_object(iso, a.receiver(), NO_VAL)?
+    let n = array_like_length(iso, o)?
+    if n > MAX_ARRAY_LENGTH { return type_error<Val>(iso, .InvalidArrayLength, [])? }
+    stack_check(iso)?
+    cycle_protected_join(iso, o, n, new_string(iso, ","), JoinLocale { on: true, locales: a.arg(iso, 0), options: a.arg(iso, 1) })?
+}
+/// https://tc39.es/ecma262/#sec-array.prototype.tostring
+fn array_to_string(iso: Iso, receiver: Val) -> Val needs { Rt } fails { JsThrow } {
+    let o = to_object(iso, receiver, NO_VAL)?
+    let f = get_named(iso, o, intern(iso, "join"))?
+    if is_callable(f) { return call(iso, f, o, [])? }
+    object_to_string(iso, o)?
+}
