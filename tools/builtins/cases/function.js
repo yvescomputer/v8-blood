@@ -82,3 +82,6 @@ function f() { "use strict"; return arguments.callee }; f()
 function f() { return arguments.callee === f }; f()
 function f() { return f.caller }; f()
 function f() { return f.arguments }; f()
+let r = []; for (let n of [65525, 65527, 70000]) { try { r.push(Function.prototype.bind.apply(function () { return arguments.length }, Array(n + 1).fill(null))()) } catch (e) { r.push(e.name + e.message) } } r
+let a = Object.freeze({}), r = []; for (let s of ['class C {[a.b = 1]() {}}', 'class C {[(eval("0"), a.b = 1)]() {}}', 'class C extends (a.c = null) {}', 'class C { static x = a.b = 1 }', 'class C { static { a.b = 1 } }']) { try { eval(s); r.push("no") } catch (e) { r.push(e.message) } } r
+function Foo() {} delete Foo.name; Object.setPrototypeOf(Foo, (function bar() {}).bind()); let o = new Foo; o.self = o; try { JSON.stringify(o) } catch (e) { e.message } //= "Converting circular structure to JSON\u000a    --> starting at object with constructor 'Foo'\u000a    --- property 'self' closes the circle"

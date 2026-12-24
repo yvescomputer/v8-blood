@@ -193,3 +193,4 @@ let g = function* () { yield 3; yield 1 }; [Array.from(g()), [...g()].sort()]
 class M extends Array { }; let m = M.from([1, 2]); [m instanceof M, m.map((x) => x) instanceof M, m.length, m.concat([3]).constructor.name]
 let [a, , b = 5, ...c] = [1, 2, undefined, 4, 5]; [a, b, c]
 Array.fromAsync([1, Promise.resolve(2)]).then((v) => { r.push(...v) }); var r = []; r
+class NoLength extends Array { constructor() { super(); Object.defineProperty(this, "length", {writable: false}) } } let a = new NoLength; a.constructor = NoLength; let src = [1, 2]; src.constructor = {[Symbol.species]: NoLength}; ["map", "filter", "slice", "splice", "concat", "flat", "flatMap"].map(m => { try { src[m](m == "splice" || m == "slice" ? 0 : x => [x]); return m } catch (e) { return m + " " + e } })
