@@ -6,6 +6,7 @@
   instead (Oilpan's `StickyUnmark` scheme, `heap/cppgc-internal`): a minor GC starts from roots plus remembered old objects.
 - One reserved region per isolate; page metadata and mark bitmaps live in side tables indexed by page number.
 - The remembered set records whole old objects (one bit in a side table plus a list), not slots.
+- Ephemerons are iterated to a fixpoint without V8's linear fallback. The list of dirty finalization registries is strong.
 - Marking and sweeping run on the calling thread, stop-the-world. No concurrent or incremental marking, no black allocation.
 - No pointer compression, sandbox, external pointer tables, read-only heap sharing or shared heap.
 
@@ -17,7 +18,8 @@
   info of prototypes is not carried along. Integrity level transitions, slack tracking, deprecation, migration, field
   constness and in-place generalization follow V8.
 - Elements: no left-trimming, no allocation sites (so no feedback about elements kinds), and typed array elements are
-  converted through f64. Growable shared array buffers trap as unimplemented.
+  converted through f64. All typed array constructors have one instance type. The memory of resizable buffers is allocated
+  at its maximum size at once instead of being reserved and committed.
 - Strings: search is a plain scan, a young string is internalized in place, `hash_combine` and the map cache's hash are
   other functions than V8's, external strings have no finalizer, the table of the first 100 number strings is not made in
   advance, and the double string cache stores the halves of a double as Smis.
@@ -28,6 +30,7 @@
 - Lookups know no interceptors and no Wasm objects. Access checks compare security tokens; a denied access or an access
   check callback traps as unimplemented, and so do ShadowRealm's wrapped functions and module namespaces.
 - `Object.assign` and spread use the general path (`copy_data_properties`), not FastAssign.
+- A failed store to a private member always throws. Context lookup traps where debug-evaluate's block lists would be used.
 - Error objects do not capture stack traces before there are frames.
 - `expected_properties` counts only what the shared function info already knows; nothing is compiled for it.
 
