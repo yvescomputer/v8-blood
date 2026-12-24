@@ -1,0 +1,65 @@
+/// console with a delegate that writes down what it gets.
+namespace v8
+
+fn note_console_call(iso: Iso, a: RuntimeArgs) -> Val needs { Rt } fails { JsThrow } {
+    let log = look(iso, nc(iso, NC_GLOBAL_PROXY), "log")
+    let text = "${a.smi(0)}:${a.smi(1)}:${text_of(iso, a.arg(2))}"
+    for i in 3..a.n { text = "$text|${show_value(iso, a.arg(i), 0)}" }
+    let _ = array_push(iso, log, [str(iso, text)])?
+    // A delegate can throw.
+    if a.n > 3 && a.arg(3) == str(iso, "throw") { return type_error<Val>(iso, .Unsupported, [])? }
+    iso.undefined()
+}
+/// Runs a program and gives the calls that reached the delegate, one per line.
+fn console_calls(iso: Iso, source: str) -> str needs { Rt } {
+    let log = new_js_array(iso, PACKED_ELEMENTS, 0, 0)
+    put(iso, nc(iso, NC_GLOBAL_PROXY), "log", log)
+    let r = try js_eval(iso, source)
+    if r is .Err(_) {
+        clear_exception(iso)
+        let _ = no_throw(iso, try array_push(iso, log, [str(iso, "threw")]))
+    }
+    console_lines(iso, log)
+}
+fn console_lines(iso: Iso, a: Val) -> str needs { Rt } { text_of(iso, no_throw(iso, try invoke(iso, a, "join", [str(iso, "\n")]))) }
+
+test "console: the delegate gets the arguments, formatted" { provide { std.Unsafe } { provide { Sys } {
+    assert with_realm(3) { iso =>
+        // Without a delegate the methods do nothing, apart from the conversions of a format.
+        assert console_calls(iso, "console.log(1, 2); console.assert(false); console.time()") == ""
+        assert console_calls(iso, "console.log('%s', { toString() { throw 1 } })") == "threw"
+        set_console_delegate(iso, Sys.runtime_entry(entry_id(), |i, move a| js(i, try note_console_call(i, a))))
+        assert console_calls(iso, "console.log(1, 'a'); console.error(); console.dir({ a: 1 }, 2)") == "3:0:anonymous|1|\"a\"\n1:0:anonymous\n5:0:anonymous|{a: 1}|2"
+        // Every method has its own number.
+        assert console_calls(iso, "['debug', 'error', 'info', 'log', 'warn', 'dir', 'dirxml', 'table', 'trace', 'group', 'groupCollapsed', 'groupEnd', 'clear', 'count', 'countReset', 'assert', 'profile', 'profileEnd', 'time', 'timeLog', 'timeEnd', 'timeStamp'].forEach((k) => console[k]())") ==
+            "0:0:anonymous\n1:0:anonymous\n2:0:anonymous\n3:0:anonymous\n4:0:anonymous\n5:0:anonymous\n6:0:anonymous\n7:0:anonymous\n8:0:anonymous\n9:0:anonymous\n10:0:anonymous\n11:0:anonymous\n12:0:anonymous\n13:0:anonymous\n14:0:anonymous\n15:0:anonymous\n16:0:anonymous\n17:0:anonymous\n18:0:anonymous\n19:0:anonymous\n20:0:anonymous\n21:0:anonymous"
+        assert console_calls(iso, "console.assert(true, 1); console.assert(1); console.assert(0, '%d', '5x')") == "15:0:anonymous|0|\"%d\"|5"
+        // Formats
+        assert console_calls(iso, "console.log('%d %i %f', '42.9px', '7.5', '1.5e1x')") == "3:0:anonymous|\"%d %i %f\"|42|7|15"
+        assert console_calls(iso, "console.log('%d%f', Symbol('a'), Symbol('b'))") == "3:0:anonymous|\"%d%f\"|NaN|NaN"
+        assert console_calls(iso, "console.log('%s %s', { toString() { return '%d' } }, '12a', '7b')") == "3:0:anonymous|\"%s %s\"|\"%d\"|12|\"7b\""
+        assert console_calls(iso, "console.log('100%% %d %', '3', '4')") == "3:0:anonymous|\"100%% %d %\"|3|\"4\""
+        assert console_calls(iso, "console.log('%c%o%O%_%d', '1', '2', '3', '4', '5')") == "3:0:anonymous|\"%c%o%O%_%d\"|\"1\"|\"2\"|\"3\"|\"4\"|5"
+        assert console_calls(iso, "console.log('%x %d', '1')") == "3:0:anonymous|\"%x %d\"|1"
+        assert console_calls(iso, "console.dir('%d', '1')") == "5:0:anonymous|\"%d\"|\"1\""
+        // What the delegate throws goes on to the caller.
+        assert console_calls(iso, "console.log('throw'); console.log('not reached')") == "3:0:anonymous|\"throw\"\nthrew"
+    }
+} } }
+
+test "console.context and the properties of console" { provide { std.Unsafe } { provide { Sys } {
+    assert with_realm(3) { iso =>
+        set_console_delegate(iso, Sys.runtime_entry(entry_id(), |i, move a| js(i, try note_console_call(i, a))))
+        assert console_calls(iso, "let a = console.context('one'); let b = console.context(); a.log(1); b.warn('%d', '2'); console.log(3)") == "3:1:one|1\n4:2:anonymous|\"%d\"|2\n3:0:anonymous|3"
+        assert console_calls(iso, "console.context(Symbol())") == "threw"
+        assert string_text(iso, no_throw(iso, try js_eval(iso, "Reflect.ownKeys(console.context()).join()"))) == "dir,dirxml,table,groupEnd,clear,count,countReset,profile,profileEnd,debug,error,info,log,warn,trace,group,groupCollapsed,time,timeLog,timeEnd,timeStamp,assert"
+        assert string_text(iso, no_throw(iso, try js_eval(iso, "Object.getOwnPropertyNames(console).join()"))) == "debug,error,info,log,warn,dir,dirxml,table,trace,group,groupCollapsed,groupEnd,clear,count,countReset,assert,profile,profileEnd,time,timeLog,timeEnd,timeStamp,context"
+        assert string_text(iso, no_throw(iso, try js_eval(iso, "[Object.prototype.toString.call(console), console.log.name, console.log.length, console.context.length, Object.keys(console).length, 'prototype' in console.log, Object.getPrototypeOf(console) === Object.prototype].join()"))) == "[object console],log,0,1,23,false,false"
+        let extras = nc(iso, NC_EXTRAS_BINDING_OBJECT)
+        assert look(iso, extras, "console") == look(iso, nc(iso, NC_GLOBAL_PROXY), "console")
+        assert no_throw(iso, try invoke(iso, extras, "isTraceCategoryEnabled", [str(iso, "v8")])) == iso.boolean(false)
+        assert thrown(iso, try invoke(iso, extras, "isTraceCategoryEnabled", [])) == "TypeError: Trace event category must be a string."
+        let _ = no_throw(iso, try invoke(iso, extras, "setContinuationPreservedEmbedderData", [smi(5)]))
+        assert no_throw(iso, try invoke(iso, extras, "getContinuationPreservedEmbedderData", [])) == smi(5)
+    }
+} } }

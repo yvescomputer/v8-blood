@@ -107,8 +107,10 @@ fn Lowering.node(mut l: Lowering, n: v8.ast.NodeId) -> Val needs { Rt } {
                 fa_set(iso, names, i, if l.ast.strings.length(name) == 0 { l.unnamed(v) } else { l.text(name) })
             }
             let body = l.list(f.body)
+            let name = iso.root(R_EMPTY_STRING)
+            for i in 0..f.name.len.to_u64() { name = internalize_string(iso, no_throw(iso, try string_concat(iso, name, l.text(v8.ast.StringId { raw: l.ast.list_at(f.name, i) })))) }
             let kind = if is_arrow_function(l.ast.scopes[f.scope.ix()].function_kind.to_u32()) { 1 } else if f.syntax_kind == .AccessorOrMethod { 2 } else { 0 }
-            ev(iso, EV_FUNCTION, [names, body, smi_u(kind), iso.boolean(l.ast.scopes[f.scope.ix()].has_rest), smi_u(f.function_length.to_u64())])
+            ev(iso, EV_FUNCTION, [names, body, smi_u(kind), iso.boolean(l.ast.scopes[f.scope.ix()].has_rest), smi_u(f.function_length.to_u64()), name])
         }
         .Assignment { op, target, value } => {
             let t = l.node(target)
@@ -268,8 +270,7 @@ fn call_closure(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
         let v = if i + 1 == fa_len(names) && part(node, 3) == iso.boolean(true) { js_array_from(iso, a.rest(i)) } else { a.arg(iso, i) }
         let _ = set_own_property(iso, scope, key_of_name(iso, fa_get(names, i)), v, NONE)?
     }
-    let arguments = new_js_array(iso, PACKED_ELEMENTS, 0, 0)
-    for v in a.rest(0) { let _ = array_push(iso, arguments, [v])? }
+    let arguments = new_strict_arguments(iso, a.rest(0))
     let _ = set_own_property(iso, scope, key_of_name(iso, iso.root(R_ARGUMENTS_STRING)), arguments, NONE)?
     let this = fa_get(n, 2)
     if this == iso.undefined() { this = a.receiver() }
@@ -426,13 +427,17 @@ fn Frame.eval(mut f: Frame, n: Val) -> Val needs { Rt } fails { JsThrow } {
             let list = part(n, 0)
             let o = new_js_object(iso, nc(iso, NC_OBJECT_FUNCTION))
             for i in 0..fa_len(list) / 3 {
+                if fa_get(list, i * 3 + 2).usmi() == 4 {
+                    let from = f.eval(fa_get(list, i * 3 + 1))?
+                    if !is_null_or_undefined(iso, from) { copy_data_properties(iso, o, from, [], false)? }
+                    continue
+                }
                 let k = key_from(iso, f.eval(fa_get(list, i * 3))?)?
                 let v = f.eval(fa_get(list, i * 3 + 1))?
                 match fa_get(list, i * 3 + 2).usmi() {
-                    1 => define_own_accessor(iso, o, k, v, iso.the_hole(), NONE),
-                    2 => define_own_accessor(iso, o, k, iso.the_hole(), v, NONE),
+                    1 => define_own_accessor(iso, o, k, v, iso.null(), NONE),
+                    2 => define_own_accessor(iso, o, k, iso.null(), v, NONE),
                     3 => if is_js_receiver(v) || v == iso.null() { force_set_prototype(iso, o, v) },
-                    4 => { let _ = fatal<u64>("spread in an object") }
                     _ => { let _ = create_data_property(iso, o, k, v, .Throw)? }
                 }
             }
@@ -440,9 +445,9 @@ fn Frame.eval(mut f: Frame, n: Val) -> Val needs { Rt } fails { JsThrow } {
         }
         EV_FUNCTION => {
             let entry = Sys.entry(entry_id(), |i, a| js(i, try call_closure(i, a)))
-            let name = iso.root(R_EMPTY_STRING)
+            let name = part(n, 5)
             let length = part(n, 4).usmi()
-            let g = if part(n, 2) == SMI_ZERO { create_constructor(iso, name, JS_OBJECT_TYPE, JS_OBJECT_SIZE + 32, 4, iso.the_hole(), entry, length) } else { create_builtin_function(iso, name, entry, length, false) }
+            let g = if part(n, 2) == SMI_ZERO { builtin_constructor(iso, name, entry, iso.the_hole(), JS_OBJECT_TYPE, JS_OBJECT_SIZE + 32, 4, true, length) } else { create_builtin_function(iso, name, entry, length, false) }
             let c = js_array_from(iso, [n, f.scope, if part(n, 2) == smi(1) { f.this } else { iso.undefined() }])
             add_property(iso, g, iso.root(R_ERROR_STACK_SYMBOL), c, DONT_ENUM)
             g
@@ -586,6 +591,7 @@ fn hex4(c: u16) -> str {
 }
 /// Adds what programs need and nothing installs yet: the constants of the global object, and Symbol.
 fn complete_realm(iso: Iso) needs { Rt } {
+    assert set_time_zone(iso, "Europe/Zurich")
     let global = nc(iso, NC_GLOBAL_PROXY)
     for (name, v) in [("globalThis", global), ("undefined", iso.undefined()), ("NaN", iso.root(R_NAN_VALUE)), ("Infinity", iso.root(R_INFINITY_VALUE))] {
         if !no_throw(iso, try has_property(iso, global, key(iso, name))) { define(iso, global, name, v, DONT_ENUM | DONT_DELETE | READ_ONLY) }
