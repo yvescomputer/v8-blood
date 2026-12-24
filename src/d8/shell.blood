@@ -3,7 +3,7 @@
 namespace v8
 
 // What the shell keeps: slots of its RootList, whose address is in ISO_EMBEDDER
-pub const ISO_EMBEDDER: u64 = 1008
+pub const ISO_EMBEDDER: u64 = 1016
 /// FixedArray of native contexts; undefined for a disposed realm
 const D8_REALMS: u64 = 0
 const D8_REALM_CURRENT: u64 = 1
@@ -11,9 +11,8 @@ const D8_REALM_SWITCH: u64 = 2
 /// ArrayList of the realms that Realm.eval left
 const D8_REALM_STACK: u64 = 3
 const D8_REALM_SHARED: u64 = 4
-/// ArrayList of tasks with TASK_FIELDS slots; those before D8_TASK_START have run
-const D8_TASKS: u64 = 5
-const D8_TASK_START: u64 = 6
+/// The entry of the shell's tasks, as a number
+const D8_TASK_ENTRY: u64 = 5
 const D8_LAST_TIMER: u64 = 7
 /// The interval that runs now, or 0 once clearInterval stopped it
 const D8_RUNNING_INTERVAL: u64 = 8
@@ -31,12 +30,12 @@ const D8_REPORTED: u64 = 15
 const D8_SCRIPT_ARGUMENTS: u64 = 16
 const D8_SLOTS: u64 = 17
 
-const TASK_KIND: u64 = 0
+// The data of the shell's tasks is a FixedArray.
+const D8_TASK_KIND: u64 = 0
 /// The timer's id; 0 if it was cleared
-const TASK_ID: u64 = 1
-const TASK_CONTEXT: u64 = 2
-const TASK_CALLBACK: u64 = 3
-const TASK_FIELDS: u64 = 4
+const D8_TASK_ID: u64 = 1
+const D8_TASK_CONTEXT: u64 = 2
+const D8_TASK_CALLBACK: u64 = 3
 const TASK_TIMEOUT: u64 = 0
 const TASK_INTERVAL: u64 = 1
 const TASK_ANIMATION_FRAME: u64 = 2
@@ -59,7 +58,7 @@ fn d8_option(iso: Iso, bit: u64) -> bool needs { Rt } { d8_get(iso, D8_OPTIONS).
 
 /// A monotonic clock, in milliseconds
 fn monotonic_ms() -> f64 needs { Rt } {
-    let t: Vec<i64> = [0, 0]
+    let t: [i64; 2] = [0; 2]
     let _ = Sys.clock_gettime(1, mut t)
     t[0].to_f64() * 1000.0 + t[1].to_f64() / 1000000.0
 }
@@ -257,45 +256,37 @@ fn d8_checkpoint(iso: Iso) needs { Rt } {
 fn d8_run_tasks(iso: Iso) -> bool needs { Rt } {
     let ok = true
     while !is_terminating(iso) {
-        let tasks = d8_get(iso, D8_TASKS)
-        let at = d8_get(iso, D8_TASK_START).usmi()
-        if at >= al_len(tasks) {
-            // The tasks of the platform: cleaning up finalization registries, and Atomics.waitAsync.
-            match try run_foreground_task(iso, true) {
-                .Ok(more) => { if !more { break } }
-                .Err(_) => {
-                    if !d8_report_pending(iso) { break }
-                    ok = false
-                }
-            }
-            d8_checkpoint(iso)
-            continue
-        }
-        let kind = al_get(tasks, at + TASK_KIND).usmi()
-        let id = al_get(tasks, at + TASK_ID)
-        let context = al_get(tasks, at + TASK_CONTEXT)
-        let callback = al_get(tasks, at + TASK_CALLBACK)
-        d8_set(iso, D8_TASK_START, smi_u(at + TASK_FIELDS))
-        if at > 4096 { d8_compact_tasks(iso) }
         d8_set(iso, D8_REPORTED, SMI_ZERO)
-        if id != SMI_ZERO {
-            let saved = iso.root(R_CURRENT_CONTEXT)
-            iso.set_root(R_CURRENT_CONTEXT, context)
-            if kind == TASK_INTERVAL { d8_set(iso, D8_RUNNING_INTERVAL, id) }
-            let r = try d8_run_task(iso, kind, id, context, callback)
-            let failed_task = r is .Err(_)
-            if failed_task { let _ = d8_report_pending(iso) }
-            if kind == TASK_INTERVAL {
-                if !failed_task && d8_get(iso, D8_RUNNING_INTERVAL) == id { d8_post(iso, kind, id, context, callback) }
-                d8_set(iso, D8_RUNNING_INTERVAL, SMI_ZERO)
+        match try run_foreground_task(iso, false) {
+            .Ok(ran) => { if !ran { break } }
+            .Err(_) => {
+                if !d8_report_pending(iso) { break }
+                d8_checkpoint(iso)
             }
-            d8_checkpoint(iso)
-            iso.set_root(R_CURRENT_CONTEXT, saved)
         }
         if d8_get(iso, D8_REPORTED) == smi(1) { ok = false }
-        d8_checkpoint(iso)
     }
     ok
+}
+/// The entry of the shell's tasks
+fn d8_task_hook(iso: Iso, a: RuntimeArgs) -> Val needs { Rt } fails { JsThrow } {
+    let t = a.arg(0)
+    let kind = fa_get(t, D8_TASK_KIND).usmi()
+    let id = fa_get(t, D8_TASK_ID)
+    if id == SMI_ZERO { return iso.undefined() }
+    let context = fa_get(t, D8_TASK_CONTEXT)
+    let callback = fa_get(t, D8_TASK_CALLBACK)
+    let saved = iso.root(R_CURRENT_CONTEXT)
+    iso.set_root(R_CURRENT_CONTEXT, context)
+    if kind == TASK_INTERVAL { d8_set(iso, D8_RUNNING_INTERVAL, id) }
+    let r = try d8_run_task(iso, kind, id, context, callback)
+    if kind == TASK_INTERVAL {
+        if r is .Ok(_) && d8_get(iso, D8_RUNNING_INTERVAL) == id { d8_post(iso, kind, id, context, callback) }
+        d8_set(iso, D8_RUNNING_INTERVAL, SMI_ZERO)
+    }
+    iso.set_root(R_CURRENT_CONTEXT, saved)
+    r?
+    iso.undefined()
 }
 fn d8_run_task(iso: Iso, kind: u64, id: Val, context: Val, callback: Val) needs { Rt } fails { JsThrow } {
     if kind == TASK_GC {
@@ -306,20 +297,7 @@ fn d8_run_task(iso: Iso, kind: u64, id: Val, context: Val, callback: Val) needs 
     let global = ctx_get(context, NC_GLOBAL_PROXY)
     if kind == TASK_ANIMATION_FRAME { let _ = call(iso, callback, global, [new_heap_number(iso, d8_now(iso))])? } else { let _ = call(iso, callback, global, [])? }
 }
-fn d8_post(iso: Iso, kind: u64, id: Val, context: Val, callback: Val) needs { Rt } {
-    let l = array_list_add(iso, d8_get(iso, D8_TASKS), smi_u(kind))
-    l = array_list_add(iso, l, id)
-    l = array_list_add(iso, l, context)
-    d8_set(iso, D8_TASKS, array_list_add(iso, l, callback))
-}
-/// Forgets the tasks that have run.
-fn d8_compact_tasks(iso: Iso) needs { Rt } {
-    let old = d8_get(iso, D8_TASKS)
-    let l = iso.empty_fixed_array()
-    for i in d8_get(iso, D8_TASK_START).usmi()..al_len(old) { l = array_list_add(iso, l, al_get(old, i)) }
-    d8_set(iso, D8_TASKS, l)
-    d8_set(iso, D8_TASK_START, SMI_ZERO)
-}
+fn d8_post(iso: Iso, kind: u64, id: Val, context: Val, callback: Val) needs { Rt } { post_task(iso, number_value(d8_get(iso, D8_TASK_ENTRY)).to_u64(), fixed_array_of(iso, [smi_u(kind), id, context, callback])) }
 /// Milliseconds since the shell started
 fn d8_now(iso: Iso) -> f64 needs { Rt } { monotonic_ms() - number_value(d8_get(iso, D8_START_TIME)) }
 
@@ -359,11 +337,12 @@ fn install_shell(iso: Iso, options: u64) needs { Rt } {
     let roots = RootList.new(iso)
     iso.s(ISO_EMBEDDER, roots.address())
     for i in 0..D8_SLOTS { let _ = roots.push(SMI_ZERO) }
-    for slot in [D8_REALMS, D8_REALM_STACK, D8_TASKS, D8_UNHANDLED] { d8_set(iso, slot, iso.empty_fixed_array()) }
+    for slot in [D8_REALMS, D8_REALM_STACK, D8_UNHANDLED] { d8_set(iso, slot, iso.empty_fixed_array()) }
     d8_set(iso, D8_REALM_SHARED, iso.undefined())
     d8_set(iso, D8_OPTIONS, smi_u(options))
     d8_set(iso, D8_START_TIME, new_heap_number(iso, monotonic_ms()))
     let e = entry_id()
+    d8_set(iso, D8_TASK_ENTRY, number_from_u64(iso, Sys.runtime_entry(e, |i, move a| js(i, try d8_task_hook(i, a)))))
     set_message_callback(iso, Sys.runtime_entry(e, |i, move a| d8_message_hook(i, a)))
     set_promise_reject_callback(iso, Sys.runtime_entry(e, |i, move a| d8_promise_reject_hook(i, a)))
     set_console_delegate(iso, Sys.runtime_entry(e, |i, move a| js(i, try d8_console_hook(i, a))))
