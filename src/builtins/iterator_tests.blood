@@ -1,0 +1,163 @@
+/// Tests of Iterator and the iterator helpers by native calls. The expected values are those of Node 26, or of the proposals' texts
+/// for what that Node doesn't have yet.
+namespace v8
+
+/// An iterator that gives 1 to `n` and logs in its property "log": "n" for next, "r" for return. At the value `bad` it throws "bad".
+fn counter_iterator(iso: Iso, n: i32, bad: i32) -> Val needs { Rt } {
+    let e = entry_id()
+    let it = object_create(iso, nc(iso, NC_INITIAL_ITERATOR_PROTOTYPE))
+    for (name, v) in [("i", 0i32), ("n", n), ("bad", bad)] { put(iso, it, name, smi(v)) }
+    put(iso, it, "log", str(iso, ""))
+    put(iso, it, "next", create_builtin_function(iso, str(iso, "next"), Sys.entry(e, |i, a| js(i, try counter_next(i, a.receiver()))), 0, true))
+    put(iso, it, "return", create_builtin_function(iso, str(iso, "return"), Sys.entry(e, |i, a| counter_return(i, a.receiver())), 0, true))
+    it
+}
+fn log_to(i: Iso, it: Val, s: str) needs { Rt } { put(i, it, "log", new_string(i, "${text_of(i, look(i, it, "log"))}$s")) }
+fn counter_next(i: Iso, it: Val) -> Val needs { Rt } fails { JsThrow } {
+    log_to(i, it, "n")
+    let v = look(i, it, "i").smi() + 1
+    if v == look(i, it, "bad").smi() { return fail_with(i, str(i, "bad"))? }
+    if v > look(i, it, "n").smi() { return new_iterator_result(i, i.undefined(), true) }
+    put(i, it, "i", smi(v))
+    new_iterator_result(i, smi(v), false)
+}
+fn counter_return(i: Iso, it: Val) -> Val needs { Rt } {
+    log_to(i, it, "r")
+    new_object(i)
+}
+/// The result shown, or the error, and the log of the iterator.
+fn iterate(iso: Iso, it: Val, name: str, args: [Val]) -> str needs { Rt } {
+    let r = try invoke(iso, it, name, args)
+    let text = if r is .Ok(v) { if is_iterator_helper(v) { to_array_text(iso, v) } else { show(iso, v) } } else { thrown(iso, r) }
+    "$text ${string_text(iso, look(iso, it, "log"))}"
+}
+fn to_array_text(iso: Iso, it: Val) -> str needs { Rt } {
+    let r = try invoke(iso, it, "toArray", [])
+    if r is .Ok(v) { return show(iso, v) }
+    thrown(iso, r)
+}
+fn count_to(iso: Iso, n: i32) -> Val needs { Rt } { counter_iterator(iso, n, 0) }
+/// A function of (value, counter)
+fn sum_function(iso: Iso) -> Val needs { Rt } { create_builtin_function(iso, str(iso, "sum"), Sys.entry(entry_id(), |i, a| smi(a.arg(i, 0).smi() * 10 + a.arg(i, 1).smi())), 2, true) }
+fn odd_function(iso: Iso) -> Val needs { Rt } { create_builtin_function(iso, str(iso, "odd"), Sys.entry(entry_id(), |i, a| i.boolean(a.arg(i, 0).smi() % 2 == 1)), 1, true) }
+fn throwing_function(iso: Iso) -> Val needs { Rt } { create_builtin_function(iso, str(iso, "f"), Sys.entry(entry_id(), |i, a| js(i, try fail_with(i, str(i, "thrown")))), 1, true) }
+
+test "builtins: consuming methods of Iterator.prototype" { provide { std.Unsafe } { provide { Sys } {
+    assert with_realm(3) { iso =>
+        let sum = sum_function(iso)
+        let odd = odd_function(iso)
+        let f = throwing_function(iso)
+        assert iterate(iso, count_to(iso, 3), "toArray", []) == "[1,2,3] nnnn"
+        assert iterate(iso, count_to(iso, 3), "reduce", [sum]) == "123 nnnn" && iterate(iso, count_to(iso, 2), "reduce", [sum, smi(4)]) == "412 nnn"
+        assert iterate(iso, count_to(iso, 0), "reduce", [sum]) == "TypeError: Reduce of a done iterator with no initial value n"
+        assert iterate(iso, count_to(iso, 3), "some", [odd]) == "true nr" && iterate(iso, count_to(iso, 3), "every", [odd]) == "false nnr" && iterate(iso, count_to(iso, 1), "every", [odd]) == "true nn"
+        assert iterate(iso, count_to(iso, 3), "find", [odd]) == "1 nr" && iterate(iso, count_to(iso, 0), "find", [odd]) == "undefined n" && iterate(iso, count_to(iso, 2), "forEach", [sum]) == "undefined nnn"
+        for m in ["reduce", "some", "every", "find", "forEach"] {
+            // No function: closed without a step. A function that throws: closed. An iterator that throws: not closed.
+            assert iterate(iso, count_to(iso, 3), m, [smi(3)]) == "TypeError: number 3 is not a function r"
+            assert iterate(iso, count_to(iso, 3), m, [f, smi(0)]) == "thrown nr"
+            assert iterate(iso, counter_iterator(iso, 3, 1), m, [odd, smi(0)]) == "bad n"
+            let method = look(iso, nc(iso, NC_INITIAL_ITERATOR_PROTOTYPE), m)
+            assert thrown(iso, try call(iso, method, smi(1), [odd])) == "TypeError: Iterator.prototype.$m called on non-object"
+        }
+        assert iterate(iso, count_to(iso, 3), "join", []) == "'1,2,3' nnnn" && iterate(iso, count_to(iso, 2), "join", [str(iso, "--")]) == "'1--2' nnn"
+        assert iterate(iso, count_to(iso, 2), "join", [new_symbol(iso)]) == "TypeError: Cannot convert a Symbol value to a string r"
+        assert iterate(iso, count_to(iso, 3), "includes", [smi(2)]) == "true nnr" && iterate(iso, count_to(iso, 3), "includes", [smi(2), smi(2)]) == "false nnnn"
+        assert iterate(iso, count_to(iso, 3), "includes", [smi(2), new_number(iso, 0.5)]) == "TypeError: skippedElements argument must be undefined or an integer r"
+        assert iterate(iso, count_to(iso, 3), "includes", [smi(2), smi(-1)]) == "RangeError: -1 must be positive r"
+    }
+} } }
+test "builtins: lazy iterator helpers" { provide { std.Unsafe } { provide { Sys } {
+    assert with_realm(3) { iso =>
+        let sum = sum_function(iso)
+        let odd = odd_function(iso)
+        let f = throwing_function(iso)
+        assert iterate(iso, count_to(iso, 3), "map", [sum]) == "[10,21,32] nnnn" && iterate(iso, count_to(iso, 4), "filter", [odd]) == "[1,3] nnnnn"
+        assert iterate(iso, count_to(iso, 3), "take", [smi(2)]) == "[1,2] nnr" && iterate(iso, count_to(iso, 3), "take", [smi(9)]) == "[1,2,3] nnnn" && iterate(iso, count_to(iso, 3), "take", [smi(0)]) == "[] r"
+        assert iterate(iso, count_to(iso, 3), "drop", [smi(2)]) == "[3] nnnn" && iterate(iso, count_to(iso, 3), "drop", [new_number(iso, 1.0 / 0.0)]) == "[] nnnn" && iterate(iso, count_to(iso, 1), "drop", [new_number(iso, 0.9)]) == "[1] nn"
+        assert iterate(iso, count_to(iso, 3), "flatMap", [create_builtin_function(iso, str(iso, "g"), Sys.entry(entry_id(), |i, a| count_to(i, a.arg(i, 0).smi())), 1, true)]) == "[1,1,2,1,2,3] nnnn"
+        assert iterate(iso, count_to(iso, 3), "flatMap", [sum]) == "TypeError: Iterator.prototype.flatMap called on non-object nr" && iterate(iso, count_to(iso, 3), "flatMap", []) == "TypeError: Iterator.prototype.flatMap is not a function r"
+        for m in ["take", "drop"] {
+            assert iterate(iso, count_to(iso, 3), m, [smi(-1)]) == "RangeError: -1 must be positive r" && iterate(iso, count_to(iso, 3), m, []) == "RangeError: undefined must be positive r"
+            assert iterate(iso, count_to(iso, 3), m, [new_symbol(iso)]) == "TypeError: Cannot convert a Symbol value to a number r"
+        }
+        for m in ["map", "filter", "flatMap"] { assert iterate(iso, count_to(iso, 3), m, [f]) == "thrown nr" && iterate(iso, counter_iterator(iso, 3, 2), m, [create_builtin_function(iso, str(iso, "g"), Sys.entry(entry_id(), |i, a| js_array_from(i, [])), 1, true)]) == "bad nn" }
+        // return and running helpers
+        let it = count_to(iso, 3)
+        let h = no_throw(iso, try invoke(iso, it, "map", [sum]))
+        assert look(iso, no_throw(iso, try invoke(iso, h, "return", [])), "done") == iso.boolean(true) && string_text(iso, look(iso, it, "log")) == "r"
+        assert to_array_text(iso, h) == "[]" && string_text(iso, look(iso, it, "log")) == "r"
+        let running = object_create(iso, nc(iso, NC_INITIAL_ITERATOR_PROTOTYPE))
+        put(iso, running, "next", create_builtin_function(iso, str(iso, "next"), Sys.entry(entry_id(), |i, a| js(i, try invoke(i, look(i, a.receiver(), "helper"), "next", []))), 0, true))
+        let own = no_throw(iso, try invoke(iso, running, "take", [smi(3)]))
+        put(iso, running, "helper", own)
+        assert thrown(iso, try invoke(iso, own, "next", [])) == "TypeError: Generator is already running"
+        assert thrown(iso, try call(iso, look(iso, h, "next"), it, [])) == "TypeError: Method Iterator Helper.prototype.next called on incompatible receiver [object Object]"
+        assert text_of(iso, no_throw(iso, try to_string(iso, h))) == "[object Iterator Helper]"
+    }
+} } }
+fn iterator_static(iso: Iso, name: str, args: [Val]) -> str needs { Rt } {
+    let r = try invoke(iso, nc(iso, NC_INITIAL_ITERATOR_FUNCTION), name, args)
+    if r is .Ok(v) { return if name == "from" { drain(iso, v) } else { to_array_text(iso, v) } }
+    thrown(iso, r)
+}
+fn options(iso: Iso, mode: str, padding: Val) -> Val needs { Rt } {
+    let o = new_object(iso)
+    put(iso, o, "mode", str(iso, mode))
+    if padding != NO_VAL { put(iso, o, "padding", padding) }
+    o
+}
+fn log_of(iso: Iso, o: Val) -> str needs { Rt } { string_text(iso, look(iso, o, "log")) }
+test "builtins: Iterator.from, concat and zip" { provide { std.Unsafe } { provide { Sys } {
+    assert with_realm(3) { iso =>
+        let f = nc(iso, NC_INITIAL_ITERATOR_FUNCTION)
+        assert iterator_static(iso, "from", [str(iso, "ab")]) == "['a','b']" || !is_callable(no_throw(iso, try get_named(iso, str(iso, "ab"), iso.root(R_ITERATOR_SYMBOL))))
+        assert iterator_static(iso, "from", [array(iso, [1, 2])]) == "[1,2]" && iterator_static(iso, "from", [smi(5)]) == "TypeError: Iterator.from called on non-object"
+        let it = count_to(iso, 2)
+        assert no_throw(iso, try invoke(iso, f, "from", [it])) == it
+        force_set_prototype(iso, it, iso.null())
+        let w = no_throw(iso, try invoke(iso, f, "from", [it]))
+        assert w != it && to_array_text(iso, w) == "[1,2]" && is_js_receiver(no_throw(iso, try invoke(iso, w, "return", []))) && log_of(iso, it) == "nnnr"
+        assert iterator_static(iso, "concat", [array(iso, [1, 2]), array(iso, []), array(iso, [3])]) == "[1,2,3]" && iterator_static(iso, "concat", []) == "[]" && iterator_static(iso, "concat", [smi(1)]) == "TypeError: Iterator.concat called on non-object"
+        // zip in its three modes
+        let a = array(iso, [1, 2, 3])
+        let b = array(iso, [4])
+        let two = values(iso, [a, b])
+        assert iterator_static(iso, "zip", [two]) == "[[1,4]]" && iterator_static(iso, "zip", [two, options(iso, "longest", NO_VAL)]) == "[[1,4],[2,undefined],[3,undefined]]"
+        assert iterator_static(iso, "zip", [two, options(iso, "longest", array(iso, [8, 9]))]) == "[[1,4],[2,9],[3,9]]" && iterator_static(iso, "zip", [two, options(iso, "strict", NO_VAL)]) == "TypeError: Iterators passed to Iterator.zip in 'strict' mode must have the same length"
+        assert iterator_static(iso, "zip", [values(iso, [a, a]), options(iso, "strict", NO_VAL)]) == "[[1,1],[2,2],[3,3]]" && iterator_static(iso, "zip", [two, options(iso, "x", NO_VAL)]).starts_with("TypeError: ")
+        let x = count_to(iso, 5)
+        let y = count_to(iso, 1)
+        let z = count_to(iso, 5)
+        assert iterator_static(iso, "zip", [values(iso, [x, y, z])]) == "[[1,1,1]]" && log_of(iso, x) == "nnr" && log_of(iso, y) == "nn" && log_of(iso, z) == "nr"
+        let u = count_to(iso, 5)
+        assert iterator_static(iso, "zip", [values(iso, [u, counter_iterator(iso, 5, 2)])]) == "bad" && log_of(iso, u) == "nnr"
+        assert iterator_static(iso, "zip", [values(iso, [u, smi(1)])]) == "TypeError: 1 is not iterable" && log_of(iso, u) == "nnrr"
+        let o = new_object(iso)
+        put(iso, o, "p", a)
+        put(iso, o, "q", b)
+        put(iso, o, "none", iso.undefined())
+        let keyed = no_throw(iso, try invoke(iso, no_throw(iso, try invoke(iso, f, "zipKeyed", [o])), "toArray", []))
+        assert js_array_len(keyed) == 1 && joined(iso, no_throw(iso, try own_property_keys(iso, element(iso, keyed, 0)))) == "p,q" && look(iso, element(iso, keyed, 0), "q") == smi(4) && map_prototype(element(iso, keyed, 0).map()) == iso.null()
+        // The constructor and the accessors that make up for a mistake of the web
+        assert thrown(iso, try call(iso, f, iso.undefined(), [])) == "TypeError: Constructor Iterator requires 'new'" && thrown(iso, try construct(iso, f, [], f)) == "TypeError: Abstract class Iterator not directly constructable"
+        let p = instance_prototype(f)
+        assert look(iso, p, "constructor") == f && thrown(iso, try set_property(iso, p, key(iso, "constructor"), smi(1), .Throw)) == "TypeError: Cannot assign to read only property 'constructor' of object '[object Object]'"
+        put(iso, x, "constructor", smi(1))
+        assert look(iso, x, "constructor") == smi(1) && look(iso, p, "constructor") == f && no_throw(iso, try has_own_property(iso, x, key(iso, "constructor")))
+    }
+} } }
+test "builtins: chunks and windows" { provide { std.Unsafe } { provide { Sys } {
+    let made = new_isolate_with_flags(["--js-iterator-chunking", "--gc-interval=3", "--verify-heap"])
+    assert made is .Ok(_)
+    if made is .Ok(r) {
+        let iso = r.0
+        let _ = create_environment(iso)
+        assert iterate(iso, count_to(iso, 5), "chunks", [smi(2)]) == "[[1,2],[3,4],[5]] nnnnnn" && iterate(iso, count_to(iso, 4), "chunks", [smi(2)]) == "[[1,2],[3,4]] nnnnn"
+        assert iterate(iso, count_to(iso, 4), "windows", [smi(1)]) == "[[1],[2],[3],[4]] nnnnn" && iterate(iso, count_to(iso, 5), "windows", [smi(3)]) == "[[1,2,3],[2,3,4],[3,4,5]] nnnnnn"
+        assert iterate(iso, count_to(iso, 2), "windows", [smi(3)]) == "[] nnn" && iterate(iso, count_to(iso, 2), "windows", [smi(3), str(iso, "allow-partial")]) == "[[1,2]] nnn"
+        assert iterate(iso, count_to(iso, 2), "chunks", [smi(0)]) == "RangeError: Iterator.prototype.chunks: chunkSize must be between 1 and 2**32-1 r"
+        assert iterate(iso, count_to(iso, 2), "windows", [str(iso, "1")]) == "TypeError: windowSize must be an integer r"
+        iso.dispose()
+    }
+} } }

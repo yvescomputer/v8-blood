@@ -1,0 +1,162 @@
+/// The array methods that call a function for the elements.
+/// Port of V8 src/builtins/array-every.tq, array-filter.tq, array-find.tq, array-findindex.tq, array-findlast.tq, array-findlastindex.tq,
+/// array-foreach.tq, array-map.tq, array-reduce.tq, array-reduce-right.tq and array-some.tq
+///
+/// V8 has a loop for fast arrays and one that continues when the array stops being fast. Here one loop loads each element in the way that
+/// is possible at that point: as long as the array is fast, nothing can tell the difference.
+namespace v8
+
+/// What the methods start with: the object, its length, the function, and `this` for the function.
+@derive(Copy)
+struct ElementCalls { o: Val, n: u64, f: Val, this: Val, fast: FastMap }
+
+fn element_calls(iso: Iso, a: Args, method: str) -> ElementCalls needs { Rt } fails { JsThrow } {
+    require_object_coercible(iso, a.receiver(), method)?
+    let o = to_object(iso, a.receiver(), NO_VAL)?
+    let n = array_like_length(iso, o)?
+    let f = a.arg(iso, 0)
+    if !is_callable(f) { return throw_called_non_callable<ElementCalls>(iso, f)? }
+    ElementCalls { o: o, n: n, f: f, this: a.arg(iso, 1), fast: fast_map(iso, o) }
+}
+/// The element, or the hole if there is no such property.
+fn ElementCalls.load(c: ElementCalls, iso: Iso, k: u64) -> Val needs { Rt } fails { JsThrow } {
+    if c.fast.holds(iso, c.o) { return fast_element(iso, c.o, k) }
+    if has_at(iso, c.o, k)? { get_at(iso, c.o, k)? } else { iso.the_hole() }
+}
+/// The element, for the methods that visit missing ones as undefined.
+fn ElementCalls.load_or_undefined(c: ElementCalls, iso: Iso, k: u64) -> Val needs { Rt } fails { JsThrow } {
+    if !c.fast.holds(iso, c.o) { return get_at(iso, c.o, k)? }
+    let v = fast_element(iso, c.o, k)
+    if v == iso.the_hole() { iso.undefined() } else { v }
+}
+fn ElementCalls.run(c: ElementCalls, iso: Iso, v: Val, k: u64) -> Val needs { Rt } fails { JsThrow } { call(iso, c.f, c.this, [v, number_from_u64(iso, k), c.o])? }
+fn ElementCalls.run_test(c: ElementCalls, iso: Iso, v: Val, k: u64) -> bool needs { Rt } fails { JsThrow } { boolean_value(iso, c.run(iso, v, k)?) }
+
+/// https://tc39.es/ecma262/#sec-array.prototype.foreach
+fn array_for_each(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let c = element_calls(iso, a, "Array.prototype.forEach")?
+    for k in 0..c.n {
+        let v = c.load(iso, k)?
+        if v != iso.the_hole() { let _ = c.run(iso, v, k)? }
+    }
+    iso.undefined()
+}
+/// https://tc39.es/ecma262/#sec-array.prototype.every
+fn array_every(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let c = element_calls(iso, a, "Array.prototype.every")?
+    for k in 0..c.n {
+        let v = c.load(iso, k)?
+        if v != iso.the_hole() && !c.run_test(iso, v, k)? { return iso.boolean(false) }
+    }
+    iso.boolean(true)
+}
+/// https://tc39.es/ecma262/#sec-array.prototype.some
+fn array_some(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let c = element_calls(iso, a, "Array.prototype.some")?
+    for k in 0..c.n {
+        let v = c.load(iso, k)?
+        if v != iso.the_hole() && c.run_test(iso, v, k)? { return iso.boolean(true) }
+    }
+    iso.boolean(false)
+}
+/// https://tc39.es/ecma262/#sec-array.prototype.find
+fn array_find(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let c = element_calls(iso, a, "Array.prototype.find")?
+    for k in 0..c.n {
+        let v = c.load_or_undefined(iso, k)?
+        if c.run_test(iso, v, k)? { return v }
+    }
+    iso.undefined()
+}
+/// https://tc39.es/ecma262/#sec-array.prototype.findindex
+fn array_find_index(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let c = element_calls(iso, a, "Array.prototype.findIndex")?
+    for k in 0..c.n {
+        let v = c.load_or_undefined(iso, k)?
+        if c.run_test(iso, v, k)? { return number_from_u64(iso, k) }
+    }
+    smi(-1)
+}
+/// https://tc39.es/ecma262/#sec-array.prototype.findlast
+fn array_find_last(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let c = element_calls(iso, a, "Array.prototype.findLast")?
+    let k = c.n
+    while k > 0 {
+        k -= 1
+        let v = c.load_or_undefined(iso, k)?
+        if c.run_test(iso, v, k)? { return v }
+    }
+    iso.undefined()
+}
+/// https://tc39.es/ecma262/#sec-array.prototype.findlastindex
+fn array_find_last_index(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let c = element_calls(iso, a, "Array.prototype.findLastIndex")?
+    let k = c.n
+    while k > 0 {
+        k -= 1
+        let v = c.load_or_undefined(iso, k)?
+        if c.run_test(iso, v, k)? { return number_from_u64(iso, k) }
+    }
+    smi(-1)
+}
+/// https://tc39.es/ecma262/#sec-array.prototype.filter
+fn array_filter(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let c = element_calls(iso, a, "Array.prototype.filter")?
+    let r = array_species_create(iso, c.o, 0)?
+    let to: u64 = 0
+    for k in 0..c.n {
+        let v = c.load(iso, k)?
+        if v == iso.the_hole() || !c.run_test(iso, v, k)? { continue }
+        create_at(iso, r, to, v)?
+        to += 1
+    }
+    r
+}
+/// https://tc39.es/ecma262/#sec-array.prototype.map
+fn array_map(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let c = element_calls(iso, a, "Array.prototype.map")?
+    if is_protector_intact(iso, R_ARRAY_SPECIES_PROTECTOR) && is_fast_array(iso, a.receiver()) && c.n <= FIXED_ARRAY_MAX_LENGTH {
+        // FastArrayMap: the results become an array with the kind that fits them.
+        let results = new_fixed_array_with_holes(iso, c.n)
+        for k in 0..c.n {
+            let v = c.load(iso, k)?
+            if v != iso.the_hole() { fa_set(iso, results, k, c.run(iso, v, k)?) }
+        }
+        return array_of_values(iso, results, c.n)
+    }
+    let r = array_species_create(iso, c.o, c.n)?
+    for k in 0..c.n {
+        let v = c.load(iso, k)?
+        if v != iso.the_hole() {
+            let mapped = c.run(iso, v, k)?
+            create_at(iso, r, k, mapped)?
+        }
+    }
+    r
+}
+/// https://tc39.es/ecma262/#sec-array.prototype.reduce
+fn array_reduce(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let c = element_calls(iso, a, "Array.prototype.reduce")?
+    let accumulator = if a.count() > 1 { a.arg(iso, 1) } else { iso.the_hole() }
+    for k in 0..c.n { accumulator = c.reduce_step(iso, accumulator, k)? }
+    if accumulator == iso.the_hole() { return type_error<Val>(iso, .ReduceNoInitial, [])? }
+    accumulator
+}
+/// https://tc39.es/ecma262/#sec-array.prototype.reduceright
+fn array_reduce_right(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let c = element_calls(iso, a, "Array.prototype.reduceRight")?
+    let accumulator = if a.count() > 1 { a.arg(iso, 1) } else { iso.the_hole() }
+    let k = c.n
+    while k > 0 {
+        k -= 1
+        accumulator = c.reduce_step(iso, accumulator, k)?
+    }
+    if accumulator == iso.the_hole() { return type_error<Val>(iso, .ReduceNoInitial, [])? }
+    accumulator
+}
+fn ElementCalls.reduce_step(c: ElementCalls, iso: Iso, accumulator: Val, k: u64) -> Val needs { Rt } fails { JsThrow } {
+    let v = c.load(iso, k)?
+    if v == iso.the_hole() { return accumulator }
+    if accumulator == iso.the_hole() { return v }
+    call(iso, c.f, iso.undefined(), [accumulator, v, number_from_u64(iso, k), c.o])?
+}

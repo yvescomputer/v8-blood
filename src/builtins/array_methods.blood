@@ -1,0 +1,357 @@
+/// The array methods that copy, move and replace elements.
+/// Port of V8 src/builtins/array-at.tq, array-copywithin.tq, array-from.tq, array-lastindexof.tq, array-reverse.tq, array-slice.tq,
+/// array-splice.tq, array-to-reversed.tq, array-to-spliced.tq, array-unshift.tq and array-with.tq
+namespace v8
+
+/// ConvertRelativeIndex: None if it is out of bounds
+fn array_position(x: f64, n: u64) -> Option<u64> {
+    let i = if x >= 0.0 { x } else { n.to_f64() + x }
+    if i < 0.0 || i >= n.to_f64() { .None } else { .Some(i.to_u64()) }
+}
+/// https://tc39.es/ecma262/#sec-array.prototype.at
+fn array_at(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let o = to_object(iso, a.receiver(), NO_VAL)?
+    let n = array_like_length(iso, o)?
+    match array_position(integer_argument(iso, a.arg(iso, 0))?, n) {
+        .Some(k) => get_at(iso, o, k)?,
+        .None => iso.undefined(),
+    }
+}
+/// https://tc39.es/ecma262/#sec-array.prototype.with
+fn array_with(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let o = to_object(iso, a.receiver(), NO_VAL)?
+    let n = array_like_length(iso, o)?
+    let index = a.arg(iso, 0)
+    let v = a.arg(iso, 1)
+    let at = match array_position(integer_argument(iso, index)?, n) {
+        .Some(k) => k,
+        .None => return range_error<Val>(iso, .Invalid, [new_string(iso, "index"), index])?,
+    }
+    if is_fast_extensible_array(iso, o) && is_fast_packed_kind(js_elements_kind(o)) && n <= js_array_len(o) {
+        let r = extract_fast_array(iso, o, 0, n)
+        let _ = create_data_property(iso, r, key_of_index(at), v, .Throw)?
+        return r
+    }
+    let r = array_create(iso, n)?
+    for k in 0..n {
+        let x = if k == at { v } else { get_at(iso, o, k)? }
+        create_at(iso, r, k, x)?
+    }
+    r
+}
+/// https://tc39.es/ecma262/#sec-array.prototype.copyWithin
+fn array_copy_within(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let o = to_object(iso, a.receiver(), NO_VAL)?
+    let n = array_like_length(iso, o)?
+    let to = clamp_relative(integer_argument(iso, a.arg(iso, 0))?, n)
+    let from = clamp_relative(integer_argument(iso, a.arg(iso, 1))?, n)
+    let end = relative_index(iso, a.arg(iso, 2), n, n)?
+    if end <= from || to >= n { return o }
+    let count = std.num.min(end - from, n - to)
+    // TryFastArrayCopyWithin
+    if is_fast_extensible_array(iso, o) && std.num.max(to, from) + count <= js_array_len(o) {
+        ensure_writable_elements(iso, o)
+        move_elements(iso, js_elements(o), to, from, count)
+        return o
+    }
+    let backwards = from < to && to < from + count
+    for i in 0..count {
+        let k = if backwards { count - 1 - i } else { i }
+        move_property(iso, o, from + k, to + k)?
+    }
+    o
+}
+/// https://tc39.es/ecma262/#sec-array.prototype.lastIndexOf
+fn array_last_index_of(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let o = to_object(iso, a.receiver(), NO_VAL)?
+    let n = array_like_length(iso, o)?
+    if n == 0 { return smi(-1) }
+    // GetFromIndex
+    let start = if a.count() < 2 { n.to_f64() - 1.0 } else { integer_argument(iso, a.arg(iso, 1))? }
+    if start < 0.0 {
+        start += n.to_f64()
+        if start < 0.0 { return smi(-1) }
+    }
+    let v = a.arg(iso, 0)
+    let k = if start >= (n - 1).to_f64() { n } else { start.to_u64() + 1 }
+    let fast = is_fast_array(iso, o)
+    while k > 0 {
+        k -= 1
+        if fast {
+            // Comparing has no side effects.
+            let x = fast_element(iso, o, k)
+            if x != iso.the_hole() && strict_equals(v, x) { return smi_u(k) }
+        } else if has_at(iso, o, k)? && strict_equals(v, get_at(iso, o, k)?) { return number_from_u64(iso, k) }
+    }
+    smi(-1)
+}
+/// https://tc39.es/ecma262/#sec-array.prototype.reverse
+fn array_reverse(iso: Iso, receiver: Val) -> Val needs { Rt } fails { JsThrow } {
+    if is_fast_extensible_array(iso, receiver) {
+        ensure_writable_elements(iso, receiver)
+        let e = js_elements(receiver)
+        let n = js_array_len(receiver)
+        let double = instance_type(e) == FIXED_DOUBLE_ARRAY_TYPE
+        for i in 0..n / 2 {
+            let j = n - 1 - i
+            if double {
+                let x = fda_bits(e, i)
+                fda_set_bits(e, i, fda_bits(e, j))
+                fda_set_bits(e, j, x)
+            } else {
+                let x = fa_get(e, i)
+                fa_set(iso, e, i, fa_get(e, j))
+                fa_set(iso, e, j, x)
+            }
+        }
+        return receiver
+    }
+    // GenericArrayReverse
+    let o = to_object(iso, receiver, NO_VAL)?
+    let n = array_like_length(iso, o)?
+    for lower in 0..n / 2 {
+        let upper = n - 1 - lower
+        let lower_value = iso.undefined()
+        let upper_value = iso.undefined()
+        let lower_exists = has_at(iso, o, lower)?
+        if lower_exists { lower_value = get_at(iso, o, lower)? }
+        let upper_exists = has_at(iso, o, upper)?
+        if upper_exists { upper_value = get_at(iso, o, upper)? }
+        if upper_exists { set_at(iso, o, lower, upper_value)? } else if lower_exists { delete_at(iso, o, lower)? }
+        if lower_exists { set_at(iso, o, upper, lower_value)? } else if upper_exists { delete_at(iso, o, upper)? }
+    }
+    o
+}
+/// https://tc39.es/ecma262/#sec-array.prototype.toreversed
+fn array_to_reversed(iso: Iso, receiver: Val) -> Val needs { Rt } fails { JsThrow } {
+    if is_fast_extensible_array(iso, receiver) {
+        let n = js_array_len(receiver)
+        let e = js_elements(receiver)
+        if js_elements_kind(receiver) == PACKED_DOUBLE_ELEMENTS && n > 0 {
+            let r = new_js_array(iso, PACKED_DOUBLE_ELEMENTS, n, n)
+            for i in 0..n { fda_set_bits(js_elements(r), i, fda_bits(e, n - 1 - i)) }
+            return r
+        }
+        let values = new_fixed_array(iso, n)
+        for i in 0..n {
+            let v = store_get(iso, e, n - 1 - i)
+            if v != iso.the_hole() { fa_set(iso, values, i, v) }
+        }
+        return new_js_array_with_elements(iso, values, if js_elements_kind(receiver) == PACKED_SMI_ELEMENTS || n == 0 { PACKED_SMI_ELEMENTS } else { PACKED_ELEMENTS }, n)
+    }
+    let o = to_object(iso, receiver, NO_VAL)?
+    let n = array_like_length(iso, o)?
+    let r = array_create(iso, n)?
+    for k in 0..n {
+        let v = get_at(iso, o, n - k - 1)?
+        create_at(iso, r, k, v)?
+    }
+    r
+}
+/// https://tc39.es/ecma262/#sec-array.prototype.slice
+fn array_slice(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let o = to_object(iso, a.receiver(), NO_VAL)?
+    let n = array_like_length(iso, o)?
+    let start = clamp_relative(integer_argument(iso, a.arg(iso, 0))?, n)
+    let end = relative_index(iso, a.arg(iso, 1), n, n)?
+    let count = if end > start { end - start } else { 0 }
+    // HandleFastSlice
+    if is_fast_array_for_copy(iso, o) { if start + count <= js_array_len(o) { return extract_fast_array(iso, o, start, count) } } else if has_type(o, JS_ARGUMENTS_OBJECT_TYPE) {
+        let r = slice_arguments(iso, o, start, count)
+        if r != NO_VAL { return r }
+    }
+    let r = array_species_create(iso, o, count)?
+    for i in 0..count { if has_at(iso, o, start + i)? {
+        let v = get_at(iso, o, start + i)?
+        create_at(iso, r, i, v)?
+    } }
+    set_length_property(iso, r, count)?
+    r
+}
+/// HandleSimpleArgumentsSlice and HandleFastAliasedSloppyArgumentsSlice: NO_VAL if the arguments object was changed.
+fn slice_arguments(iso: Iso, o: Val, start: u64, count: u64) -> Val needs { Rt } {
+    let m = o.map()
+    if m != nc(iso, NC_STRICT_ARGUMENTS_MAP) && m != nc(iso, NC_SLOPPY_ARGUMENTS_MAP) && m != nc(iso, NC_FAST_ALIASED_ARGUMENTS_MAP) { return NO_VAL }
+    let e = js_elements(o)
+    if start + count > fa_len(if m == nc(iso, NC_FAST_ALIASED_ARGUMENTS_MAP) { sloppy_arguments(e) } else { e }) { return NO_VAL }
+    let values = new_fixed_array_with_holes(iso, count)
+    for i in 0..count {
+        let entry = element_entry(iso, o, start + i)
+        if entry == NOT_FOUND { return NO_VAL }
+        fa_set(iso, values, i, element_get(iso, o, entry))
+    }
+    new_js_array_with_elements(iso, values, HOLEY_ELEMENTS, count)
+}
+
+/// The arguments of splice and toSpliced: where to start, and how many elements go.
+@derive(Copy)
+struct SpliceRange { n: u64, start: u64, deleted: u64, inserted: u64 }
+fn splice_range(iso: Iso, a: Args, n: u64) -> SpliceRange needs { Rt } fails { JsThrow } {
+    let start = clamp_relative(integer_argument(iso, a.arg(iso, 0))?, n)
+    let deleted: u64 = 0
+    if a.count() == 1 { deleted = n - start } else if a.count() > 1 {
+        let x = integer_argument(iso, a.arg(iso, 1))?
+        deleted = if x <= 0.0 { 0 } else if x >= (n - start).to_f64() { n - start } else { x.to_u64() }
+    }
+    let s = SpliceRange { n: n, start: start, deleted: deleted, inserted: if a.count() > 2 { a.count() - 2 } else { 0 } }
+    if n - s.deleted + s.inserted > MAX_SAFE_LENGTH { return type_error<SpliceRange>(iso, .InvalidArrayLength, [])? }
+    s
+}
+/// https://tc39.es/ecma262/#sec-array.prototype.splice
+fn array_splice(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let o = to_object(iso, a.receiver(), NO_VAL)?
+    let n = array_like_length(iso, o)?
+    let s = splice_range(iso, a, n)?
+    let new_len = n - s.deleted + s.inserted
+    if is_fast_array_for_copy(iso, o) && is_array_pushable(iso, o) && js_array_len(o) == n && new_len <= FIXED_ARRAY_MAX_LENGTH { return fast_splice(iso, a, o, s)? }
+    // SlowSplice
+    let r = array_species_create(iso, o, s.deleted)?
+    for k in 0..s.deleted { if has_at(iso, o, s.start + k)? {
+        let v = get_at(iso, o, s.start + k)?
+        create_at(iso, r, k, v)?
+    } }
+    set_length_property(iso, r, s.deleted)?
+    if s.inserted < s.deleted {
+        // HandleForwardCase
+        for k in s.start..n - s.deleted { move_property(iso, o, k + s.deleted, k + s.inserted)? }
+        let k = n
+        while k > new_len {
+            delete_at(iso, o, k - 1)?
+            k -= 1
+        }
+    } else if s.inserted > s.deleted {
+        // HandleBackwardCase
+        let k = n - s.deleted
+        while k > s.start {
+            move_property(iso, o, k + s.deleted - 1, k + s.inserted - 1)?
+            k -= 1
+        }
+    }
+    for i in 0..s.inserted { set_at(iso, o, s.start + i, a.arg(iso, i + 2))? }
+    set_length_property(iso, o, new_len)?
+    r
+}
+/// FastArraySplice
+fn fast_splice(iso: Iso, a: Args, o: Val, s: SpliceRange) -> Val needs { Rt } fails { JsThrow } {
+    let values = a.rest(2)
+    ensure_can_contain(iso, o, values, true)
+    let kind = js_elements_kind(o)
+    let removed = extract_fast_array(iso, o, s.start, s.deleted)
+    let new_len = s.n - s.deleted + s.inserted
+    if new_len == 0 {
+        set_elements(iso, o, iso.empty_fixed_array())
+        store_init(o, JS_ARRAY_LENGTH, SMI_ZERO)
+        return removed
+    }
+    if is_smi_or_object_kind(kind) { ensure_writable_elements(iso, o) }
+    let e = js_elements(o)
+    let rest = s.n - s.start - s.deleted
+    if new_len > fa_len(e) {
+        let grown = new_array_storage(iso, kind, std.num.min(new_elements_capacity(new_len), FIXED_ARRAY_MAX_LENGTH))
+        if s.n > 0 {
+            copy_elements(iso, e, kind, 0, grown, 0, s.start)
+            copy_elements(iso, e, kind, s.start + s.deleted, grown, s.start + s.inserted, rest)
+        }
+        set_elements(iso, o, grown)
+        e = grown
+    } else if s.inserted != s.deleted {
+        move_elements(iso, e, s.start + s.inserted, s.start + s.deleted, rest)
+        if new_len < s.n { fill_store_holes(iso, e, new_len, s.n) }
+    }
+    for i in 0..values.len() { if is_double_kind(kind) { fda_set_value(iso, e, s.start + i, values[i]) } else { fa_set(iso, e, s.start + i, values[i]) } }
+    store_init(o, JS_ARRAY_LENGTH, smi_u(new_len))
+    removed
+}
+/// https://tc39.es/ecma262/#sec-array.prototype.tospliced
+fn array_to_spliced(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let o = to_object(iso, a.receiver(), NO_VAL)?
+    let n = array_like_length(iso, o)?
+    let s = splice_range(iso, a, n)?
+    let new_len = n - s.deleted + s.inserted
+    if new_len == 0 { return array_create(iso, 0)? }
+    let kind = js_elements_kind(o)
+    if new_len <= MAX_FAST_ARRAY_LENGTH && is_fast_extensible_array(iso, o) && is_fast_packed_kind(kind) && n <= js_array_len(o) {
+        // CopyFastPackedArrayForToSpliced: the values that are inserted can change the kind.
+        let r = new_js_array(iso, kind, s.start, new_len)
+        copy_elements(iso, js_elements(o), kind, 0, js_elements(r), 0, s.start)
+        if s.inserted > 0 { let _ = array_push(iso, r, a.rest(2))? }
+        if fa_len(js_elements(r)) < new_len { grow_and_convert(iso, r, js_elements_kind(r), new_len)? }
+        copy_elements(iso, js_elements(o), kind, s.start + s.deleted, js_elements(r), s.start + s.inserted, n - s.start - s.deleted)
+        store_init(r, JS_ARRAY_LENGTH, smi_u(new_len))
+        return r
+    }
+    let r = array_create(iso, new_len)?
+    for i in 0..new_len {
+        let v = if i < s.start { get_at(iso, o, i)? } else if i < s.start + s.inserted { a.arg(iso, i - s.start + 2) } else { get_at(iso, o, i - s.inserted + s.deleted)? }
+        create_at(iso, r, i, v)?
+    }
+    r
+}
+/// https://tc39.es/ecma262/#sec-array.prototype.unshift
+fn array_unshift_builtin(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let count = a.count()
+    if is_fast_extensible_array(iso, a.receiver()) && is_array_pushable(iso, a.receiver()) { return smi_u(if count == 0 { js_array_len(a.receiver()) } else { array_unshift(iso, a.receiver(), a.rest(0))? }) }
+    // GenericArrayUnshift
+    let o = to_object(iso, a.receiver(), NO_VAL)?
+    let n = array_like_length(iso, o)?
+    if count > 0 {
+        if n + count > MAX_SAFE_LENGTH { return type_error<Val>(iso, .InvalidArrayLength, [])? }
+        let k = n
+        while k > 0 {
+            move_property(iso, o, k - 1, k + count - 1)?
+            k -= 1
+        }
+        for i in 0..count { set_at(iso, o, i, a.arg(iso, i))? }
+    }
+    set_length_property(iso, o, n + count)?
+    number_from_u64(iso, n + count)
+}
+
+/// https://tc39.es/ecma262/#sec-array.from
+fn array_from(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let c = a.receiver()
+    let items = a.arg(iso, 0)
+    let map = a.arg(iso, 1)
+    let this = a.arg(iso, 2)
+    let plain = c == nc(iso, NC_ARRAY_FUNCTION)
+    // FastIterableToList
+    if a.count() == 1 && plain && is_fast_array_without_custom_iteration(iso, items) {
+        let kind = js_elements_kind(items)
+        if is_fast_packed_kind(kind) { return extract_fast_array(iso, items, 0, js_array_len(items)) }
+        return iterable_to_list_with_symbol_lookup(iso, items)?.to_js_array(iso)
+    }
+    let mapping = map != iso.undefined()
+    if mapping && !is_callable(map) { return throw_called_non_callable<Val>(iso, map)? }
+    if is_null_or_undefined(iso, items) { return throw_iterator_error<Val>(iso, items)? }
+    let method = get_named(iso, items, iso.root(R_ITERATOR_SYMBOL))?
+    if !is_null_or_undefined(iso, method) {
+        if !is_callable(method) { return type_error<Val>(iso, .FirstArgumentIteratorSymbolNonCallable, [new_string(iso, "%Array%.from")])? }
+        let r = if is_constructor(c) { construct(iso, c, [], c)? } else { array_create(iso, 0)? }
+        let it = get_iterator_with(iso, items, method)?
+        let k: u64 = 0
+        while true {
+            let v = iterator_step_value(iso, it)?
+            if v == NO_VAL { break }
+            let added = try add_from_iterator(iso, r, k, v, map, this)
+            if added is .Err(_) { return iterator_close_on_exception<Val>(iso, it.object)? }
+            k += 1
+        }
+        set_length_property(iso, r, k)?
+        return r
+    }
+    let o = to_object(iso, items, NO_VAL)?
+    let n = array_like_length(iso, o)?
+    let r = if is_constructor(c) && !(plain && n <= MAX_FAST_ARRAY_LENGTH) { construct(iso, c, [number_from_u64(iso, n)], c)? } else if plain { array_create(iso, 0)? } else { array_create(iso, n)? }
+    for k in 0..n {
+        let v = get_at(iso, o, k)?
+        if mapping { v = call(iso, map, this, [v, number_from_u64(iso, k)])? }
+        create_at(iso, r, k, v)?
+    }
+    set_length_property(iso, r, n)?
+    r
+}
+/// The part of the loop of Array.from that closes the iterator if it throws.
+fn add_from_iterator(iso: Iso, r: Val, k: u64, v: Val, map: Val, this: Val) needs { Rt } fails { JsThrow } {
+    let mapped = if map == iso.undefined() { v } else { call(iso, map, this, [v, number_from_u64(iso, k)])? }
+    create_at(iso, r, k, mapped)?
+}

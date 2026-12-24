@@ -1,44 +1,600 @@
-/// The builtins of Array: so far Array.prototype.forEach, which shows how a builtin calls back into JavaScript.
-/// Port of parts of V8 src/builtins/array-foreach.tq, and of FastJSArray in src/builtins/cast.tq
+/// The Array constructor, the array methods that V8 has in C++, searching, array iterators, and what all array builtins share.
+/// Port of V8 src/builtins/builtins-array.cc, src/builtins/builtins-array-gen.cc, src/builtins/array.tq, src/builtins/array-concat.tq,
+/// src/builtins/array-isarray.tq, src/builtins/array-of.tq, Runtime_NewArray, Runtime_ArrayIncludes_Slow and Runtime_ArrayIndexOf of
+/// src/runtime/runtime-array.cc, and FastJSArray of src/builtins/cast.tq
 namespace v8
 
 pub fn install_array_builtins(iso: Iso, native: Val, global: Val) needs { Rt } {
     let e = entry_id()
-    let prototype = ctx_get(native, NC_INITIAL_ARRAY_PROTOTYPE)
-    let _ = install_function(iso, prototype, "forEach", Sys.entry(e, |i, a| js(i, try array_for_each(i, a))), 1, false)
+    let array = ctx_get(native, NC_ARRAY_FUNCTION)
+    set_builtin_code(iso, array, Sys.entry(e, |i, a| js(i, try array_constructor(i, a))))
+    install_species_getter(iso, array)
+    let _ = install_function(iso, array, "isArray", Sys.entry(e, |i, a| js(i, try array_is_array(i, a.arg(i, 0)))), 1, true)
+    let _ = install_function(iso, array, "from", Sys.entry(e, |i, a| js(i, try array_from(i, a))), 1, false)
+    ctx_set(iso, native, NC_ARRAY_FROM_ASYNC, install_function(iso, array, "fromAsync", Sys.entry(e, |i, a| js(i, try array_from_async(i, a))), 1, false))
+    let _ = install_function(iso, array, "of", Sys.entry(e, |i, a| js(i, try array_of(i, a))), 0, false)
+
+    let p = ctx_get(native, NC_INITIAL_ARRAY_PROTOTYPE)
+    let _ = install_function(iso, p, "at", Sys.entry(e, |i, a| js(i, try array_at(i, a))), 1, true)
+    let _ = install_function(iso, p, "concat", Sys.entry(e, |i, a| js(i, try array_concat_builtin(i, a))), 1, false)
+    let _ = install_function(iso, p, "copyWithin", Sys.entry(e, |i, a| js(i, try array_copy_within(i, a))), 2, false)
+    let _ = install_function(iso, p, "fill", Sys.entry(e, |i, a| js(i, try array_fill_builtin(i, a))), 1, false)
+    let _ = install_function(iso, p, "find", Sys.entry(e, |i, a| js(i, try array_find(i, a))), 1, false)
+    let _ = install_function(iso, p, "findIndex", Sys.entry(e, |i, a| js(i, try array_find_index(i, a))), 1, false)
+    let _ = install_function(iso, p, "findLast", Sys.entry(e, |i, a| js(i, try array_find_last(i, a))), 1, false)
+    let _ = install_function(iso, p, "findLastIndex", Sys.entry(e, |i, a| js(i, try array_find_last_index(i, a))), 1, false)
+    let _ = install_function(iso, p, "lastIndexOf", Sys.entry(e, |i, a| js(i, try array_last_index_of(i, a))), 1, false)
+    let _ = install_function(iso, p, "pop", Sys.entry(e, |i, a| js(i, try array_pop_builtin(i, a.receiver()))), 0, false)
+    let _ = install_function(iso, p, "push", Sys.entry(e, |i, a| js(i, try array_push_builtin(i, a))), 1, false)
+    let _ = install_function(iso, p, "reverse", Sys.entry(e, |i, a| js(i, try array_reverse(i, a.receiver()))), 0, false)
+    let _ = install_function(iso, p, "shift", Sys.entry(e, |i, a| js(i, try array_shift_builtin(i, a.receiver()))), 0, false)
+    let _ = install_function(iso, p, "unshift", Sys.entry(e, |i, a| js(i, try array_unshift_builtin(i, a))), 1, false)
+    let _ = install_function(iso, p, "slice", Sys.entry(e, |i, a| js(i, try array_slice(i, a))), 2, false)
+    let _ = install_function(iso, p, "sort", Sys.entry(e, |i, a| js(i, try array_sort(i, a))), 1, false)
+    let _ = install_function(iso, p, "splice", Sys.entry(e, |i, a| js(i, try array_splice(i, a))), 2, false)
+    let _ = install_function(iso, p, "includes", Sys.entry(e, |i, a| js(i, try array_includes(i, a))), 1, false)
+    let _ = install_function(iso, p, "indexOf", Sys.entry(e, |i, a| js(i, try array_index_of(i, a))), 1, false)
+    let _ = install_function(iso, p, "join", Sys.entry(e, |i, a| js(i, try array_join(i, a))), 1, false)
+    ctx_set(iso, native, NC_ARRAY_KEYS_ITERATOR, install_function(iso, p, "keys", Sys.entry(e, |i, a| js(i, try array_iterator_of(i, a.receiver(), ITERATE_KEYS))), 0, true))
+    ctx_set(iso, native, NC_ARRAY_ENTRIES_ITERATOR, install_function(iso, p, "entries", Sys.entry(e, |i, a| js(i, try array_iterator_of(i, a.receiver(), ITERATE_ENTRIES))), 0, true))
+    let values = install_function(iso, p, "values", Sys.entry(e, |i, a| js(i, try array_iterator_of(i, a.receiver(), ITERATE_VALUES))), 0, true)
+    add_property(iso, p, iso.root(R_ITERATOR_SYMBOL), values, DONT_ENUM)
+    ctx_set(iso, native, NC_ARRAY_VALUES_ITERATOR, values)
+    ctx_set(iso, native, NC_ARRAY_FOR_EACH_ITERATOR, install_function(iso, p, "forEach", Sys.entry(e, |i, a| js(i, try array_for_each(i, a))), 1, false))
+    let _ = install_function(iso, p, "filter", Sys.entry(e, |i, a| js(i, try array_filter(i, a))), 1, false)
+    let _ = install_function(iso, p, "flat", Sys.entry(e, |i, a| js(i, try array_flat(i, a))), 0, false)
+    let _ = install_function(iso, p, "flatMap", Sys.entry(e, |i, a| js(i, try array_flat_map(i, a))), 1, false)
+    let _ = install_function(iso, p, "map", Sys.entry(e, |i, a| js(i, try array_map(i, a))), 1, false)
+    let _ = install_function(iso, p, "every", Sys.entry(e, |i, a| js(i, try array_every(i, a))), 1, false)
+    let _ = install_function(iso, p, "some", Sys.entry(e, |i, a| js(i, try array_some(i, a))), 1, false)
+    let _ = install_function(iso, p, "reduce", Sys.entry(e, |i, a| js(i, try array_reduce(i, a))), 1, false)
+    let _ = install_function(iso, p, "reduceRight", Sys.entry(e, |i, a| js(i, try array_reduce_right(i, a))), 1, false)
+    let _ = install_function(iso, p, "toReversed", Sys.entry(e, |i, a| js(i, try array_to_reversed(i, a.receiver()))), 0, false)
+    let _ = install_function(iso, p, "toSorted", Sys.entry(e, |i, a| js(i, try array_to_sorted(i, a))), 1, false)
+    let _ = install_function(iso, p, "toSpliced", Sys.entry(e, |i, a| js(i, try array_to_spliced(i, a))), 2, false)
+    let _ = install_function(iso, p, "with", Sys.entry(e, |i, a| js(i, try array_with(i, a))), 2, true)
+    let _ = install_function(iso, p, "toLocaleString", Sys.entry(e, |i, a| js(i, try array_to_locale_string(i, a))), 0, false)
+    let _ = install_function(iso, p, "toString", Sys.entry(e, |i, a| js(i, try array_to_string(i, a.receiver()))), 0, false)
+    install_array_unscopables(iso, p)
+    install_array_iterator(iso, native)
+}
+fn install_array_unscopables(iso: Iso, prototype: Val) needs { Rt } {
+    let o = object_create(iso, iso.null())
+    for name in ["at", "copyWithin", "entries", "fill", "find", "findIndex", "findLast", "findLastIndex", "flat", "flatMap", "includes", "keys", "toReversed", "toSorted", "toSpliced", "values"] {
+        add_property(iso, o, intern(iso, name), iso.boolean(true), NONE)
+    }
+    migrate_slow_to_fast(iso, o, 0)
+    add_property(iso, prototype, iso.root(R_UNSCOPABLES_SYMBOL), o, DONT_ENUM | READ_ONLY)
+}
+fn install_array_iterator(iso: Iso, native: Val) needs { Rt } {
+    let e = entry_id()
+    let prototype = new_js_object(iso, ctx_get(native, NC_OBJECT_FUNCTION))
+    force_set_prototype(iso, prototype, ctx_get(native, NC_INITIAL_ITERATOR_PROTOTYPE))
+    check(prototype.map() != ctx_get(native, NC_INITIAL_OBJECT_PROTOTYPE).map(), "the array iterator prototype has its own map")
+    prototype.map().set_u16(MAP_INSTANCE_TYPE, JS_ARRAY_ITERATOR_PROTOTYPE_TYPE)
+    install_to_string_tag(iso, prototype, "Array Iterator")
+    let _ = install_function(iso, prototype, "next", Sys.entry(e, |i, a| js(i, try array_iterator_next(i, a.receiver()))), 0, true)
+    let f = create_constructor(iso, intern(iso, "Array Iterator"), JS_ARRAY_ITERATOR_TYPE, JS_ARRAY_ITERATOR_SIZE, 0, prototype, BUILTIN_ILLEGAL, 0)
+    sfi_set_flags(function_shared(f), SFI_NATIVE, 0)
+    ctx_set(iso, native, NC_INITIAL_ARRAY_ITERATOR_MAP, function_initial_map(f))
+    ctx_set(iso, native, NC_INITIAL_ARRAY_ITERATOR_PROTOTYPE, prototype)
 }
 
-/// Whether `v` is a FastJSArray: an array with fast elements, where reading a hole finds nothing in the prototypes. After a call that
-/// can run JavaScript, this has to be asked again; the FastJSArrayWitness of V8 does it by comparing the map.
+// ---- what array builtins share
+
+/// JSArray::kMaxArrayLength
+pub const MAX_ARRAY_LENGTH: u64 = 0xffff_ffff
+/// JSArray::kMaxFastArrayLength
+pub const MAX_FAST_ARRAY_LENGTH: u64 = 32 * 1024 * 1024
+/// kMaxSafeInteger, for lengths
+pub const MAX_SAFE_LENGTH: u64 = 9007199254740991
+
+/// Whether `v` is a FastJSArrayForRead: an array with fast elements, where reading a hole finds nothing in the prototypes. After a call
+/// that can run JavaScript, this has to be asked again; the FastJSArrayWitness of V8 does it by comparing the map.
 pub fn is_fast_array(iso: Iso, v: Val) -> bool needs { std.Unsafe } {
     is_js_array(v) && js_elements_kind(v) <= LAST_ANY_NONEXTENSIBLE_ELEMENTS_KIND && has_array_prototype(iso, v) && is_protector_intact(iso, R_NO_ELEMENTS_PROTECTOR)
 }
+/// Whether `v` is a FastJSArray: one whose elements can also be changed.
+pub fn is_fast_extensible_array(iso: Iso, v: Val) -> bool needs { std.Unsafe } { is_fast_array(iso, v) && is_fast_kind(js_elements_kind(v)) }
+/// Whether `v` is a FastJSArrayForCopy: a copy of it is an ordinary array.
+pub fn is_fast_array_for_copy(iso: Iso, v: Val) -> bool needs { std.Unsafe } { is_fast_extensible_array(iso, v) && is_protector_intact(iso, R_ARRAY_SPECIES_PROTECTOR) }
+/// EnsureArrayPushable: elements can be added at the end of the array.
+pub fn is_array_pushable(iso: Iso, v: Val) -> bool needs { Rt } { is_js_array(v) && is_fast_kind(js_elements_kind(v)) && !map_is_dictionary(v.map()) && !has_read_only_length(iso, v) }
+/// The map of a fast array, or NO_VAL: as long as `FastMap.holds`, its elements can be read without side effects.
+@derive(Copy)
+pub struct FastMap { map: Val }
+pub fn fast_map(iso: Iso, o: Val) -> FastMap needs { std.Unsafe } { FastMap { map: if is_fast_array(iso, o) { o.map() } else { NO_VAL } } }
+@inline(always)
+pub fn FastMap.holds(m: FastMap, iso: Iso, o: Val) -> bool needs { std.Unsafe } { o.map() == m.map && is_protector_intact(iso, R_NO_ELEMENTS_PROTECTOR) }
+/// An element of an array with fast elements, or the hole.
+pub fn fast_element(iso: Iso, a: Val, i: u64) -> Val needs { Rt } {
+    let s = js_elements(a)
+    if i < js_array_len(a) && i < fa_len(s) { store_get(iso, s, i) } else { iso.the_hole() }
+}
 
-/// https://tc39.es/ecma262/#sec-array.prototype.foreach
-fn array_for_each(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
-    let o = to_object(iso, a.receiver(), intern(iso, "Array.prototype.forEach"))?
+pub fn get_at(iso: Iso, o: Val, i: u64) -> Val needs { Rt } fails { JsThrow } { get_property(iso, o, key_of_index(i))? }
+pub fn has_at(iso: Iso, o: Val, i: u64) -> bool needs { Rt } fails { JsThrow } { has_property(iso, o, key_of_index(i))? }
+pub fn set_at(iso: Iso, o: Val, i: u64, v: Val) needs { Rt } fails { JsThrow } { let _ = set_property(iso, o, key_of_index(i), v, .Throw)? }
+pub fn delete_at(iso: Iso, o: Val, i: u64) needs { Rt } fails { JsThrow } { let _ = delete_property(iso, o, key_of_index(i), .Throw)? }
+/// FastCreateDataProperty
+pub fn create_at(iso: Iso, o: Val, i: u64, v: Val) needs { Rt } fails { JsThrow } {
+    if is_js_array(o) && i == js_array_len(o) && is_array_pushable(iso, o) {
+        let _ = array_push(iso, o, [v])?
+        return
+    }
+    let _ = create_data_property(iso, o, key_of_index(i), v, .Throw)?
+}
+/// GetLengthProperty
+pub fn array_like_length(iso: Iso, o: Val) -> u64 needs { Rt } fails { JsThrow } { if is_js_array(o) { js_array_len(o) } else { length_of_array_like(iso, o)? } }
+/// SetPropertyLength
+pub fn set_length_property(iso: Iso, o: Val, n: u64) needs { Rt } fails { JsThrow } { let _ = set_property(iso, o, Key { name: iso.root(R_LENGTH_STRING), index: NO_INDEX }, number_from_u64(iso, n), .Throw)? }
+/// ToInteger, as a double: infinities stay.
+pub fn integer_argument(iso: Iso, v: Val) -> f64 needs { Rt } fails { JsThrow } { if v.is_smi() { v.smi().to_f64() } else { number_value(to_integer(iso, v)?) } }
+/// GetRelativeIndex and ConvertAndClampRelativeIndex: an index counted from the end if it is negative, within the length.
+pub fn relative_index(iso: Iso, v: Val, n: u64, if_undefined: u64) -> u64 needs { Rt } fails { JsThrow } {
+    if v == iso.undefined() { return if_undefined }
+    clamp_relative(integer_argument(iso, v)?, n)
+}
+pub fn clamp_relative(x: f64, n: u64) -> u64 {
+    let len = n.to_f64()
+    if x < 0.0 { if x + len <= 0.0 { 0 } else { (x + len).to_u64() } } else if x > len { n } else { x.to_u64() }
+}
+/// ArrayCreate
+pub fn array_create(iso: Iso, n: u64) -> Val needs { Rt } fails { JsThrow } {
+    if n > MAX_ARRAY_LENGTH { return range_error<Val>(iso, .InvalidArrayLength, [])? }
+    if n == 0 { return new_js_array(iso, PACKED_SMI_ELEMENTS, 0, 0) }
+    if n < INITIAL_MAX_FAST_ELEMENT_ARRAY { return new_js_array(iso, HOLEY_SMI_ELEMENTS, n, n) }
+    let a = new_js_array(iso, PACKED_SMI_ELEMENTS, 0, 0)
+    js_array_set_length(iso, a, n)?
+    a
+}
+/// ArraySpeciesCreate
+pub fn array_species_create(iso: Iso, original: Val, n: u64) -> Val needs { Rt } fails { JsThrow } {
+    let c = array_species_constructor(iso, original)?
+    if c == nc(iso, NC_ARRAY_FUNCTION) { return array_create(iso, n)? }
+    construct(iso, c, [number_from_u64(iso, n)], c)?
+}
+/// ExtractFastJSArray: a part of an array with fast elements, as a new array of the same kind.
+pub fn extract_fast_array(iso: Iso, a: Val, start: u64, n: u64) -> Val needs { Rt } {
+    let kind = js_elements_kind(a)
+    let from = js_elements(a)
+    if start == 0 && n == js_array_len(a) && is_cow_array(iso, from) { return new_js_array_with_elements(iso, from, kind, n) }
+    let r = new_js_array(iso, kind, n, n)
+    copy_elements(iso, from, kind, start, js_elements(r), 0, n)
+    r
+}
+/// Vector::CreateJSArray: an array of the first `n` values of a FixedArray, which has the length of the FixedArray. The rest are holes.
+pub fn array_of_values(iso: Iso, values: Val, n: u64) -> Val needs { Rt } {
+    let len = fa_len(values)
+    let smis = true
+    let numbers = true
+    let undefined = false
+    let holes = n < len
+    for i in 0..n {
+        let v = fa_get(values, i)
+        if v.is_smi() { continue }
+        if v == iso.the_hole() {
+            holes = true
+            continue
+        }
+        smis = false
+        if v == iso.undefined() { undefined = true } else if !is_heap_number(v) {
+            numbers = false
+            break
+        }
+    }
+    let kind = if smis { PACKED_SMI_ELEMENTS } else if !numbers { PACKED_ELEMENTS } else if undefined { HOLEY_DOUBLE_ELEMENTS } else { PACKED_DOUBLE_ELEMENTS }
+    if !numbers {
+        // The loop has stopped early.
+        for i in 0..n { if fa_get(values, i) == iso.the_hole() { holes = true } }
+    }
+    if holes { kind = holey_kind(kind) }
+    if !is_double_kind(kind) { return new_js_array_with_elements(iso, values, kind, len) }
+    let r = new_js_array(iso, kind, len, len)
+    for i in 0..n { fda_set_value(iso, js_elements(r), i, fa_get(values, i)) }
+    r
+}
+
+// ---- the constructor
+
+/// ArrayConstructor and Runtime_NewArray
+fn array_constructor(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let target = a.target()
+    let new_target = if a.is_construct(iso) { a.new_target() } else { target }
+    let r = new_js_object_from_map(iso, derived_map(iso, target, new_target)?)
+    store_init(r, JS_ARRAY_LENGTH, SMI_ZERO)
+    array_construct(iso, r, a.rest(0))?
+    r
+}
+/// https://tc39.es/ecma262/#sec-array.isarray
+fn array_is_array(iso: Iso, v: Val) -> Val needs { Rt } fails { JsThrow } { iso.boolean(is_array(iso, v)?) }
+/// https://tc39.es/ecma262/#sec-array.of
+fn array_of(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let n = a.count()
+    let c = a.receiver()
+    if c == nc(iso, NC_ARRAY_FUNCTION) { return array_of_values(iso, fixed_array_of(iso, a.rest(0)), n) }
+    let r = if is_constructor(c) { construct(iso, c, [smi_u(n)], c)? } else { array_create(iso, n)? }
+    for k in 0..n { create_at(iso, r, k, a.arg(iso, k))? }
+    set_length_property(iso, r, n)?
+    r
+}
+
+// ---- fill, push, pop, shift
+
+/// https://tc39.es/ecma262/#sec-array.prototype.fill
+fn array_fill_builtin(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let o = to_object(iso, a.receiver(), NO_VAL)?
+    let n = array_like_length(iso, o)?
+    let start = relative_index(iso, a.arg(iso, 1), n, 0)?
+    let end = relative_index(iso, a.arg(iso, 2), n, n)?
+    if start >= end { return o }
+    let v = a.arg(iso, 0)
+    // TryFastArrayFill. Converting the arguments may have changed the array.
+    if end <= FIXED_ARRAY_MAX_LENGTH && is_fast_extensible_array(iso, o) && !(end > js_array_len(o) && has_read_only_length(iso, o)) {
+        ensure_can_contain(iso, o, [v], true)
+        array_fill(iso, o, v, start, end)?
+        if js_array_len(o) < end { js_array_set_length(iso, o, end)? }
+        return o
+    }
+    for k in start..end { set_at(iso, o, k, v)? }
+    o
+}
+/// https://tc39.es/ecma262/#sec-array.prototype.push
+fn array_push_builtin(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let o = a.receiver()
+    let n = a.count()
+    if is_fast_extensible_array(iso, o) && is_array_pushable(iso, o) { return number_from_u64(iso, if n == 0 { js_array_len(o) } else { array_push(iso, o, a.rest(0))? }) }
+    array_push_values(iso, to_object(iso, o, NO_VAL)?, a.rest(0))?
+}
+/// CommonArrayPush
+fn array_push_values(iso: Iso, o: Val, values: [Val]) -> Val needs { Rt } fails { JsThrow } {
+    let length = length_of_array_like(iso, o)?
+    let n = values.len()
+    if n > MAX_SAFE_LENGTH - length { return type_error<Val>(iso, .PushPastSafeLength, [smi_u(n), number_from_u64(iso, length)])? }
+    for i in 0..n { set_at(iso, o, length + i, values[i])? }
+    set_length_property(iso, o, length + n)?
+    number_from_u64(iso, length + n)
+}
+/// https://tc39.es/ecma262/#sec-array.prototype.pop
+fn array_pop_builtin(iso: Iso, receiver: Val) -> Val needs { Rt } fails { JsThrow } {
+    if is_js_array(receiver) && is_fast_kind(js_elements_kind(receiver)) && !has_read_only_length(iso, receiver) {
+        let n = js_array_len(receiver)
+        if n == 0 { return iso.undefined() }
+        if is_fast_array(iso, receiver) || prototype_has_no_elements(iso, receiver) { return array_pop(iso, receiver) }
+        let v = get_at(iso, receiver, n - 1)?
+        // The getter may have made the length read-only.
+        if has_read_only_length(iso, receiver) { return type_error<Val>(iso, .StrictReadOnlyProperty, [iso.root(R_LENGTH_STRING), type_of(iso, receiver), receiver])? }
+        js_array_set_length(iso, receiver, n - 1)?
+        return v
+    }
+    // GenericArrayPop
+    let o = to_object(iso, receiver, NO_VAL)?
     let n = length_of_array_like(iso, o)?
-    let f = a.arg(iso, 0)
-    if !is_callable(f) { return throw_called_non_callable<Val>(iso, f)? }
-    let this = a.arg(iso, 1)
-    let k: u64 = 0
-    // FastArrayForEach
-    if is_fast_array(iso, o) {
-        let m = o.map()
-        while k < n && o.map() == m && is_protector_intact(iso, R_NO_ELEMENTS_PROTECTOR) && k < js_array_len(o) {
-            let entry = element_entry(iso, o, k)
-            if entry != NOT_FOUND { let _ = call(iso, f, this, [element_get(iso, o, entry), smi_u(k), o])? }
-            k += 1
+    if n == 0 {
+        set_length_property(iso, o, 0)?
+        return iso.undefined()
+    }
+    let v = get_at(iso, o, n - 1)?
+    delete_at(iso, o, n - 1)?
+    set_length_property(iso, o, n - 1)?
+    v
+}
+/// https://tc39.es/ecma262/#sec-array.prototype.shift
+fn array_shift_builtin(iso: Iso, receiver: Val) -> Val needs { Rt } fails { JsThrow } {
+    // CanUseFastArrayModification
+    if is_js_array(receiver) && is_fast_kind(js_elements_kind(receiver)) && (is_fast_array(iso, receiver) || prototype_has_no_elements(iso, receiver)) && !has_read_only_length(iso, receiver) { return array_shift(iso, receiver) }
+    let o = to_object(iso, receiver, NO_VAL)?
+    let n = array_like_length(iso, o)?
+    if n == 0 {
+        set_length_property(iso, o, 0)?
+        return iso.undefined()
+    }
+    let first = get_at(iso, o, 0)?
+    for k in 1..n { move_property(iso, o, k, k - 1)? }
+    delete_at(iso, o, n - 1)?
+    set_length_property(iso, o, n - 1)?
+    first
+}
+/// The step that several methods repeat: Set(o, to, Get(o, from)) if there is `from`, and delete `to` otherwise.
+pub fn move_property(iso: Iso, o: Val, from: u64, to: u64) needs { Rt } fails { JsThrow } {
+    if has_at(iso, o, from)? {
+        let v = get_at(iso, o, from)?
+        set_at(iso, o, to, v)?
+    } else { delete_at(iso, o, to)? }
+}
+
+// ---- concat
+
+/// ArrayConcatVisitor: collects the elements in a FixedArray with holes, a NumberDictionary, or an object that a species constructor made.
+@derive(Copy)
+struct ConcatVisitor {
+    storage: Val
+    fast: bool
+    receiver: bool
+    offset: u64
+    exceeds_limit: bool
+}
+fn ConcatVisitor.visit(mut c: ConcatVisitor, iso: Iso, i: u64, v: Val) needs { Rt } fails { JsThrow } {
+    if i >= MAX_ARRAY_LENGTH - c.offset {
+        c.exceeds_limit = true
+        return
+    }
+    let index = c.offset + i
+    if c.receiver {
+        let _ = create_data_property(iso, c.storage, key_of_index(index), v, .Throw)?
+        return
+    }
+    if c.fast {
+        if index < fa_len(c.storage) { return fa_set(iso, c.storage, index, v) }
+        // Our initial estimate of length was foiled, possibly by getters on the arrays increasing the length of later arrays during iteration.
+        c.use_dictionary(iso)
+    }
+    c.storage = num_set(iso, c.storage, index.to_u32(), v, iso.undefined(), dictionary_details(KIND_DATA, NONE, MUTABLE))
+}
+/// ArrayConcatVisitor::SetDictionaryMode
+fn ConcatVisitor.use_dictionary(mut c: ConcatVisitor, iso: Iso) needs { Rt } {
+    let old = c.storage
+    let n = fa_len(old)
+    let d = new_number_dictionary(iso, n)
+    for i in 0..n { if fa_get(old, i) != iso.the_hole() { d = num_set(iso, d, i.to_u32(), fa_get(old, i), iso.undefined(), dictionary_details(KIND_DATA, NONE, MUTABLE)) } }
+    c.storage = d
+    c.fast = false
+}
+fn ConcatVisitor.increase_offset(mut c: ConcatVisitor, iso: Iso, n: u64) needs { Rt } {
+    c.offset = std.num.min(c.offset + n, MAX_ARRAY_LENGTH)
+    if c.fast && c.offset > fa_len(c.storage) { c.use_dictionary(iso) }
+}
+/// IterateElementsSlow
+fn ConcatVisitor.visit_slow(mut c: ConcatVisitor, iso: Iso, o: Val, n: u64) needs { Rt } fails { JsThrow } {
+    for i in 0..n { if has_at(iso, o, i)? {
+        let v = get_at(iso, o, i)?
+        c.visit(iso, i, v)?
+    } }
+    c.increase_offset(iso, n)
+}
+/// HasOnlySimpleElements
+fn has_only_simple_elements(iso: Iso, o0: Val) -> bool needs { std.Unsafe } {
+    let o = o0
+    while o != iso.null() {
+        if !is_js_object(o) || is_custom_elements_receiver_type(instance_type(o)) || elements_have_accessors(iso, o) { return false }
+        o = map_prototype(o.map())
+    }
+    true
+}
+/// IterateElements
+fn ConcatVisitor.visit_elements(mut c: ConcatVisitor, iso: Iso, o: Val) needs { Rt } fails { JsThrow } {
+    if !is_js_array(o) {
+        let n = length_of_array_like(iso, o)?
+        if c.offset + n > MAX_SAFE_LENGTH { return type_error<()>(iso, .InvalidArrayLength, [])? }
+        // As in V8, larger lengths count as 0.
+        return c.visit_slow(iso, o, if n > 0xffff_ffff { 0 } else { n })?
+    }
+    let n = js_array_len(o)
+    if (c.receiver && (is_custom_elements_receiver_type(instance_type(c.storage)) || is_js_typed_array(c.storage))) || !has_only_simple_elements(iso, o) { return c.visit_slow(iso, o, n)? }
+    let kind = js_elements_kind(o)
+    if kind <= LAST_ANY_NONEXTENSIBLE_ELEMENTS_KIND {
+        for i in 0..n {
+            let v = fast_element(iso, o, i)
+            if v != iso.the_hole() { c.visit(iso, i, v)? } else if has_at(iso, o, i)? {
+                let inherited = get_at(iso, o, i)?
+                c.visit(iso, i, inherited)?
+            }
+        }
+    } else if is_dictionary_kind(kind) {
+        let indices = collect_element_indices(iso, o, n)
+        indices.sort()
+        let last = NO_INDEX
+        for i in indices {
+            if i == last { continue }
+            last = i
+            let v = get_at(iso, o, i)?
+            c.visit(iso, i, v)?
+        }
+    } else { return c.visit_slow(iso, o, n)? }
+    c.increase_offset(iso, n)
+}
+/// CollectElementIndices: of the object and its prototypes, below `range`, in no order and perhaps more than once.
+fn collect_element_indices(iso: Iso, o0: Val, range: u64) -> Vec<u64> needs { Rt } {
+    let r: Vec<u64> = []
+    let o = o0
+    while o != iso.null() {
+        if js_elements_kind(o) == DICTIONARY_ELEMENTS {
+            let d = js_elements(o)
+            for e in 0..hash_table_capacity(d) {
+                if !is_number_key(iso, num_key(d, e)) { continue }
+                let i = number_value(num_key(d, e)).to_u64()
+                if i < range { r.push(i) }
+            }
+        } else {
+            let past = if is_js_array(o) { js_array_len(o) } else if is_string_wrapper_kind(js_elements_kind(o)) { str_len(wrapped_string(o)) + fa_len(js_elements(o)) } else { fa_len(js_elements(o)) }
+            for i in 0..std.num.min(range, past) { if element_entry(iso, o, i) != NOT_FOUND { r.push(i) } }
+        }
+        o = map_prototype(o.map())
+    }
+    r
+}
+/// IsConcatSpreadable
+fn is_concat_spreadable(iso: Iso, o: Val) -> bool needs { Rt } fails { JsThrow } {
+    if !is_js_receiver(o) { return false }
+    if !is_protector_intact(iso, R_IS_CONCAT_SPREADABLE_PROTECTOR) || has_proxy_in_prototype(iso, o) {
+        let v = get_named(iso, o, iso.root(R_IS_CONCAT_SPREADABLE_SYMBOL))?
+        if v != iso.undefined() { return boolean_value(iso, v) }
+    }
+    is_array(iso, o)?
+}
+/// JSReceiver::HasProxyInPrototype
+fn has_proxy_in_prototype(iso: Iso, o0: Val) -> bool needs { std.Unsafe } {
+    let o = o0
+    while o != iso.null() {
+        if is_js_proxy(o) { return true }
+        o = map_prototype(o.map())
+    }
+    false
+}
+/// EstimateElementCount
+fn estimate_element_count(iso: Iso, a: Val) -> u64 needs { Rt } {
+    let s = js_elements(a)
+    if is_dictionary_kind(js_elements_kind(a)) { return ht_nof(s) }
+    let n: u64 = 0
+    for i in 0..std.num.min(js_array_len(a), fa_len(s)) { if store_has(iso, s, i) { n += 1 } }
+    n
+}
+/// Slow_ArrayConcat
+fn slow_array_concat(iso: Iso, items: Val, species: Val) -> Val needs { Rt } fails { JsThrow } {
+    let count = fa_len(items)
+    let is_array_species = species == nc(iso, NC_ARRAY_FUNCTION)
+    // Pass 1: estimate the length and number of elements of the result.
+    let length: u64 = 0
+    let elements: u64 = 0
+    for i in 0..count {
+        let o = fa_get(items, i)
+        length = std.num.min(MAX_ARRAY_LENGTH, length + if is_js_array(o) { js_array_len(o) } else { 1 })
+        elements = std.num.min(MAX_ARRAY_LENGTH, elements + if is_js_array(o) { estimate_element_count(iso, o) } else { 1 })
+    }
+    // If estimated number of elements is more than half of length, a fixed array (fast case) is more time and space-efficient than a dictionary.
+    let fast = is_array_species && elements * 2 >= length && is_protector_intact(iso, R_IS_CONCAT_SPREADABLE_PROTECTOR)
+    if fast && length > FIXED_ARRAY_MAX_LENGTH { return range_error<Val>(iso, .InvalidArrayLength, [])? }
+    let storage = if fast { new_fixed_array_with_holes(iso, length) } else if is_array_species {
+        if elements > FIXED_ARRAY_MAX_LENGTH / 8 { return range_error<Val>(iso, .InvalidArrayLength, [])? }
+        new_number_dictionary(iso, elements)
+    } else { construct(iso, species, [SMI_ZERO], species)? }
+    let c = ConcatVisitor { storage: storage, fast: fast, receiver: !is_array_species, offset: 0, exceeds_limit: false }
+    for i in 0..count {
+        let o = fa_get(items, i)
+        if is_concat_spreadable(iso, o)? { c.visit_elements(iso, o)? } else {
+            c.visit(iso, 0, o)?
+            c.increase_offset(iso, 1)
         }
     }
-    // ArrayForEachLoopContinuation
-    while k < n {
-        let key = key_of_index(k)
-        if has_property(iso, o, key)? {
-            let v = get_property(iso, o, key)?
-            let _ = call(iso, f, this, [v, number_from_u64(iso, k), o])?
-        }
-        k += 1
+    if c.exceeds_limit { return range_error<Val>(iso, .InvalidArrayLength, [])? }
+    if c.receiver {
+        set_length_property(iso, c.storage, c.offset)?
+        return c.storage
     }
-    iso.undefined()
+    // ArrayConcatVisitor::ToArray
+    if c.fast { return array_from_concat(iso, c.storage, c.offset) }
+    let a = new_js_array(iso, PACKED_SMI_ELEMENTS, 0, 0)
+    set_map_and_elements(iso, a, map_as_elements_kind(iso, a.map(), DICTIONARY_ELEMENTS), c.storage)
+    set_js_array_len(iso, a, c.offset)
+    a
+}
+/// Unlike V8, which always gives objects, the kind fits the elements: V8 has a separate path for numbers.
+fn array_from_concat(iso: Iso, elements: Val, n: u64) -> Val needs { Rt } {
+    let a = array_of_values(iso, elements, fa_len(elements))
+    store_init(a, JS_ARRAY_LENGTH, smi_u(n))
+    a
+}
+/// Fast_ArrayConcat, or NO_VAL
+fn fast_array_concat(iso: Iso, items: Val) -> Val needs { Rt } fails { JsThrow } {
+    if !is_protector_intact(iso, R_IS_CONCAT_SPREADABLE_PROTECTOR) { return NO_VAL }
+    let arrays: Vec<Val> = []
+    let n: u64 = 0
+    for i in 0..fa_len(items) {
+        let o = fa_get(items, i)
+        if !is_js_array(o) || !is_fast_kind(js_elements_kind(o)) || !prototype_has_no_elements(iso, o) { return NO_VAL }
+        // IsSimpleArray: only the length property
+        if !has_array_prototype(iso, o) || map_is_dictionary(o.map()) || map_own_descriptors(o.map()) != 1 { return NO_VAL }
+        n += js_array_len(o)
+        if n > FIXED_ARRAY_MAX_LENGTH { return range_error<Val>(iso, .InvalidArrayLength, [])? }
+        arrays.push(o)
+    }
+    array_concat(iso, arrays)
+}
+/// https://tc39.es/ecma262/#sec-array.prototype.concat
+fn array_concat_builtin(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    if a.count() == 0 && is_fast_array_for_copy(iso, a.receiver()) && is_protector_intact(iso, R_IS_CONCAT_SPREADABLE_PROTECTOR) { return extract_fast_array(iso, a.receiver(), 0, js_array_len(a.receiver())) }
+    let o = to_object(iso, a.receiver(), intern(iso, "Array.prototype.concat"))?
+    let items = new_fixed_array(iso, a.count() + 1)
+    fa_set(iso, items, 0, o)
+    for i in 0..a.count() { fa_set(iso, items, i + 1, a.arg(iso, i)) }
+    if is_js_array(o) && has_array_prototype(iso, o) && is_protector_intact(iso, R_ARRAY_SPECIES_PROTECTOR) {
+        let r = fast_array_concat(iso, items)?
+        if r != NO_VAL { return r }
+    }
+    // Reading @@species happens before anything else with a side effect, so we can do it here to determine whether to take the fast path.
+    let species = array_species_constructor(iso, o)?
+    if species == nc(iso, NC_ARRAY_FUNCTION) {
+        let r = fast_array_concat(iso, items)?
+        if r != NO_VAL { return r }
+    }
+    slow_array_concat(iso, items, species)?
+}
+
+// ---- searching
+
+/// Runtime_ArrayIncludes_Slow, whose fast path covers the builtin's.
+fn array_includes(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let o = to_object(iso, a.receiver(), NO_VAL)?
+    let v = a.arg(iso, 0)
+    let n = array_like_length(iso, o)?
+    if n == 0 { return iso.boolean(false) }
+    let start = relative_index(iso, a.arg(iso, 1), n, 0)?
+    if start >= n { return iso.boolean(false) }
+    if is_searchable(iso, o, n) { return iso.boolean(elements_include(iso, o, v, start, n)?) }
+    for k in start..n { if same_value_zero(v, get_at(iso, o, k)?) { return iso.boolean(true) } }
+    iso.boolean(false)
+}
+/// Whether the elements functions can search the object: it isn't a special receiver, and its prototypes have no elements.
+fn is_searchable(iso: Iso, o: Val, n: u64) -> bool needs { std.Unsafe } { !is_special_receiver_type(instance_type(o)) && n <= MAX_ARRAY_LENGTH && prototype_has_no_elements(iso, o) }
+/// Runtime_ArrayIndexOf
+fn array_index_of(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let o = to_object(iso, a.receiver(), intern(iso, "Array.prototype.indexOf"))?
+    let v = a.arg(iso, 0)
+    let n = array_like_length(iso, o)?
+    if n == 0 { return smi(-1) }
+    let start = relative_index(iso, a.arg(iso, 1), n, 0)?
+    if start >= n { return smi(-1) }
+    if is_searchable(iso, o, n) { return match elements_index_of(iso, o, v, start, n)? {
+        .Some(i) => number_from_u64(iso, i),
+        .None => smi(-1),
+    } }
+    for k in start..n { if has_at(iso, o, k)? && strict_equals(v, get_at(iso, o, k)?) { return number_from_u64(iso, k) } }
+    smi(-1)
+}
+
+// ---- iterators
+
+/// IterationKind
+pub const ITERATE_KEYS: i32 = 0
+pub const ITERATE_VALUES: i32 = 1
+pub const ITERATE_ENTRIES: i32 = 2
+
+/// CreateArrayIterator
+pub fn create_array_iterator(iso: Iso, o: Val, kind: i32) -> Val needs { Rt } {
+    let it = new_js_object_from_map(iso, nc(iso, NC_INITIAL_ARRAY_ITERATOR_MAP))
+    store_field(iso, it, JS_ARRAY_ITERATOR_ITERATED_OBJECT, o)
+    store_init(it, JS_ARRAY_ITERATOR_NEXT_INDEX, SMI_ZERO)
+    store_init(it, JS_ARRAY_ITERATOR_KIND, smi(kind))
+    it
+}
+/// ArrayPrototypeKeys, ArrayPrototypeValues, ArrayPrototypeEntries
+fn array_iterator_of(iso: Iso, receiver: Val, kind: i32) -> Val needs { Rt } fails { JsThrow } { create_array_iterator(iso, to_object(iso, receiver, NO_VAL)?, kind) }
+/// https://tc39.es/ecma262/#sec-%arrayiteratorprototype%.next
+fn array_iterator_next(iso: Iso, it: Val) -> Val needs { Rt } fails { JsThrow } {
+    let method = "Array Iterator.prototype.next"
+    if !has_type(it, JS_ARRAY_ITERATOR_TYPE) { return type_error<Val>(iso, .IncompatibleMethodReceiver, [new_string(iso, method), it])? }
+    let o = it.f(JS_ARRAY_ITERATOR_ITERATED_OBJECT)
+    let index = number_value(it.f(JS_ARRAY_ITERATOR_NEXT_INDEX)).to_u64()
+    let kind = it.f(JS_ARRAY_ITERATOR_KIND).smi()
+    let array = is_js_array(o)
+    // The terminal index depends on the type of the object.
+    let end = if array { 0xffff_ffff } else { MAX_SAFE_LENGTH }
+    if index >= end { return new_iterator_result(iso, iso.undefined(), true) }
+    let n = if array { js_array_len(o) } else if is_js_typed_array(o) {
+        if buffer_flag(view_buffer(o), BUFFER_WAS_DETACHED) || typed_length_or_out_of_bounds(o) == OUT_OF_BOUNDS { return type_error<Val>(iso, .TypedArrayValidateErrorOperation, [new_string(iso, method)])? }
+        typed_length(o)
+    } else { length_of_array_like(iso, o)? }
+    if index >= n {
+        // Change the index such that the iterator will never produce values anymore.
+        store_field(iso, it, JS_ARRAY_ITERATOR_NEXT_INDEX, number_from_u64(iso, end))
+        return new_iterator_result(iso, iso.undefined(), true)
+    }
+    store_field(iso, it, JS_ARRAY_ITERATOR_NEXT_INDEX, number_from_u64(iso, index + 1))
+    if kind == ITERATE_KEYS { return new_iterator_result(iso, number_from_u64(iso, index), false) }
+    let v = if is_js_typed_array(o) { typed_get(iso, o, index) } else if is_fast_array(iso, o) {
+        let x = fast_element(iso, o, index)
+        if x == iso.the_hole() { iso.undefined() } else { x }
+    } else { get_at(iso, o, index)? }
+    if kind == ITERATE_VALUES { return new_iterator_result(iso, v, false) }
+    new_iterator_result(iso, js_array_from(iso, [number_from_u64(iso, index), v]), false)
 }

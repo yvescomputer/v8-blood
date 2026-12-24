@@ -1,0 +1,569 @@
+/// The iterator helpers, which make a new iterator: map, filter, take, drop, flatMap, chunks, windows, Iterator.concat, zip and zipKeyed.
+/// Port of the lazy half of V8 src/builtins/iterator-helpers.tq, and of src/objects/js-iterator-helpers.tq
+namespace v8
+
+/// JSIteratorHelperState
+const HELPER_SUSPENDED_START: i32 = 0
+const HELPER_SUSPENDED_YIELD: i32 = 1
+const HELPER_EXECUTING: i32 = 2
+const HELPER_COMPLETED: i32 = 3
+/// JSIteratorZipHelperMode
+const ZIP_SHORTEST: i32 = 0
+const ZIP_LONGEST: i32 = 1
+const ZIP_STRICT: i32 = 2
+
+// The fields of JSIteratorHelperSimple objects after the underlying iterator
+const HELPER_FUNCTION: u64 = JS_ITERATOR_HELPER_SIMPLE_A
+const HELPER_COUNTER: u64 = JS_ITERATOR_HELPER_SIMPLE_B
+const HELPER_INNER_OBJECT: u64 = JS_ITERATOR_HELPER_SIMPLE_C
+const HELPER_INNER_NEXT: u64 = JS_ITERATOR_HELPER_SIMPLE_D
+const HELPER_REMAINING: u64 = JS_ITERATOR_HELPER_SIMPLE_A
+const CONCAT_ITERABLES: u64 = JS_ITERATOR_HELPER_SIMPLE_A
+const CONCAT_CURRENT: u64 = JS_ITERATOR_HELPER_SIMPLE_B
+const CHUNK_SIZE: u64 = JS_ITERATOR_HELPER_SIMPLE_A
+const WINDOW_SIZE: u64 = JS_ITERATOR_HELPER_SIMPLE_A
+const WINDOW_PARTIAL: u64 = JS_ITERATOR_HELPER_SIMPLE_B
+const WINDOW_BUFFER: u64 = JS_ITERATOR_HELPER_SIMPLE_C
+const WINDOW_COUNT: u64 = JS_ITERATOR_HELPER_SIMPLE_D
+const WINDOW_START: u64 = JS_ITERATOR_HELPER_SIMPLE_E
+// The fields of JSIteratorZipHelper and JSIteratorZipKeyedHelper. Only the latter has keys; for the other they are undefined.
+const ZIP_ITERATORS: u64 = JS_ITERATOR_HELPER_SIZE
+const ZIP_MODE: u64 = JS_ITERATOR_HELPER_SIZE + 8
+const ZIP_ACTIVE: u64 = JS_ITERATOR_HELPER_SIZE + 16
+const ZIP_PADDING: u64 = JS_ITERATOR_HELPER_SIZE + 24
+const ZIP_KEYS: u64 = JS_ITERATOR_HELPER_SIZE + 32
+
+/// ITERATOR_HELPERS of Genesis::InitializeGlobal, and InitializeGlobal_js_iterator_sequencing, _js_joint_iteration and _js_iterator_chunking
+pub fn install_iterator_helpers(iso: Iso, native: Val, p: Val, helper: Val, f: Val) needs { Rt } {
+    let e = entry_id()
+    for (t, slot) in [(JS_ITERATOR_MAP_HELPER_TYPE, NC_ITERATOR_MAP_HELPER_MAP), (JS_ITERATOR_FILTER_HELPER_TYPE, NC_ITERATOR_FILTER_HELPER_MAP), (JS_ITERATOR_TAKE_HELPER_TYPE, NC_ITERATOR_TAKE_HELPER_MAP),
+        (JS_ITERATOR_DROP_HELPER_TYPE, NC_ITERATOR_DROP_HELPER_MAP), (JS_ITERATOR_FLAT_MAP_HELPER_TYPE, NC_ITERATOR_FLAT_MAP_HELPER_MAP)] { ctx_set(iso, native, slot, helper_map(iso, t, helper, f)) }
+    let _ = install_function(iso, p, "map", Sys.entry(e, |i, a| js(i, try new_mapping_helper(i, a, "map", NC_ITERATOR_MAP_HELPER_MAP))), 1, true)
+    let _ = install_function(iso, p, "filter", Sys.entry(e, |i, a| js(i, try new_mapping_helper(i, a, "filter", NC_ITERATOR_FILTER_HELPER_MAP))), 1, true)
+    let _ = install_function(iso, p, "take", Sys.entry(e, |i, a| js(i, try new_counting_helper(i, a, "take", NC_ITERATOR_TAKE_HELPER_MAP))), 1, true)
+    let _ = install_function(iso, p, "drop", Sys.entry(e, |i, a| js(i, try new_counting_helper(i, a, "drop", NC_ITERATOR_DROP_HELPER_MAP))), 1, true)
+    let _ = install_function(iso, p, "flatMap", Sys.entry(e, |i, a| js(i, try new_mapping_helper(i, a, "flatMap", NC_ITERATOR_FLAT_MAP_HELPER_MAP))), 1, true)
+    if flag(iso, FLAG_JS_ITERATOR_CHUNKING) {
+        ctx_set(iso, native, NC_ITERATOR_CHUNKS_HELPER_MAP, helper_map(iso, JS_ITERATOR_CHUNKS_HELPER_TYPE, helper, f))
+        let _ = install_function(iso, p, "chunks", Sys.entry(e, |i, a| js(i, try iterator_chunks(i, a))), 1, true)
+        ctx_set(iso, native, NC_ITERATOR_WINDOWS_HELPER_MAP, helper_map(iso, JS_ITERATOR_WINDOWS_HELPER_TYPE, helper, f))
+        let _ = install_function(iso, p, "windows", Sys.entry(e, |i, a| js(i, try iterator_windows(i, a))), 1, false)
+    }
+    if flag(iso, FLAG_JS_ITERATOR_SEQUENCING) {
+        ctx_set(iso, native, NC_ITERATOR_CONCAT_HELPER_MAP, helper_map(iso, JS_ITERATOR_CONCAT_HELPER_TYPE, helper, f))
+        let _ = install_function(iso, f, "concat", Sys.entry(e, |i, a| js(i, try iterator_concat(i, a))), 0, false)
+    }
+    if flag(iso, FLAG_JS_JOINT_ITERATION) {
+        ctx_set(iso, native, NC_ITERATOR_ZIP_HELPER_MAP, helper_map(iso, JS_ITERATOR_ZIP_HELPER_TYPE, helper, f))
+        let _ = install_function(iso, f, "zip", Sys.entry(e, |i, a| js(i, try iterator_zip(i, a, "Iterator.zip"))), 1, false)
+        ctx_set(iso, native, NC_ITERATOR_ZIP_KEYED_HELPER_MAP, helper_map(iso, JS_ITERATOR_ZIP_HELPER_TYPE, helper, f))
+        let _ = install_function(iso, f, "zipKeyed", Sys.entry(e, |i, a| js(i, try iterator_zip(i, a, "Iterator.zipKeyed"))), 1, false)
+    }
+}
+fn helper_map(iso: Iso, t: u16, prototype: Val, constructor: Val) -> Val needs { Rt } { iterator_object_map(iso, t, JS_ITERATOR_HELPER_SIMPLE_SIZE, prototype, constructor) }
+
+fn helper_state(h: Val) -> i32 needs { std.Unsafe } { h.f(JS_ITERATOR_HELPER_STATE).smi() }
+fn set_helper_state(h: Val, state: i32) needs { std.Unsafe } { store_init(h, JS_ITERATOR_HELPER_STATE, smi(state)) }
+fn is_iterator_helper(v: Val) -> bool needs { std.Unsafe } { v.is_heap() && instance_type(v) >= JS_ITERATOR_MAP_HELPER_TYPE && instance_type(v) <= JS_ITERATOR_WINDOWS_HELPER_TYPE }
+fn underlying(h: Val) -> IteratorRecord needs { std.Unsafe } { IteratorRecord { object: h.f(JS_ITERATOR_HELPER_SIMPLE_UNDERLYING_OBJECT), next: h.f(JS_ITERATOR_HELPER_SIMPLE_UNDERLYING_NEXT) } }
+fn set_underlying(iso: Iso, h: Val, it: IteratorRecord) needs { Rt } {
+    store_field(iso, h, JS_ITERATOR_HELPER_SIMPLE_UNDERLYING_OBJECT, it.object)
+    store_field(iso, h, JS_ITERATOR_HELPER_SIMPLE_UNDERLYING_NEXT, it.next)
+}
+fn new_helper(iso: Iso, slot: u64) -> Val needs { Rt } {
+    let h = new_js_object_from_map(iso, nc(iso, slot))
+    set_helper_state(h, HELPER_SUSPENDED_START)
+    h
+}
+fn new_simple_helper(iso: Iso, slot: u64, it: IteratorRecord) -> Val needs { Rt } {
+    let h = new_helper(iso, slot)
+    set_underlying(iso, h, it)
+    h
+}
+
+/// Iterator.prototype.map, filter and flatMap: helpers with a function and a counter
+fn new_mapping_helper(iso: Iso, a: Args, method: str, slot: u64) -> Val needs { Rt } fails { JsThrow } {
+    let o = iterator_receiver(iso, a.receiver(), method)?
+    let f = a.arg(iso, 0)
+    if !is_callable(f) {
+        iterator_close_quietly(iso, o)?
+        if method == "flatMap" { return type_error<Val>(iso, .CalledNonCallable, [new_string(iso, "Iterator.prototype.flatMap")])? }
+        return throw_called_non_callable<Val>(iso, f)?
+    }
+    let it = get_iterator_direct(iso, o)?
+    let h = new_simple_helper(iso, slot, it)
+    store_field(iso, h, HELPER_FUNCTION, f)
+    store_field(iso, h, HELPER_COUNTER, SMI_ZERO)
+    if method == "flatMap" {
+        store_field(iso, h, HELPER_INNER_OBJECT, it.object)
+        store_field(iso, h, HELPER_INNER_NEXT, it.next)
+    }
+    h
+}
+/// Iterator.prototype.take and drop
+fn new_counting_helper(iso: Iso, a: Args, method: str, slot: u64) -> Val needs { Rt } fails { JsThrow } {
+    let o = iterator_receiver(iso, a.receiver(), method)?
+    let limit = a.arg(iso, 0)
+    let converted = try to_number(iso, limit)
+    if converted is .Err(_) { return iterator_close_on_exception<Val>(iso, o)? }
+    let n = number_value(converted?)
+    let whole = n.trunc()
+    if n != n || (!n.is_infinite() && n > 9007199254740991.0) || whole < 0.0 {
+        iterator_close_quietly(iso, o)?
+        return range_error<Val>(iso, .MustBePositive, [limit])?
+    }
+    let it = get_iterator_direct(iso, o)?
+    let h = new_simple_helper(iso, slot, it)
+    store_field(iso, h, HELPER_REMAINING, new_number(iso, whole + 0.0))
+    h
+}
+
+/// https://tc39.es/ecma262/#sec-%iteratorhelperprototype%.next
+/// In V8 every kind of helper has a builtin that sets the state on each way out; here that is done around all of them.
+fn iterator_helper_next(iso: Iso, h: Val) -> Val needs { Rt } fails { JsThrow } {
+    if !is_iterator_helper(h) { return type_error<Val>(iso, .IncompatibleMethodReceiver, [new_string(iso, "Iterator Helper.prototype.next"), h])? }
+    let state = helper_state(h)
+    if state == HELPER_EXECUTING { return type_error<Val>(iso, .GeneratorRunning, [])? }
+    if state == HELPER_COMPLETED { return new_iterator_result(iso, iso.undefined(), true) }
+    set_helper_state(h, HELPER_EXECUTING)
+    let r = try helper_step(iso, h, state == HELPER_SUSPENDED_START)
+    if r is .Ok(v) {
+        if v == NO_VAL {
+            set_helper_state(h, HELPER_COMPLETED)
+            return new_iterator_result(iso, iso.undefined(), true)
+        }
+        // A helper can give its last value and be done.
+        if helper_state(h) == HELPER_EXECUTING { set_helper_state(h, HELPER_SUSPENDED_YIELD) }
+        return new_iterator_result(iso, v, false)
+    }
+    set_helper_state(h, HELPER_COMPLETED)
+    r?
+}
+/// The next value of a helper, or NO_VAL
+fn helper_step(iso: Iso, h: Val, first: bool) -> Val needs { Rt } fails { JsThrow } {
+    match instance_type(h) {
+        JS_ITERATOR_MAP_HELPER_TYPE => map_helper_step(iso, h)?,
+        JS_ITERATOR_FILTER_HELPER_TYPE => filter_helper_step(iso, h)?,
+        JS_ITERATOR_TAKE_HELPER_TYPE => take_helper_step(iso, h)?,
+        JS_ITERATOR_DROP_HELPER_TYPE => drop_helper_step(iso, h)?,
+        JS_ITERATOR_FLAT_MAP_HELPER_TYPE => flat_map_helper_step(iso, h, !first)?,
+        JS_ITERATOR_CONCAT_HELPER_TYPE => concat_helper_step(iso, h, !first)?,
+        JS_ITERATOR_ZIP_HELPER_TYPE => zip_helper_step(iso, h)?,
+        JS_ITERATOR_CHUNKS_HELPER_TYPE => chunks_helper_step(iso, h)?,
+        _ => windows_helper_step(iso, h)?,
+    }
+}
+/// https://tc39.es/ecma262/#sec-%iteratorhelperprototype%.return
+fn iterator_helper_return(iso: Iso, h: Val) -> Val needs { Rt } fails { JsThrow } {
+    if !is_iterator_helper(h) { return type_error<Val>(iso, .IncompatibleMethodReceiver, [new_string(iso, "Iterator Helper.prototype.return"), h])? }
+    let state = helper_state(h)
+    if state == HELPER_EXECUTING { return type_error<Val>(iso, .GeneratorRunning, [])? }
+    if state != HELPER_COMPLETED {
+        let first = state == HELPER_SUSPENDED_START
+        set_helper_state(h, if first { HELPER_COMPLETED } else { HELPER_EXECUTING })
+        let r = try close_helper(iso, h, first)
+        set_helper_state(h, HELPER_COMPLETED)
+        r?
+    }
+    new_iterator_result(iso, iso.undefined(), true)
+}
+fn close_helper(iso: Iso, h: Val, first: bool) needs { Rt } fails { JsThrow } {
+    match instance_type(h) {
+        // Nothing is open yet.
+        JS_ITERATOR_CONCAT_HELPER_TYPE => if first { return },
+        JS_ITERATOR_ZIP_HELPER_TYPE => {
+            zip_close_all(iso, h.f(ZIP_ITERATORS))?
+            return
+        }
+        JS_ITERATOR_FLAT_MAP_HELPER_TYPE => if !first {
+            let r = try iterator_close(iso, h.f(HELPER_INNER_OBJECT))
+            if r is .Err(_) { return iterator_close_on_exception<()>(iso, underlying(h).object)? }
+        },
+        JS_ITERATOR_WINDOWS_HELPER_TYPE => drop_window(iso, h),
+        _ => {}
+    }
+    iterator_close(iso, underlying(h).object)?
+}
+
+/// Calls the function of a helper with (value, counter).
+fn call_helper_function(iso: Iso, h: Val, v: Val) -> Val needs { Rt } fails { JsThrow } {
+    let counter = h.f(HELPER_COUNTER)
+    let r = call_or_close(iso, underlying(h).object, h.f(HELPER_FUNCTION), [v, counter])?
+    store_field(iso, h, HELPER_COUNTER, new_number(iso, number_value(counter) + 1.0))
+    r
+}
+fn map_helper_step(iso: Iso, h: Val) -> Val needs { Rt } fails { JsThrow } {
+    let v = iterator_step_value(iso, underlying(h))?
+    if v == NO_VAL { v } else { call_helper_function(iso, h, v)? }
+}
+fn filter_helper_step(iso: Iso, h: Val) -> Val needs { Rt } fails { JsThrow } {
+    while true {
+        let v = iterator_step_value(iso, underlying(h))?
+        if v == NO_VAL || boolean_value(iso, call_helper_function(iso, h, v)?) { return v }
+    }
+    NO_VAL
+}
+fn take_helper_step(iso: Iso, h: Val) -> Val needs { Rt } fails { JsThrow } {
+    let remaining = number_value(h.f(HELPER_REMAINING))
+    if remaining == 0.0 {
+        iterator_close(iso, underlying(h).object)?
+        return NO_VAL
+    }
+    store_field(iso, h, HELPER_REMAINING, new_number(iso, remaining - 1.0))
+    iterator_step_value(iso, underlying(h))?
+}
+fn drop_helper_step(iso: Iso, h: Val) -> Val needs { Rt } fails { JsThrow } {
+    let remaining = number_value(h.f(HELPER_REMAINING))
+    while remaining > 0.0 {
+        remaining -= 1.0
+        store_field(iso, h, HELPER_REMAINING, new_number(iso, remaining))
+        // The values that are dropped are not read.
+        if iterator_step(iso, underlying(h))? == NO_VAL { return NO_VAL }
+    }
+    iterator_step_value(iso, underlying(h))?
+}
+fn flat_map_helper_step(iso: Iso, h: Val, inner0: bool) -> Val needs { Rt } fails { JsThrow } {
+    let inner = inner0
+    while true {
+        if !inner {
+            let v = iterator_step_value(iso, underlying(h))?
+            if v == NO_VAL { return v }
+            let opened = try open_inner(iso, h, v)
+            if opened is .Err(_) { return iterator_close_on_exception<Val>(iso, underlying(h).object)? }
+            inner = true
+        }
+        let r = try iterator_step_value(iso, IteratorRecord { object: h.f(HELPER_INNER_OBJECT), next: h.f(HELPER_INNER_NEXT) })
+        if r is .Ok(v) { if v != NO_VAL { return v } } else { return iterator_close_on_exception<Val>(iso, underlying(h).object)? }
+        inner = false
+    }
+    NO_VAL
+}
+fn open_inner(iso: Iso, h: Val, v: Val) needs { Rt } fails { JsThrow } {
+    let counter = h.f(HELPER_COUNTER)
+    let mapped = call(iso, h.f(HELPER_FUNCTION), iso.undefined(), [v, counter])?
+    if !is_js_receiver(mapped) { type_error<()>(iso, .CalledOnNonObject, [new_string(iso, "Iterator.prototype.flatMap")])? }
+    let it = get_iterator_flattenable(iso, mapped)?
+    store_field(iso, h, HELPER_INNER_OBJECT, it.object)
+    store_field(iso, h, HELPER_INNER_NEXT, it.next)
+    store_field(iso, h, HELPER_COUNTER, new_number(iso, number_value(counter) + 1.0))
+}
+
+/// https://tc39.es/ecma262/#sec-iterator.concat
+fn iterator_concat(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let n = a.count()
+    let iterables = if n == 0 { iso.empty_fixed_array() } else { new_fixed_array(iso, 2 * n) }
+    for i in 0..n {
+        let item = a.arg(iso, i)
+        if !is_js_receiver(item) { return type_error<Val>(iso, .CalledOnNonObject, [new_string(iso, "Iterator.concat")])? }
+        let method = get_method(iso, item, iso.root(R_ITERATOR_SYMBOL))?
+        if method == iso.undefined() { return type_error<Val>(iso, .NotIterable, [item])? }
+        fa_set(iso, iterables, 2 * i, method)
+        fa_set(iso, iterables, 2 * i + 1, item)
+    }
+    let h = new_simple_helper(iso, NC_ITERATOR_CONCAT_HELPER_MAP, IteratorRecord { object: nc(iso, NC_INITIAL_ITERATOR_PROTOTYPE), next: iso.undefined() })
+    store_field(iso, h, CONCAT_ITERABLES, iterables)
+    store_field(iso, h, CONCAT_CURRENT, SMI_ZERO)
+    h
+}
+fn concat_helper_step(iso: Iso, h: Val, inner0: bool) -> Val needs { Rt } fails { JsThrow } {
+    let inner = inner0
+    while true {
+        let iterables = h.f(CONCAT_ITERABLES)
+        let current = h.f(CONCAT_CURRENT).usmi()
+        if !inner {
+            if current >= fa_len(iterables) { return NO_VAL }
+            let it = call(iso, fa_get(iterables, current), fa_get(iterables, current + 1), [])?
+            if !is_js_receiver(it) { return type_error<Val>(iso, .NotIterable, [it])? }
+            set_underlying(iso, h, get_iterator_direct(iso, it)?)
+            inner = true
+        }
+        let r = try iterator_step_value(iso, underlying(h))
+        if r is .Ok(v) { if v != NO_VAL { return v } } else { return iterator_close_on_exception<Val>(iso, underlying(h).object)? }
+        inner = false
+        store_field(iso, h, CONCAT_CURRENT, smi_u(current + 2))
+    }
+    NO_VAL
+}
+
+/// IteratorZipCloseAll with propagation: closes the open iterators, the last one first, and throws the first error.
+fn zip_close_all(iso: Iso, iterators: Val) needs { Rt } fails { JsThrow } {
+    let error = NO_VAL
+    let message = NO_VAL
+    for n in 1..fa_len(iterators) / 2 + 1 {
+        let j = fa_len(iterators) - 2 * n
+        let it = fa_get(iterators, j)
+        if it == iso.the_hole() { continue }
+        fa_set(iso, iterators, j, iso.the_hole())
+        let r = try iterator_close(iso, it)
+        if r is .Ok(_) { continue }
+        let (e, m) = take_exception_with_message(iso)?
+        if error == NO_VAL {
+            error = e
+            message = m
+        }
+    }
+    if error != NO_VAL { rethrow<()>(iso, error, message)? }
+}
+/// IteratorZipCloseAll without propagation, because of the pending exception, which is thrown again. `last` is closed after the others.
+fn zip_close_on_exception<T>(iso: Iso, iterators: Val, last: Val) -> T needs { Rt } fails { JsThrow } {
+    let (e, message) = take_exception_with_message(iso)?
+    for n in 1..fa_len(iterators) / 2 + 1 {
+        let j = fa_len(iterators) - 2 * n
+        let it = fa_get(iterators, j)
+        if it == iso.the_hole() { continue }
+        fa_set(iso, iterators, j, iso.the_hole())
+        iterator_close_quietly(iso, it)?
+    }
+    if last != NO_VAL { iterator_close_quietly(iso, last)? }
+    rethrow<T>(iso, e, message)?
+}
+@derive(Copy)
+struct ZipOptions { mode: i32, padding: Val }
+fn zip_options(iso: Iso, options: Val, method: str) -> ZipOptions needs { Rt } fails { JsThrow } {
+    // GetOptionsObject
+    if options == iso.undefined() { return ZipOptions { mode: ZIP_SHORTEST, padding: iso.undefined() } }
+    if !is_js_receiver(options) { return type_error<ZipOptions>(iso, .CalledOnNonObject, [intern(iso, "options")])? }
+    let v = get_named(iso, options, intern(iso, "mode"))?
+    let mode = ZIP_SHORTEST
+    if v != iso.undefined() {
+        mode = -1
+        if is_string(v) { for (name, m) in [("shortest", ZIP_SHORTEST), ("longest", ZIP_LONGEST), ("strict", ZIP_STRICT)] { if string_equals(iso, v, intern(iso, name)) { mode = m } } }
+        if mode == -1 { return type_error<ZipOptions>(iso, .InvalidIteratorZipMode, [new_string(iso, method)])? }
+    }
+    let padding = iso.undefined()
+    if mode == ZIP_LONGEST {
+        padding = get_named(iso, options, intern(iso, "padding"))?
+        if padding != iso.undefined() && !is_js_receiver(padding) { return type_error<ZipOptions>(iso, .CalledOnNonObject, [intern(iso, "padding")])? }
+    }
+    ZipOptions { mode: mode, padding: padding }
+}
+/// Iterator.zip and Iterator.zipKeyed, https://tc39.es/ecma262/#sec-iterator.zip
+fn iterator_zip(iso: Iso, a: Args, method: str) -> Val needs { Rt } fails { JsThrow } {
+    let iterables = a.arg(iso, 0)
+    if !is_js_receiver(iterables) { return type_error<Val>(iso, .CalledOnNonObject, [new_string(iso, method)])? }
+    let options = zip_options(iso, a.arg(iso, 1), method)?
+    let keyed = method == "Iterator.zipKeyed"
+    let iterators = new_value_list(iso)
+    let keys = iso.undefined()
+    if keyed { keys = zip_open_keyed(iso, iterables, mut iterators)? } else { zip_open(iso, iterables, mut iterators)? }
+    let list = iterators.to_fixed_array(iso)
+    let n = fa_len(list) / 2
+    let padding = iso.empty_fixed_array()
+    if options.mode == ZIP_LONGEST && n > 0 { padding = new_fixed_array(iso, n) }
+    if options.mode == ZIP_LONGEST && options.padding != iso.undefined() {
+        let r = if keyed { try zip_pad_keyed(iso, options.padding, keys, padding, n) } else { try zip_pad(iso, options.padding, padding, n) }
+        if r is .Err(_) { return zip_close_on_exception<Val>(iso, list, NO_VAL)? }
+    }
+    let h = new_helper(iso, if keyed { NC_ITERATOR_ZIP_KEYED_HELPER_MAP } else { NC_ITERATOR_ZIP_HELPER_MAP })
+    store_field(iso, h, ZIP_ITERATORS, list)
+    store_field(iso, h, ZIP_MODE, smi(options.mode))
+    store_field(iso, h, ZIP_ACTIVE, smi_u(n))
+    store_field(iso, h, ZIP_PADDING, padding)
+    store_field(iso, h, ZIP_KEYS, keys)
+    h
+}
+fn add_record(iso: Iso, mut l: ValueList, it: IteratorRecord) needs { Rt } {
+    l.add(iso, it.object)
+    l.add(iso, it.next)
+}
+fn zip_open(iso: Iso, iterables: Val, mut l: ValueList) needs { Rt } fails { JsThrow } {
+    let input = get_iterator(iso, iterables)?
+    while true {
+        let next = try iterator_step_value(iso, input)
+        if next is .Err(_) { zip_close_on_exception<()>(iso, l.to_fixed_array(iso), NO_VAL)? }
+        let v = next?
+        if v == NO_VAL { return }
+        let it = try open_zipped(iso, v)
+        if it is .Err(_) { zip_close_on_exception<()>(iso, l.to_fixed_array(iso), input.object)? }
+        add_record(iso, mut l, it?)
+    }
+}
+fn open_zipped(iso: Iso, v: Val) -> IteratorRecord needs { Rt } fails { JsThrow } {
+    if !is_js_receiver(v) { return type_error<IteratorRecord>(iso, .NotIterable, [v])? }
+    get_iterator_flattenable(iso, v)?
+}
+/// Opens the iterators of the enumerable own properties, and gives the keys.
+fn zip_open_keyed(iso: Iso, iterables: Val, mut l: ValueList) -> Val needs { Rt } fails { JsThrow } {
+    let all = own_property_keys(iso, iterables)?
+    let keys = new_value_list(iso)
+    for i in 0..fa_len(all) {
+        let key = fa_get(all, i)
+        let r = try open_property(iso, iterables, key)
+        if r is .Err(_) { return zip_close_on_exception<Val>(iso, l.to_fixed_array(iso), NO_VAL)? }
+        let it = r?
+        if it.object == NO_VAL { continue }
+        keys.add(iso, key)
+        add_record(iso, mut l, it)
+    }
+    keys.to_fixed_array(iso)
+}
+fn open_property(iso: Iso, o: Val, key: Val) -> IteratorRecord needs { Rt } fails { JsThrow } {
+    let k = key_from(iso, key)?
+    let none = IteratorRecord { object: NO_VAL, next: NO_VAL }
+    let attributes = own_property_attributes(iso, o, k)?
+    if attributes == ABSENT || attributes & DONT_ENUM != 0 { return none }
+    let v = get_property(iso, o, k)?
+    if v == iso.undefined() { return none }
+    open_zipped(iso, v)?
+}
+fn zip_pad(iso: Iso, option: Val, padding: Val, n: u64) needs { Rt } fails { JsThrow } {
+    let it = get_iterator(iso, option)?
+    for j in 0..n {
+        let v = iterator_step_value(iso, it)?
+        if v == NO_VAL { return }
+        fa_set(iso, padding, j, v)
+    }
+    iterator_close(iso, it.object)?
+}
+fn zip_pad_keyed(iso: Iso, option: Val, keys: Val, padding: Val, n: u64) needs { Rt } fails { JsThrow } {
+    for j in 0..n { fa_set(iso, padding, j, get_property(iso, option, key_from(iso, fa_get(keys, j))?)?) }
+}
+/// IteratorZipHelperNextCommon, and the results as an array or an object
+fn zip_helper_step(iso: Iso, h: Val) -> Val needs { Rt } fails { JsThrow } {
+    let iterators = h.f(ZIP_ITERATORS)
+    let keys = h.f(ZIP_KEYS)
+    let n = fa_len(iterators) / 2
+    if n == 0 { return NO_VAL }
+    let mode = h.f(ZIP_MODE).smi()
+    let results = new_fixed_array(iso, n)
+    for i in 0..n {
+        let object = fa_get(iterators, 2 * i)
+        let v = NO_VAL
+        if object != iso.the_hole() {
+            let r = try iterator_step_value(iso, IteratorRecord { object: object, next: fa_get(iterators, 2 * i + 1) })
+            if r is .Err(_) {
+                fa_set(iso, iterators, 2 * i, iso.the_hole())
+                return zip_close_on_exception<Val>(iso, iterators, NO_VAL)?
+            }
+            v = r?
+            if v == NO_VAL {
+                fa_set(iso, iterators, 2 * i, iso.the_hole())
+                let active = h.f(ZIP_ACTIVE).usmi() - 1
+                store_field(iso, h, ZIP_ACTIVE, smi_u(active))
+                if mode == ZIP_SHORTEST {
+                    zip_close_all(iso, iterators)?
+                    return NO_VAL
+                }
+                if mode == ZIP_STRICT {
+                    let checked = try zip_check_rest(iso, iterators, i, keys != iso.undefined())
+                    if checked is .Err(_) { return zip_close_on_exception<Val>(iso, iterators, NO_VAL)? }
+                    return NO_VAL
+                }
+                if active == 0 { return NO_VAL }
+            }
+        }
+        fa_set(iso, results, i, if v == NO_VAL { fa_get(h.f(ZIP_PADDING), i) } else { v })
+    }
+    if keys == iso.undefined() { return new_js_array_with_elements(iso, results, PACKED_ELEMENTS, n) }
+    let o = object_create(iso, iso.null())
+    for j in 0..n { let _ = create_data_property(iso, o, key_from(iso, fa_get(keys, j))?, fa_get(results, j), .Throw)? }
+    o
+}
+/// In strict mode, when iterator `i` is done: it has to be the first one, and all others have to be done too.
+fn zip_check_rest(iso: Iso, iterators: Val, i: u64, keyed: bool) needs { Rt } fails { JsThrow } {
+    let method = if keyed { "Iterator.zipKeyed" } else { "Iterator.zip" }
+    if i != 0 { type_error<()>(iso, .IteratorZipStrictMismatch, [new_string(iso, method)])? }
+    for k in 1..fa_len(iterators) / 2 {
+        let r = try iterator_step(iso, IteratorRecord { object: fa_get(iterators, 2 * k), next: fa_get(iterators, 2 * k + 1) })
+        // One that throws or is done is not closed; one that gives a value is.
+        let going = if r is .Ok(v) { v != NO_VAL } else { false }
+        if !going { fa_set(iso, iterators, 2 * k, iso.the_hole()) }
+        let _ = r?
+        if going { type_error<()>(iso, .IteratorZipStrictMismatch, [new_string(iso, method)])? }
+    }
+}
+
+/// The size for chunks and windows. The iterator is closed if it isn't good.
+fn chunk_size(iso: Iso, o: Val, v: Val, method: str, name: str) -> i32 needs { Rt } fails { JsThrow } {
+    if !is_number(v) || number_value(v) != number_value(v).trunc() || number_value(v).is_infinite() {
+        iterator_close_quietly(iso, o)?
+        return type_error<i32>(iso, .MustBeInteger, [intern(iso, name)])?
+    }
+    let n = number_value(v)
+    if n < 1.0 || n > 4294967295.0 {
+        iterator_close_quietly(iso, o)?
+        return range_error<i32>(iso, .IteratorChunkOrWindowSizeRange, [new_string(iso, "Iterator.prototype.$method"), intern(iso, name)])?
+    }
+    if n > 2147483647.0 { 2147483647 } else { n.to_i32() }
+}
+/// Iterator.prototype.chunks, https://tc39.es/proposal-iterator-chunking/
+fn iterator_chunks(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let o = iterator_receiver(iso, a.receiver(), "chunks")?
+    let size = chunk_size(iso, o, a.arg(iso, 0), "chunks", "chunkSize")?
+    let h = new_simple_helper(iso, NC_ITERATOR_CHUNKS_HELPER_MAP, get_iterator_direct(iso, o)?)
+    store_field(iso, h, CHUNK_SIZE, smi(size))
+    h
+}
+fn chunks_helper_step(iso: Iso, h: Val) -> Val needs { Rt } fails { JsThrow } {
+    let l = new_value_list(iso)
+    while l.len < h.f(CHUNK_SIZE).usmi() {
+        let v = iterator_step_value(iso, underlying(h))?
+        if v == NO_VAL {
+            if l.len == 0 { return NO_VAL }
+            set_helper_state(h, HELPER_COMPLETED)
+            break
+        }
+        l.add(iso, v)
+    }
+    l.to_js_array(iso)
+}
+/// Iterator.prototype.windows, https://tc39.es/proposal-iterator-chunking/
+fn iterator_windows(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let o = iterator_receiver(iso, a.receiver(), "windows")?
+    let size = chunk_size(iso, o, a.arg(iso, 0), "windows", "windowSize")?
+    let undersized = a.arg(iso, 1)
+    let partial = is_string(undersized) && string_equals(iso, undersized, intern(iso, "allow-partial"))
+    if undersized != iso.undefined() && !partial && !(is_string(undersized) && string_equals(iso, undersized, intern(iso, "only-full"))) {
+        iterator_close_quietly(iso, o)?
+        return type_error<Val>(iso, .InvalidIteratorWindowsMode, [])?
+    }
+    let h = new_simple_helper(iso, NC_ITERATOR_WINDOWS_HELPER_MAP, get_iterator_direct(iso, o)?)
+    store_field(iso, h, WINDOW_SIZE, smi(size))
+    store_field(iso, h, WINDOW_PARTIAL, iso.boolean(partial))
+    drop_window(iso, h)
+    h
+}
+fn drop_window(iso: Iso, h: Val) needs { Rt } {
+    store_field(iso, h, WINDOW_BUFFER, iso.empty_fixed_array())
+    store_field(iso, h, WINDOW_COUNT, SMI_ZERO)
+    store_field(iso, h, WINDOW_START, SMI_ZERO)
+}
+/// The buffer is a ring, which grows up to the size of the window. (V8 has a ring only for big windows; small ones it moves.)
+fn windows_helper_step(iso: Iso, h: Val) -> Val needs { Rt } fails { JsThrow } {
+    let size = h.f(WINDOW_SIZE).usmi()
+    while true {
+        let r = try iterator_step_value(iso, underlying(h))
+        let count = h.f(WINDOW_COUNT).usmi()
+        if r is .Err(_) { drop_window(iso, h) }
+        let v = r?
+        if v == NO_VAL {
+            let last = if h.f(WINDOW_PARTIAL) == iso.boolean(true) && count > 0 && count < size { window_array(iso, h) } else { NO_VAL }
+            drop_window(iso, h)
+            set_helper_state(h, HELPER_COMPLETED)
+            return last
+        }
+        let start = h.f(WINDOW_START).usmi()
+        if count == size {
+            start = if start + 1 == size { 0 } else { start + 1 }
+            count -= 1
+            store_field(iso, h, WINDOW_START, smi_u(start))
+        }
+        let buffer = h.f(WINDOW_BUFFER)
+        if count == fa_len(buffer) {
+            buffer = copy_fixed_array_and_grow(iso, buffer, std.num.min(new_elements_capacity(count), size) - count)
+            store_field(iso, h, WINDOW_BUFFER, buffer)
+        }
+        fa_set(iso, buffer, (start + count) % fa_len(buffer), v)
+        store_field(iso, h, WINDOW_COUNT, smi_u(count + 1))
+        if count + 1 == size { return window_array(iso, h) }
+    }
+    NO_VAL
+}
+/// The window as an array
+fn window_array(iso: Iso, h: Val) -> Val needs { Rt } {
+    let n = h.f(WINDOW_COUNT).usmi()
+    let r = new_fixed_array(iso, n)
+    let buffer = h.f(WINDOW_BUFFER)
+    for i in 0..n { fa_set(iso, r, i, fa_get(buffer, (h.f(WINDOW_START).usmi() + i) % fa_len(buffer))) }
+    new_js_array_with_elements(iso, r, PACKED_ELEMENTS, n)
+}
