@@ -1,0 +1,94 @@
+/// Array.prototype.flat and Array.prototype.flatMap.
+/// Port of V8 src/builtins/array-flat.tq
+namespace v8
+
+/// Deeper nesting is left to the path that checks the stack. V8 stops at 4096 entries of 4 values.
+const MAX_FAST_FLAT_DEPTH: u64 = 1024
+
+/// CalculateFlattenedLengthFast: whether only arrays with fast elements are nested in the array. Adds their elements to `n`.
+fn flattened_length(iso: Iso, a: Val, depth: u64, level: u64, mut n: u64) -> bool needs { std.Unsafe } {
+    if level > MAX_FAST_FLAT_DEPTH || !is_fast_array(iso, a) { return false }
+    let kind = js_elements_kind(a)
+    let len = js_array_len(a)
+    if depth == 0 || is_smi_kind(kind) || is_double_kind(kind) {
+        // Counts holes, too: this only has to be enough.
+        n += len
+        return true
+    }
+    let e = js_elements(a)
+    for i in 0..std.num.min(len, fa_len(e)) {
+        let v = fa_get(e, i)
+        if is_js_array(v) { if !flattened_length(iso, v, depth - 1, level + 1, mut n) { return false } } else if is_js_proxy(v) { return false } else if v != iso.the_hole() { n += 1 }
+    }
+    true
+}
+fn flatten_fast(iso: Iso, a: Val, depth: u64, to: Val, mut at: u64) needs { Rt } {
+    let nested = depth > 0 && !is_double_kind(js_elements_kind(a))
+    for i in 0..js_array_len(a) {
+        let v = fast_element(iso, a, i)
+        if v == iso.the_hole() { continue }
+        if nested && is_js_array(v) { flatten_fast(iso, v, depth - 1, to, mut at) } else {
+            fa_set(iso, to, at, v)
+            at += 1
+        }
+    }
+}
+/// TryFastFlat, or NO_VAL
+fn try_fast_flat(iso: Iso, a: Val, n: u64, depth: u64) -> Val needs { Rt } fails { JsThrow } {
+    if !is_fast_array_for_copy(iso, a) || n != js_array_len(a) { return NO_VAL }
+    let len: u64 = 0
+    if !flattened_length(iso, a, depth, 0, mut len) { return NO_VAL }
+    if len > FIXED_ARRAY_MAX_LENGTH { return range_error<Val>(iso, .InvalidArrayLength, [])? }
+    if len == 0 { return new_js_array(iso, PACKED_SMI_ELEMENTS, 0, 0) }
+    let values = new_fixed_array_with_holes(iso, len)
+    let at: u64 = 0
+    flatten_fast(iso, a, depth, values, mut at)
+    if at == 0 { return new_js_array(iso, PACKED_SMI_ELEMENTS, 0, 0) }
+    array_of_values(iso, if at == len { values } else { copy_fixed_array_up_to(iso, values, at) }, at)
+}
+/// FlattenIntoArray. Gives the next index of the target. `map` is NO_VAL if there is no function.
+fn flatten_into_array(iso: Iso, target: Val, source: Val, n: u64, start: u64, depth: u64, map: Val, this: Val) -> u64 needs { Rt } fails { JsThrow } {
+    stack_check(iso)?
+    let to = start
+    let fast = fast_map(iso, source)
+    for i in 0..n {
+        let v = iso.the_hole()
+        if fast.holds(iso, source) { v = fast_element(iso, source, i) } else if has_at(iso, source, i)? { v = get_at(iso, source, i)? }
+        if v == iso.the_hole() { continue }
+        if map != NO_VAL { v = call(iso, map, this, [v, number_from_u64(iso, i), source])? }
+        if depth > 0 && is_array(iso, v)? {
+            let len = array_like_length(iso, v)?
+            to = flatten_into_array(iso, target, v, len, to, depth - 1, NO_VAL, NO_VAL)?
+        } else {
+            if to >= MAX_SAFE_LENGTH { return type_error<u64>(iso, .FlattenPastSafeLength, [number_from_u64(iso, n), number_from_u64(iso, to)])? }
+            create_at(iso, target, to, v)?
+            to += 1
+        }
+    }
+    to
+}
+/// https://tc39.es/ecma262/#sec-array.prototype.flat
+fn array_flat(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let o = to_object(iso, a.receiver(), NO_VAL)?
+    let n = array_like_length(iso, o)?
+    let depth: u64 = 1
+    if a.arg(iso, 0) != iso.undefined() {
+        let x = integer_argument(iso, a.arg(iso, 0))?
+        depth = if x <= 0.0 { 0 } else if x > 2147483647.0 { 0x7fff_ffff } else { x.to_u64() }
+    }
+    let fast = try_fast_flat(iso, o, n, depth)?
+    if fast != NO_VAL { return fast }
+    let r = array_species_create(iso, o, 0)?
+    let _ = flatten_into_array(iso, r, o, n, 0, depth, NO_VAL, NO_VAL)?
+    r
+}
+/// https://tc39.es/ecma262/#sec-array.prototype.flatMap
+fn array_flat_map(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let o = to_object(iso, a.receiver(), NO_VAL)?
+    let n = array_like_length(iso, o)?
+    let f = a.arg(iso, 0)
+    if !is_callable(f) { return throw_called_non_callable<Val>(iso, f)? }
+    let r = array_species_create(iso, o, 0)?
+    let _ = flatten_into_array(iso, r, o, n, 0, 1, f, a.arg(iso, 1))?
+    r
+}
