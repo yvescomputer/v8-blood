@@ -1,4 +1,7 @@
 // Inline caches of the interpreter: every program goes through one site often, with maps and values that change. One program per line; its value is compared with Node.
+// These two come first, since cases further down put elements on Array.prototype, which ends some fast paths.
+let it = [1, 2].values(); [it.toString(), it[Symbol.iterator]() === it, it.next(), it.toArray(), it.next()]
+let it = [1, 2][Symbol.iterator](), f = () => it.next(), r = [f(), f(), f(), f()]; it = [1, 2].entries(); r.push(f(), f(), f()); it = [5, 6].keys(); r.push(f(), f(), f()); it = [1, 2, 3].values(); r.push(f()); it.next = () => "own"; r.push(f()); r
 let f = (o) => o.x, r = []; for (let i = 0; i < 20; i++) r.push(f({ x: i })); r
 let f = (o) => o.x, r = []; for (let o of [{ x: 1 }, { y: 1, x: 2 }, { z: 1, x: 3 }, { w: 1, x: 4 }, { v: 1, x: 5 }, { u: 1, x: 6 }, {}, "s", 5, [1]]) for (let i = 0; i < 3; i++) r.push(f(o)); r
 let f = (o) => o.x, p = { x: 1 }, o = Object.create(p), r = [f(o), f(o)]; p.x = 2; r.push(f(o)); delete p.x; r.push(f(o)); Object.prototype.x = 9; r.push(f(o)); delete Object.prototype.x; r.push(f(o)); o.x = 3; r.push(f(o)); r
@@ -69,10 +72,8 @@ function* g(n) { for (let i = 0; i < n; i++) { let j = i; const got = yield () =
 let r = []; for (let C of [Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, Float16Array, Float32Array, Float64Array]) { let a = new C(3), f = (a, i, v) => { a[i] = v; return a[i] }; for (let v of [-1, 200, 70000, -2147483648, 1.5, "7", undefined, null, 4294967296.5]) r.push(f(a, 1, v)) }; r
 let r = []; for (let C of [Uint8Array, Int16Array, Float32Array, Float64Array, BigInt64Array]) { let b = new ArrayBuffer(16, { maxByteLength: 64 }), a = new C(b, 8), z = C == BigInt64Array ? 1n : 1, f = (i) => { a[i] = z; return [a[i], a.length] }; r.push(f(0), f(3)); b.resize(32); r.push(f(3)); b.resize(8); r.push(f(0)); b.resize(4); r.push(f(0)) }; r
 let f = ([a, b = 9, ...c]) => [a, b, c], r = []; for (let x of [[1, 2], [1, , 3], [], "xy", new Set([1, 2, 3]), [undefined, undefined], [1.5, 2.5, 3.5], Object.assign([1], { __proto__: { [Symbol.iterator]: Array.prototype.values, length: 1 } })]) r.push(f(x)); r
-let it = [1, 2][Symbol.iterator](), f = () => it.next(), r = [f(), f(), f(), f()]; it = [1, 2].entries(); r.push(f(), f(), f()); it = [5, 6].keys(); r.push(f(), f(), f()); it = [1, 2, 3].values(); r.push(f()); it.next = () => "own"; r.push(f()); r
 let a = [1], it = a.values(), f = (n, i) => n.call(i), next = it.next, r = [f(next, it), f(next, it)]; a.push(2); r.push(f(next, it)); try { f(next, {}) } catch (e) { r.push(e.message) }; r
 let a = [1, , 3], f = () => { let [x, y, z] = a; return [x, y, z] }, r = [f(), f()]; Array.prototype[1] = "p"; r.push(f()); delete Array.prototype[1]; r.push(f()); r
 let f = (v) => { if (v) return 1; return v ? 2 : 3 }, g = (v) => !v, r = []; for (let v of [0, 1, -0, NaN, "", "a", null, undefined, {}, 0n, 1n, true, false, 1.5, Symbol()]) r.push(f(v), g(v)); r
 "use strict"; let f = (o, k, v) => { o[k] = v }, a = Object.freeze([1, 2]), p = new Proxy({}, { set() { return false } }), r = []; for (let o of [[1, 2], [1, 2], a, a, p, p]) for (let k of [0, "x"]) try { f(o, k, 1); r.push(1) } catch (e) { r.push(e.message) }; r
 let f = (o, k, v) => { o[k] = v; o.x = v }, a = Object.freeze([1, 2]), p = new Proxy({}, { set() { return false } }), r = []; for (let o of [[1, 2], [1, 2], a, a, p, p]) for (let k of [0, "x"]) try { f(o, k, 1); r.push(1) } catch (e) { r.push(e.message) }; r
-let it = [1, 2].values(); [it.toString(), it[Symbol.iterator]() === it, it.next(), it.toArray(), it.next()]
