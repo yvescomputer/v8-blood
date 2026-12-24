@@ -1,0 +1,246 @@
+/// How the shell loads modules: from files and data URLs, with a map per realm. src/test262/runner.blood loads its modules with it too.
+/// Port of ModuleEmbedderData, FetchModuleTree and the host callbacks for modules of V8 src/d8/d8.cc. WebAssembly modules are left out, and
+/// with them everything that has a module source.
+namespace v8
+
+// A realm in the list of the loader
+const LOADER_REALM: u64 = 0
+/// ObjectHashTable from "type path" to modules
+const LOADER_MODULES: u64 = 1
+/// Where paths start that no script imports
+const LOADER_ORIGIN: u64 = 2
+/// ArrayList of the keys of the modules that the tree being loaded added
+const LOADER_FRESH: u64 = 3
+const LOADER_FIELDS: u64 = 4
+
+const DATA_URL_PREFIX: str = "data:text/javascript,"
+
+// The data of a dynamic import
+const IMPORT_CONTEXT: u64 = 0
+const IMPORT_REFERRER: u64 = 1
+const IMPORT_SPECIFIER: u64 = 2
+const IMPORT_PHASE: u64 = 3
+const IMPORT_ATTRIBUTES: u64 = 4
+const IMPORT_PROMISE: u64 = 5
+
+@derive(Copy, Eq)
+pub enum ModuleType { JavaScript, Json, Text, Bytes, WebAssembly, Invalid }
+fn ModuleType.name(t: ModuleType) -> str { match t { .JavaScript => "js", .Json => "json", .Text => "text", .Bytes => "bytes", .WebAssembly => "wasm", .Invalid => "invalid" } }
+
+/// InitializeModuleEmbedderData, and the host callbacks.
+pub fn install_module_loader(iso: Iso) needs { Rt } {
+    let e = entry_id()
+    set_async_root(iso, ASYNC_ROOT_MODULE_LOADER, iso.empty_fixed_array())
+    set_import_hook(iso, Sys.runtime_entry(e, |i, move a| js(i, try import_module_dynamically(i, a))))
+    set_import_meta_hook(iso, Sys.runtime_entry(e, |i, move a| js(i, try initialize_import_meta(i, a.arg(0), a.arg(1)))))
+    define_internal_closure(iso, CL_SHELL_IMPORT_FULFILLED, Sys.entry(e, |i, a| js(i, try import_settled(i, a, true))), 1)
+    define_internal_closure(iso, CL_SHELL_IMPORT_REJECTED, Sys.entry(e, |i, a| js(i, try import_settled(i, a, false))), 1)
+}
+/// GetModuleDataFromContext
+fn loader_record(iso: Iso, native: Val) -> Val needs { Rt } {
+    let list = async_root(iso, ASYNC_ROOT_MODULE_LOADER)
+    for i in 0..al_len(list) { if fa_get(al_get(list, i), LOADER_REALM) == native { return al_get(list, i) } }
+    let r = new_fixed_array(iso, LOADER_FIELDS)
+    fa_set(iso, r, LOADER_REALM, native)
+    fa_set(iso, r, LOADER_MODULES, new_object_hash_table(iso, 4))
+    fa_set(iso, r, LOADER_ORIGIN, new_string(iso, "${working_directory()}/shell"))
+    set_async_root(iso, ASYNC_ROOT_MODULE_LOADER, array_list_add(iso, async_root(iso, ASYNC_ROOT_MODULE_LOADER), r))
+    r
+}
+pub fn set_module_origin(iso: Iso, native: Val, origin: Val) needs { Rt } { fa_set(iso, loader_record(iso, native), LOADER_ORIGIN, origin) }
+
+// ---- paths
+
+fn working_directory() -> str needs { Rt } { read_link("/proc/self/cwd") ?? "/" }
+/// DirName: the directory part of a path, without the trailing '/'
+fn directory_name(path: str) -> str needs { Rt } {
+    if !path.starts_with("/") { return working_directory() }
+    let end: u64 = 0
+    let bytes = std.bytes.of_str(path)
+    for i in 0..bytes.len() { if bytes[i] == 47 { end = i } }
+    path[0..end].clone()
+}
+/// NormalizeModuleSpecifier
+fn normalize_specifier(specifier: str, directory: str) -> str {
+    if specifier.starts_with(DATA_URL_PREFIX) || specifier.starts_with("http://") || specifier.starts_with("https://") { return specifier.clone() }
+    let path = (if specifier.starts_with("/") { specifier.clone() } else { "$directory/$specifier" }).replace("\\", "/")
+    let segments: Vec<str> = []
+    for s in path.split("/") {
+        if s == ".." { let _ = segments.try_pop() } else if s.len() > 0 && s != "." { segments.push(s.clone()) }
+    }
+    let r = ""
+    for s in segments { r = "$r/$s" }
+    if r.len() == 0 { "/" } else { r }
+}
+/// ModuleTypeFromImportSpecifierAndAttributes: `size` is how many fields each attribute has.
+fn module_type_from(iso: Iso, specifier: str, attributes: Val, size: u64) -> ModuleType needs { Rt } {
+    let i: u64 = 0
+    while i < fa_len(attributes) {
+        if string_text(iso, fa_get(attributes, i)) == "type" {
+            let t = string_text(iso, fa_get(attributes, i + 1))
+            if t == "json" { return .Json }
+            if t == "text" && flag(iso, FLAG_JS_IMPORT_TEXT) { return .Text }
+            return if t == "bytes" && flag(iso, FLAG_JS_IMPORT_BYTES) { .Bytes } else { .Invalid }
+        }
+        i += size
+    }
+    if specifier.ends_with(".wasm") { .WebAssembly } else { .JavaScript }
+}
+/// GetModuleSpecifier: the path is the name of the module's script.
+fn module_path(iso: Iso, m: Val) -> str needs { Rt } { string_text(iso, if is_source_text_module(m) { stm_script(m).f(SCRIPT_NAME) } else { m.f(SYNTHETIC_MODULE_NAME) }) }
+fn module_key(iso: Iso, path: str, t: ModuleType) -> Val needs { Rt } { internalize_string(iso, string_from_utf8(iso, std.bytes.of_str("${t.name()} $path"))) }
+/// The module that was loaded before, or the hole
+fn loaded_module(iso: Iso, record: Val, path: str, t: ModuleType) -> Val needs { Rt } { object_table_lookup(iso, fa_get(record, LOADER_MODULES), module_key(iso, path, t)) }
+
+// ---- loading
+
+fn cannot_read<T>(iso: Iso, referrer: Val, text: str) -> T needs { Rt } fails { JsThrow } {
+    if referrer == NO_VAL { return d8_throw<T>(iso, text)? }
+    d8_throw<T>(iso, "$text\n    imported by ${module_path(iso, referrer)}")?
+}
+/// Shell::FetchModuleTree for a root: compiles a module, and what it requests.
+pub fn fetch_module_tree(iso: Iso, native: Val, path: str, t: ModuleType) -> Val needs { Rt } fails { JsThrow } {
+    let record = loader_record(iso, native)
+    fa_set(iso, record, LOADER_FRESH, iso.empty_fixed_array())
+    let r = try fetch_module(iso, NO_VAL, record, path, t)
+    // A tree that cannot be loaded leaves no modules behind.
+    if r is .Err(_) {
+        let fresh = fa_get(record, LOADER_FRESH)
+        for i in 0..al_len(fresh) { fa_set(iso, record, LOADER_MODULES, object_table_remove(iso, fa_get(record, LOADER_MODULES), al_get(fresh, i)).table) }
+    }
+    r?
+}
+/// `referrer` is a module or NO_VAL.
+fn fetch_module(iso: Iso, referrer: Val, record: Val, path: str, t: ModuleType) -> Val needs { Rt } fails { JsThrow } {
+    if t == .WebAssembly { return d8_throw<Val>(iso, "d8: WebAssembly modules are only supported in source phase imports")? }
+    let bytes: Option<Vec<u8>> = .None
+    if path.starts_with(DATA_URL_PREFIX) {
+        let v: Vec<u8> = []
+        for b in std.bytes.of_str(path[DATA_URL_PREFIX.len()..path.len()]) { v.push(b) }
+        bytes = .Some(v)
+    } else if path.starts_with("/") {
+        bytes = read_file(path)
+        if t != .Bytes && bytes is .None { bytes = read_file("$path.js") }
+        if t != .Bytes && bytes is .None { bytes = read_file("$path.mjs") }
+    } else { return cannot_read<Val>(iso, referrer, "d8: Reading module from $path is not supported.")? }
+    let .Some(content) = bytes else { return cannot_read<Val>(iso, referrer, "d8: Error reading module from $path")? }
+    let name = string_from_utf8(iso, std.bytes.of_str(path))
+    if t != .JavaScript {
+        let v = match t {
+            .Json => {
+                let (parsed, _) = json_parse(iso, string_from_utf8(iso, content), false)?
+                parsed
+            }
+            .Text => string_from_utf8(iso, content),
+            _ => new_immutable_bytes(iso, content)?,
+        }
+        let names = fixed_array_of(iso, [iso.root(R_DEFAULT_STRING)])
+        let m = new_synthetic_module(iso, name, names, Sys.runtime_entry(entry_id(), |i, move a| js(i, try synthetic_module_steps(i, a.arg(0)))), v)
+        remember_module(iso, record, path, t, m)
+        return m
+    }
+    let details = new_script_details(name)
+    details.origin_options = ORIGIN_IS_MODULE
+    let m = new_source_text_module(iso, compile_script(iso, string_from_utf8(iso, content), details, false)?)
+    remember_module(iso, record, path, t, m)
+    let directory = directory_name(path)
+    let requests = module_info_requests(stm_info(iso, m))
+    for i in 0..fa_len(requests) {
+        let r = fa_get(requests, i)
+        let requested = normalize_specifier(string_text(iso, r.f(MODULE_REQUEST_SPECIFIER)), directory)
+        let requested_type = module_type_from(iso, requested, r.f(MODULE_REQUEST_IMPORT_ATTRIBUTES), MODULE_REQUEST_ATTRIBUTE_SIZE)
+        if requested_type == .Invalid { return d8_throw<Val>(iso, "Invalid module type was asserted")? }
+        if module_request_phase(r) == IMPORT_PHASE_SOURCE { return fetch_module_source<Val>(iso, m, requested)? }
+        if loaded_module(iso, record, requested, requested_type) == iso.the_hole() { let _ = fetch_module(iso, m, record, requested, requested_type)? }
+    }
+    m
+}
+fn remember_module(iso: Iso, record: Val, path: str, t: ModuleType, m: Val) needs { Rt } {
+    let k = module_key(iso, path, t)
+    fa_set(iso, record, LOADER_MODULES, object_table_put(iso, fa_get(record, LOADER_MODULES), k, m))
+    fa_set(iso, record, LOADER_FRESH, array_list_add(iso, fa_get(record, LOADER_FRESH), k))
+}
+/// Shell::FetchModuleSource: only WebAssembly modules have a source.
+fn fetch_module_source<T>(iso: Iso, referrer: Val, path: str) -> T needs { Rt } fails { JsThrow } {
+    if !path.starts_with("/") { return cannot_read<T>(iso, referrer, "d8: Reading module from $path is not supported.")? }
+    if read_file(path) is .None { return cannot_read<T>(iso, referrer, "d8: Error reading module from $path")? }
+    if path.ends_with(".wasm") { return unimplemented<T>("WebAssembly module sources") }
+    throw(iso, new_error(iso, NC_SYNTAX_ERROR_FUNCTION, .PlaceholderOnly, [new_string(iso, "Module source can not be imported for type")]))?
+    fail JsThrow {}
+}
+/// ResolveModuleCallback: the resolve hook of the engine
+fn resolve_module(iso: Iso, a: RuntimeArgs) -> Val needs { Rt } fails { JsThrow } {
+    let specifier = string_text(iso, a.arg(0))
+    let path = normalize_specifier(specifier, directory_name(module_path(iso, a.arg(2))))
+    let m = loaded_module(iso, loader_record(iso, native_context(iso)), path, module_type_from(iso, specifier, a.arg(1), MODULE_REQUEST_ATTRIBUTE_SIZE))
+    check(m != iso.the_hole(), "a requested module is loaded")
+    m
+}
+/// v8::Module::InstantiateModule with the callback of the shell
+pub fn link_module(iso: Iso, m: Val) needs { Rt } fails { JsThrow } { module_instantiate(iso, m, Sys.runtime_entry(entry_id(), |i, move a| js(i, try resolve_module(i, a))))? }
+/// JSONModuleEvaluationSteps, TextModuleEvaluationSteps, BytesModuleEvaluationSteps
+fn synthetic_module_steps(iso: Iso, m: Val) -> Val needs { Rt } fails { JsThrow } {
+    synthetic_module_set_export(iso, m, iso.root(R_DEFAULT_STRING), m.f(SYNTHETIC_MODULE_HOST_DEFINED_OPTIONS))?
+    let p = new_promise(iso)?
+    resolve_promise(iso, p, iso.undefined())?
+    p
+}
+/// Finds a module or loads it.
+pub fn load_module(iso: Iso, native: Val, path: str, t: ModuleType) -> Val needs { Rt } fails { JsThrow } {
+    let known = loaded_module(iso, loader_record(iso, native), path, t)
+    if known != iso.the_hole() { known } else { fetch_module_tree(iso, native, path, t)? }
+}
+/// Shell::HostInitializeImportMetaObject
+fn initialize_import_meta(iso: Iso, m: Val, meta: Val) -> Val needs { Rt } fails { JsThrow } {
+    let _ = create_data_property(iso, meta, key_of_name(iso, intern(iso, "url")), string_from_utf8(iso, std.bytes.of_str(module_path(iso, m))), .Throw)?
+    iso.undefined()
+}
+
+// ---- import()
+
+/// Shell::HostImportModuleWithPhaseDynamically: the work is done in a microtask.
+fn import_module_dynamically(iso: Iso, a: RuntimeArgs) -> Val needs { Rt } fails { JsThrow } {
+    let p = new_promise(iso)?
+    let data = fixed_array_of(iso, [native_context(iso), a.arg(1), a.arg(2), a.arg(3), a.arg(4), p])
+    enqueue_microtask_callback(iso, Sys.runtime_entry(entry_id(), |i, move b| js(i, try do_import(i, b.arg(0)))), data)
+    p
+}
+/// Shell::DoHostImportModuleDynamically
+fn do_import(iso: Iso, data: Val) -> Val needs { Rt } fails { JsThrow } {
+    let saved = iso.root(R_CURRENT_CONTEXT)
+    let native = fa_get(data, IMPORT_CONTEXT)
+    iso.set_root(R_CURRENT_CONTEXT, native)
+    if (try do_import_steps(iso, data, native)) is .Err(_) {
+        let e = take_exception(iso)?
+        reject_promise(iso, fa_get(data, IMPORT_PROMISE), e)?
+    }
+    iso.set_root(R_CURRENT_CONTEXT, saved)
+    iso.undefined()
+}
+fn do_import_steps(iso: Iso, data: Val, native: Val) needs { Rt } fails { JsThrow } {
+    let specifier = string_text(iso, fa_get(data, IMPORT_SPECIFIER))
+    let t = module_type_from(iso, specifier, fa_get(data, IMPORT_ATTRIBUTES), 2)
+    if t == .Invalid { return d8_throw<()>(iso, "Invalid module type was asserted")? }
+    let referrer = fa_get(data, IMPORT_REFERRER)
+    let source = string_text(iso, if is_string(referrer) { referrer } else { fa_get(loader_record(iso, native), LOADER_ORIGIN) })
+    let path = normalize_specifier(specifier, directory_name(normalize_specifier(source, working_directory())))
+    let phase = fa_get(data, IMPORT_PHASE).usmi()
+    if phase == IMPORT_PHASE_SOURCE { return fetch_module_source<()>(iso, NO_VAL, path)? }
+    let m = load_module(iso, native, path, t)?
+    link_module(iso, m)?
+    let done = if phase == IMPORT_PHASE_DEFER { module_evaluate_for_import_defer(iso, m)? } else { module_evaluate(iso, m)? }
+    let ns = module_namespace(iso, m, phase)
+    // EmptyMessageQueues
+    while run_foreground_task(iso, false)? {}
+    // ChainDynamicImportPromise
+    let context = new_closure_context(iso, [fa_get(data, IMPORT_PROMISE), ns])
+    let fulfilled = new_internal_closure(iso, CL_SHELL_IMPORT_FULFILLED, context)
+    let rejected = new_internal_closure(iso, CL_SHELL_IMPORT_REJECTED, context)
+    perform_promise_then(iso, done, fulfilled, rejected, iso.undefined())?
+}
+/// ModuleResolutionSuccessCallback and ModuleResolutionFailureCallback
+fn import_settled(iso: Iso, a: Args, ok: bool) -> Val needs { Rt } fails { JsThrow } {
+    let p = closure_slot(iso, 0)
+    if ok { resolve_promise(iso, p, closure_slot(iso, 1))? } else { reject_promise(iso, p, a.arg(iso, 0))? }
+    iso.undefined()
+}
