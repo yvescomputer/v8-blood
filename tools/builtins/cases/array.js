@@ -189,3 +189,7 @@ let a = [0, 1]; a.x = 5; a["2"] = 2; [Object.keys(a), a.length]
 Array.prototype.length + Array.prototype.concat.length
 [1, 2, 3].lastIndexOf(3, -5)
 [,].length + [, ,].length
+let g = function* () { yield 3; yield 1 }; [Array.from(g()), [...g()].sort()]
+class M extends Array { }; let m = M.from([1, 2]); [m instanceof M, m.map((x) => x) instanceof M, m.length, m.concat([3]).constructor.name]
+let [a, , b = 5, ...c] = [1, 2, undefined, 4, 5]; [a, b, c]
+Array.fromAsync([1, Promise.resolve(2)]).then((v) => { r.push(...v) }); var r = []; r
