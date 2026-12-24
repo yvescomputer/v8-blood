@@ -1,0 +1,130 @@
+/// The async_hooks object of the shell: hooks around promises, which get numbers, in the way of Node's async_hooks. With --expose-async-hooks
+/// Port of V8 src/d8/async-hooks-wrapper.h, src/d8/async-hooks-wrapper.cc
+namespace v8
+
+// AsyncHooks, a FixedArray in D8_ASYNC_HOOKS
+/// ArrayList of the execution id and trigger id of what runs now, the innermost last
+const HOOKS_CONTEXTS: u64 = 0
+const HOOKS_CURRENT_ID: u64 = 1
+/// The state may be wrong after termination left something out.
+const HOOKS_SKIP: u64 = 2
+/// ArrayList of AsyncHooksWraps
+const HOOKS_WRAPS: u64 = 3
+const HOOKS_ID_SYMBOL: u64 = 4
+const HOOKS_TRIGGER_SYMBOL: u64 = 5
+/// Under this symbol an AsyncHook has its AsyncHooksWrap.
+const HOOKS_WRAP_SYMBOL: u64 = 6
+const HOOKS_SLOTS: u64 = 7
+
+// AsyncHooksWrap: whether it is enabled, and at 1 + PromiseHookType a function or undefined
+const WRAP_ENABLED: u64 = 0
+const WRAP_FUNCTIONS: u64 = 1
+const WRAP_SLOTS: u64 = 5
+
+/// AsyncHooks::AsyncHooks
+fn install_async_hooks(iso: Iso) needs { Rt } {
+    let hooks = new_fixed_array(iso, HOOKS_SLOTS)
+    d8_set(iso, D8_ASYNC_HOOKS, hooks)
+    fa_set(iso, hooks, HOOKS_CONTEXTS, array_list_add(iso, array_list_add(iso, iso.empty_fixed_array(), smi(1)), smi(0)))
+    fa_init(hooks, HOOKS_CURRENT_ID, smi(1))
+    fa_init(hooks, HOOKS_SKIP, iso.boolean(false))
+    fa_init(hooks, HOOKS_WRAPS, iso.empty_fixed_array())
+    for s in HOOKS_ID_SYMBOL..HOOKS_SLOTS {
+        let symbol = new_symbol(iso)
+        symbol.set_u32(SYMBOL_FLAGS, SYMBOL_PRIVATE_INTERNAL)
+        fa_set(iso, hooks, s, symbol)
+    }
+    set_promise_hook(iso, Sys.runtime_entry(entry_id(), |i, move a| js(i, try shell_promise_hook(i, a.smi(0), a.arg(1), a.arg(2)))))
+}
+/// CreateAsyncHookTemplate
+fn install_async_hooks_object(iso: Iso, global: Val) needs { Rt } {
+    let o = d8_object(iso, global, "async_hooks")
+    let e = entry_id()
+    d8_function(iso, o, "createHook", Sys.entry(e, |i, a| js(i, try create_async_hook(i, a))))
+    d8_function(iso, o, "executionAsyncId", Sys.entry(e, |i, _a| async_context_id(i, 2)))
+    d8_function(iso, o, "triggerAsyncId", Sys.entry(e, |i, _a| async_context_id(i, 1)))
+}
+/// GetExecutionAsyncId and GetTriggerAsyncId
+fn async_context_id(iso: Iso, from_end: u64) -> Val needs { Rt } {
+    let contexts = fa_get(d8_get(iso, D8_ASYNC_HOOKS), HOOKS_CONTEXTS)
+    al_get(contexts, al_len(contexts) - from_end)
+}
+/// AsyncHooks::CreateHook
+fn create_async_hook(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let functions = a.arg(iso, 0)
+    if a.count() != 1 || !is_js_receiver(functions) { return d8_throw<Val>(iso, "Invalid arguments passed to createHook")? }
+    let hooks = d8_get(iso, D8_ASYNC_HOOKS)
+    let wrap = new_fixed_array(iso, WRAP_SLOTS)
+    fa_init(wrap, WRAP_ENABLED, iso.boolean(false))
+    for (kind, name) in [(PROMISE_HOOK_INIT, "init"), (PROMISE_HOOK_BEFORE, "before"), (PROMISE_HOOK_AFTER, "after"), (PROMISE_HOOK_RESOLVE, "promiseResolve")] {
+        let f = get_named(iso, functions, intern(iso, name))?
+        if is_js_function(f) { fa_set(iso, wrap, WRAP_FUNCTIONS + kind.to_u64(), f) }
+    }
+    let hook = new_js_object(iso, nc(iso, NC_OBJECT_FUNCTION))
+    add_property(iso, hook, fa_get(hooks, HOOKS_WRAP_SYMBOL), wrap, DONT_ENUM)
+    let e = entry_id()
+    d8_function(iso, hook, "enable", Sys.entry(e, |i, a| js(i, try enable_async_hook(i, a.receiver(), true))))
+    d8_function(iso, hook, "disable", Sys.entry(e, |i, a| js(i, try enable_async_hook(i, a.receiver(), false))))
+    fa_set(iso, hooks, HOOKS_WRAPS, array_list_add(iso, fa_get(hooks, HOOKS_WRAPS), wrap))
+    hook
+}
+/// EnableHook and DisableHook
+fn enable_async_hook(iso: Iso, hook: Val, on: bool) -> Val needs { Rt } fails { JsThrow } {
+    let wrap = if is_js_receiver(hook) { get_data_property(iso, hook, fa_get(d8_get(iso, D8_ASYNC_HOOKS), HOOKS_WRAP_SYMBOL)) } else { iso.undefined() }
+    if wrap == iso.undefined() { return d8_throw<Val>(iso, "Invalid 'this' passed instead of AsyncHooks instance")? }
+    fa_init(wrap, WRAP_ENABLED, iso.boolean(on))
+    iso.undefined()
+}
+/// AsyncHooks::ShellPromiseHook
+fn shell_promise_hook(iso: Iso, kind: i32, promise: Val, parent: Val) -> Val needs { Rt } fails { JsThrow } {
+    let hooks = d8_get(iso, D8_ASYNC_HOOKS)
+    if is_terminating(iso) || fa_get(hooks, HOOKS_SKIP) == iso.boolean(true) {
+        fa_init(hooks, HOOKS_SKIP, iso.boolean(true))
+        return iso.undefined()
+    }
+    // Keep what was thrown before.
+    let exception = iso.root(R_PENDING_EXCEPTION)
+    let message = iso.root(R_PENDING_MESSAGE)
+    clear_exception(iso)
+    let id_symbol = fa_get(hooks, HOOKS_ID_SYMBOL)
+    let trigger_symbol = fa_get(hooks, HOOKS_TRIGGER_SYMBOL)
+    let contexts = fa_get(hooks, HOOKS_CONTEXTS)
+    match kind {
+        PROMISE_HOOK_INIT => {
+            let id = smi(fa_get(hooks, HOOKS_CURRENT_ID).smi() + 1)
+            fa_init(hooks, HOOKS_CURRENT_ID, id)
+            add_property(iso, promise, id_symbol, id, DONT_ENUM)
+            add_property(iso, promise, trigger_symbol, if has_type(parent, JS_PROMISE_TYPE) { get_data_property(iso, parent, id_symbol) } else { smi(0) }, DONT_ENUM)
+        }
+        PROMISE_HOOK_BEFORE => {
+            contexts = array_list_add(iso, contexts, get_data_property(iso, promise, id_symbol))
+            fa_set(iso, hooks, HOOKS_CONTEXTS, array_list_add(iso, contexts, get_data_property(iso, promise, trigger_symbol)))
+        }
+        PROMISE_HOOK_AFTER => al_set_len(contexts, al_len(contexts) - 2),
+        _ => (),
+    }
+    if !has_stack_overflow(iso) {
+        let i: u64 = 0
+        while i < al_len(fa_get(hooks, HOOKS_WRAPS)) {
+            if failed(try dispatch_promise_hook(iso, kind, promise, al_get(fa_get(hooks, HOOKS_WRAPS), i))) {
+                if is_terminating(iso) { fail JsThrow {} }
+                let _ = d8_report_pending(iso)
+                break
+            }
+            i += 1
+        }
+    }
+    iso.set_root(R_PENDING_EXCEPTION, exception)
+    iso.set_root(R_PENDING_MESSAGE, message)
+    keep_alive(exception)
+    keep_alive(message)
+    iso.undefined()
+}
+/// AsyncHooks::PromiseHookDispatch
+fn dispatch_promise_hook(iso: Iso, kind: i32, promise: Val, wrap: Val) needs { Rt } fails { JsThrow } {
+    let f = fa_get(wrap, WRAP_FUNCTIONS + kind.to_u64())
+    if fa_get(wrap, WRAP_ENABLED) != iso.boolean(true) || f == iso.undefined() { return }
+    let hooks = d8_get(iso, D8_ASYNC_HOOKS)
+    let id = get_data_property(iso, promise, fa_get(hooks, HOOKS_ID_SYMBOL))
+    let _ = if kind == PROMISE_HOOK_INIT { call(iso, f, iso.undefined(), [id, new_string(iso, "PROMISE"), get_data_property(iso, promise, fa_get(hooks, HOOKS_TRIGGER_SYMBOL)), promise])? } else { call(iso, f, iso.undefined(), [id])? }
+}
