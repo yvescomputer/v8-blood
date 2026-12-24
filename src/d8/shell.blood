@@ -157,9 +157,8 @@ fn d8_report_pending(iso: Iso) -> bool needs { Rt } {
         .Err(_) => false
     }
 }
-/// The message listener: an exception of a microtask that nobody caught
+/// The message listener: an exception of a microtask or a cleanup task that nobody caught. No TryCatch of the shell sees those.
 fn d8_message_hook(iso: Iso, a: RuntimeArgs) -> Val needs { Rt } {
-    d8_set(iso, D8_REPORTED, smi(1))
     d8_report(iso, a.arg(1), a.arg(0))
     iso.undefined()
 }
@@ -190,7 +189,7 @@ fn d8_promise_reject_hook(iso: Iso, a: RuntimeArgs) -> Val needs { Rt } {
 }
 /// Shell::HandleUnhandledPromiseRejections: how many there were
 fn d8_report_unhandled(iso: Iso) -> u64 needs { Rt } {
-    if d8_option(iso, OPTION_IGNORE_UNHANDLED_PROMISES) || is_terminating(iso) { return 0 }
+    if d8_option(iso, OPTION_IGNORE_UNHANDLED_PROMISES) || is_terminating(iso) || has_interrupt(iso, INTERRUPT_TERMINATE_EXECUTION) { return 0 }
     d8_set(iso, D8_IGNORE_UNHANDLED, smi(1))
     let list = d8_get(iso, D8_UNHANDLED)
     let i: u64 = 0
@@ -203,7 +202,14 @@ fn d8_report_unhandled(iso: Iso) -> u64 needs { Rt } {
     d8_set(iso, D8_IGNORE_UNHANDLED, SMI_ZERO)
     n
 }
+/// v8::Isolate::IsExecutionTerminating
 fn is_terminating(iso: Iso) -> bool needs { std.Unsafe } { iso.root(R_PENDING_EXCEPTION) == iso.root(R_TERMINATION_EXCEPTION) }
+/// Re-requests termination, as the shell does when its TryCatch has cleared the exception: what is left to do must not take long. The first
+/// JavaScript that runs after this is terminated.
+fn d8_terminate_again(iso: Iso) needs { Rt } {
+    clear_exception(iso)
+    request_interrupt(iso, INTERRUPT_TERMINATE_EXECUTION)
+}
 
 // ---- running
 
@@ -242,17 +248,33 @@ fn d8_execute_file(iso: Iso, path: str) -> Val needs { Rt } fails { JsThrow } { 
 /// ExecuteSource with kReportExceptions. The microtasks run when the outermost call is done.
 fn d8_execute_reporting(iso: Iso, run: () -> Result<Val, JsThrow>) -> bool needs { Rt } {
     let r = run()
-    let ok = r is .Ok(_)
-    if !ok && !d8_report_pending(iso) { return true }
-    d8_checkpoint(iso)
-    ok
+    if r is .Err(_) && !d8_report_pending(iso) {
+        d8_terminate_again(iso)
+        return true
+    }
+    if d8_checkpoint(iso) { return r is .Ok(_) }
+    clear_exception(iso)
+    false
 }
-/// MicrotasksScope::PerformCheckpoint. An exception stays pending if it is termination.
-fn d8_checkpoint(iso: Iso) needs { Rt } {
-    if is_terminating(iso) { return }
-    if (try perform_microtask_checkpoint(iso)) is .Err(_) { let _ = d8_report_pending(iso) }
+/// Shell::ExecuteModule
+fn d8_execute_module_reporting(iso: Iso, file: str) -> bool needs { Rt } {
+    match try d8_execute_module(iso, file) {
+        .Ok(ran) => ran,
+        .Err(_) => {
+            if !d8_report_pending(iso) { d8_termination_exception(iso) }
+            false
+        }
+    }
 }
+/// Shell::ReportException, if there is termination
+fn d8_termination_exception(iso: Iso) needs { Rt } {
+    d8_print("Got Execution Termination Exception\n")
+    clear_exception(iso)
+}
+/// MicrotasksScope::PerformCheckpoint. False if it was terminated, which stays pending.
+fn d8_checkpoint(iso: Iso) -> bool needs { Rt } { !failed(try perform_microtask_checkpoint(iso)) || d8_report_pending(iso) }
 /// ProcessMessages: runs the tasks in the order in which they were posted. d8 ignores the delays of timers. False if one threw.
+/// Termination stays pending.
 fn d8_run_tasks(iso: Iso) -> bool needs { Rt } {
     let ok = true
     while !is_terminating(iso) {
@@ -260,8 +282,7 @@ fn d8_run_tasks(iso: Iso) -> bool needs { Rt } {
         match try run_foreground_task(iso, false) {
             .Ok(ran) => { if !ran { break } }
             .Err(_) => {
-                if !d8_report_pending(iso) { break }
-                d8_checkpoint(iso)
+                if !d8_report_pending(iso) || !d8_checkpoint(iso) { break }
             }
         }
         if d8_get(iso, D8_REPORTED) == smi(1) { ok = false }
@@ -378,15 +399,14 @@ fn d8_run_files(iso: Iso, args: [str]) -> bool needs { Rt } {
             i += 1
             ok = d8_execute_reporting(iso, || try d8_execute(iso, string_from_utf8(iso, std.bytes.of_str(text)), new_string(iso, "unnamed")))
         } else if is_module {
-            ok = d8_execute_reporting(iso, || try d8_execute_module(iso, a))
+            ok = d8_execute_module_reporting(iso, a)
         } else if a.starts_with("-") { continue } else { ok = d8_run_file(iso, a) }
         if !ok { return false }
-        if is_terminating(iso) { return true }
     }
     true
 }
-/// Shell::ExecuteModule without the reporting
-fn d8_execute_module(iso: Iso, file: str) -> Val needs { Rt } fails { JsThrow } {
+/// Shell::ExecuteModule up to the reporting of what it throws
+fn d8_execute_module(iso: Iso, file: str) -> bool needs { Rt } fails { JsThrow } {
     let realm = d8_realm(iso, d8_get(iso, D8_REALM_CURRENT).usmi())
     let saved = iso.root(R_CURRENT_CONTEXT)
     iso.set_root(R_CURRENT_CONTEXT, realm)
@@ -394,20 +414,28 @@ fn d8_execute_module(iso: Iso, file: str) -> Val needs { Rt } fails { JsThrow } 
     iso.set_root(R_CURRENT_CONTEXT, saved)
     r?
 }
-fn d8_execute_module_steps(iso: Iso, file: str, realm: Val) -> Val needs { Rt } fails { JsThrow } {
+fn d8_execute_module_steps(iso: Iso, file: str, realm: Val) -> bool needs { Rt } fails { JsThrow } {
     let path = normalize_specifier(file, working_directory())
     let m = load_module(iso, realm, path, .JavaScript)?
     set_module_origin(iso, realm, string_from_utf8(iso, std.bytes.of_str(path)))
-    if d8_option(iso, OPTION_COMPILE_ONLY) { return iso.undefined() }
+    if d8_option(iso, OPTION_COMPILE_ONLY) { return true }
     link_module(iso, m)?
-    let done = module_evaluate(iso, m)?
-    d8_checkpoint(iso)
+    let evaluated = try module_evaluate(iso, m)
+    if evaluated is .Err(_) || !d8_checkpoint(iso) {
+        d8_terminate_again(iso)
+        return true
+    }
+    let done = evaluated?
     let _ = d8_run_tasks(iso)
-    if is_terminating(iso) { fail JsThrow {} }
+    // Shell::FinishExecuting must not waste time with the tasks and microtasks that are left.
+    if is_terminating(iso) {
+        d8_terminate_again(iso)
+        return true
+    }
     if promise_status(done) == PROMISE_REJECTED { throw(iso, promise_result(done))? }
     let stalled = stm_stalled_messages(iso, m)
-    if al_len(stalled) > 0 { return rethrow<Val>(iso, message_exception(al_get(stalled, 0)), al_get(stalled, 0))? }
-    iso.undefined()
+    if al_len(stalled) > 0 { return rethrow<bool>(iso, message_exception(al_get(stalled, 0)), al_get(stalled, 0))? }
+    true
 }
 
 /// Shell::Main and Shell::RunMain
