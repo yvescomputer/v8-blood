@@ -24,3 +24,57 @@ fn differing_log_lines(flags: [str], source: Vec<str>, expected: Vec<str>) -> u6
     iso.dispose()
     differences
 }
+
+test "termination stops one entry point and the first thing after it" { provide { std.Unsafe } { provide { Sys } { check_termination_of_modules() } } }
+fn check_termination_of_modules() needs { Rt } {
+    // test/message/fail/regress-592046877-1: d8.terminate() asks for termination, which the next JavaScript function to be entered answers.
+    // d8 asks again, so that the second module ends while it is linked. The third one runs.
+    let iso = match new_isolate_with_flags([]) {
+        .Ok((iso, _)) => iso,
+        .Err(e) => fatal(e),
+    }
+    install_shell(iso, 0)
+    d8_set(iso, D8_SCRIPT_ARGUMENTS, iso.empty_fixed_array())
+    iso.set_root(R_CURRENT_CONTEXT, d8_new_realm(iso))
+    let source = [
+        "// JS_BUNDLE_MODULE_ENTRYPOINT:a.mjs",
+        "globalThis.logged = 'a';",
+        "Promise.resolve().then(() => { d8.terminate(); logged += ' asked'; }).then(() => { logged += ' more' });",
+        "await 0;",
+        "logged += ' resumed';",
+        "// JS_BUNDLE_MODULE_ENTRYPOINT:b.mjs",
+        "logged += ' b';",
+        "// JS_BUNDLE_MODULE_ENTRYPOINT:c.mjs",
+        "logged += ' c';",
+    ]
+    let ran = execute_bundle(iso, std.bytes.of_str(join_lines(source)), "bundle.js")
+    assert ran == .Some(false)
+    assert !is_terminating(iso) && !has_interrupt(iso, INTERRUPT_TERMINATE_EXECUTION)
+    assert string_text(iso, look(iso, ctx_get(native_context(iso), NC_GLOBAL_PROXY), "logged")) == "a asked c"
+    iso.dispose()
+}
+
+test "interrupts do not move the end of the register stack" { provide { std.Unsafe } { provide { Sys } { check_interrupt_limits() } } }
+fn check_interrupt_limits() needs { Rt } {
+    let iso = match new_isolate_with_flags([]) {
+        .Ok((iso, _)) => iso,
+        .Err(e) => fatal(e),
+    }
+    iso.set_root(R_CURRENT_CONTEXT, create_environment(iso))
+    let limit = iso.g(ISO_REGISTERS_LIMIT)
+    request_interrupt(iso, INTERRUPT_GC_REQUEST)
+    request_interrupt(iso, INTERRUPT_TERMINATE_EXECUTION)
+    assert real_registers_limit(iso) == limit
+    assert registers_overflow(iso, limit - 8) && !registers_overflow(iso, limit)
+    clear_interrupt(iso, INTERRUPT_TERMINATE_EXECUTION)
+    assert has_interrupt(iso, INTERRUPT_GC_REQUEST) && !has_interrupt(iso, INTERRUPT_TERMINATE_EXECUTION)
+    // A function that needs more than there is overflows although there is a request.
+    assert failed(try entry_stack_guard(iso, limit - 8))
+    clear_exception(iso)
+    assert iso.g(ISO_REGISTERS_LIMIT) == limit && iso.g(ISO_INTERRUPT_REQUESTS) == 0
+    request_interrupt(iso, INTERRUPT_TERMINATE_EXECUTION)
+    assert failed(try entry_stack_guard(iso, limit)) && is_terminating(iso)
+    clear_exception(iso)
+    assert !failed(try entry_stack_guard(iso, limit))
+    iso.dispose()
+}
