@@ -79,8 +79,7 @@ Heap:
 - The front end has no heap values. Strings are interned in `AstStrings` with a hash of their own; the heap stage makes `String`s of them.
 - Scopes around an eval or a lazily parsed function come as `ScopeInfoData`, a plain description of a `ScopeInfo`. `Ast.outer_scope_infos` makes it
   from scopes; the heap stage has to make it from `ScopeInfo` objects, and those from scopes.
-- Preparse data are a vector in the parser, with children by index, in V8's byte format. They are not packed into heap objects.
-- Boilerplate descriptions of literals are not built. `Ast.init_depth_and_flags` gives their flags and kinds.
+- Preparse data are a vector in the parser, with children by index, in V8's byte format. `preparse_data_heap.blood` packs them into heap objects.
 - Module requests keep the order in which they are first seen, with an index. V8 sorts them in a set by specifier and attributes, but then gives them out by the
   same index.
 - Arguments of error messages are interned strings, or numbers turned to strings when the error is reported.
@@ -97,7 +96,7 @@ Behaviour that is left out or done elsewhere:
 
 - Every regular expression literal is parsed once with `v8.regexp` for its early errors. The result is dropped, and the literal is compiled when it runs.
 - `FindVariableDeclaredIn` looks at declarations in source order and not in the order of a hash table. The first conflict is reported.
-- The callback for compile hints from the embedder, the intrinsics allowed with `--fuzzing`, parse tasks on other threads, use of the logger and
+- The callback for compile hints from the embedder, parse tasks on other threads, use of the logger and
   runtime call statistics are left out. Use counters are in `Parser.use_counts`.
 - The AST and scope printers print ids where V8 prints addresses, and can leave those out so that two parses can be compared.
 
@@ -122,6 +121,18 @@ Behaviour that is left out or done elsewhere:
 - The `zipKeyed` helper has the type of the `zip` helper with keys, and `windows` keeps its window in a ring buffer.
 - The callbacks of an embedder that decide about code from strings are absent; only the flag of the context counts. There are no trace categories.
 - `%GetPrivateMember`, `%SetPrivateMember` and `%HasPrivateMember` are not there.
+
+## Bytecode compiler (`src/interpreter/bytecode_*`, `src/codegen/compiler.blood`)
+
+- The builder, the register optimizer, the writer and the constant array builder are structs that the generator owns. Constants are AST values until the function is
+  finished; `bytecode_generator_heap.blood` then makes heap objects of them, in V8's order.
+- The control flow builders and the scopes of the generator are plain values that the visiting functions open and close by hand; C++ does it in destructors.
+- How deep a tree may be is counted in levels and not measured with the stack pointer. The limit follows from the frame size of the build: about 2300 levels in a
+  release build, 500 in a build without optimization. V8 gives a RangeError at another depth.
+- The compilation cache keeps an entry until it was not used for some full collections and the table has to grow; V8 drops it when the bytecode is flushed.
+- The coverage counters of a function are a byte array that is found by the unique id of its `SharedFunctionInfo`, not by a `DebugInfo`. The binary coverage modes are left out.
+- `--print-bytecode` prints objects of the constant pool by type and name, without addresses.
+- There is one compilation at a time, on the main thread.
 
 ## Promises, collections, buffers, modules
 - Microtasks: one loop in Blood stands for the CSA builtin RunMicrotasks and the C++ entry around it. A queue that belongs to a context
