@@ -6,6 +6,11 @@
 #include <string>
 #include <iostream>
 namespace S = LIBC_NAMESPACE::shared;
+namespace v8::base::ieee754 {
+double acosh(double);
+double asinh(double);
+double atanh(double);
+}
 static double D(uint64_t b) { double d; memcpy(&d, &b, 8); return d; }
 static uint64_t B(double d) { uint64_t b; memcpy(&b, &d, 8); return b; }
 int main() {
@@ -20,6 +25,8 @@ int main() {
     if (op == "pow") r = S::pow(x, y);
     else if (op == "atan2") r = S::atan2(x, y);
     F(acos) F(asin) F(atan) F(cos) F(exp) F(log) F(log1p) F(log2) F(log10) F(expm1) F(cbrt) F(sin) F(tan) F(cosh) F(sinh) F(tanh) F(exp2) F(exp10)
+#define G(n) else if (op == #n) r = v8::base::ieee754::n(x);
+    G(acosh) G(asinh) G(atanh)
     if (r != r) puts("nan"); else printf("%016lx\n", (unsigned long)B(r));
   }
 }

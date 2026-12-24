@@ -1,4 +1,4 @@
-// The functions of Math, against the C++ library that V8 16.2 uses for them (out/oracle/libm, built
+// The functions of Math, against V8 16.2's own ieee754.cc and its C++ library (out/oracle/libm, built
 // by test/numeric/oracle/build.sh) and against Node.
 //
 // Node 26 has V8 14.6, whose functions are the older fdlibm ones. They aren't correctly rounded, so
@@ -64,7 +64,7 @@ function run(name, args) {
   while (cases.length < N) cases.push(args());
   const line = ([a, b]) => `${hex(a)}\t${hex(b)}`;
   // V8's own wrappers, which the library doesn't have, are left to Node.
-  if (existsSync(oracle) && !['asinh', 'acosh', 'atanh'].includes(name)) {
+  if (existsSync(oracle)) {
     const op = name === 'pow' ? 'rawpow' : name;
     const want = spawnSync(oracle, { input: cases.map((c) => `${name}\t${line(c)}`).join('\n') + '\n', maxBuffer: 2 ** 30 }).stdout.toString().split('\n');
     check(`${name} = C++`, cases.map((c, i) => [`m_${op}\t${line(c)}`, want[i]]));
