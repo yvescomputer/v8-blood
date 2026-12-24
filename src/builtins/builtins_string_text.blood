@@ -1,0 +1,113 @@
+/// The methods of String.prototype that change the text or compare it: case, normalization, trimming, well-formedness, localeCompare.
+/// Port of V8 src/builtins/string-trim.tq, string-iswellformed.tq, string-towellformed.tq, and of ConvertCase, normalize and
+/// localeCompare of src/builtins/builtins-string.cc and builtins-intl.cc
+namespace v8
+
+/// GenerateStringTrim
+fn string_trim(iso: Iso, a: Args, method: str, at_start: bool, at_end: bool) -> Val needs { Rt } fails { JsThrow } {
+    let s = flatten(iso, to_this_string(iso, a.receiver(), method)?)
+    let c = flat_chars(s)
+    let from: u64 = 0
+    let to = c.len
+    if at_start { while from < to && v8.strings.is_white_space_or_line_terminator(c.at(from).to_u32()) { from += 1 } }
+    if at_end { while to > from && v8.strings.is_white_space_or_line_terminator(c.at(to - 1).to_u32()) { to -= 1 } }
+    substring(iso, s, from, to)
+}
+
+fn string_change_case(iso: Iso, a: Args, method: str, to_lower: bool) -> Val needs { Rt } fails { JsThrow } { change_case(iso, to_this_string(iso, a.receiver(), method)?, to_lower)? }
+/// ConvertToLower and ConvertToUpper of V8 src/objects/intl-objects.cc. Text that stays the same stays the same string.
+pub fn change_case(iso: Iso, s0: Val, to_lower: bool) -> Val needs { Rt } fails { JsThrow } {
+    let s = flatten(iso, s0)
+    let c = flat_chars(s)
+    if c.len == 0 { return s }
+    if c.one_byte {
+        let first = with_bytes(c.addr, c.len, |b| first_case_change(b, to_lower))
+        if first == c.len {
+            keep_alive(s)
+            return s
+        }
+        // Only ß, µ and ÿ leave Latin-1, on the way up.
+        if to_lower || !with_bytes(c.addr, c.len, |b| upper_leaves_latin1(b)) {
+            let r = new_raw_one_byte_string(iso, c.len)
+            copy_chars(seq_string_data(r), true, c.sub(0, first))
+            with_bytes(c.addr, c.len, |b| with_bytes_mut(seq_string_data(r), c.len, |mut out| case_latin1(b, mut out, first, to_lower)))
+            keep_alive(s)
+            return r
+        }
+    }
+    let units = with_chars_as_units(c, |u| if to_lower { v8.strings.to_lower(u) } else { v8.strings.to_upper(u) })
+    keep_alive(s)
+    if units.len() > STRING_MAX_LENGTH { return throw_string_too_long(iso)? }
+    let same = units.len() == c.len && for i in 0..c.len { if units[i] != c.at(i) { break false } } else { true }
+    keep_alive(s)
+    if same { s } else { new_string_utf16(iso, units) }
+}
+fn first_case_change(b: [u8], to_lower: bool) -> u64 {
+    let i = v8.strings.fast_ascii_case_prefix_length(b, to_lower)
+    while i < b.len() && (if to_lower { v8.strings.latin1_lower(b[i]) } else { v8.strings.latin1_upper(b[i]) }) == b[i] && (to_lower || !leaves_latin1(b[i])) { i += 1 }
+    i
+}
+@inline(always)
+fn leaves_latin1(c: u8) -> bool { c == 0xdf || c == 0xb5 || c == 0xff }
+fn upper_leaves_latin1(b: [u8]) -> bool { for c in b { if leaves_latin1(c) { break true } } else { false } }
+fn case_latin1(b: [u8], mut out: [u8], first: u64, to_lower: bool) {
+    let n = std.num.min(b.len(), out.len())
+    if to_lower { for i in first..n { out[i] = v8.strings.latin1_lower(b[i]) } } else { for i in first..n { out[i] = v8.strings.latin1_upper(b[i]) } }
+}
+/// Runs `body` on the characters as UTF-16, widened if they are Latin-1. As with `Chars.with`: end with `keep_alive`.
+pub fn with_chars_as_units<T>(c: Chars, body: |[u16]| -> T from {}) -> T needs { Sys, std.Unsafe } {
+    if !c.one_byte { return with_units(c.addr, c.len, |u| body(u)) }
+    let units = c.to_units()
+    body(units)
+}
+
+/// StringPrototypeNormalizeIntl
+fn string_normalize(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let s = to_this_string(iso, a.receiver(), "String.prototype.normalize")?
+    let form = v8.strings.NormalizationForm.NFC
+    if a.arg(iso, 0) != iso.undefined() {
+        let name = to_string(iso, a.arg(iso, 0))?
+        if string_is(name, "NFC") {} else if string_is(name, "NFD") { form = .NFD } else if string_is(name, "NFKC") { form = .NFKC } else if string_is(name, "NFKD") { form = .NFKD } else {
+            throw_range_error(iso, .NormalizationForm, [intern(iso, "NFC, NFD, NFKC, NFKD")])?
+        }
+    }
+    let f = flatten(iso, s)
+    let c = flat_chars(f)
+    let limit = form.first_changed()
+    let unchanged = for i in 0..c.len { if c.at(i) >= limit { break false } } else { true }
+    if unchanged { return s }
+    let units = with_chars_as_units(c, |u| v8.strings.normalize(u, form))
+    keep_alive(f)
+    if units.len() > STRING_MAX_LENGTH { return throw_string_too_long(iso)? }
+    new_string_utf16(iso, units)
+}
+
+/// StringPrototypeLocaleCompareIntl for the default locale; `locales` and `options` wait for Intl.
+fn string_locale_compare(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let x = to_this_string(iso, a.receiver(), "String.prototype.localeCompare")?
+    let y = to_string(iso, a.arg(iso, 0))?
+    smi(locale_compare_strings(iso, x, y))
+}
+pub fn locale_compare_strings(iso: Iso, x: Val, y: Val) -> i32 needs { Rt } {
+    if x == y { return 0 }
+    let fx = flatten(iso, x)
+    let fy = flatten(iso, y)
+    let cx = flat_chars(fx)
+    let cy = flat_chars(fy)
+    let r = with_chars_as_units(cx, |u| with_chars_as_units(cy, |v| v8.strings.locale_compare(u, v)))
+    keep_alive(fx)
+    keep_alive(fy)
+    r
+}
+
+fn string_is_well_formed_builtin(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } { iso.boolean(string_is_well_formed(iso, to_this_string(iso, a.receiver(), "String.prototype.isWellFormed")?)) }
+fn string_to_well_formed(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } { to_well_formed(iso, to_this_string(iso, a.receiver(), "String.prototype.toWellFormed")?) }
+/// Runtime_StringToWellFormed
+pub fn to_well_formed(iso: Iso, s: Val) -> Val needs { Rt } {
+    if string_is_well_formed(iso, s) { return s }
+    let f = flatten(iso, s)
+    let c = flat_chars(f)
+    let units = with_chars_as_units(c, |u| v8.strings.replace_unpaired_surrogates(u))
+    keep_alive(f)
+    new_string_utf16(iso, units)
+}

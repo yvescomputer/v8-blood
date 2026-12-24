@@ -1,0 +1,314 @@
+/// RegExp.prototype[Symbol.match], [Symbol.matchAll], [Symbol.search] and [Symbol.split].
+/// Port of V8 src/builtins/regexp-match.tq, regexp-match-all.tq, regexp-search.tq, regexp-split.tq, RegExpMatchGlobal and
+/// RegExpPrototypeSplitBody of builtins-regexp-gen.cc, and Runtime_RegExpMatchGlobalAtom and Runtime_RegExpSplit of
+/// src/runtime/runtime-regexp.cc
+namespace v8
+
+/// The receiver of a method, which has to be an object, and its string argument.
+fn regexp_method_string(iso: Iso, a: Args, method: str) -> Val needs { Rt } fails { JsThrow } {
+    if !is_js_receiver(a.receiver()) { return incompatible_receiver<Val>(iso, method, a.receiver())? }
+    to_string(iso, a.arg(iso, 0))?
+}
+/// Whether the string `flags` contains `c`.
+fn flags_contain(iso: Iso, flags: Val, c: u16) -> bool needs { Rt } { string_index_of(iso, flags, single_character_string(iso, c), 0) >= 0 }
+
+// ---- match
+
+fn regexp_match_builtin(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let s = regexp_method_string(iso, a, "RegExp.prototype.@@match")?
+    let rx = a.receiver()
+    if is_fast_regexp(iso, rx, 0) { regexp_match_fast(iso, rx, s)? } else { regexp_match_slow(iso, rx, s)? }
+}
+/// FastRegExpPrototypeMatchBody
+pub fn regexp_match_fast(iso: Iso, rx: Val, s: Val) -> Val needs { Rt } fails { JsThrow } {
+    if !regexp_flags(rx).is_global() { return regexp_exec_to_result(iso, rx, s)? }
+    regexp_set_last_index(iso, rx, SMI_ZERO)?
+    let data = regexp_data(rx)
+    if data.f(REG_EXP_DATA_TYPE_TAG) == REGEXP_ATOM { regexp_match_global_atom(iso, data, s)? } else { regexp_match_global(iso, data, s)? }
+}
+/// RegExpBuiltinsAssembler::RegExpMatchGlobal
+fn regexp_match_global(iso: Iso, data: Val, s0: Val) -> Val needs { Rt } fails { JsThrow } {
+    let s = flatten(iso, s0)
+    let r = RegExpRunner.new(data, s)
+    let l = new_value_list(iso)
+    while r.next(iso)? { l.add(iso, substring(iso, s, r.at(0).to_u64(), r.at(1).to_u64())) }
+    if l.len == 0 { return iso.null() }
+    let _ = set_last_match_info(iso, s0, r.last_match())
+    l.to_js_array(iso)
+}
+/// Runtime_RegExpMatchGlobalAtom: only counts the matches, whose text is the pattern. The count for the last slice of a string is kept,
+/// since scripts match longer and longer slices of one string (ResultsCache_MatchGlobalAtom).
+fn regexp_match_global_atom(iso: Iso, data: Val, s0: Val) -> Val needs { Rt } fails { JsThrow } {
+    let s = flatten(iso, s0)
+    let pattern = data.f(REG_EXP_DATA_BYTECODE)
+    let n = str_len(pattern)
+    let count: u64 = 0
+    let last: i64 = -1
+    let from: u64 = 0
+    let search = true
+    let cache = iso.root(R_REGEXP_MATCH_GLOBAL_ATOM_CACHE)
+    if is_sliced(s) && fa_get(cache, 1) == pattern {
+        let known = fa_get(cache, 0)
+        // It may have become another kind of string since.
+        if is_sliced(known) && known.f(SLICED_STRING_PARENT) == s.f(SLICED_STRING_PARENT) && known.f(SLICED_STRING_OFFSET) == s.f(SLICED_STRING_OFFSET) {
+            let end = fa_get(cache, 3).usmi() + n
+            if str_len(known) < str_len(s) || end <= str_len(s) {
+                count = fa_get(cache, 2).usmi()
+                last = fa_get(cache, 3).smi().to_i64()
+                from = end
+                search = str_len(known) < str_len(s)
+            }
+        }
+    }
+    if search {
+        let scratch = v8.regexp.MatchScratch {}
+        let out: [i32; 64] = [0; 64]
+        while true {
+            let k = regexp_exec_raw(iso, data, s, from, mut out, mut scratch)?
+            count += k
+            if k > 0 {
+                last = out[k * 2 - 2].to_i64()
+                from = out[k * 2 - 1].to_u64()
+            }
+            if k < 32 { break }
+        }
+        if last >= 0 && is_sliced(s) {
+            fa_set(iso, cache, 0, s)
+            fa_set(iso, cache, 1, pattern)
+            fa_set(iso, cache, 2, smi_u(count))
+            fa_set(iso, cache, 3, smi_u(last.to_u64()))
+        }
+    }
+    if last < 0 { return iso.null() }
+    let _ = set_last_match_info(iso, s0, [last.to_i32(), (last.to_u64() + n).to_i32()])
+    let elements = new_tagged_array(iso, R_FIXED_ARRAY_MAP, count, pattern)
+    new_js_array_with_elements(iso, elements, PACKED_ELEMENTS, count)
+}
+fn is_sliced(v: Val) -> bool needs { std.Unsafe } { is_string(v) && str_rep(v) == SLICED_STRING_TAG }
+
+/// SlowRegExpPrototypeMatchBody
+fn regexp_match_slow(iso: Iso, rx: Val, s: Val) -> Val needs { Rt } fails { JsThrow } {
+    let flags = to_string(iso, get_named(iso, rx, iso.root(R_FLAGS_STRING))?)?
+    if !flags_contain(iso, flags, 'g') { return regexp_exec_any(iso, rx, s)? }
+    let unicode = flags_contain(iso, flags, 'u') || flags_contain(iso, flags, 'v')
+    regexp_set_last_index(iso, rx, SMI_ZERO)?
+    let l = new_value_list(iso)
+    while true {
+        let result = regexp_exec_any(iso, rx, s)?
+        if result == iso.null() { return if l.len == 0 { iso.null() } else { l.to_js_array(iso) } }
+        let text = to_string(iso, get_property(iso, result, key_of_index(0))?)?
+        l.add(iso, text)
+        if str_len(text) == 0 { advance_last_index(iso, rx, s, unicode)? }
+    }
+    iso.null()
+}
+/// Utils::SetAdvancedStringIndex: goes on behind an empty match.
+pub fn advance_last_index(iso: Iso, rx: Val, s: Val, unicode: bool) needs { Rt } fails { JsThrow } {
+    let at = to_length(iso, regexp_last_index(iso, rx)?)?
+    regexp_set_last_index(iso, rx, new_number(iso, advance_string_index(s, at, unicode).to_f64()))?
+}
+
+// ---- matchAll
+
+const ITERATOR_DONE: u32 = 1
+const ITERATOR_GLOBAL: u32 = 2
+const ITERATOR_UNICODE: u32 = 4
+
+/// RegExpPrototypeMatchAllImpl
+fn regexp_match_all_builtin(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let s = regexp_method_string(iso, a, "RegExp.prototype.@@matchAll")?
+    let rx = a.receiver()
+    let bits: u32 = 0
+    let matcher = rx
+    if is_fast_regexp(iso, rx, 0) {
+        let flags = regexp_flags(rx)
+        matcher = new_js_regexp(iso, rx.f(JS_REG_EXP_SOURCE), flags.bits)?
+        regexp_set_last_index(iso, matcher, rx.f(JS_REG_EXP_LAST_INDEX))?
+        if flags.is_global() { bits |= ITERATOR_GLOBAL }
+        if flags.is_either_unicode() { bits |= ITERATOR_UNICODE }
+    } else {
+        let constructor = species_constructor(iso, rx, nc(iso, NC_REGEXP_FUNCTION))?
+        let flags = to_string(iso, get_named(iso, rx, iso.root(R_FLAGS_STRING))?)?
+        matcher = construct(iso, constructor, [rx, flags], constructor)?
+        let last = to_length(iso, regexp_last_index(iso, rx)?)?
+        regexp_set_last_index(iso, matcher, new_number(iso, last.to_f64()))?
+        if flags_contain(iso, flags, 'g') { bits |= ITERATOR_GLOBAL }
+        if flags_contain(iso, flags, 'u') || flags_contain(iso, flags, 'v') { bits |= ITERATOR_UNICODE }
+    }
+    // CreateRegExpStringIterator
+    let it = new_js_object_from_map(iso, nc(iso, NC_INITIAL_REGEXP_STRING_ITERATOR_PROTOTYPE_MAP))
+    store_field(iso, it, JS_REG_EXP_STRING_ITERATOR_ITERATING_REG_EXP, matcher)
+    store_field(iso, it, JS_REG_EXP_STRING_ITERATOR_ITERATED_STRING, s)
+    store_field(iso, it, JS_REG_EXP_STRING_ITERATOR_FLAGS, smi_u(bits.to_u64()))
+    it
+}
+/// The section "R e g E x p S t r i n g  I t e r a t o r" of Genesis::InitializeGlobal
+fn install_regexp_string_iterator(iso: Iso, native: Val) needs { Rt } {
+    let prototype = new_js_object(iso, ctx_get(native, NC_OBJECT_FUNCTION))
+    force_set_prototype(iso, prototype, ctx_get(native, NC_INITIAL_ITERATOR_PROTOTYPE))
+    install_to_string_tag(iso, prototype, "RegExp String Iterator")
+    let _ = install_function(iso, prototype, "next", Sys.entry(entry_id(), |i, a| js(i, try regexp_string_iterator_next(i, a))), 0, true)
+    let f = create_constructor(iso, intern(iso, "RegExpStringIterator"), JS_REG_EXP_STRING_ITERATOR_TYPE, JS_REG_EXP_STRING_ITERATOR_SIZE, 0, prototype, BUILTIN_ILLEGAL, 0)
+    ctx_set(iso, native, NC_INITIAL_REGEXP_STRING_ITERATOR_PROTOTYPE_MAP, function_initial_map(f))
+}
+/// RegExpStringIteratorPrototypeNext
+fn regexp_string_iterator_next(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let it = a.receiver()
+    if !has_type(it, JS_REG_EXP_STRING_ITERATOR_TYPE) { return incompatible_receiver<Val>(iso, "%RegExpStringIterator%.prototype.next", it)? }
+    let bits = it.f(JS_REG_EXP_STRING_ITERATOR_FLAGS).usmi().to_u32()
+    if bits & ITERATOR_DONE != 0 { return new_iterator_result(iso, iso.undefined(), true) }
+    let rx = it.f(JS_REG_EXP_STRING_ITERATOR_ITERATING_REG_EXP)
+    let s = it.f(JS_REG_EXP_STRING_ITERATOR_ITERATED_STRING)
+    let result = regexp_exec_any(iso, rx, s)?
+    let done = smi_u((bits | ITERATOR_DONE).to_u64())
+    if result == iso.null() {
+        store_init(it, JS_REG_EXP_STRING_ITERATOR_FLAGS, done)
+        return new_iterator_result(iso, iso.undefined(), true)
+    }
+    if bits & ITERATOR_GLOBAL == 0 {
+        store_init(it, JS_REG_EXP_STRING_ITERATOR_FLAGS, done)
+    } else {
+        let text = to_string(iso, get_property(iso, result, key_of_index(0))?)?
+        if str_len(text) == 0 { advance_last_index(iso, rx, s, bits & ITERATOR_UNICODE != 0)? }
+    }
+    new_iterator_result(iso, result, false)
+}
+
+// ---- search
+
+fn regexp_search_builtin(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let s = regexp_method_string(iso, a, "RegExp.prototype.@@search")?
+    let rx = a.receiver()
+    if is_fast_regexp(iso, rx, 0) { return regexp_search_fast(iso, rx, s)? }
+    // RegExpPrototypeSearchBodySlow
+    let previous = regexp_last_index(iso, rx)?
+    if !same_value(previous, SMI_ZERO) { regexp_set_last_index(iso, rx, SMI_ZERO)? }
+    let result = regexp_exec_any(iso, rx, s)?
+    if !same_value(regexp_last_index(iso, rx)?, previous) { regexp_set_last_index(iso, rx, previous)? }
+    if result == iso.null() { smi(-1) } else { get_named(iso, result, iso.root(R_INDEX_STRING))? }
+}
+/// RegExpPrototypeSearchBodyFast
+pub fn regexp_search_fast(iso: Iso, rx: Val, s: Val) -> Val needs { Rt } fails { JsThrow } {
+    let previous = rx.f(JS_REG_EXP_LAST_INDEX)
+    regexp_set_last_index(iso, rx, SMI_ZERO)?
+    let last_index: u64 = 0
+    let m = regexp_exec_body(iso, rx, s, mut last_index)?
+    regexp_set_last_index(iso, rx, previous)?
+    match m {
+        .Some(x) => smi(match_register(x, 0)),
+        .None => smi(-1),
+    }
+}
+
+// ---- split
+
+fn regexp_split_builtin(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let s = regexp_method_string(iso, a, "RegExp.prototype.@@split")?
+    let rx = a.receiver()
+    if is_fast_regexp(iso, rx, 0) { regexp_split_fast(iso, rx, s, a.arg(iso, 1))? } else { regexp_split_slow(iso, rx, s, a.arg(iso, 1))? }
+}
+/// The builtin RegExpSplit
+pub fn regexp_split_fast(iso: Iso, rx: Val, s: Val, limit: Val) -> Val needs { Rt } fails { JsThrow } {
+    let unlimited = limit == iso.undefined()
+    if !unlimited && (!limit.is_smi() || limit.smi() < 0) || regexp_flags(rx).is_sticky() { return regexp_split_slow(iso, rx, s, limit)? }
+    regexp_split_body(iso, rx, s, if unlimited { 0x7fff_ffff } else { limit.usmi() })?
+}
+/// RegExpPrototypeSplitBody
+fn regexp_split_body(iso: Iso, rx: Val, s0: Val, limit: u64) -> Val needs { Rt } fails { JsThrow } {
+    let data = regexp_data(rx)
+    let cacheable = limit == 0x7fff_ffff && is_internalized(s0)
+    if cacheable {
+        let known = results_cache_lookup(iso, R_REGEXP_SPLIT_CACHE, s0, data)
+        if known.0 != SMI_ZERO {
+            // ReplayLastMatchInfo
+            if fa_len(known.1) > 0 { let _ = set_last_match_info(iso, s0, smis_of(known.1)) }
+            return new_js_array_with_elements(iso, known.0, PACKED_ELEMENTS, fa_len(known.0))
+        }
+    }
+    if limit == 0 { return new_js_array(iso, PACKED_ELEMENTS, 0, 0) }
+    let s = flatten(iso, s0)
+    let length = str_len(s)
+    let out: Vec<i32> = Vec.filled((regexp_capture_count(data) + 1) * 2, 0i32)
+    let scratch = v8.regexp.MatchScratch {}
+    if length == 0 {
+        if regexp_exec_raw(iso, data, s, 0, mut out, mut scratch)? == 0 { return js_array_from(iso, [s0]) }
+        let _ = set_last_match_info(iso, s0, out)
+        return new_js_array(iso, PACKED_ELEMENTS, 0, 0)
+    }
+    let unicode = regexp_flags(rx).is_either_unicode()
+    let l = new_value_list(iso)
+    // The registers of the last match, which are only published at the end. No user code runs before that.
+    let last_match: Vec<i32> = []
+    let matched_until: u64 = 0
+    let from: u64 = 0
+    let full = false
+    while from < length && !full {
+        if regexp_exec_raw(iso, data, s, from, mut out, mut scratch)? == 0 || out[0].to_u64() == length { break }
+        last_match = out.clone()
+        let to = out[1].to_u64()
+        // An empty match right behind the last one: try again one character later.
+        if to == from && to == matched_until {
+            from = advance_string_index(s, from, unicode)
+            continue
+        }
+        l.add(iso, substring(iso, s, matched_until, out[0].to_u64()))
+        full = l.len == limit
+        for i in 1..out.len() / 2 {
+            if full { break }
+            l.add(iso, if out[i * 2 + 1] == -1 { iso.undefined() } else { substring(iso, s, out[i * 2].to_u64(), out[i * 2 + 1].to_u64()) })
+            full = l.len == limit
+        }
+        matched_until = to
+        from = to
+    }
+    if !full { l.add(iso, substring(iso, s, matched_until, length)) }
+    if last_match.len() > 0 { let _ = set_last_match_info(iso, s0, last_match) }
+    let elements = l.to_fixed_array(iso)
+    if cacheable && !full { results_cache_enter(iso, R_REGEXP_SPLIT_CACHE, s0, data, elements, new_smi_array(iso, last_match)) }
+    new_js_array_with_elements(iso, elements, PACKED_ELEMENTS, fa_len(elements))
+}
+fn smis_of(a: Val) -> Vec<i32> needs { std.Unsafe } { [fa_get(a, i).smi() for i in 0..fa_len(a)] }
+fn new_smi_array(iso: Iso, values: [i32]) -> Val needs { Rt } {
+    let a = new_fixed_array(iso, values.len())
+    for i in 0..values.len() { fa_init(a, i, smi(values[i])) }
+    a
+}
+/// Runtime_RegExpSplit: https://tc39.es/ecma262/#sec-regexp.prototype-%symbol.split%
+pub fn regexp_split_slow(iso: Iso, rx: Val, s: Val, limit_value: Val) -> Val needs { Rt } fails { JsThrow } {
+    let constructor = species_constructor(iso, rx, nc(iso, NC_REGEXP_FUNCTION))?
+    let flags = to_string(iso, get_named(iso, rx, iso.root(R_FLAGS_STRING))?)?
+    let unicode = flags_contain(iso, flags, 'u') || flags_contain(iso, flags, 'v')
+    let new_flags = if flags_contain(iso, flags, 'y') { flags } else { string_concat(iso, flags, single_character_string(iso, 'y'))? }
+    let splitter = construct(iso, constructor, [rx, new_flags], constructor)?
+    let limit: u64 = if limit_value == iso.undefined() { 0xffff_ffff } else { to_uint32(iso, limit_value)?.to_u64() }
+    let length = str_len(s)
+    if limit == 0 { return js_array_from(iso, []) }
+    if length == 0 { return if regexp_exec_any(iso, splitter, s)? != iso.null() { js_array_from(iso, []) } else { js_array_from(iso, [s]) } }
+    let l = new_value_list(iso)
+    let at: u64 = 0
+    let previous: u64 = 0
+    while at < length {
+        regexp_set_last_index(iso, splitter, smi_u(at))?
+        let result = regexp_exec_any(iso, splitter, s)?
+        if result == iso.null() {
+            at = advance_string_index(s, at, unicode)
+            continue
+        }
+        let end = std.num.min(to_length(iso, regexp_last_index(iso, splitter)?)?, length)
+        if end == previous {
+            at = advance_string_index(s, at, unicode)
+            continue
+        }
+        l.add(iso, substring(iso, s, previous, at))
+        if l.len == limit { return l.to_js_array(iso) }
+        previous = end
+        let count = to_length(iso, get_named(iso, result, iso.root(R_LENGTH_STRING))?)?
+        for i in 1..std.num.max(count, 1) {
+            l.add(iso, get_property(iso, result, key_of_index(i))?)
+            if l.len == limit { return l.to_js_array(iso) }
+        }
+        at = previous
+    }
+    l.add(iso, substring(iso, s, previous, length))
+    l.to_js_array(iso)
+}
