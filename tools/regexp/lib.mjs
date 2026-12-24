@@ -12,6 +12,25 @@ export function runBlood(bin, mode, cases, tmp, extra = []) {
   return out.split('\n').slice(0, -1);
 }
 
+// Like runBlood, but survives crashes and hangs of the binary: the case that caused it gets the answer CRASH.
+export function runBloodSafe(bin, mode, cases, tmp, timeout = 60000, crashes = { left: 40 }) {
+  if (!cases.length) return [];
+  writeFileSync(tmp, cases.map(caseLine).join('\n') + '\n');
+  try {
+    const out = execFileSync(bin, [mode, tmp], { maxBuffer: 1 << 30, encoding: 'latin1', timeout, stdio: ['ignore', 'pipe', 'pipe'] });
+    return out.split('\n').slice(0, -1);
+  } catch (e) {
+    if (cases.length === 1) {
+      crashes.left--;
+      return ['CRASH ' + (e.signal === 'SIGTERM' ? 'timeout' : String(e.stderr).split('\n').slice(0, 2).join(' | '))];
+    }
+    if (crashes.left <= 0) return cases.map(() => 'CRASH (not run)');
+    const h = cases.length >> 1;
+    const t = Math.max(2000, timeout >> 1);
+    return [...runBloodSafe(bin, mode, cases.slice(0, h), tmp, t, crashes), ...runBloodSafe(bin, mode, cases.slice(h), tmp, t, crashes)];
+  }
+}
+
 export function errorText(e, c) {
   const p = `Invalid regular expression: /${c.pattern}/${[...c.flags].sort().join("")}: `;
   return e.message.startsWith(p) ? e.message.slice(p.length) : e.message;
