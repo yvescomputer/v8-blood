@@ -10,7 +10,7 @@ import argparse, concurrent.futures, fnmatch, os, re, resource, subprocess, sys,
 
 ROOT = os.environ.get('TEST262') or os.path.expanduser('~/Projects/v8-blood-refs/test262')
 # What the engine does not have: other specifications, and what V8 itself leaves behind flags.
-SKIP = {'Temporal', 'Intl', 'tail-call-optimization', 'IsHTMLDDA'}
+SKIP = {'Intl', 'tail-call-optimization', 'IsHTMLDDA'}
 
 # FEATURE_FLAGS of V8's test/test262/testcfg.py, as far as the engine has the features
 FEATURE_FLAGS = {

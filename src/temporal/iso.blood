@@ -1,0 +1,268 @@
+/// Dates and times of the ISO 8601 calendar: arithmetic, ranges, rounding and the units.
+/// V8 has this from the Rust library temporal_rs, which is not in the reference clone. This is written from the abstract operations of the
+/// specification, https://tc39.es/proposal-temporal/, which the names say; the messages are those that V8 shows.
+namespace v8.temporal
+
+/// Why an operation is refused
+@derive(Eq)
+pub struct TemporalError { kind: FailureKind, message: str }
+@derive(Copy, Eq)
+pub enum FailureKind { Range, Type, Unported }
+pub fn range_failure(message: str) -> TemporalError { TemporalError { kind: .Range, message: message.clone() } }
+pub fn type_failure(message: str) -> TemporalError { TemporalError { kind: .Type, message: message.clone() } }
+
+pub const NOT_IN_DATE_LIMITS: str = "Date is not within ISO date time limits."
+pub const NOT_IN_DATE_TIME_LIMITS: str = "IsoDateTime not within a valid range."
+pub const NOT_IN_INSTANT_LIMITS: str = "Instant nanoseconds are not within a valid epoch range."
+
+@derive(Copy, Eq)
+pub struct IsoDate { year: i64, month: i64, day: i64 }
+@derive(Copy, Eq)
+pub struct IsoTime { hour: i64 = 0, minute: i64 = 0, second: i64 = 0, millisecond: i64 = 0, microsecond: i64 = 0, nanosecond: i64 = 0 }
+@derive(Copy, Eq)
+pub struct IsoDateTime { date: IsoDate, time: IsoTime }
+
+pub const MIDNIGHT: IsoTime = IsoTime {}
+pub const NS_PER_DAY: i64 = 86_400_000_000_000
+pub const NS_PER_SECOND: i64 = 1_000_000_000
+
+/// `overflow` of the options: reject what is out of range, or take the nearest value that isn't.
+@derive(Copy, Eq)
+pub enum Overflow { Constrain, Reject }
+
+// ---- units
+
+@derive(Copy, Eq)
+pub enum Unit { Year, Month, Week, Day, Hour, Minute, Second, Millisecond, Microsecond, Nanosecond }
+/// Largest first
+pub const UNITS: [Unit; 10] = [.Year, .Month, .Week, .Day, .Hour, .Minute, .Second, .Millisecond, .Microsecond, .Nanosecond]
+
+pub fn Unit.index(u: Unit) -> u64 {
+    match u {
+        .Year => 0,
+        .Month => 1,
+        .Week => 2,
+        .Day => 3,
+        .Hour => 4,
+        .Minute => 5,
+        .Second => 6,
+        .Millisecond => 7,
+        .Microsecond => 8,
+        .Nanosecond => 9,
+    }
+}
+/// IsCalendarUnit
+pub fn Unit.is_calendar(u: Unit) -> bool { u.index() < 3 }
+/// The date category
+pub fn Unit.is_date(u: Unit) -> bool { u.index() < 4 }
+/// LargerOfTwoTemporalUnits
+pub fn Unit.larger(a: Unit, b: Unit) -> Unit { if a.index() <= b.index() { a } else { b } }
+/// The length of a unit of time, or of a day of 24 hours
+pub fn Unit.nanoseconds(u: Unit) -> i64 {
+    match u {
+        .Hour => 3_600_000_000_000,
+        .Minute => 60_000_000_000,
+        .Second => NS_PER_SECOND,
+        .Millisecond => 1_000_000,
+        .Microsecond => 1000,
+        .Nanosecond => 1,
+        _ => NS_PER_DAY,
+    }
+}
+/// MaximumTemporalDurationRoundingIncrement: how many of the unit make the next larger one
+pub fn Unit.maximum_increment(u: Unit) -> Option<i64> {
+    match u {
+        .Hour => .Some(24),
+        .Minute | .Second => .Some(60),
+        .Millisecond | .Microsecond | .Nanosecond => .Some(1000),
+        _ => .None,
+    }
+}
+/// ValidateTemporalRoundingIncrement
+pub fn validate_increment(increment: i64, dividend: i64, inclusive: bool) fails { TemporalError } {
+    let maximum = if inclusive { dividend } else if dividend > 1 { dividend - 1 } else { 1 }
+    if increment > maximum { fail range_failure("roundingIncrement exceeds maximum") }
+    if dividend % increment != 0 { fail range_failure("dividend is not divisible by roundingIncrement") }
+}
+
+// ---- rounding
+
+@derive(Copy, Eq)
+pub enum RoundingMode { Ceil, Floor, Expand, Trunc, HalfCeil, HalfFloor, HalfExpand, HalfTrunc, HalfEven }
+
+/// NegateRoundingMode
+pub fn RoundingMode.negate(m: RoundingMode) -> RoundingMode {
+    match m {
+        .Ceil => .Floor,
+        .Floor => .Ceil,
+        .HalfCeil => .HalfFloor,
+        .HalfFloor => .HalfCeil,
+        _ => m,
+    }
+}
+/// ApplyUnsignedRoundingMode for a number between two candidates: whether it goes to the one that is farther from zero. `half` compares the
+/// distance to the nearer to zero with half the way.
+pub fn RoundingMode.goes_away(m: RoundingMode, is_negative: bool, half: i64, nearer_is_odd: bool) -> bool {
+    let at_tie = match m {
+        .Ceil => return !is_negative,
+        .Floor => return is_negative,
+        .Expand => return true,
+        .Trunc => return false,
+        .HalfCeil => !is_negative,
+        .HalfFloor => is_negative,
+        .HalfExpand => true,
+        .HalfTrunc => false,
+        .HalfEven => nearer_is_odd,
+    }
+    half > 0 || (half == 0 && at_tie)
+}
+/// RoundNumberToIncrement
+pub fn round_to_increment(x: Wide, increment: Wide, mode: RoundingMode) -> Wide {
+    let d = x.divide(increment)
+    if d.remainder.is_zero() { return x }
+    let half = d.remainder.abs().times(2).compare(increment)
+    let q = if mode.goes_away(x.sign() < 0, half, d.quotient.lo & 1 != 0) { d.quotient.add(wide(x.sign())) } else { d.quotient }
+    q.mul(increment)
+}
+/// RoundNumberToIncrementAsIfPositive: for times, which have no direction toward zero
+pub fn round_as_if_positive(x: Wide, increment: Wide, mode: RoundingMode) -> Wide {
+    let d = x.divide_floor(increment)
+    if d.remainder.is_zero() { return x }
+    let half = d.remainder.times(2).compare(increment)
+    let q = if mode.goes_away(false, half, d.quotient.lo & 1 != 0) { d.quotient.add(wide(1)) } else { d.quotient }
+    q.mul(increment)
+}
+
+// ---- dates
+
+pub fn floor_div(a: i64, b: i64) -> i64 { if a >= 0 { a / b } else { (a - b + 1) / b } }
+pub fn floor_mod(a: i64, b: i64) -> i64 { a - floor_div(a, b) * b }
+
+pub fn is_leap_year(y: i64) -> bool { y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) }
+/// ISODaysInMonth
+pub fn days_in_month(y: i64, m: i64) -> i64 {
+    match m {
+        4 | 6 | 9 | 11 => 30,
+        2 => if is_leap_year(y) { 29 } else { 28 },
+        _ => 31,
+    }
+}
+pub fn is_valid_date(y: i64, m: i64, d: i64) -> bool { m >= 1 && m <= 12 && d >= 1 && d <= days_in_month(y, m) }
+
+/// ISODateToEpochDays, with the months from 1
+pub fn IsoDate.epoch_days(d: IsoDate) -> i64 {
+    // Years that start in March have the leap day at their end.
+    let y = if d.month <= 2 { d.year - 1 } else { d.year }
+    let era = floor_div(y, 400)
+    let year_of_era = y - era * 400
+    let day_of_year = (153 * (if d.month > 2 { d.month - 3 } else { d.month + 9 }) + 2) / 5 + d.day - 1
+    era * 146097 + year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year - 719468
+}
+pub fn date_of_epoch_days(days0: i64) -> IsoDate {
+    let days = days0 + 719468
+    let era = floor_div(days, 146097)
+    let day_of_era = days - era * 146097
+    let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36524 - day_of_era / 146096) / 365
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100)
+    let month = (5 * day_of_year + 2) / 153
+    let m = if month < 10 { month + 3 } else { month - 9 }
+    IsoDate { year: year_of_era + era * 400 + (if m <= 2 { 1 } else { 0 }), month: m, day: day_of_year - (153 * month + 2) / 5 + 1 }
+}
+/// CompareISODate
+pub fn IsoDate.compare(a: IsoDate, b: IsoDate) -> i64 {
+    if a.year != b.year { return if a.year < b.year { -1 } else { 1 } }
+    if a.month != b.month { return if a.month < b.month { -1 } else { 1 } }
+    if a.day == b.day { 0 } else if a.day < b.day { -1 } else { 1 }
+}
+/// AddDaysToISODate, formerly BalanceISODate
+pub fn IsoDate.add_days(d: IsoDate, days: i64) -> IsoDate { date_of_epoch_days(d.epoch_days() + days) }
+/// BalanceISOYearMonth
+pub fn balance_year_month(y: i64, m: i64) -> (i64, i64) { (y + floor_div(m - 1, 12), floor_mod(m - 1, 12) + 1) }
+/// RegulateISODate
+pub fn regulate_date(y: i64, m: i64, d: i64, overflow: Overflow) -> IsoDate fails { TemporalError } {
+    if overflow is .Reject {
+        if !is_valid_date(y, m, d) { fail range_failure("not a valid ISO date.") }
+        return IsoDate { year: y, month: m, day: d }
+    }
+    constrain_date(y, m, d)
+}
+pub fn constrain_date(y: i64, m: i64, d: i64) -> IsoDate {
+    let month = std.num.clamp(m, 1, 12)
+    IsoDate { year: y, month, day: std.num.clamp(d, 1, days_in_month(y, month)) }
+}
+/// ISODayOfWeek: 1 for a Monday
+pub fn IsoDate.day_of_week(d: IsoDate) -> i64 { floor_mod(d.epoch_days() + 3, 7) + 1 }
+pub fn IsoDate.day_of_year(d: IsoDate) -> i64 { d.epoch_days() - IsoDate { year: d.year, month: 1, day: 1 }.epoch_days() + 1 }
+/// ISOWeekOfYear: the week and the year that it is in
+pub fn IsoDate.week_of_year(d: IsoDate) -> (i64, i64) {
+    // The week is in the year that its Thursday is in.
+    let thursday = d.add_days(4 - d.day_of_week())
+    ((thursday.day_of_year() - 1) / 7 + 1, thursday.year)
+}
+/// ISODateWithinLimits
+pub fn IsoDate.is_in_limits(d: IsoDate) -> bool { IsoDateTime { date: d, time: IsoTime { hour: 12 } }.is_in_limits() }
+pub fn IsoDate.check_limits(d: IsoDate) fails { TemporalError } { if !d.is_in_limits() { fail range_failure(NOT_IN_DATE_LIMITS) } }
+/// ISOYearMonthWithinLimits
+pub fn is_year_month_in_limits(y: i64, m: i64) -> bool { y >= -271821 && y <= 275760 && (y != -271821 || m >= 4) && (y != 275760 || m <= 9) }
+
+// ---- times
+
+pub fn is_valid_time(h: i64, min: i64, s: i64, ms: i64, us: i64, ns: i64) -> bool {
+    h >= 0 && h <= 23 && min >= 0 && min <= 59 && s >= 0 && s <= 59 && ms >= 0 && ms <= 999 && us >= 0 && us <= 999 && ns >= 0 && ns <= 999
+}
+/// The nanoseconds since midnight
+pub fn IsoTime.nanoseconds(t: IsoTime) -> i64 {
+    (((t.hour * 60 + t.minute) * 60 + t.second) * 1000 + t.millisecond) * 1_000_000 + t.microsecond * 1000 + t.nanosecond
+}
+/// `ns` is less than a day.
+pub fn time_of_nanoseconds(ns: i64) -> IsoTime {
+    IsoTime {
+        hour: ns / 3_600_000_000_000, minute: ns / 60_000_000_000 % 60, second: ns / NS_PER_SECOND % 60, millisecond: ns / 1_000_000 % 1000
+        microsecond: ns / 1000 % 1000, nanosecond: ns % 1000
+    }
+}
+/// BalanceTime and AddTime: the days that are over, and the time
+pub fn IsoTime.add(t: IsoTime, ns: Wide) -> (i64, IsoTime) {
+    let d = ns.add(wide(t.nanoseconds())).divide_floor(wide(NS_PER_DAY))
+    (d.quotient.to_i64(), time_of_nanoseconds(d.remainder.to_i64()))
+}
+/// CompareTimeRecord
+pub fn IsoTime.compare(a: IsoTime, b: IsoTime) -> i64 { wide(a.nanoseconds()).compare(wide(b.nanoseconds())) }
+/// RoundTime. A unit of days has the length `day`.
+pub fn IsoTime.round(t: IsoTime, increment: i64, unit: Unit, mode: RoundingMode) -> (i64, IsoTime) {
+    MIDNIGHT.add(round_to_increment(wide(t.nanoseconds()), wide_product(increment, unit.nanoseconds()), mode))
+}
+
+// ---- dates with times
+
+/// GetUTCEpochNanoseconds
+pub fn IsoDateTime.utc_nanoseconds(d: IsoDateTime) -> Wide { wide_product(d.date.epoch_days(), NS_PER_DAY).add(wide(d.time.nanoseconds())) }
+/// GetISOPartsFromEpoch
+pub fn date_time_of_utc_nanoseconds(ns: Wide) -> IsoDateTime {
+    let d = ns.divide_floor(wide(NS_PER_DAY))
+    IsoDateTime { date: date_of_epoch_days(d.quotient.to_i64()), time: time_of_nanoseconds(d.remainder.to_i64()) }
+}
+/// nsMaxInstant in days
+const MAX_INSTANT_DAYS: i64 = 100_000_000
+/// IsValidEpochNanoseconds
+pub fn is_valid_instant(ns: Wide) -> bool { !wide_product(MAX_INSTANT_DAYS, NS_PER_DAY).is_less(ns.abs()) }
+pub fn check_instant(ns: Wide) -> Wide fails { TemporalError } {
+    if !is_valid_instant(ns) { fail range_failure(NOT_IN_INSTANT_LIMITS) }
+    ns
+}
+/// ISODateTimeWithinLimits: a day more than instants have
+pub fn IsoDateTime.is_in_limits(d: IsoDateTime) -> bool {
+    if d.date.year < -271822 || d.date.year > 275761 { return false }
+    d.utc_nanoseconds().abs().is_less(wide_product(MAX_INSTANT_DAYS + 1, NS_PER_DAY))
+}
+pub fn IsoDateTime.check_limits(d: IsoDateTime) fails { TemporalError } { if !d.is_in_limits() { fail range_failure(NOT_IN_DATE_TIME_LIMITS) } }
+/// CompareISODateTime
+pub fn IsoDateTime.compare(a: IsoDateTime, b: IsoDateTime) -> i64 {
+    let c = a.date.compare(b.date)
+    if c == 0 { a.time.compare(b.time) } else { c }
+}
+/// RoundISODateTime
+pub fn IsoDateTime.round(d: IsoDateTime, increment: i64, unit: Unit, mode: RoundingMode) -> IsoDateTime {
+    let (days, time) = d.time.round(increment, unit, mode)
+    IsoDateTime { date: d.date.add_days(days), time }
+}
