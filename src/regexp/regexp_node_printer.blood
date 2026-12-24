@@ -1,0 +1,181 @@
+/// Port of V8 src/regexp/regexp-printer.h, src/regexp/regexp-printer.cc, src/regexp/regexp-node-printer.h,
+/// src/regexp/regexp-node-printer.cc
+///
+/// One line per node of the graph. V8 only has these printers in builds with `v8_enable_regexp_diagnostics`.
+namespace v8.regexp
+
+const COLOR_DEFAULT: i32 = 0
+const COLOR_GREEN: i32 = 32
+const COLOR_BLUE: i32 = 34
+
+/// `PrinterBase` and `GraphLabeller`: the text so far, and the numbers given to nodes in the order they are printed.
+pub struct NodePrinter {
+    out: str = ""
+    /// `--log-colour`
+    log_colour: bool = false
+    color: i32 = 0
+    /// The label of each node id, 0 if it has none yet
+    labels: Vec<u32> = []
+    next_label: u32 = 1
+}
+
+/// `GraphLabeller::NodeId`
+pub fn NodePrinter.node_id(mut p: NodePrinter, node: u32) -> u32 {
+    let i = node.to_u64()
+    while p.labels.len() <= i { p.labels.push(0) }
+    if p.labels[i] == 0 {
+        p.labels[i] = p.next_label
+        p.next_label += 1
+    }
+    p.labels[i]
+}
+
+fn NodePrinter.set_color(mut p: NodePrinter, color: i32) {
+    if !p.log_colour { return }
+    p.color = color
+    p.out.push("\u{1b}[${color}m")
+}
+
+fn NodePrinter.set_bold(mut p: NodePrinter, bold: bool) {
+    if p.log_colour { p.out.push("\u{1b}[${if bold { "1" } else { "0" }};${p.color}m") }
+}
+
+fn NodePrinter.label(mut p: NodePrinter, node: u32) {
+    let id = p.node_id(node)
+    p.set_bold(true)
+    p.out.push("n$id")
+    p.set_bold(false)
+}
+
+priv fn NodePrinter.name(mut p: NodePrinter, node: u32, name: str) {
+    p.set_color(COLOR_BLUE)
+    p.label(node)
+    p.out.push(": $name ")
+}
+
+priv fn NodePrinter.success(mut p: NodePrinter, node: u32) {
+    p.set_color(COLOR_GREEN)
+    p.out.push(" ⇝ ")
+    p.label(node)
+    p.set_color(COLOR_DEFAULT)
+}
+
+priv fn NodePrinter.choice(mut p: NodePrinter, c: Compiler, node: u32) {
+    if c.node(node).not_at_start { p.out.push("!^ ") }
+    for i in 0..c.alternative_count(node) {
+        let alt = c.alternative(node, i)
+        if i != 0 { p.out.push(" ") }
+        p.label(alt.node)
+        if alt.has_guard {
+            p.out.push("${alt.guard.reg} ${if alt.guard.op is .Lt { "<" } else { ">=" }} ${alt.guard.value}")
+        }
+    }
+}
+
+priv fn NodePrinter.action(mut p: NodePrinter, n: Node) {
+    let registers = "[stack: ${n.stack_pointer_register}; pos: ${n.current_position_register}"
+    p.out.push(match n.action {
+        .SetRegisterForLoop => "set register for loop ${n.register_from} := ${n.value}"
+        .IncrementRegister => "increment register ${n.register_from}"
+        .StorePosition => "store position ${n.register_from}"
+        .RestorePosition => "restore position ${n.register_from}"
+        .BeginPositiveSubmatch => "begin positive submatch $registers; ⇝ "
+        .BeginNegativeSubmatch => "begin negative submatch $registers]"
+        .PositiveSubmatchSuccess => "positive submatch success $registers"
+        // V8 prints the start register twice.
+        .EmptyMatchCheck => {
+            "empty match check [start reg: ${n.start_register}; repetition: reg ${n.start_register} / limit ${n.repetition_limit}]"
+        }
+        .ClearCaptures => "clear captures ${n.register_from} -- ${n.register_to}"
+        .EatsAtLeast => "eats at least ${n.characters}"
+    })
+    if n.action is .BeginPositiveSubmatch {
+        p.label(n.success_node)
+        p.out.push("]")
+    }
+    if n.action is .PositiveSubmatchSuccess {
+        if n.clear_register_count != 0 {
+            let to = n.clear_register_from + n.clear_register_count - 1
+            p.out.push("; clear reg ${n.clear_register_from} -- $to")
+        }
+        p.out.push("]")
+    }
+}
+
+/// `node->Accept(printer)`
+pub fn NodePrinter.print_node(mut p: NodePrinter, mut c: Compiler, node: u32) {
+    let n = c.node(node)
+    match n.kind {
+        .End | .NegativeSubmatchSuccess => {
+            p.name(node, "End")
+            match n.end_action {
+                .Accept => p.out.push("Accept")
+                .Backtrack => p.out.push("Backtrack")
+                .NegativeSubmatchSuccess => {
+                    p.out.push("[stack: ${n.stack_pointer_register}; pos: ${n.current_position_register}")
+                    if n.clear_register_count > 0 {
+                        let to = n.clear_register_from + n.clear_register_count - 1
+                        p.out.push("; clear captures ${n.clear_register_from} -- $to")
+                    }
+                    p.out.push("]")
+                }
+            }
+        }
+        .Action => {
+            p.name(node, "Action")
+            p.action(n)
+            p.success(n.on_success)
+        }
+        .UnanchoredAdvance => {
+            p.name(node, "UnanchoredAdvance")
+            p.out.push("unanchored advance")
+            p.success(n.on_success)
+        }
+        .Choice => {
+            p.name(node, "Choice")
+            p.choice(c, node)
+        }
+        .NegativeLookaroundChoice => {
+            p.name(node, "NegativeLookaroundChoice")
+            p.choice(c, node)
+        }
+        .LoopChoice => {
+            p.name(node, "LoopChoice")
+            if n.read_backward { p.out.push("↩ ") }
+            p.out.push("{ ")
+            p.label(n.loop_node)
+            let greedy = if c.alternative(node, 0).node == n.loop_node { "1" } else { "0" }
+            let empty = if n.body_can_be_zero_length { "1" } else { "0" }
+            p.out.push(" } [greedy: $greedy; body can be empty: $empty]")
+            p.success(n.continue_node)
+        }
+        .BackReference => {
+            p.name(node, "BackReference")
+            if n.read_backward { p.out.push("↩ ") }
+            p.out.push("${n.start_reg} -- ${n.end_reg}")
+            p.success(n.on_success)
+        }
+        .Assertion => {
+            p.name(node, "Assertion")
+            p.out.push(match n.assertion {
+                .AtEnd => "at end"
+                .AtStart => "at start"
+                .AtBoundary => "at boundary"
+                .AtNonBoundary => "at non-boundary"
+                .AfterNewline => "after newline"
+            })
+            p.success(n.on_success)
+        }
+        .Text => {
+            p.name(node, "Text")
+            if n.read_backward { p.out.push("↩ ") }
+            let list = n.elements.to_u64()
+            for i in 0..c.zone.elements[list].len() {
+                if i != 0 { p.out.push(" ") }
+                p.out.push(c.zone.show_tree(c.zone.elements[list][i].tree))
+            }
+            p.out.push("; Eats: ${n.eats(false)}/${n.eats(true)}")
+            p.success(n.on_success)
+        }
+    }
+}

@@ -18,7 +18,7 @@ for (const c of corpus) {
 }
 let nCorpus = cases.length;
 
-cases.push(...random.cases(+count));
+cases = cases.concat(random.cases(+count));
 
 const t0 = performance.now();
 const answer = c => {

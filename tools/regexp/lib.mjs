@@ -16,6 +16,11 @@ export function runBlood(bin, mode, cases, tmp, extra = []) {
 // Like runBlood, but survives crashes and hangs of the binary: the case that caused it gets the answer CRASH.
 export function runBloodSafe(bin, mode, cases, tmp, timeout = 60000, crashes = { left: 40 }) {
   if (!cases.length) return [];
+  if (cases.length > 20000) {
+    let all = [];
+    for (let i = 0; i < cases.length; i += 20000) all = all.concat(runBloodSafe(bin, mode, cases.slice(i, i + 20000), tmp, timeout, crashes));
+    return all;
+  }
   writeFileSync(tmp, cases.map(caseLine).join('\n') + '\n');
   try {
     const out = execFileSync(bin, [mode, tmp], { maxBuffer: 1 << 30, encoding: 'latin1', timeout, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -28,7 +33,7 @@ export function runBloodSafe(bin, mode, cases, tmp, timeout = 60000, crashes = {
     if (crashes.left <= 0) return cases.map(() => 'CRASH (not run)');
     const h = cases.length >> 1;
     const t = Math.max(2000, timeout >> 1);
-    return [...runBloodSafe(bin, mode, cases.slice(0, h), tmp, t, crashes), ...runBloodSafe(bin, mode, cases.slice(h), tmp, t, crashes)];
+    return runBloodSafe(bin, mode, cases.slice(0, h), tmp, t, crashes).concat(runBloodSafe(bin, mode, cases.slice(h), tmp, t, crashes));
   }
 }
 

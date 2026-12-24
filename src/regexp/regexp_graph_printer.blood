@@ -1,0 +1,323 @@
+/// Port of V8 src/regexp/regexp-graph-printer.h, src/regexp/regexp-graph-printer.cc
+///
+/// `--print-regexp-graph`: the nodes in topological order, with arrows for the edges that don't go to the next line.
+/// V8 also keeps a list of arrow targets that nothing reads; it is left out here.
+namespace v8.regexp
+
+/// `GraphPrinter::Scheduler`. Everything is indexed by node id.
+priv struct Schedule {
+    visited: Vec<bool>
+    nodes: Vec<u32> = []
+    successors: Vec<Vec<u32>>
+    /// How many scheduled-first edges still point to the node
+    depends_on: Vec<u32>
+    order: Vec<u32> = []
+    /// Position in `order`, or `NONE`
+    position: Vec<u32>
+}
+
+priv fn Schedule.is_reachable(s: Schedule, start: u32, end: u32) -> bool {
+    let seen: Vec<bool> = Vec.filled(s.successors.len(), false)
+    let work: Vec<u32> = [start]
+    while work.len() > 0 {
+        let n = work[work.len() - 1]
+        work.truncate(work.len() - 1)
+        if n == end { return true }
+        if seen[n.to_u64()] { continue }
+        seen[n.to_u64()] = true
+        for x in s.successors[n.to_u64()] { work.push(x) }
+    }
+    false
+}
+
+/// Back edges are left out, which makes the graph acyclic.
+priv fn Schedule.add_edge(mut s: Schedule, from: u32, to: u32) {
+    if s.is_reachable(to, from) { return }
+    let known = s.successors[from.to_u64()].contains(to)
+    s.successors[from.to_u64()].push(to)
+    if !known { s.depends_on[to.to_u64()] += 1 }
+}
+
+priv fn Schedule.visit(mut s: Schedule, c: Compiler, node: u32) {
+    if s.visited[node.to_u64()] { return }
+    s.visited[node.to_u64()] = true
+    s.nodes.push(node)
+    let n = c.node(node)
+    let next: Vec<u32> = if n.kind.is_end() {
+        []
+    } else if n.kind is .LoopChoice {
+        [n.loop_node, n.continue_node]
+    } else if n.kind.is_choice() {
+        [c.alternative(node, i).node for i in 0..c.alternative_count(node)]
+    } else {
+        [n.on_success]
+    }
+    for x in next {
+        s.add_edge(node, x)
+        s.visit(c, x)
+    }
+}
+
+/// `CreateSchedule`
+priv fn schedule_of(c: Compiler, root: u32) -> Schedule {
+    let size = c.nodes.len()
+    let s = Schedule {
+        visited: Vec.filled(size, false), successors: [[] for _ in 0..size], depends_on: Vec.filled(size, 0u32)
+        position: Vec.filled(size, NONE)
+    }
+    s.visit(c, root)
+    for n in s.nodes { if s.depends_on[n.to_u64()] == 0 { s.order.push(n) } }
+    let at: u64 = 0
+    while at < s.order.len() {
+        let node = s.order[at].to_u64()
+        s.position[node] = at.to_u32()
+        at += 1
+        for i in 0..s.successors[node].len() {
+            let x = s.successors[node][i]
+            // A choice can name the same node twice, but it is one dependency.
+            let before = false
+            for k in 0..i { if s.successors[node][k] == x { before = true } }
+            if before { continue }
+            s.depends_on[x.to_u64()] -= 1
+            if s.depends_on[x.to_u64()] == 0 { s.order.push(x) }
+        }
+    }
+    assert s.order.len() == s.nodes.len()
+    s
+}
+
+/// An arrow; not valid if `from` is `NONE`.
+@derive(Copy)
+priv struct Edge { from: u32, to: u32 }
+
+const CONNECT_TOP: u64 = 1
+const CONNECT_LEFT: u64 = 2
+const CONNECT_RIGHT: u64 = 4
+const CONNECT_BOTTOM: u64 = 8
+
+/// `Connection::ToString`, indexed by the connected sides
+const CONNECTIONS: [str; 16] = ["\u{20}", "╵", "╴", "╯", "╶", "╰", "─", "┴", "╷", "│", "╮", "┤", "╭", "├", "┬", "┼"]
+
+/// `GraphPrinter`
+pub struct GraphPrinter {
+    printer: NodePrinter = NodePrinter {}
+    schedule: Schedule
+    edges: Vec<Edge> = []
+    max_node_id: u32 = 0
+}
+
+/// Uses the free slots behind the last valid edge first.
+priv fn GraphPrinter.add_edge(mut g: GraphPrinter, from: u32, to: u32) {
+    let i = g.edges.len()
+    while i > 0 && g.edges[i - 1].from == NONE { i -= 1 }
+    if i == g.edges.len() { g.edges.push(Edge { from, to }) } else { g.edges[i] = Edge { from, to } }
+}
+
+priv fn GraphPrinter.is_back_edge(g: GraphPrinter, e: Edge) -> bool {
+    g.schedule.position[e.to.to_u64()] < g.schedule.position[e.from.to_u64()]
+}
+
+priv fn GraphPrinter.ends_at(g: GraphPrinter, e: Edge, node: u32) -> bool {
+    e.from != NONE && (if g.is_back_edge(e) { e.from } else { e.to }) == node
+}
+
+priv fn GraphPrinter.remove_ending(mut g: GraphPrinter, node: u32) {
+    for i in 0..g.edges.len() { if g.ends_at(g.edges[i], node) { g.edges[i] = Edge { from: NONE, to: NONE } } }
+}
+
+priv fn GraphPrinter.is_target(g: GraphPrinter, node: u32) -> bool { node != NONE && g.edges.any({ e => e.to == node }) }
+priv fn GraphPrinter.is_start(g: GraphPrinter, node: u32) -> bool { node != NONE && g.edges.any({ e => e.from == node }) }
+
+/// Adds the edges that leave a node; true if one of them goes to the next line.
+priv fn GraphPrinter.add_edges_of(mut g: GraphPrinter, c: Compiler, at: u64) -> bool {
+    let node = g.schedule.order[at]
+    let next = if at + 1 < g.schedule.order.len() { g.schedule.order[at + 1] } else { NONE }
+    let fallthrough = false
+    for x in g.schedule.successors[node.to_u64()].clone() {
+        // The loop header already has this edge.
+        if c.node(x).kind is .LoopChoice && c.node(x).loop_node == node { continue }
+        if x == next { fallthrough = true } else { g.add_edge(node, x) }
+    }
+    if c.node(node).kind is .LoopChoice { g.add_edge(c.node(node).loop_node, node) }
+    fallthrough
+}
+
+/// `PreSizeTargets`: finds the number of arrow columns and the largest label.
+priv fn GraphPrinter.presize(mut g: GraphPrinter, c: Compiler) {
+    for at in 0..g.schedule.order.len() {
+        let node = g.schedule.order[at]
+        g.max_node_id = std.num.max(g.max_node_id, g.printer.node_id(node))
+        g.remove_ending(node)
+        let _ = g.add_edges_of(c, at)
+    }
+}
+
+priv fn width_of(id: u32) -> i32 { "$id".len().to_i32() }
+
+/// `PrintPaddedId`, and `PrintPadding` for the node `NONE`
+priv fn GraphPrinter.pad(mut g: GraphPrinter, node: u32, padding: str, adjustment: i32) {
+    let id_width = if node == NONE { 0 } else { width_of(g.printer.node_id(node)) }
+    for _ in 0..std.num.max(0, width_of(g.max_node_id) + 2 + adjustment - id_width) { g.printer.out.push(padding) }
+}
+
+priv fn GraphPrinter.escape(mut g: GraphPrinter, code: str) {
+    if g.printer.log_colour { g.printer.out.push("\u{1b}[${code}m") }
+}
+
+priv fn color_of(column: u64) -> i32 { (column % 6).to_i32() + 1 }
+
+/// `PrintVerticalArrows`
+priv fn GraphPrinter.print_arrows(mut g: GraphPrinter, current: u32) {
+    let saw_start = false
+    let saw_target = false
+    let is_loop = false
+    let line_color: i32 = -1
+    let current_color: i32 = -1
+    for i in 0..g.edges.len() {
+        let e = g.edges[i]
+        let desired = line_color
+        let connected: u64 = 0
+        let will_print_below = false
+        if saw_start || saw_target { connected = CONNECT_LEFT | CONNECT_RIGHT }
+        if current != NONE && e.from == current {
+            if g.is_target(current) {
+                will_print_below = true
+            } else {
+                desired = color_of(i)
+                line_color = desired
+                connected |= CONNECT_RIGHT | (if g.is_back_edge(e) { CONNECT_TOP } else { CONNECT_BOTTOM })
+                saw_start = true
+                if g.is_back_edge(e) { is_loop = true }
+            }
+        }
+        if current != NONE && e.to == current {
+            desired = color_of(i)
+            line_color = desired
+            connected |= CONNECT_RIGHT | (if g.is_back_edge(e) { CONNECT_BOTTOM } else { CONNECT_TOP })
+            saw_target = true
+        }
+        // Only add the vertical connection if there was no other connection.
+        if connected == 0 && e.from != NONE && !will_print_below {
+            desired = color_of(i)
+            connected = CONNECT_TOP | CONNECT_BOTTOM
+        }
+        if desired != current_color && desired != -1 {
+            g.escape("0;3$desired")
+            current_color = desired
+        }
+        g.printer.out.push(CONNECTIONS[connected])
+    }
+    if saw_start && is_loop {
+        g.printer.out.push("◄─")
+        g.pad(current, if saw_target { "─" } else { " " }, -2)
+    } else {
+        g.pad(current, if saw_target || saw_start { "─" } else { " " }, 0)
+    }
+    g.printer.out.push(if saw_target { "► " } else if g.is_target(current) { "─ " } else { "  " })
+}
+
+/// `PrintVerticalArrowsBelow`: the arrows that leave a node which is also a target get a line of their own.
+priv fn GraphPrinter.print_arrows_below(mut g: GraphPrinter, current: u32, has_fallthrough: bool) {
+    if !g.is_target(current) || !g.is_start(current) { return }
+    let saw_start = false
+    let line_color: i32 = -1
+    let current_color: i32 = -1
+    for i in 0..g.edges.len() {
+        let e = g.edges[i]
+        let desired = line_color
+        let connected: u64 = if saw_start { CONNECT_LEFT | CONNECT_RIGHT } else { 0 }
+        if e.from == current {
+            desired = color_of(i)
+            line_color = desired
+            connected |= CONNECT_RIGHT | CONNECT_BOTTOM
+            saw_start = true
+        }
+        if connected == 0 && e.from != NONE && !g.ends_at(e, current) {
+            desired = color_of(i)
+            connected = CONNECT_TOP | CONNECT_BOTTOM
+        }
+        if desired != current_color && desired != -1 {
+            g.escape("0;3$desired")
+            current_color = desired
+        }
+        g.printer.out.push(CONNECTIONS[connected])
+    }
+    if saw_start {
+        g.pad(NONE, "─", 2)
+        g.printer.out.push(CONNECTIONS[CONNECT_TOP | CONNECT_LEFT | (if has_fallthrough { CONNECT_BOTTOM } else { 0 })])
+    } else {
+        g.escape("0")
+    }
+    g.printer.out.push("\n")
+}
+
+/// `GraphPrinter::PrintGraph`
+pub fn Compiler.show_graph(mut c: Compiler, root: u32, log_colour: bool) -> str {
+    let g = GraphPrinter { printer: NodePrinter { log_colour }, schedule: schedule_of(c, root) }
+    g.presize(c)
+    for at in 0..g.schedule.order.len() {
+        let node = g.schedule.order[at]
+        let has_fallthrough = g.add_edges_of(c, at)
+        g.print_arrows(node)
+        g.printer.print_node(mut c, node)
+        g.printer.set_color(COLOR_DEFAULT)
+        g.printer.out.push("\n")
+        g.print_arrows_below(node, has_fallthrough)
+        g.remove_ending(node)
+        if has_fallthrough {
+            g.print_arrows(NONE)
+            g.pad(NONE, " ", -4)
+            g.escape("0")
+            if g.is_start(node) && g.is_target(node) {
+                let color: i32 = 0
+                for i in 0..g.edges.len() { if g.edges[i].from == node { color = color_of(i) } }
+                g.escape("0;3$color")
+                g.printer.out.push("▼")
+                g.escape("0")
+            } else {
+                g.printer.out.push("↓")
+            }
+            g.printer.out.push("\n")
+        }
+    }
+    std.mem.take(mut g.printer.out)
+}
+
+/// `GraphPrinter::PrintTrace`. The traces that V8 chains are one record here, so the older deferred actions follow as
+/// parts with only their offset. Backtrack labels print as the macro assembler's label ids.
+pub fn Compiler.show_trace(c: Compiler, t: Trace, mut p: NodePrinter) {
+    if t.is_trivial() { return }
+    p.out.push("Trace: {cp:${t.cp_offset}")
+    match t.at_start {
+        .Unknown => {}
+        .True => p.out.push(", at_start:T")
+        .False => p.out.push(", at_start:F")
+    }
+    if t.characters_preloaded > 0 { p.out.push(", preloaded:${t.characters_preloaded}") }
+    if t.backtrack != NO_LABEL { p.out.push(", backtrack:label[${hex_padded(t.backtrack, 8)}]") }
+    let at = t.actions
+    if at != NONE {
+        p.out.push(", action:")
+        p.label(c.deferred[at.to_u64()].action)
+        at = c.deferred[at.to_u64()].next
+    }
+    if t.special_loop_state != NONE { p.out.push(", special_loop") }
+    p.out.push("}")
+    while at != NONE {
+        let d = c.deferred[at.to_u64()]
+        p.out.push(" -> {cp:${d.cp_offset}, action:")
+        p.label(d.action)
+        p.out.push("}")
+        at = d.next
+    }
+}
+
+/// `GraphPrinter::PrintBoyerMooreLookahead`
+pub fn BoyerMooreLookahead.show(bm: BoyerMooreLookahead) -> str {
+    let out = "BM Info:\n"
+    for i in 0..bm.positions.len() {
+        let chars = [show_uc32(k) for k in 0..128u32 if bm.positions[i].at(k)]
+        out.push("     $i: [${std.text.join(chars, ",")}]\n")
+    }
+    out
+}

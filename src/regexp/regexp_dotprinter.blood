@@ -1,0 +1,129 @@
+/// Port of V8 src/regexp/regexp-dotprinter.h, src/regexp/regexp-dotprinter.cc
+///
+/// `--trace-regexp-graph`: the node graph for Graphviz. Nodes are named by their ids instead of their addresses. It runs
+/// before code generation, so no node has a bound label, whose position V8 would print as an attribute.
+namespace v8.regexp
+
+/// `DotPrinter::DotPrint`. Marks the nodes as visited, so it works once per graph.
+pub fn Compiler.show_dot(mut c: Compiler, label: str, root: u32) -> str {
+    let out = "digraph G {\n  graph [label=\""
+    let i: u32 = 0
+    for ch in label.chars() {
+        if ch == '\\' { out.push("\\\\") } else { out.push_char(ch) }
+        if i > 40 {
+            out.push("...")
+            break
+        }
+        i += 1
+    }
+    out.push("\"];\n")
+    c.dot_visit(root, mut out)
+    out.push("}\n")
+    out
+}
+
+priv fn Compiler.dot_visit(mut c: Compiler, node: u32, mut out: str) {
+    if c.node(node).visited { return }
+    c.nodes[node.to_u64()].visited = true
+    c.dot_node(node, mut out)
+}
+
+/// `PrintAttributes`. V8 prints the name of a bit twice, once by character.
+priv fn Compiler.dot_attributes(c: Compiler, node: u32, mut out: str) {
+    let n = c.node(node)
+    let bits: Vec<str> = []
+    if n.follows_newline_interest { bits.push("{NINI}") }
+    if n.follows_word_interest { bits.push("{WIWI}") }
+    if n.follows_start_interest { bits.push("{SISI}") }
+    out.push("  a$node [shape=Mrecord, color=grey, fontcolor=grey, margin=0.1, fontsize=10, label=\"{")
+    out.push(std.text.join(bits, "|"))
+    out.push("}\"];\n  a$node -> n$node [style=dashed, color=grey, arrowhead=none];\n")
+}
+
+priv fn Compiler.dot_text(mut c: Compiler, node: u32, mut out: str) {
+    out.push("  n$node [label=\"")
+    let list = c.node(node).elements.to_u64()
+    for i in 0..c.zone.elements[list].len() {
+        if i > 0 { out.push(" ") }
+        let e = c.zone.elements[list][i]
+        let t = c.zone.tree(e.tree)
+        if e.is_atom {
+            for k in 0..t.data_len.to_u64() { out.push(show_uc32(c.zone.atom_char(t, k).to_u32())) }
+        } else {
+            let ranges = c.zone.class_ranges_ranges(e.tree).to_u64()
+            out.push(if (t.class_flags & CR_NEGATED) != 0 { "[^" } else { "[" })
+            for k in 0..c.zone.ranges[ranges].len() {
+                let r = c.zone.ranges[ranges][k]
+                out.push("${show_uc32(r.from)}-${show_uc32(r.to)}")
+                if k > 5 {
+                    out.push("...")
+                    break
+                }
+            }
+            out.push("]")
+        }
+        if i > 40 {
+            out.push("...")
+            break
+        }
+    }
+    out.push("\", shape=box, peripheries=2];\n")
+}
+
+priv fn dot_action(n: Node) -> str {
+    match n.action {
+        .SetRegisterForLoop => "label=\"$$${n.register_from}:=${n.value}\", shape=octagon"
+        .IncrementRegister => "label=\"$$${n.register_from}++\", shape=octagon"
+        .StorePosition => "label=\"$$${n.register_from}:=$$pos c\", shape=octagon"
+        .RestorePosition => "label=\"$$${n.register_from}:=$$pos r\", shape=octagon"
+        .BeginPositiveSubmatch => "label=\"$$${n.current_position_register}:=$$pos,begin-positive\", shape=septagon"
+        .BeginNegativeSubmatch => "label=\"$$${n.current_position_register}:=$$pos,begin-negative\", shape=septagon"
+        .PositiveSubmatchSuccess => "label=\"escape\", shape=septagon"
+        .EmptyMatchCheck => {
+            let check = "$$${n.start_register}=$$pos?,$$${n.repetition_register}<${n.repetition_limit}?"
+            "label=\"$check\", shape=septagon"
+        }
+        .ClearCaptures => "label=\"clear $$${n.register_from} to $$${n.register_to}\", shape=septagon"
+        .EatsAtLeast => "label=\"eats at least $$${n.characters}\", shape=septagon"
+    }
+}
+
+/// `node->Accept(this)`
+priv fn Compiler.dot_node(mut c: Compiler, node: u32, mut out: str) {
+    let n = c.node(node)
+    if n.kind.is_choice() {
+        out.push("  n$node [shape=Mrecord, label=\"?${if n.kind is .NegativeLookaroundChoice { " neg" } else { "" }}\"];\n")
+        // V8 separates these edges with nothing, which Graphviz accepts.
+        for i in 0..c.alternative_count(node) { out.push("  n$node -> n${c.alternative(node, i).node}") }
+        for i in 0..c.alternative_count(node) { c.dot_node(c.alternative(node, i).node, mut out) }
+        c.dot_attributes(node, mut out)
+        return
+    }
+    match n.kind {
+        .End | .NegativeSubmatchSuccess => {
+            out.push("  n$node [style=bold, shape=point];\n")
+            c.dot_attributes(node, mut out)
+            return
+        }
+        .Text => c.dot_text(node, mut out)
+        .BackReference => {
+            out.push("  n$node [label=\"$$${n.start_reg}..$$${n.end_reg}\", shape=doubleoctagon];\n")
+        }
+        .Assertion => {
+            let label = match n.assertion {
+                .AtEnd => "$$"
+                .AtStart => "^"
+                .AtBoundary => "\\b"
+                .AtNonBoundary => "\\B"
+                .AfterNewline => "(?<=\\n)"
+            }
+            out.push("  n$node [label=\"$label\", shape=septagon];\n")
+        }
+        .Action => out.push("  n$node [${dot_action(n)}];\n")
+        .UnanchoredAdvance => out.push("  n$node [label=\"unanchored advance\", shape=septagon];\n")
+        .Choice | .LoopChoice | .NegativeLookaroundChoice => {}
+    }
+    c.dot_attributes(node, mut out)
+    out.push("  n$node -> n${n.on_success};\n")
+    c.dot_visit(n.on_success, mut out)
+}
