@@ -1,0 +1,365 @@
+/// Port of V8 test/unittests/assembler/assembler-x64-unittest.cc (the tests with their own structure), and
+/// tests of relocation, jump optimization, callbacks and the feature probe.
+namespace v8.codegen.x64
+
+test "assembler x64: operand register dependency" {
+    for disp in [0i32, 1, 0xfed, 0xbeefcad] {
+        for (op, used, unused) in [
+            (mem(rax, disp), [rax, rax], [r8, rcx, rdx, rsp]),
+            (mem_indexed(rax, rax, times_1, disp), [rax, rax], [r8, rcx, rdx, rsp]),
+            (mem_indexed(rax, rcx, times_1, disp), [rax, rcx], [r8, r9, rdx, rsp]),
+            (mem(rsp, disp), [rsp, rsp], [rax, r15, rcx, rdx]),
+            (mem(rbp, disp), [rbp, rbp], [rax, r13, rcx, rdx]),
+            (mem_indexed(rbp, rax, times_1, disp), [rbp, rax], [rcx, r13, r8, rsp]),
+            (mem_indexed(rsp, rbp, times_1, disp), [rsp, rbp], [rax, r15, r13, rcx]),
+            (mem(r26, disp), [r26, r26], [r10, rdx, r18, rcx]),
+            (mem_indexed(r16, r24, times_1, disp), [r16, r24], [rax, r8, rcx, rdx]),
+            (mem_indexed(rax, r8, times_1, disp), [rax, r8], [r16, r24, rcx, rdx]),
+            (mem_indexed(rax, r20, times_1, disp), [rax, r20], [rsp, r12, rcx, rdx]),
+            (mem(r20, disp), [r20, r20], [rsp, r28, r12, rax]),
+            (mem(r28, disp), [r28, r28], [r12, r20, rsp, rax]),
+            (mem(r21, disp), [r21, r21], [rbp, r29, r13, rax]),
+            (mem_indexed(r29, rcx, times_1, disp), [r29, rcx], [r13, r21, rbp, rax]),
+        ] {
+            for r in used { assert op.address_uses_register(r) }
+            for r in unused { assert !op.address_uses_register(r) }
+        }
+    }
+}
+
+test "assembler x64: register codes" {
+    assert r16.code == 16 && r31.code == 31 && xmm16.code == 16 && xmm31.code == 31 && k0.code == 0 && k7.code == 7
+    assert r16.op().bit4() == 1 && r15.op().bit4() == 0 && r16.op().high_bit() == 0 && r24.op().high_bit() == 1
+    assert xmm16.op().bit4() == 1 && xmm15.op().bit4() == 0 && xmm24.op().high_bit() == 1
+}
+
+test "assembler x64: label chaining" {
+    let a = new_assembler()
+    let target = a.new_label()
+    a.j(equal, target)
+    a.j(not_equal, target)
+    a.bind(target)
+    a.nop()
+    assert a.base.buf == [0x0f, 0x84, 6, 0, 0, 0, 0x0f, 0x85, 0, 0, 0, 0, 0x90]
+}
+
+test "assembler x64: multi-byte nops keep registers" {
+    provide { std.Unsafe } { provide { v8.codegen.CodeVm, Generated } {
+        let r = v8.codegen.CodeRange.reserve(0x1_0000, 0)?
+        defer r.release()
+        let registers = [rax, rbx, rcx, rdx, rdi, rsi]
+        let a = new_assembler()
+        a.pushq(rbx)
+        for i in 0..6 { a.movq(registers[i], imm(i.to_i32() + 1)) }
+        for n in 0u32..16 {
+            let before = a.pc_offset()
+            a.nop_bytes(n)
+            assert a.pc_offset() - before == n.to_i32()
+            assert n == 0 || is_nop(a.base.buf.slice(before.to_u64(), a.base.buf.len()))
+        }
+        let fail = a.new_label()
+        for i in 0..6 {
+            a.cmpq(registers[i], imm(i.to_i32() + 1))
+            a.j(not_equal, fail)
+        }
+        a.movq(rax, imm(42))
+        a.popq(rbx)
+        a.ret(0)
+        a.bind(fail)
+        a.movq(rax, imm(13))
+        a.popq(rbx)
+        a.ret(0)
+        assert Generated.call0(install(r, mut a)?) == 42
+    } }
+}
+
+test "assembler x64: jump tables before and after the code" {
+    provide { std.Unsafe } { provide { v8.codegen.CodeVm, Generated } {
+        let r = v8.codegen.CodeRange.reserve(0x4_0000, 0)?
+        defer r.release()
+        for table_first in [true, false] {
+            let a = new_assembler()
+            let labels = [a.new_label() for _ in 0..512]
+            let done = a.new_label()
+            let table = a.new_label()
+            a.leaq(rsi, mem_label(table, 0))
+            a.jmp_indirect(mem_indexed(rsi, rdi, times_8, 0))
+            a.ud2()
+            if table_first {
+                a.bind(table)
+                for l in labels { a.dq_label(l) }
+            }
+            for i in 0..512 {
+                a.bind(labels[i])
+                a.movq(rax, imm(i.to_i32() * 7919 - 1_000_000))
+                a.jmp(done)
+            }
+            a.bind(done)
+            a.ret(0)
+            if !table_first {
+                a.bind(table)
+                for l in labels { a.dq_label(l) }
+            }
+            let fp = install(r, mut a)?
+            for i in 0u64..512 { assert Generated.call1(fp, i).to_i64() == i.to_i64() * 7919 - 1_000_000 }
+        }
+    } }
+}
+
+test "assembler x64: vrndscaleph" {
+    for mode in [kRoundToNearest, kRoundDown, kRoundUp, kRoundToZero] {
+        let a = new_assembler()
+        a.vrndscaleph(xmm3, xmm1, mode)
+        a.vrndscaleph(ymm3, ymm1, mode)
+        a.vrndscaleph(xmm19, xmm17, mode)
+        a.vrndscaleph(ymm31, ymm29, mode)
+        a.vrndscaleph(xmm3, xmm3, mode)
+        a.vrndscaleph(ymm3, ymm3, mode)
+        let m = mode.bits | 8
+        assert a.base.buf == [
+            0x62, 0xf3, 0x7c, 0x08, 0x08, 0xd9, m, 0x62, 0xf3, 0x7c, 0x28, 0x08, 0xd9, m, 0x62, 0xa3, 0x7c, 0x08, 0x08, 0xd9, m,
+            0x62, 0x03, 0x7c, 0x28, 0x08, 0xfd, m, 0x62, 0xf3, 0x7c, 0x08, 0x08, 0xdb, m, 0x62, 0xf3, 0x7c, 0x28, 0x08, 0xdb, m,
+        ]
+    }
+}
+
+test "assembler x64: the constant pool keeps relocation modes apart" {
+    provide { std.Unsafe } { provide { v8.codegen.CodeVm, Generated } {
+        let r = v8.codegen.CodeRange.reserve(0x1_0000, 0)?
+        defer r.release()
+        let page = v8.codegen.CodeVm.mmap(0, 4096, 3, 0x22, -1, 0)
+        let value = 0x7f12_3456_0000i64
+        let patched = 0x7f99_8877_0000u64
+        let n = v8.codegen.RelocMode.NO_INFO
+        let e = v8.codegen.RelocMode.EXTERNAL_REFERENCE
+        let o = v8.codegen.RelocMode.OFF_HEAP_TARGET
+        for modes in [[n, e, o], [n, o, e], [e, n, o], [e, o, n], [o, n, e], [o, e, n]] {
+            let a = new_assembler()
+            let offsets: Vec<i32> = [0]
+            for (reg, mode) in [(rax, modes[0]), (r9, modes[1]), (rdx, modes[2]), (r8, modes[0])] {
+                a.movq(reg, imm64_reloc(value, mode))
+                offsets.push(a.pc_offset())
+            }
+            for (i, reg) in [(0i32, rax), (1, r9), (2, rdx), (3, r8)] { a.movq(mem(rdi, i * 8), reg) }
+            a.ret(0)
+            assert [offsets[i + 1] - offsets[i] for i in 0..4] == [10, 10, 10, 7]
+            let desc = a.get_code(.None, .None)
+            let external = v8.codegen.reloc_entries(desc.reloc_info, e.mask())
+            assert external.len() == 1 && v8.codegen.reloc_entries(desc.reloc_info, o.mask()).len() == 1
+            v8.codegen.write_u64(mut desc.buffer, external[0].pc.to_u64(), patched)
+            let _ = Generated.call1(r.install(desc.buffer)?, page)
+            let words = std.ffi.Ptr.from_raw<u64>(page)
+            for (i, mode) in [(0u64, modes[0]), (1, modes[1]), (2, modes[2]), (3, modes[0])] {
+                assert words.read_at(i) == if mode == e { patched } else { value.to_u64() }
+            }
+        }
+        let _ = v8.codegen.CodeVm.munmap(page, 4096)
+    } }
+}
+
+fn emit_and_mix(mut a: Assembler, reg: Register, index: u64, size: i32, mode: v8.codegen.RelocMode, expected: u64) -> u64 {
+    let value = 0x1122_3344_5566_7700u64 + index
+    let before = a.pc_offset()
+    a.movq(reg, imm64_reloc(value.to_i64(), mode))
+    assert a.pc_offset() - before == size
+    a.rolq(rax, imm(1))
+    a.xorq(rax, reg)
+    (expected << 1 | expected >> 63) ^ value
+}
+test "assembler x64: partial constant pool" {
+    provide { std.Unsafe } { provide { v8.codegen.CodeVm, Generated } {
+        let r = v8.codegen.CodeRange.reserve(0x1_0000, 0)?
+        defer r.release()
+        let a = new_assembler()
+        let none = v8.codegen.RelocMode.NO_INFO
+        let external = v8.codegen.RelocMode.EXTERNAL_REFERENCE
+        let expected = 0u64
+        a.xorq(rax, rax)
+        for i in 0u64..20 {
+            expected = emit_and_mix(mut a, rcx, i, 10, none, expected)
+            expected = emit_and_mix(mut a, rdx, i, 7, none, expected)
+            expected = emit_and_mix(mut a, r8, 0, 7, none, expected)
+        }
+        expected = emit_and_mix(mut a, rcx, 0, 10, external, expected)
+        expected = emit_and_mix(mut a, rdx, 0, 7, external, expected)
+        a.ret(0)
+        assert Generated.call0(install(r, mut a)?) == expected
+        let b = new_assembler()
+        for reg in [r16, r17, rcx] { b.movq(reg, imm64(0x1122334455667788)) }
+        assert b.base.buf == [
+            0xd5, 0x18, 0xb8, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0xd5, 0x48, 0x8b, 0x0d, 0xf0, 0xff, 0xff, 0xff,
+            0x48, 0x8b, 0x0d, 0xe9, 0xff, 0xff, 0xff,
+        ]
+    } }
+}
+
+/// Called from generated code; runs more generated code.
+@c_fn("v8b_test_asm_callback")
+priv fn asm_callback(fp: u64, n: u64, table: u64) -> u64 {
+    provide { std.Unsafe } { provide { Generated } {
+        if n == 0 { return 1 }
+        n * Generated.call2(fp, n - 1, table)
+    } }
+}
+priv extern service AsmCallback { @c_symbol("v8b_test_asm_callback") fn addr() -> std.ffi.CFn<u64> }
+
+test "assembler x64: generated code calls back into Blood and is entered again" {
+    if false { let _ = asm_callback(0, 0, 0) }
+    provide { std.Unsafe } { provide { v8.codegen.CodeVm, Generated, AsmCallback } {
+        let r = v8.codegen.CodeRange.reserve(0x1_0000, 0)?
+        defer r.release()
+        // f(n, callback): callback(f, n, callback), keeping rbx live across the call.
+        let a = new_assembler()
+        let start = a.new_label()
+        a.bind(start)
+        a.pushq(rbp)
+        a.movq(rbp, rsp)
+        a.pushq(rbx)
+        a.subq(rsp, imm(8))
+        a.movq(rbx, rdi)
+        a.movq(mem(rsp, 0), rdi)
+        a.movq(r11, rsi)
+        a.movq(rdx, rsi)
+        a.movq(rsi, rdi)
+        a.leaq(rdi, mem_label(start, 0))
+        a.call_indirect(r11)
+        // The register survived the callback.
+        let kept = a.new_label()
+        a.cmpq(rbx, mem(rsp, 0))
+        a.j_near(equal, kept)
+        a.ud2()
+        a.bind(kept)
+        a.addq(rsp, imm(8))
+        a.popq(rbx)
+        a.popq(rbp)
+        a.ret(0)
+        let fp = install(r, mut a)?
+        assert Generated.call2(fp, 10, AsmCallback.addr().raw()) == 3628800
+    } }
+}
+
+test "assembler x64: relocation of objects, code targets, builtins and heap numbers" {
+    provide { std.Unsafe } { provide { v8.codegen.CodeVm, Generated } {
+        let r = v8.codegen.CodeRange.reserve(0x1_0000, 0)?
+        defer r.release()
+        let callee = new_assembler()
+        callee.movq(rax, imm(1000))
+        callee.ret(0)
+        let target = install(r, mut callee)?
+        let a = new_assembler()
+        a.subq(rsp, imm(8))
+        a.call_code(77, v8.codegen.RelocMode.CODE_TARGET)
+        a.movq_object(rcx, 0xabc)
+        a.addq(rax, rcx)
+        a.near_call(1, v8.codegen.RelocMode.NEAR_BUILTIN_ENTRY)
+        a.movq_heap_number(rdx, 2.5)
+        a.addq(rax, rdx)
+        a.movq_object(rcx, 0xabc)
+        a.addq(rax, rcx)
+        a.addq(rsp, imm(8))
+        a.ret(0)
+        let desc = a.get_code(.None, .None)
+        assert desc.code_targets == [77] && desc.embedded_objects == [0xabc]
+        assert desc.heap_number_requests.len() == 1 && desc.heap_number_requests[0].value == 2.5
+        let start = r.install(desc.buffer)?
+        let code = desc.buffer.clone()
+        relocate(mut code, desc, start, RelocValues { objects: [7], code_targets: [target], heap_numbers: [50000], builtins: [0, target] })
+        r.free(start)
+        assert r.install(code)? == start
+        // The builtin overwrites the sum of the first call.
+        assert Generated.call0(start) == 1000 + 50000 + 7
+        let call = v8.codegen.reloc_entries(desc.reloc_info, v8.codegen.RelocMode.CODE_TARGET.mask())[0].pc.to_u64()
+        assert target_address_at(code, start, call) == target
+        // Moving the code by 64 bytes keeps its call targets.
+        apply_delta(mut code, desc.reloc_info, 64)
+        assert target_address_at(code, start + 64, call) == target
+    } }
+}
+
+/// A chain of jumps, some short and some long.
+fn emit_jumps(mut a: Assembler) {
+    let far = a.new_label()
+    let near = a.new_label()
+    let back = a.new_label()
+    a.movq(rax, imm(0))
+    a.cmpq(rdi, imm(0))
+    a.j(equal, near)
+    a.addq(rax, imm(1))
+    a.cmpq(rdi, imm(5))
+    a.j(greater, far)
+    a.bind(near)
+    a.addq(rax, imm(2))
+    a.jmp(back)
+    for _ in 0..50 { a.addq(rax, imm(1000)) }
+    a.bind(far)
+    a.addq(rax, imm(4))
+    a.bind(back)
+    a.ret(0)
+}
+test "assembler x64: jump optimization shortens far jumps in a second pass" {
+    provide { std.Unsafe } { provide { v8.codegen.CodeVm, Generated } {
+        let r = v8.codegen.CodeRange.reserve(0x1_0000, 0)?
+        defer r.release()
+        let first = new_assembler()
+        first.base.has_jump_opt = true
+        emit_jumps(mut first)
+        let before = first.get_code(.None, .None).instr_size
+        let info = std.mem.replace(mut first.base.jump_opt, v8.codegen.JumpOptimizationInfo.new())
+        assert info.optimizable && info.may_optimizable_farjmp.len() == 1
+        info.set_optimizing()
+        let second = new_assembler()
+        second.base.has_jump_opt = true
+        second.base.jump_opt = info
+        emit_jumps(mut second)
+        let size = second.pc_offset()
+        let fp = install(r, mut second)?
+        assert size == before.to_i32() - 4 || size < before.to_i32()
+        assert [Generated.call1(fp, n) for n in [0u64, 3, 9]] == [2, 3, 5]
+    } }
+}
+
+test "assembler x64: feature probe" {
+    provide { std.Unsafe } { provide { v8.codegen.CodeVm, CpuidCalls } {
+        let r = v8.codegen.CodeRange.reserve(0x1_0000, 0)?
+        defer r.release()
+        let cpu = CpuInfo.detect(r)?
+        let all = CpuFlags { enable_apx_f: true, enable_avx10_1: true, enable_avx10_2: true }
+        let s = supported_features(cpu, all)
+        for (feature, needs) in [
+            (FMA3, AVX), (AVX_VNNI_INT8, AVX), (AVX_VNNI, AVX), (AVX10_2, AVX10_1), (AVX10_1, AVX2), (AVX2, AVX), (AVX, SSE4_2),
+            (SSE4_2, SSE4_1), (SSE4_1, SSSE3), (SSSE3, SSE3),
+        ] { assert !s.has(feature) || s.has(needs) }
+        let _ = dbg(feature_names(s))
+        let none = v8.codegen.CpuFeatureSet {}
+        none.add(SSE3)
+        // Without SSE3 nothing that builds on it is used.
+        let reduced = supported_features(cpu, CpuFlags { disabled: none })
+        for f in [SSE3, SSSE3, SSE4_1, SSE4_2, AVX, AVX2, FMA3] { assert !reduced.has(f) }
+        assert !supported_features(cpu, CpuFlags {}).has(APX_F)
+    } }
+}
+
+test "stack stubs: the assembler produces the same bytes" {
+    let a = new_assembler()
+    a.pushq(rbp)
+    a.movq(rbp, rsp)
+    a.pushq(imm(0xcdcdcd))
+    a.pushq(rbx)
+    for r in [r12, r13, r14, r15] { a.pushq(r) }
+    a.movq(r8, rdx)
+    a.movq(rdx, rsp)
+    a.call_indirect(r8)
+    a.addq(rsp, imm(48))
+    a.popq(rbp)
+    a.ret(0)
+    assert a.base.buf == push_and_iterate_code()
+    let b = new_assembler()
+    let at = 0
+    for r in [rbx, rbp, r12, r13, r14, r15] {
+        b.movq(mem(rdi, at), r)
+        at += 8
+    }
+    b.leaq(rax, mem(rsp, 8))
+    b.ret(0)
+    assert b.base.buf == spill_code()
+}

@@ -1,0 +1,257 @@
+/// Port of V8 test/unittests/codegen/safepoint-table-unittest.cc
+namespace v8.codegen
+
+fn slots(bits: [u32]) -> SlotSet {
+    let s = SlotSet.new()
+    for b in bits { s.add(b) }
+    s
+}
+fn patch_has(p: SlotPatch, bit: u32) -> bool { p.words[(bit / 64).to_u64()] >> (bit % 64) & 1 != 0 }
+/// Prefix, length and the set bits of the difference.
+fn xor_patch(a: SlotSet, b: SlotSet) -> (u32, u32, Vec<u32>) {
+    let p = compare_and_create_xor_patch(a, b)
+    match p.patch {
+        .None => (p.common_prefix, 0, []),
+        .Some(patch) => (p.common_prefix, patch.length, [i for i in 0..patch.length if patch_has(patch, i)]),
+    }
+}
+
+test "safepoints: xor patches" {
+    let u = slots([80])
+    let v = slots([80])
+    let empty = SlotSet.new()
+    assert xor_patch(u, v) == (0xffff_ffff, 0, [])
+    assert xor_patch(empty, v) == (80, 1, [0])
+    assert xor_patch(u, empty) == (80, 1, [0])
+    assert xor_patch(empty, slots([5])) == (5, 1, [0])
+    v.add(81)
+    v.add(191)
+    assert xor_patch(u, v) == (81, 192 - 81, [0, 110])
+    v.add(83)
+    u.add(191)
+    assert xor_patch(u, v) == (81, 3, [0, 2])
+    u.add(64)
+    assert xor_patch(u, v) == (64, 20, [0, 17, 19])
+    u.add(1023)
+    v.add(1023)
+    assert xor_patch(u, v) == (64, 20, [0, 17, 19])
+}
+
+/// Applying the difference of two random sets to one gives the other.
+test "safepoints: xor patches of random sets" {
+    let seed = 12345u64
+    for round in 0..200 {
+        let a = SlotSet.new()
+        let b = SlotSet.new()
+        let c = SlotSet.new()
+        let size = 1 + round * 3
+        let bits_a: Set<u32> = Set.new()
+        let bits_b: Set<u32> = Set.new()
+        for _ in 0..round % 17 {
+            seed = next_random(seed)
+            let bit = (seed >> 20) % size
+            let _ = bits_a.insert(bit.to_u32())
+            a.add(bit.to_u32())
+            seed = next_random(seed)
+            let other = (seed >> 20) % size
+            let _ = bits_b.insert(other.to_u32())
+            b.add(other.to_u32())
+        }
+        let (prefix, _, bits) = xor_patch(b, a)
+        let changed: Set<u32> = Set.new()
+        for bit in bits { let _ = changed.insert(bit + prefix) }
+        for bit in 0..size.to_u32() {
+            assert (bits_a.contains(bit) != changed.contains(bit)) == bits_b.contains(bit)
+            assert a.has(bit) == bits_a.contains(bit)
+        }
+        assert c.is_empty()
+    }
+}
+@overflow(wrap) fn next_random(seed: u64) -> u64 { seed * 6364136223846793005 + 1442695040888963407 }
+
+fn new_assembler() -> v8.codegen.x64.Assembler { v8.codegen.x64.Assembler.new(AssemblerOptions {}) }
+fn slot_bit(bytes: [u8], bit: u32) -> bool {
+    let index = (bit / 8).to_u64()
+    index < bytes.len() && bytes[index] >> (bit % 8).to_u8() & 1 != 0
+}
+fn entry_at(table: [u8], pc: i32) -> SafepointEntry {
+    let t = SafepointTable.new(table)
+    t.find_entry(table, pc, true)
+    t.entry.clone()
+}
+
+test "safepoints: no tagged slots" {
+    let b = SafepointTableBuilder.new(false)
+    let a = new_assembler()
+    b.define_safepoint(10)
+    b.commit()
+    b.define_safepoint(20)
+    b.commit()
+    b.emit(mut a, 8)
+    let table = a.base.buf[b.table_offset.unwrap_or(0).to_u64()..]
+    assert SafepointTable.new(table).stack_slots == 8
+    assert entry_at(table, 1).tagged_slots == [0]
+}
+test "safepoints: basic" {
+    let b = SafepointTableBuilder.new(false)
+    let a = new_assembler()
+    b.define_safepoint(0x12f)
+    b.define_tagged_stack_slot(5)
+    b.commit()
+    b.define_safepoint(0x143)
+    b.commit()
+    b.emit(mut a, 6)
+    let table = a.base.buf[b.table_offset.unwrap_or(0).to_u64()..]
+    assert SafepointTable.new(table).stack_slots == 6
+    let e = entry_at(table, 0x12f)
+    assert e.pc == 0x12f && e.tagged_slots == [1]
+    let f = entry_at(table, 0x143)
+    assert f.pc == 0x143 && f.tagged_slots == [0]
+}
+
+struct SafepointData { pc: i32, deopt: i32, trampoline: i32, bits: Vec<u32> }
+fn data(pc: i32, deopt: i32, trampoline: i32, bits: [u32]) -> SafepointData {
+    SafepointData { pc, deopt, trampoline, bits: [b for b in bits] }
+}
+
+test "safepoints: with deoptimization trampolines" {
+    let rows = [
+        data(0xdc, 3, 0x6bd, [8, 13]), data(0x21a, 4, 0x6c1, [13]), data(0x2c4, 5, 0x6c5, [13]),
+        data(0x2e5, NO_DEOPT_INDEX, NO_TRAMPOLINE_PC, [13, 15]), data(0x304, 6, 0x6c9, [13, 14, 15]),
+        data(0x325, 7, 0x6cd, [13]), data(0x369, 8, 0x6d1, [8, 13]),
+        data(0x3f8, NO_DEOPT_INDEX, NO_TRAMPOLINE_PC, [8, 13]), data(0x44b, NO_DEOPT_INDEX, NO_TRAMPOLINE_PC, [8, 13, 15]),
+        data(0x468, 9, 0x6d5, [8, 13]), data(0x490, 10, 0x6d9, [13]),
+        data(0x51d, NO_DEOPT_INDEX, NO_TRAMPOLINE_PC, [13]), data(0x585, NO_DEOPT_INDEX, NO_TRAMPOLINE_PC, [13, 14]),
+        data(0x5ba, 11, 0x6dd, [13]), data(0x5df, 12, 0x6e1, [13]),
+    ]
+    let b = SafepointTableBuilder.new(true)
+    let a = new_assembler()
+    let last = 0u32
+    for d in rows {
+        b.define_safepoint(d.pc.to_u32())
+        for bit in d.bits { b.define_tagged_stack_slot(bit) }
+        b.commit()
+        if d.deopt != NO_DEOPT_INDEX { last = b.update_deoptimization_info(d.pc, d.trampoline, last, d.deopt) }
+    }
+    b.emit(mut a, 17)
+    let table = a.base.buf[b.table_offset.unwrap_or(0).to_u64()..]
+    assert SafepointTable.new(table).stack_slots == 17
+    for d in rows {
+        let e = entry_at(table, d.pc)
+        assert (d.pc, e.pc) == (d.pc, d.pc)
+        if d.deopt != NO_DEOPT_INDEX { assert e.deopt_index == d.deopt && e.trampoline_pc == d.trampoline }
+        for bit in 0u32..17 { assert slot_bit(e.tagged_slots, 16 - bit) == d.bits.contains(bit) }
+        if d.deopt != NO_DEOPT_INDEX {
+            let t = SafepointTable.new(table)
+            assert t.find_return_pc(table, d.trampoline) == d.pc
+        }
+    }
+    for (lookup, returned) in [(0xddi32, 0xdci32), (0x2c3, 0x21a), (0x600, 0x5df), (0x6bd, 0xdc), (0x6c0, 0xdc), (0x6c1, 0x21a), (0x6dc, 0x490), (0x700, 0x5df)] {
+        assert (lookup, entry_at(table, lookup).pc) == (lookup, returned)
+    }
+}
+
+test "safepoints: decode an entry" {
+    let state: Vec<u8> = Vec.filled<u8>(16, 0)
+    let cases: Vec<(Vec<u8>, Vec<u8>)> = [
+        ([0b0000_0110, 0b0000_1111, 0b0011_1100, 0b1111_0000], [0b0000_1111, 0b0011_1100, 0b1111_0000]),
+        ([0], [0b0000_1111, 0b0011_1100, 0b1111_0000]),
+        ([0b0000_1101], [0b0000_1100, 0b0011_1100, 0b1111_0000]),
+        ([0b0001_0011, 0b0000_1101], [0b0000_1100, 0b0010_0100, 0b1111_0000]),
+        ([0b1000_0001, 0b1100_0000, 0b0000_0001], [0b0000_1100, 0b0011_1100, 0b1111_0000]),
+    ]
+    for (input, expected) in cases {
+        let at = 0u64
+        decode_safepoint_entry(input, mut at, mut state, true)
+        assert at == input.len() && state[0..3] == expected[0..3]
+        let again = 0u64
+        decode_safepoint_entry(input, mut again, mut state, false)
+        assert again == at && state[0..3] == expected[0..3]
+    }
+}
+test "safepoints: encode an entry" {
+    let cases: Vec<(i32, u32, u32, Vec<u32>, Vec<u8>)> = [
+        (10, 9, 1, [0], [0b0000_0101]),
+        (10, 8, 1, [0], [0b0000_1001]),
+        (10, 5, 3, [0, 2], [0b0101_0001]),
+        (10, 0, 9, [0, 3, 4, 5, 8], [0b1100_1001, 0b0001_0011]),
+        (10, 0, 1, [0], [0b0000_1011, 0b0000_0101]),
+        (60, 1, 6, [0, 5], [0b1011_1011, 1, 0b1000_0101, 1]),
+    ]
+    for (count, prefix, length, bits, expected) in cases {
+        let a = new_assembler()
+        let words = slots(bits)
+        encode_safepoint_entry(count, prefix, .Some(SlotPatch { length, words: words.words.clone() }), mut a)
+        assert a.base.buf == expected
+    }
+}
+
+fn define(mut b: SafepointTableBuilder, pc: u32, stack: [u32], registers: [u32]) {
+    b.define_safepoint(pc)
+    for s in stack { b.define_tagged_stack_slot(s) }
+    for r in registers { b.define_tagged_register(r) }
+    b.commit()
+}
+fn define_empty(mut b: SafepointTableBuilder, pc: u32, fast: bool) {
+    if fast { b.define_empty_safepoint(pc) } else { define(mut b, pc, [], []) }
+}
+fn build_table(lazy: bool, fast: bool, all_empty: bool) -> Vec<u8> {
+    let b = SafepointTableBuilder.new(lazy)
+    let a = new_assembler()
+    for pc in [10u32, 20, 30] { define_empty(mut b, pc, fast) }
+    if !all_empty {
+        define(mut b, 40, [1, 5], [])
+        define(mut b, 50, [1, 5], [])
+        define_empty(mut b, 60, fast)
+        define_empty(mut b, 70, fast)
+        define(mut b, 80, [], [2])
+        define_empty(mut b, 90, fast)
+        define_empty(mut b, 100, fast)
+        define(mut b, 110, [], [])
+        define_empty(mut b, 115, fast)
+        for i in 0u32..6 { if i & 1 != 0 { define(mut b, 120 + i * 20, [i], [i]) } else { define(mut b, 120 + i * 20, [i], []) } }
+        define_empty(mut b, 250, fast)
+    }
+    b.emit(mut a, 16)
+    a.base.buf.slice(b.table_offset.unwrap_or(0).to_u64(), a.base.buf.len())
+}
+
+test "safepoints: tables without lazy deoptimization have the same bytes" {
+    for all_empty in [true, false] {
+        let reference = build_table(true, false, all_empty)
+        if all_empty { assert reference.len() == 8 }
+        for (lazy, fast) in [(false, false), (false, true), (true, true)] { assert build_table(lazy, fast, all_empty) == reference }
+    }
+    let table = build_table(true, false, false)
+    let expected: Vec<(i32, u32, Vec<u32>)> = [
+        (25, 0, []), (45, 0, [1, 5]), (75, 0, []), (80, 4, []), (105, 0, []), (120, 0, [0]), (140, 2, [1]), (180, 8, [3]), (300, 0, []),
+    ]
+    for (pc, registers, stack) in expected {
+        let e = entry_at(table, pc)
+        assert (pc, e.tagged_register_indexes) == (pc, registers)
+        assert [15 - i for i in 0u32..16 if slot_bit(e.tagged_slots, i)].len() == stack.len()
+        for s in stack { assert slot_bit(e.tagged_slots, 15 - s) }
+    }
+}
+
+test "maglev safepoints" {
+    let b = MaglevSafepointTableBuilder.new(3)
+    let a = new_assembler()
+    b.define_safepoint(0x20)
+    b.define_safepoint(0x140)
+    b.define_tagged_register(3)
+    b.define_tagged_register(9)
+    b.set_num_extra_spill_slots(4)
+    b.define_safepoint(0x300)
+    let last = b.update_deoptimization_info(0x20, 0x400, 0, 7)
+    let _ = b.update_deoptimization_info(0x300, 0x405, last, 8)
+    b.emit(mut a, 11)
+    let table = a.base.buf.clone()
+    let t = MaglevSafepointTable.new(table)
+    assert t.stack_slots == 11 && t.length == 3 && t.num_tagged_slots == 3 && t.byte_size() == table.len().to_u32()
+    let first = t.find_entry(table, 0x20)
+    assert first.pc == 0x20 && first.deopt_index == 7 && first.trampoline_pc == 0x400 && first.tagged_register_indexes == 0
+    let second = t.find_entry(table, 0x140)
+    assert second.deopt_index == NO_DEOPT_INDEX && second.tagged_register_indexes == 0x208 && second.num_extra_spill_slots == 4
+    assert t.find_entry(table, 0x405).pc == 0x300 && t.find_return_pc(table, 0x400) == 0x20
+}

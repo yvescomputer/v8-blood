@@ -1,0 +1,82 @@
+namespace v8.codegen
+
+test "relocation info: every mode and long pc deltas round trip" {
+    let entries: Vec<RelocInfo> = []
+    let pc = 0u32
+    let delta = 1u32
+    for id in 1u8..23 {
+        let mode = RelocMode { id }
+        pc += delta
+        delta = delta * 3 % 1_000_003
+        let data = if mode == RelocMode.DEOPT_REASON { 200 } else if mode.has_int_data() { -5 + id.to_i32() * 1000 } else { 0 }
+        entries.push(RelocInfo { pc, mode, data })
+        entries.push(RelocInfo { pc: pc + 63, mode, data })
+        entries.push(RelocInfo { pc: pc + 64, mode, data })
+        pc += 64
+    }
+    let w = RelocInfoWriter.new()
+    for e in entries { w.write(e) }
+    let table = w.table()
+    let read = reloc_entries(table, ALL_RELOC_MODES_MASK)
+    assert read.len() == entries.len()
+    for i in 0..read.len() {
+        assert (read[i].pc, read[i].mode) == (entries[i].pc, entries[i].mode)
+        if entries[i].data != 0 { assert read[i].data == entries[i].data }
+    }
+    let objects = reloc_entries(table, RelocMode.FULL_EMBEDDED_OBJECT.mask())
+    assert objects.len() == 3 && reloc_entries(table, 0).is_empty()
+    // The short forms: one byte, tag in the low bits.
+    let short = RelocInfoWriter.new()
+    short.write(RelocInfo { pc: 5, mode: RelocMode.FULL_EMBEDDED_OBJECT, data: 0 })
+    short.write(RelocInfo { pc: 7, mode: RelocMode.CODE_TARGET, data: 0 })
+    assert short.table() == [2 << 2 | 1, 5 << 2]
+}
+
+test "code descriptor: tables, comments and jump table info" {
+    let options = AssemblerOptions { emit_code_comments: true }
+    let a = v8.codegen.x64.Assembler.new(options)
+    a.base.record_comment("start")
+    a.ret(0)
+    let safepoints = SafepointTableBuilder.new(false)
+    safepoints.emit(mut a, 3)
+    a.base.record_comment("after")
+    let handlers = emit_return_table_start(mut a)
+    emit_return_entry(mut a, 5, 0x11)
+    emit_return_entry(mut a, 9, 0x22)
+    a.jump_table_info.add(1, 77)
+    let d = a.get_code(safepoints.table_offset, .Some(handlers))
+    assert d.instruction_size() == 4 && d.safepoint_table_size == 8 && d.handler_table_size == 16
+    assert number_of_return_entries(d.handler_table()) == 2 && lookup_return(d.handler_table(), 9) == 0x22
+    assert lookup_return(d.handler_table(), 6) == -1
+    let section = d.code_comments()
+    let it = CodeCommentsIterator.new()
+    let seen: Vec<(u32, str)> = []
+    while it.has_current(section) {
+        seen.push((it.pc_offset(section), it.comment(section)))
+        it.next(section)
+    }
+    assert [text.clone() for (_, text) in seen] == ["start", ";;; Safepoint table.", "after", ";;; Exception handler table."] && seen[0].0 == 0
+    let info = d.jump_table_info()
+    let jumps = JumpTableInfoIterator.new()
+    assert jumps.current(info) == JumpTableInfoEntry { pc_offset: 1, target: 77 }
+    jumps.next()
+    assert !jumps.has_current(info)
+    assert d.jump_table_info_offset + d.jump_table_info_size == d.instr_size
+}
+
+test "handler table: innermost range wins" {
+    let table = Vec.filled<u8>(length_for_range(3).to_u64(), 0)
+    for (i, start, end, handler) in [(0u32, 0i32, 100i32, 200i32), (1, 10, 50, 210), (2, 20, 30, 220)] {
+        set_range_start(mut table, i, start)
+        set_range_end(mut table, i, end)
+        set_range_handler(mut table, i, handler, .Promise)
+        set_range_data(mut table, i, i.to_i32() + 5)
+    }
+    for (pc, index) in [(0i32, 0i32), (9, 0), (10, 1), (25, 2), (30, 1), (50, 0), (100, -1)] {
+        assert (pc, lookup_handler_index_for_range(table, pc)) == (pc, index)
+    }
+    assert range_handler(table, 2) == 220 && range_data(table, 2) == 7 && range_prediction(table, 2) == .Promise
+    assert !handler_was_used(table, 1)
+    mark_handler_used(mut table, 1)
+    assert handler_was_used(table, 1) && range_handler(table, 1) == 210 && !handler_was_used(table, 0)
+}
