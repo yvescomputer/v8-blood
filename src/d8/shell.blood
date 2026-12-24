@@ -3,7 +3,7 @@
 namespace v8
 
 // What the shell keeps: slots of its RootList, whose address is in ISO_EMBEDDER
-pub const ISO_EMBEDDER: u64 = 1016
+pub const ISO_EMBEDDER: u64 = 800
 /// FixedArray of native contexts; undefined for a disposed realm
 const D8_REALMS: u64 = 0
 const D8_REALM_CURRENT: u64 = 1
@@ -49,6 +49,7 @@ const OPTION_IGNORE_UNHANDLED_PROMISES: u64 = 4
 const OPTION_OMIT_QUIT: u64 = 8
 const OPTION_COMPILE_ONLY: u64 = 16
 const OPTION_NO_ARGUMENTS: u64 = 32
+const OPTION_NO_CAN_BLOCK: u64 = 64
 
 fn d8_get(iso: Iso, slot: u64) -> Val needs { Rt } { root_list_at(iso.g(ISO_EMBEDDER)).get(slot) }
 fn d8_set(iso: Iso, slot: u64, v: Val) needs { Rt } { root_list_at(iso.g(ISO_EMBEDDER)).set(slot, v) }
@@ -324,9 +325,10 @@ fn d8_parse_options(args: [str], mut rest: Vec<str>, mut script_arguments: Vec<s
             "--no-fail" | "--nofail" => { options |= OPTION_NO_FAIL }
             "--ignore-unhandled-promises" => { options |= OPTION_IGNORE_UNHANDLED_PROMISES }
             "--omit-quit" => { options |= OPTION_OMIT_QUIT }
+            "--no-can-block" => { options |= OPTION_NO_CAN_BLOCK }
             "--compile-only" => { options |= OPTION_COMPILE_ONLY }
             "--test" | "--no-test" | "--shell" | "--invoke-weak-callbacks" | "--no-invoke-weak-callbacks" | "--stress-delay-tasks" | "--no-wait-for-background-tasks"
-                | "--enable-os-system" | "--no-apply-priority" | "--no-can-block" | "--cpu-profiler" | "--expose-fast-api" | "--no-fuzzy-module-file-extensions"
+                | "--enable-os-system" | "--no-apply-priority" | "--cpu-profiler" | "--expose-fast-api" | "--no-fuzzy-module-file-extensions"
                 | "--no-streaming-compile" | "--streaming-compile" | "--enable-tracing" | "--wasm-trap-handler" | "--no-wasm-trap-handler" | "--disable-in-process-stack-traces" => {}
             _ => { if !plain.starts_with("--cache") { rest.push(a.clone()) } }
         }
@@ -345,6 +347,8 @@ fn install_shell(iso: Iso, options: u64) needs { Rt } {
     d8_set(iso, D8_TASK_ENTRY, number_from_u64(iso, Sys.runtime_entry(e, |i, move a| js(i, try d8_task_hook(i, a)))))
     set_message_callback(iso, Sys.runtime_entry(e, |i, move a| d8_message_hook(i, a)))
     set_promise_reject_callback(iso, Sys.runtime_entry(e, |i, move a| d8_promise_reject_hook(i, a)))
+    install_module_loader(iso)
+    set_atomics_wait_allowed(iso, options & OPTION_NO_CAN_BLOCK == 0)
     set_console_delegate(iso, Sys.runtime_entry(e, |i, move a| js(i, try d8_console_hook(i, a))))
 }
 /// SourceGroup::Execute
@@ -372,7 +376,30 @@ fn d8_run_files(iso: Iso, args: [str]) -> bool needs { Rt } {
     }
     true
 }
-fn d8_execute_module(iso: Iso, path: str) -> Val needs { Rt } fails { JsThrow } { d8_throw<Val>(iso, "unimplemented: modules ($path)")? }
+/// Shell::ExecuteModule without the reporting
+fn d8_execute_module(iso: Iso, file: str) -> Val needs { Rt } fails { JsThrow } {
+    let realm = d8_realm(iso, d8_get(iso, D8_REALM_CURRENT).usmi())
+    let saved = iso.root(R_CURRENT_CONTEXT)
+    iso.set_root(R_CURRENT_CONTEXT, realm)
+    let r = try d8_execute_module_steps(iso, file, realm)
+    iso.set_root(R_CURRENT_CONTEXT, saved)
+    r?
+}
+fn d8_execute_module_steps(iso: Iso, file: str, realm: Val) -> Val needs { Rt } fails { JsThrow } {
+    let path = normalize_specifier(file, working_directory())
+    let m = load_module(iso, realm, path, .JavaScript)?
+    set_module_origin(iso, realm, string_from_utf8(iso, std.bytes.of_str(path)))
+    if d8_option(iso, OPTION_COMPILE_ONLY) { return iso.undefined() }
+    link_module(iso, m)?
+    let done = module_evaluate(iso, m)?
+    d8_checkpoint(iso)
+    let _ = d8_run_tasks(iso)
+    if is_terminating(iso) { fail JsThrow {} }
+    if promise_status(done) == PROMISE_REJECTED { throw(iso, promise_result(done))? }
+    let stalled = stm_stalled_messages(iso, m)
+    if al_len(stalled) > 0 { return rethrow<Val>(iso, message_exception(al_get(stalled, 0)), al_get(stalled, 0))? }
+    iso.undefined()
+}
 
 /// Shell::Main and Shell::RunMain
 pub fn d8_main(args: [str]) -> u8 needs { Rt } {

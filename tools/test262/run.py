@@ -10,7 +10,7 @@ import argparse, concurrent.futures, fnmatch, os, re, resource, subprocess, sys,
 
 ROOT = os.environ.get('TEST262') or os.path.expanduser('~/Projects/v8-blood-refs/test262')
 # What the engine does not have: other specifications, and what V8 itself leaves behind flags.
-SKIP = {'Temporal', 'ShadowRealm', 'Intl', 'tail-call-optimization', 'IsHTMLDDA', 'import-defer', 'source-phase-imports'}
+SKIP = {'Temporal', 'ShadowRealm', 'Intl', 'tail-call-optimization', 'IsHTMLDDA', 'source-phase-imports'}
 
 # FEATURE_FLAGS of V8's test/test262/testcfg.py, as far as the engine has the features
 FEATURE_FLAGS = {
@@ -25,6 +25,10 @@ FEATURE_FLAGS = {
     'iterator-includes': '--js-iterator-includes',
     'iterator-chunking': '--js-iterator-chunking',
     'await-dictionary': '--js-await-dictionary',
+    'import-defer': '--js-defer-import-eval',
+    'import-text': '--js-import-text',
+    'import-bytes': '--js-import-bytes',
+    'ShadowRealm': '--harmony-shadow-realm',
 }
 
 
@@ -57,21 +61,21 @@ def tests(paths):
                 continue
             flags, features, includes, negative, phase = meta(open(f, encoding='utf-8', errors='replace').read())
             name = os.path.relpath(f, os.path.join(ROOT, 'test'))
-            if 'module' in flags or SKIP & set(features):
+            if SKIP & set(features):
                 yield name, None, None, None, None, None, None
                 continue
             harness = [] if 'raw' in flags else ['assert.js', 'sta.js'] + (['doneprintHandle.js'] if 'async' in flags else []) + includes
             scripts = [os.path.join(ROOT, 'harness', h) for h in harness] + [f]
-            modes = ['raw'] if 'raw' in flags else ['strict'] if 'onlyStrict' in flags else ['sloppy'] if 'noStrict' in flags else ['sloppy', 'strict']
+            modes = ['module'] if 'module' in flags else ['raw'] if 'raw' in flags else ['strict'] if 'onlyStrict' in flags else ['sloppy'] if 'noStrict' in flags else ['sloppy', 'strict']
             for mode in modes:
-                yield name, mode, scripts, negative, phase, 'async' in flags, ' '.join(FEATURE_FLAGS[x] for x in features if x in FEATURE_FLAGS)
+                yield name, mode, scripts, negative, phase, 'async' in flags, ' '.join([FEATURE_FLAGS[x] for x in features if x in FEATURE_FLAGS] + (['--no-can-block'] if 'CanBlockIsFalse' in flags else []))
 
 
 def judge(t, result):
     name, mode, scripts, negative, phase, is_async, _ = t
     kind, _, text = result.partition('\t')
     if negative:
-        want = 'early' if phase in ('parse', 'early') else 'throw'
+        want = 'early' if phase in ('parse', 'early') else 'resolution' if phase == 'resolution' else 'throw'
         return kind == want and text.startswith(negative)
     if kind != 'ok':
         return False

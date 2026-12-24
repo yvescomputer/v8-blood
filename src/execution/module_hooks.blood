@@ -1,0 +1,67 @@
+/// What the embedder does for modules: import(), import.meta and the contexts of ShadowRealm.
+/// Port of the host callbacks of V8 src/execution/isolate.cc. A hook is a runtime function entry, as in embedder_hooks.blood.
+namespace v8
+
+/// Isolate::SetHostImportModuleWithPhaseDynamicallyCallback. The hook gets the host defined options and the name of the referrer, the
+/// specifier, the phase, and the attributes as [key, value, ..]. It gives a promise.
+pub fn set_import_hook(iso: Iso, entry: u64) needs { Rt } { set_async_root(iso, ASYNC_ROOT_IMPORT_HOOK, number_from_u64(iso, entry)) }
+/// Isolate::SetHostInitializeImportMetaObjectCallback. The hook gets the module and its import.meta.
+pub fn set_import_meta_hook(iso: Iso, entry: u64) needs { Rt } { set_async_root(iso, ASYNC_ROOT_IMPORT_META_HOOK, number_from_u64(iso, entry)) }
+/// Isolate::SetHostCreateShadowRealmContextCallback. The hook gives a native context.
+pub fn set_shadow_realm_hook(iso: Iso, entry: u64) needs { Rt } { set_async_root(iso, ASYNC_ROOT_SHADOW_REALM_HOOK, number_from_u64(iso, entry)) }
+/// The entry in a root, or 0
+fn hook_entry(iso: Iso, root: u64) -> u64 needs { Rt } {
+    let h = async_root(iso, root)
+    if h == iso.undefined() { 0 } else { number_value(h).to_u64() }
+}
+
+/// NewRejectedPromise
+fn new_rejected_promise(iso: Iso, e: Val) -> Val needs { Rt } fails { JsThrow } {
+    let p = new_promise(iso)?
+    reject_promise(iso, p, e)?
+    p
+}
+/// The pending exception as a rejected promise. Fails for termination.
+fn reject_with_pending(iso: Iso) -> Val needs { Rt } fails { JsThrow } { new_rejected_promise(iso, take_exception(iso)?)? }
+/// Isolate::RunHostImportModuleDynamicallyCallback. `referrer` is a Script or NO_VAL.
+pub fn run_import_hook(iso: Iso, referrer: Val, specifier: Val, phase: u64, options: Val) -> Val needs { Rt } fails { JsThrow } {
+    let hook = hook_entry(iso, ASYNC_ROOT_IMPORT_HOOK)
+    if hook == 0 { return new_rejected_promise(iso, new_error(iso, NC_ERROR_FUNCTION, .Unsupported, []))? }
+    let name = try to_string(iso, specifier)
+    if name is .Err(_) { return reject_with_pending(iso)? }
+    let s = name?
+    let attributes = try import_attributes_from_argument(iso, options)
+    if attributes is .Err(_) { return reject_with_pending(iso)? }
+    let list = attributes?
+    call_hook(iso, hook, [
+        if referrer == NO_VAL { iso.empty_fixed_array() } else { referrer.f(SCRIPT_HOST_DEFINED_OPTIONS) },
+        if referrer == NO_VAL { iso.null() } else { referrer.f(SCRIPT_NAME) },
+        s, smi_u(phase), list,
+    ])?
+}
+/// Isolate::GetImportAttributesFromArgument: [key, value, ..] of the second argument of import()
+fn import_attributes_from_argument(iso: Iso, options: Val) -> Val needs { Rt } fails { JsThrow } {
+    if options == iso.undefined() { return iso.empty_fixed_array() }
+    if !is_js_receiver(options) { return type_error<Val>(iso, .NonObjectImportArgument, [])? }
+    let o = get_named(iso, options, iso.root(R_WITH_STRING))?
+    // If there is no 'with' option in the options bag, it's not an error. Just do the import() as if no attributes were provided.
+    if o == iso.undefined() { return iso.empty_fixed_array() }
+    if !is_js_receiver(o) { return type_error<Val>(iso, .NonObjectAttributesOption, [])? }
+    let keys = own_keys(iso, o, ENUMERABLE_STRINGS, true)?
+    let r = new_fixed_array(iso, fa_len(keys) * 2)
+    let strings = true
+    for i in 0..fa_len(keys) {
+        let v = get_property(iso, o, key_from(iso, fa_get(keys, i))?)?
+        if !is_string(v) { strings = false }
+        fa_set(iso, r, i * 2, fa_get(keys, i))
+        fa_set(iso, r, i * 2 + 1, v)
+    }
+    if strings { r } else { type_error<Val>(iso, .NonStringImportAttributeValue, [])? }
+}
+/// Isolate::RunHostInitializeImportMetaObjectCallback
+pub fn run_import_meta_hook(iso: Iso, m: Val) -> Val needs { Rt } fails { JsThrow } {
+    let meta = new_slow_js_object_from_map(iso, nc(iso, NC_SLOW_OBJECT_WITH_NULL_PROTOTYPE_MAP), 2)
+    let hook = hook_entry(iso, ASYNC_ROOT_IMPORT_META_HOOK)
+    if hook != 0 { let _ = call_hook(iso, hook, [m, meta])? }
+    meta
+}
