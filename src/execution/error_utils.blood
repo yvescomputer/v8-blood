@@ -2,22 +2,57 @@
 /// Port of ErrorUtils in V8 src/execution/messages.cc
 namespace v8
 
-/// CallPrinter::ErrorHint
-pub enum ErrorHint {
-    None
-    NormalIterator
-    AsyncIterator
-    CallAndNormalIterator
-    CallAndAsyncIterator
-}
 /// What RenderCallSite finds out about the source at the current position.
-pub struct CallSite { pub text: Val, pub hint: ErrorHint, pub is_destructuring: bool, pub property: Val }
+pub struct CallSite {
+    pub text: Val
+    pub hint: v8.ast.ErrorHint = .None
+    /// The object was taken apart by a destructuring; `property` is the name of what it wanted, if there is one.
+    pub is_destructuring: bool = false
+    pub property: Val
+    /// Where the error is, if a better place was found than the current position.
+    pub position: i32 = -1
+    /// Where the value that a destructuring takes apart is
+    pub value_position: i32 = -1
+    pub script: Val
+}
 
-/// RenderCallSite. CallPrinter is not ported yet, so that the value is always described by its type.
-pub fn render_call_site(iso: Iso, v: Val) -> CallSite needs { Rt } { CallSite { text: default_call_site(iso, v), hint: .None, is_destructuring: false, property: NO_VAL } }
+/// RenderCallSite, and the part of ErrorUtils::ThrowLoadFromNullOrUndefined that looks at destructurings
+pub fn render_call_site(iso: Iso, v: Val) -> CallSite needs { Rt } { print_call_site(iso, v, false) }
 
-/// The text of the spread argument of a call: CallPrinter with kErrorInArgs
-fn render_spread_argument(iso: Iso, v: Val) -> Val needs { Rt } { default_call_site(iso, v) }
+/// Messages.cc's ComputeLocation: only code of the interpreter has one, not a builtin that was called from it.
+fn print_call_site(iso: Iso, v: Val, in_spread: bool) -> CallSite needs { Rt } {
+    let site = CallSite { text: default_call_site(iso, v), property: NO_VAL, script: NO_VAL }
+    let fp = iso.g(ISO_FRAME)
+    if fp == 0 || is_builtin_frame(fp) { return site }
+    let l = compute_location(iso)
+    if l.script == NO_VAL { return site }
+    let position = function_source_position(iso, l.shared, l.start.to_u64()).to_i32()
+    let flags = compile_flags_for_function(iso, l.shared)
+    flags.is_reparse = true
+    let info = parse_any(iso, l.shared, flags)
+    if info.p.literal.is_none() { return site }
+    let printer = info.p.ast.print_call(info.p.literal, position, sfi_is_user_javascript(iso, l.shared), in_spread)
+    if printer.text().len() > 0 { site.text = new_string_utf16(iso, printer.text()) }
+    site.hint = printer.error_hint()
+    site.script = l.script
+    if in_spread && printer.spread_arg.is_some() { site.position = info.p.ast.nodes[printer.spread_arg.ix()].pos }
+    if printer.destructuring_assignment.is_some() {
+        site.is_destructuring = true
+        if printer.destructuring_prop >= 0 {
+            let key = info.p.ast.object_properties[printer.destructuring_prop.to_u64()].key
+            if info.p.ast.is_property_name(key) {
+                let names = new_ast_string_table(iso, info.p.ast.strings)
+                site.property = ast_string(iso, names, info.p.ast.strings, info.p.ast.string_literal(key))
+                site.position = info.p.ast.nodes[key.ix()].pos
+            }
+        }
+        site.value_position = match info.p.ast.nodes[printer.destructuring_assignment.ix()].kind {
+            .Assignment { value, .. } | .CompoundAssignment { value, .. } => info.p.ast.nodes[value.ix()].pos
+            _ => -1
+        }
+    }
+    site
+}
 
 /// ErrorUtils::NewIteratorError
 pub fn new_iterator_error(iso: Iso, v: Val) -> Val needs { Rt } {
@@ -52,19 +87,25 @@ pub fn throw_not_constructor<T>(iso: Iso, v: Val) -> T needs { Rt } fails { JsTh
 pub fn throw_load_from_null_or_undefined<T>(iso: Iso, o: Val, key: Val) -> T needs { Rt } fails { JsThrow } {
     let name = if key == NO_VAL || is_string(key) { key } else { no_side_effects_to_string(iso, key) }
     let site = render_call_site(iso, o)
-    if site.is_destructuring {
-        if name == NO_VAL { name = site.property }
-        return if name != NO_VAL { type_error<T>(iso, .NonCoercibleWithProperty, [name, site.text, o])? } else { type_error<T>(iso, .NonCoercible, [site.text, o])? }
-    }
-    if key == NO_VAL { return type_error<T>(iso, .NonObjectPropertyLoad, [o])? }
-    if key == iso.root(R_ITERATOR_SYMBOL) {
-        throw(iso, new_iterator_error(iso, o))?
-        fail JsThrow {}
-    }
-    type_error<T>(iso, .NonObjectPropertyLoadWithProperty, [o, name])?
+    let position = -1
+    let e = if site.is_destructuring {
+        if name == NO_VAL && site.property != NO_VAL {
+            name = site.property
+            position = site.position
+        }
+        if name == NO_VAL { position = site.value_position }
+        if name != NO_VAL { new_error(iso, NC_TYPE_ERROR_FUNCTION, .NonCoercibleWithProperty, [name, site.text, o]) } else { new_error(iso, NC_TYPE_ERROR_FUNCTION, .NonCoercible, [site.text, o]) }
+    } else if key == NO_VAL { new_error(iso, NC_TYPE_ERROR_FUNCTION, .NonObjectPropertyLoad, [o]) } else if key == iso.root(R_ITERATOR_SYMBOL) { new_iterator_error(iso, o) } else { new_error(iso, NC_TYPE_ERROR_FUNCTION, .NonObjectPropertyLoadWithProperty, [o, name]) }
+    throw_at_position<T>(iso, e, site, position)?
+}
+fn throw_at_position<T>(iso: Iso, e: Val, site: CallSite, position: i32) -> T needs { Rt } fails { JsThrow } {
+    if position >= 0 { throw_at(iso, e, MessageLocation { script: site.script, shared: NO_VAL, start: position, end: position + 1 })? }
+    throw(iso, e)?
+    fail JsThrow {}
 }
 /// ErrorUtils::ThrowSpreadArgError
 pub fn throw_spread_arg_error(iso: Iso, template: v8.common.MessageTemplate, o: Val) needs { Rt } fails { JsThrow } {
-    if template == .SpreadIteratorSymbolNonCallable { return type_error<()>(iso, template, [])? }
-    type_error<()>(iso, template, [render_spread_argument(iso, o), o])?
+    let site = print_call_site(iso, o, true)
+    let e = if template == .SpreadIteratorSymbolNonCallable { new_error(iso, NC_TYPE_ERROR_FUNCTION, template, []) } else { new_error(iso, NC_TYPE_ERROR_FUNCTION, template, [site.text, o]) }
+    throw_at_position<()>(iso, e, site, site.position)?
 }
