@@ -1,0 +1,105 @@
+/// The global object `os` of d8. Port of V8 src/d8/d8-posix.cc without os.system, which only exists with --enable-os-system, and of
+/// CreateOSTemplate and ChangeDirectoryCallback of src/d8/d8.cc.
+namespace v8
+
+const EXIST: i32 = 17
+const NO_ENTRY: i32 = 2
+const STAT_DIRECTORY: i32 = 0x1_0000
+
+/// SafeUtf8Value: the bytes up to the first zero, like the C string that V8 makes, with a zero at the end
+fn path_argument(iso: Iso, v: Val) -> Vec<u8> needs { Rt } fails { JsThrow } {
+    let all = utf8_argument(iso, v)?
+    let r: Vec<u8> = []
+    for i in 0..all.len() {
+        if all[i] == 0 { break }
+        r.push(all[i])
+    }
+    r.push(0)
+    r
+}
+/// Shell::SetUMask
+fn os_umask(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    if a.count() != 1 { return d8_throw<Val>(iso, "umask() takes one argument")? }
+    if !is_number(a.arg(iso, 0)) { return d8_throw<Val>(iso, "umask() argument must be numeric")? }
+    number_from_u64(iso, Sys.umask(v8.numbers.double_to_uint32(number_value(a.arg(iso, 0)))).to_u64())
+}
+/// CheckItsADirectory
+fn check_directory(iso: Iso, path: [u8]) needs { Rt } fails { JsThrow } {
+    // O_PATH | O_DIRECTORY | O_CLOEXEC
+    let fd = Sys.open(path, 0x20_0000 | STAT_DIRECTORY | 0x8_0000, 0)
+    if fd < 0 { return d8_throw<()>(iso, error_text(if last_error() == 20 { EXIST } else { last_error() }))? }
+    let _ = Sys.close(fd)
+}
+/// mkdirp: makes the directories on the way as needed.
+fn make_directories(iso: Iso, path: Vec<u8>, mode: u32) needs { Rt } fails { JsThrow } {
+    if Sys.mkdir(path, mode) == 0 { return }
+    let code = last_error()
+    if code == EXIST { return check_directory(iso, path)? }
+    if code != NO_ENTRY { return d8_throw<()>(iso, error_text(code))? }
+    let slash: Option<u64> = .None
+    for i in 0..path.len() { if path[i] == 47 { slash = .Some(i) } }
+    let .Some(end) = slash else { return d8_throw<()>(iso, error_text(code))? }
+    let parent: Vec<u8> = []
+    for i in 0..end { parent.push(path[i]) }
+    parent.push(0)
+    make_directories(iso, parent, mode)?
+    if Sys.mkdir(path, mode) == 0 { return }
+    let second = last_error()
+    if second == EXIST { return check_directory(iso, path)? }
+    d8_throw<()>(iso, error_text(second))?
+}
+/// Shell::MakeDirectory
+fn os_mkdirp(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let mode: u32 = 0o777
+    if a.count() == 2 {
+        if !is_number(a.arg(iso, 1)) { return d8_throw<Val>(iso, "mkdirp() second argument must be numeric")? }
+        mode = v8.numbers.double_to_uint32(number_value(a.arg(iso, 1)))
+    } else if a.count() != 1 { return d8_throw<Val>(iso, "mkdirp() takes one or two arguments")? }
+    make_directories(iso, path_argument(iso, a.arg(iso, 0))?, mode)?
+    iso.undefined()
+}
+/// Shell::RemoveDirectory
+fn os_rmdir(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    if a.count() != 1 { return d8_throw<Val>(iso, "rmdir() takes one arguments")? }
+    let _ = Sys.rmdir(path_argument(iso, a.arg(iso, 0))?)
+    iso.undefined()
+}
+/// Shell::SetEnvironment
+fn os_setenv(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    if a.count() != 2 { return d8_throw<Val>(iso, "setenv() takes two arguments")? }
+    let name = path_argument(iso, a.arg(iso, 0))?
+    let _ = Sys.setenv(name, path_argument(iso, a.arg(iso, 1))?, 1)
+    iso.undefined()
+}
+/// Shell::UnsetEnvironment
+fn os_unsetenv(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    if a.count() != 1 { return d8_throw<Val>(iso, "unsetenv() takes one argument")? }
+    let _ = Sys.unsetenv(path_argument(iso, a.arg(iso, 0))?)
+    iso.undefined()
+}
+/// Shell::ChangeDirectoryCallback
+fn os_chdir(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    if a.count() != 1 { return d8_throw<Val>(iso, "chdir() takes one argument")? }
+    if Sys.chdir(path_argument(iso, a.arg(iso, 0))?) != 0 { return d8_throw<Val>(iso, "os.chdir(): Failed to change directory")? }
+    iso.undefined()
+}
+fn install_os(iso: Iso, g: Val) needs { Rt } {
+    let e = entry_id()
+    let os = d8_object(iso, g, "os")
+    d8_function(iso, os, "setenv", Sys.entry(e, |i, a| js(i, try os_setenv(i, a))))
+    d8_function(iso, os, "unsetenv", Sys.entry(e, |i, a| js(i, try os_unsetenv(i, a))))
+    d8_function(iso, os, "umask", Sys.entry(e, |i, a| js(i, try os_umask(i, a))))
+    d8_function(iso, os, "mkdirp", Sys.entry(e, |i, a| js(i, try os_mkdirp(i, a))))
+    d8_function(iso, os, "rmdir", Sys.entry(e, |i, a| js(i, try os_rmdir(i, a))))
+    d8_function(iso, os, "chdir", Sys.entry(e, |i, a| js(i, try os_chdir(i, a))))
+    add_property(iso, os, intern(iso, "name"), new_string(iso, "linux"), READ_ONLY)
+    // options.d8_path is argv[0], which std.os.args leaves out.
+    let path: Vec<u8> = []
+    if read_file("/proc/self/cmdline") is .Some(all) {
+        for i in 0..all.len() {
+            if all[i] == 0 { break }
+            path.push(all[i])
+        }
+    }
+    add_property(iso, os, intern(iso, "d8Path"), new_string(iso, std.text.from_utf8_lossy(path)), READ_ONLY)
+}

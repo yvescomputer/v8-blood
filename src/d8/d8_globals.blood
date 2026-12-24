@@ -27,7 +27,12 @@ fn d8_print_builtin(iso: Iso, a: Args, fd: i32, end: str) -> Val needs { Rt } fa
     d8_write_arguments(iso, fd, a, end)?
     iso.undefined()
 }
-fn d8_version(iso: Iso) -> Val needs { Rt } { new_string(iso, "16.2.0 (candidate)") }
+/// Shell::Version, whose template does not accept any receiver: global proxies of other realms are not for everyone.
+fn d8_version(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let receiver = if is_null_or_undefined(iso, a.receiver()) { nc(iso, NC_GLOBAL_PROXY) } else { a.receiver() }
+    if is_js_receiver(receiver) && is_access_denied(iso, receiver) { return report_failed_access_check<Val>(iso)? }
+    new_string(iso, "16.2.0 (candidate)")
+}
 fn d8_read(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
     let name = std.text.from_utf8_lossy(utf8_argument(iso, a.arg(iso, 0))?)
     if a.count() == 2 && std.text.from_utf8_lossy(utf8_argument(iso, a.arg(iso, 1))?) == "binary" { return d8_read_buffer(iso, a)? }
@@ -157,6 +162,14 @@ fn performance_mark_time(iso: Iso, name: Val) -> f64 needs { Rt } fails { JsThro
     if t == iso.undefined() { return d8_throw<f64>(iso, "Mark '${string_text(iso, name)}' does not exist.")? }
     number_value(t)
 }
+/// Shell::PerformanceMeasureMemory
+fn d8_measure_memory(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let options = a.arg(iso, 0)
+    let detailed = is_js_receiver(options) && get_property(iso, options, key_of_name(iso, intern(iso, "detailed")))? == iso.boolean(true)
+    let promise = new_promise(iso)?
+    measure_memory(iso, native_context(iso), promise, detailed)
+    promise
+}
 fn d8_performance_measure(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
     let name = a.arg(iso, 0)
     if !is_string(name) { return d8_throw<Val>(iso, "Invalid 'name' argument")? }
@@ -237,13 +250,19 @@ fn d8_object(iso: Iso, target: Val, name: str) -> Val needs { Rt } {
     o
 }
 fn d8_function(iso: Iso, target: Val, name: str, entry: u64) needs { Rt } { add_property(iso, target, intern(iso, name), d8_template_function(iso, intern(iso, name), entry), NONE) }
+fn d8_method(iso: Iso, target: Val, name: str, entry: u64) needs { Rt } { add_property(iso, target, intern(iso, name), d8_template_method(iso, intern(iso, name), entry), NONE) }
 /// The function of a FunctionTemplate, which is a constructor
 fn d8_template_function(iso: Iso, name: Val, entry: u64) -> Val needs { Rt } {
+    new_template_function(iso, name, entry, NC_FUNCTION_MAP)
+}
+/// The function of a FunctionTemplate with ConstructorBehavior::kThrow
+fn d8_template_method(iso: Iso, name: Val, entry: u64) -> Val needs { Rt } { new_template_function(iso, name, entry, NC_FUNCTION_WITHOUT_PROTOTYPE_MAP) }
+fn new_template_function(iso: Iso, name: Val, entry: u64, map: u64) -> Val needs { Rt } {
     let native = native_context(iso)
     let s = new_builtin_info(iso, name, entry, 0, false)
     // They are native and sloppy, so that their arguments and caller are null.
     sfi_set_flags(s, SFI_NATIVE | SFI_STRICT, SFI_NATIVE)
-    new_js_function_with_map(iso, s, native, ctx_get(native, NC_FUNCTION_MAP), NO_VAL)
+    new_js_function_with_map(iso, s, native, ctx_get(native, map), NO_VAL)
 }
 /// CreateGlobalTemplate, CreateRealmTemplate, CreatePerformanceTemplate, CreateD8Template, for the native context `native`
 fn d8_install_globals(iso: Iso, native: Val) needs { Rt } {
@@ -251,7 +270,7 @@ fn d8_install_globals(iso: Iso, native: Val) needs { Rt } {
     let e = entry_id()
     add_property(iso, g, iso.root(R_TO_STRING_TAG_SYMBOL), new_string(iso, "global"), NONE)
     add_property(iso, g, intern(iso, "onerror"), iso.null(), NONE)
-    d8_function(iso, g, "version", Sys.entry(e, |i, _a| d8_version(i)))
+    d8_function(iso, g, "version", Sys.entry(e, |i, a| js(i, try d8_version(i, a))))
     d8_function(iso, g, "print", Sys.entry(e, |i, a| js(i, try d8_print_builtin(i, a, 1, "\n"))))
     d8_function(iso, g, "printErr", Sys.entry(e, |i, a| js(i, try d8_print_builtin(i, a, 2, "\n"))))
     d8_function(iso, g, "write", Sys.entry(e, |i, a| js(i, try d8_print_builtin(i, a, 1, ""))))
@@ -276,13 +295,16 @@ fn d8_install_globals(iso: Iso, native: Val) needs { Rt } {
     d8_function(iso, p, "now", Sys.entry(e, |i, _a| new_number(i, d8_now(i))))
     d8_function(iso, p, "mark", Sys.entry(e, |i, a| js(i, try d8_performance_mark(i, a))))
     d8_function(iso, p, "measure", Sys.entry(e, |i, a| js(i, try d8_performance_measure(i, a))))
+    d8_function(iso, p, "measureMemory", Sys.entry(e, |i, a| js(i, try d8_measure_memory(i, a))))
     install_worker(iso, g)
+    install_os(iso, g)
 
     let d8 = d8_object(iso, g, "d8")
     let file = d8_object(iso, d8, "file")
     d8_function(iso, file, "read", Sys.entry(e, |i, a| js(i, try d8_read(i, a))))
     d8_function(iso, file, "execute", Sys.entry(e, |i, a| js(i, try d8_load(i, a))))
     d8_function(iso, file, "exists", Sys.entry(e, |i, a| js(i, try d8_file_exists(i, a))))
+    install_dom(iso, d8)
     let promise = d8_object(iso, d8, "promise")
     d8_function(iso, promise, "setHooks", Sys.entry(e, |i, a| d8_set_promise_hooks(i, a)))
     let serializer = d8_object(iso, d8, "serializer")
@@ -292,8 +314,8 @@ fn d8_install_globals(iso: Iso, native: Val) needs { Rt } {
     d8_function(iso, debugger, "enable", Sys.entry(e, |i, _a| i.undefined()))
     d8_function(iso, debugger, "disable", Sys.entry(e, |i, _a| i.undefined()))
     let constants = d8_object(iso, d8, "constants")
-    add_property(iso, constants, intern(iso, "maxFixedArrayCapacity"), smi(134217725), NONE)
-    add_property(iso, constants, intern(iso, "maxFastArrayLength"), smi(32 * 1024 * 1024), NONE)
+    add_property(iso, constants, intern(iso, "maxFixedArrayCapacity"), smi_u(MAX_FIXED_ARRAY_CAPACITY), NONE)
+    add_property(iso, constants, intern(iso, "maxFastArrayLength"), smi_u(MAX_FAST_ARRAY_LENGTH), NONE)
     d8_function(iso, d8, "terminateNow", Sys.entry(e, |i, _a| js(i, try d8_terminate(i))))
     d8_function(iso, d8, "terminate", Sys.entry(e, |i, _a| {
         // Shell::ScheduleTermination
@@ -307,8 +329,8 @@ fn d8_install_globals(iso: Iso, native: Val) needs { Rt } {
     if flag(iso, FLAG_EXPOSE_GC) {
         let gc = Sys.entry(e, |i, a| js(i, try d8_gc(i, a)))
         match flag_text(iso, FLAG_EXPOSE_GC_AS) {
-            .Some(name) => d8_function(iso, g, if name.len() == 0 { "gc" } else { name }, gc)
-            .None => d8_function(iso, g, "gc", gc)
+            .Some(name) => d8_method(iso, g, if name.len() == 0 { "gc" } else { name }, gc)
+            .None => d8_method(iso, g, "gc", gc)
         }
     }
 }

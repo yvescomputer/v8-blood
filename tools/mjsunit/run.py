@@ -3,7 +3,8 @@
 
     tools/mjsunit/run.py [-j JOBS] [-t SECONDS] [-v] [--shell D8] [--flags "V8 FLAGS"] [--results FILE] [PATTERN...]
 
-A PATTERN is a test's name below test/mjsunit without its extension, and may have * and ?. Without one it runs all but SKIPPED_FOLDERS.
+A PATTERN is a test's name below test/mjsunit without its extension, and may have * and ?. Without one it runs all.
+What this engine cannot run is left out and counted by reason, never as passed.
 Prints what failed, grouped by the first line that says why, and the totals. Test files stay in the V8 checkout: $V8, or
 ~/Projects/v8-blood-refs/v8. The shell: blood build -o D8.
 """
@@ -15,8 +16,9 @@ sys.path.insert(0, os.path.join(V8, 'tools'))
 from testrunner.local import statusfile
 
 ROOT = os.path.join(V8, 'test', 'mjsunit')
-# WebAssembly, the optimizing compilers' own natives, and the sandbox do not exist here; bugs/ is expected to fail.
-SKIPPED_FOLDERS = ('wasm/', 'asm/', 'bugs/', 'sandbox/', 'tools/', 'wasm-', 'fuzzing/')
+# What the engine does not have, by folder. bugs/ is expected to fail.
+SKIPPED_FOLDERS = {'wasm/': 'WebAssembly', 'wasm-': 'WebAssembly', 'asm/': 'WebAssembly (asm.js becomes that)', 'bugs/': 'bugs/, which V8 expects to fail',
+                   'sandbox/': 'the V8 sandbox', 'tools/': "tests of V8's tools", 'fuzzing/': 'the fuzzing build'}
 
 
 class Variables(dict):
@@ -25,8 +27,8 @@ class Variables(dict):
         return False
 
 
-def rules():
-    v = Variables(arch='x64', system='linux', mode='release', byteorder='little', promise_hooks=True)
+def rules(**more):
+    v = Variables(arch='x64', system='linux', mode='release', byteorder='little', promise_hooks=True, temporal=True, **more)
     text = open(os.path.join(ROOT, 'mjsunit.status')).read()
     exact, prefix = statusfile.ReadStatusFile(text, v)
     return exact[''], prefix['']
@@ -40,6 +42,20 @@ def outcomes(name, exact, prefix):
     return r
 
 
+def left_out(name, path, kinds):
+    """Why the test does not apply to this engine, or None. V8's status file says what needs what: `kinds` has its rules for builds with more."""
+    for folder, why in SKIPPED_FOLDERS.items():
+        if name.startswith(folder):
+            return why
+    for why, rule in kinds:
+        if 'SKIP' in outcomes(name, *rule):
+            return why
+    # Only the optimizing compilers make fast API calls.
+    if 'FastCAPI' in open(path, encoding='utf-8', errors='replace').read():
+        return 'optimizing tiers (fast API calls)'
+    return None
+
+
 def command(path, args):
     src = open(path, encoding='utf-8', errors='replace').read()
     flags = [f for m in re.finditer(r'//\s+Flags:(.*)', src) for f in shlex.split(m.group(1), posix=False)]
@@ -47,7 +63,8 @@ def command(path, args):
     env = dict(p.split('=', 1) for m in re.finditer(r'//\s+Environment Variables:(.*)', src) for p in m.group(1).split())
     harness = [] if re.search(r'^// NO HARNESS$', src, re.M) else [os.path.join(ROOT, 'mjsunit.js')]
     module = ['--module'] if re.search(r'^// MODULE$', src, re.M) else []
-    return [args.shell, '--test'] + args.flags.split() + flags + harness + files + module + [path], env
+    # Files come before flags, like in TestCase._get_cmd_params: some flags work on the files after them.
+    return [args.shell] + harness + files + module + [path, '--test'] + args.flags.split() + flags, env
 
 
 def limit():
@@ -87,11 +104,18 @@ def main():
     p.add_argument('-v', action='store_true')
     p.add_argument('--shell', default='out/d8')
     p.add_argument('--flags', default='')
+    p.add_argument('--tiers', action='store_true', help='also run the tests of the optimizing tiers, for which natives like %%OptimizeFunctionOnNextCall do nothing')
     p.add_argument('--results')
     args = p.parse_args()
     args.shell = os.path.abspath(args.shell)
+    full = dict(has_webassembly=True, i18n=True, has_maglev=True, lower_limits_mode=True)
+    without = lambda key: rules(**{**full, key: False})
+    kinds = [('V8 skips it in every build', rules(**full)), ('WebAssembly', without('has_webassembly')), ('Intl', without('i18n')),
+             ('V8 builds with lower limits', without('lower_limits_mode'))]
+    if not args.tiers:
+        kinds += [('optimizing tiers', without('has_maglev')), ('optimizing tiers', rules(lite_mode=True, **full))]
     exact, prefix = rules()
-    todo, skipped = [], 0
+    todo, skipped = [], collections.Counter()
     for d, dirs, files in os.walk(ROOT):
         dirs.sort()
         for f in sorted(files):
@@ -103,11 +127,10 @@ def main():
             if args.patterns:
                 if not any(fnmatch.fnmatchcase(name, x) for x in args.patterns):
                     continue
-            elif name.startswith(SKIPPED_FOLDERS):
-                continue
             o = outcomes(name, exact, prefix)
-            if 'SKIP' in o:
-                skipped += 1
+            why = left_out(name, path, kinds)
+            if why:
+                skipped[why] += 1
                 continue
             todo.append((name, path, 'FAIL' in o))
     count = collections.Counter()
@@ -127,9 +150,11 @@ def main():
                     print(out[-3000:])
     for r, names in sorted(groups.items(), key=lambda x: (-len(x[1]), x[0])):
         print(f'{len(names):5} {r}\n        ' + ' '.join(names[:6]) + (' ...' if len(names) > 6 else ''))
-    print(' '.join(f'{k}={v}' for k, v in sorted(count.items())), f'skipped={skipped}', f'total={sum(count.values())}')
+    print(' '.join(f'{k}={v}' for k, v in sorted(count.items())), f'total={sum(count.values())}')
+    print(f'{sum(skipped.values())} left out: ' + ', '.join(f'{n} {why}' for why, n in skipped.most_common()))
     if args.results:
         json.dump(results, open(args.results, 'w'), indent=0, sort_keys=True)
 
 
-main()
+if __name__ == "__main__":
+    main()

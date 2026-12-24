@@ -255,7 +255,8 @@ fn d8_execute_file(iso: Iso, path: str) -> Val needs { Rt } fails { JsThrow } { 
 /// ExecuteSource with kReportExceptions. The microtasks run when the outermost call is done.
 fn d8_execute_reporting(iso: Iso, run: () -> Result<Val, JsThrow>) -> bool needs { Rt } {
     let r = run()
-    if r is .Err(_) && !d8_report_pending(iso) {
+    // What is reported can terminate too.
+    if r is .Err(_) && (!d8_report_pending(iso) || is_terminating(iso)) {
         d8_terminate_again(iso)
         return true
     }
@@ -354,7 +355,7 @@ fn d8_parse_options(args: [str], mut rest: Vec<str>, mut script_arguments: Vec<s
         }
         let plain = a.replace("_", "-")
         match plain {
-            "--no-arguments" => { options |= OPTION_NO_ARGUMENTS }
+            "--no-arguments" | "--noarguments" => { options |= OPTION_NO_ARGUMENTS }
             "--throws" => { options |= OPTION_THROWS }
             "--no-fail" | "--nofail" => { options |= OPTION_NO_FAIL }
             "--ignore-unhandled-promises" => { options |= OPTION_IGNORE_UNHANDLED_PROMISES }
@@ -380,8 +381,9 @@ fn install_shell(iso: Iso, options: u64) needs { Rt } {
     d8_set(iso, D8_REALM_SHARED, iso.undefined())
     d8_set(iso, D8_OPTIONS, smi_u(options))
     d8_set(iso, D8_START_TIME, new_heap_number(iso, monotonic_ms()))
-    let process = shell_process(iso)
-    let arguments = if process == 0 { [] } else { texts_of(ld(process + SHELL_ARGUMENTS)) }
+    // An isolate that main did not make has no command line.
+    if shell_process(iso) == 0 { init_shell_process(iso, options, [], []) }
+    let arguments = texts_of(ld(shell_process(iso) + SHELL_ARGUMENTS))
     d8_set(iso, D8_SCRIPT_ARGUMENTS, new_fixed_array(iso, arguments.len()))
     for i in 0..arguments.len() { fa_set(iso, d8_get(iso, D8_SCRIPT_ARGUMENTS), i, string_from_utf8(iso, std.bytes.of_str(arguments[i]))) }
     let e = entry_id()
@@ -431,7 +433,12 @@ fn d8_run_files(iso: Iso, args: [str]) -> bool needs { Rt } {
             i += 1
         }
         let ok = true
-        if a == "--json" && i < args.len() {
+        if a == "-C" && i < args.len() || a.starts_with("-C=") {
+            let path = byte_vec(if a == "-C" { args[i] } else { a[3..] })
+            if a == "-C" { i += 1 }
+            path.push(0)
+            if Sys.chdir(path) != 0 { write_text(2, "Failed to change directory to ${std.text.from_utf8_lossy(path)}: ${error_text(last_error())}\n") }
+        } else if a == "--json" && i < args.len() {
             let file = args[i]
             i += 1
             ok = d8_load_json(iso, file)

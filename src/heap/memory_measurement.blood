@@ -1,0 +1,93 @@
+/// performance.measureMemory: how much memory the native contexts use. Port of V8 src/heap/memory-measurement.cc
+///
+/// V8's marker knows for each object from which context it was reached. This collector does not, so an object without a context in its
+/// map counts as shared: the estimates are smaller and the ranges wider than V8's.
+namespace v8
+
+// A request is a FixedArray.
+/// The native contexts to measure, in a WeakFixedArray
+const MEASURE_CONTEXTS: u64 = 0
+const MEASURE_CONTEXT: u64 = 1
+const MEASURE_PROMISE: u64 = 2
+const MEASURE_DETAILED: u64 = 3
+/// A FixedArray with the sizes of the contexts, and one more for what is shared
+const MEASURE_SIZES: u64 = 4
+const MEASURE_LENGTH: u64 = 5
+
+/// Heap::MeasureMemory with the default delegate: resolves `promise` with an object that has the sizes.
+pub fn measure_memory(iso: Iso, native: Val, promise: Val, detailed: bool) needs { Rt } {
+    free_linear_area(iso)
+    let token = ctx_get(native, NC_SECURITY_TOKEN)
+    let found = RootList.new(iso)
+    walk_objects(iso) { v =>
+        // MeasureMemoryDelegate::ShouldMeasure
+        if has_type(v, NATIVE_CONTEXT_TYPE) && ctx_get(v, NC_SECURITY_TOKEN) == token { let _ = found.push(v) }
+    }
+    let n = found.len()
+    let contexts = new_weak_fixed_array(iso, n)
+    for i in 0..n { wfa_set(iso, contexts, i, found.get(i).weak()) }
+    let r = fixed_array_of(iso, [contexts, native, promise, iso.boolean(detailed), iso.undefined()])
+    post_task(iso, Sys.runtime_entry(entry_id(), |i, move a| js(i, try measure_task(i, a.arg(0)))), r)
+}
+fn is_weak_to(contexts: Val, i: u64, v: Val) -> bool needs { std.Unsafe } { wfa_get(contexts, i).is_weak() && wfa_get(contexts, i).val() == v }
+/// The task of MemoryMeasurement::ScheduleGCTask, and FinishProcessing after the collection
+fn measure_task(iso: Iso, request: Val) -> Val needs { Rt } fails { JsThrow } {
+    collect_garbage(iso, GC_FULL)
+    let contexts = fa_get(request, MEASURE_CONTEXTS)
+    let n = fa_len(contexts)
+    let sizes: Vec<u64> = []
+    for _ in 0..n + 1 { sizes.push(0) }
+    walk_objects(iso) { v =>
+        // NativeContextInferrer::Infer and NativeContextStats::IncrementSize
+        let owner = map_native_context(v.map())
+        let size = object_size(v)
+        if has_type(v, JS_ARRAY_BUFFER_TYPE) { size += buffer_byte_length(v) }
+        let i: u64 = 0
+        while i < n && !is_weak_to(contexts, i, owner) { i += 1 }
+        sizes[i] += size
+    }
+    let list = new_fixed_array(iso, n + 1)
+    for i in 0..n + 1 { fa_set(iso, list, i, number_from_u64(iso, sizes[i])) }
+    fa_set(iso, request, MEASURE_SIZES, list)
+    // ScheduleReportingTask
+    post_task(iso, Sys.runtime_entry(entry_id(), |i, move a| js(i, try measure_report(i, a.arg(0)))), request)
+    iso.undefined()
+}
+/// MemoryMeasurementResultBuilder::NewResult
+fn measured(iso: Iso, estimate: u64, upper: u64) -> Val needs { Rt } {
+    let r = new_js_object(iso, nc(iso, NC_OBJECT_FUNCTION))
+    add_property(iso, r, intern(iso, "jsMemoryEstimate"), number_from_u64(iso, estimate), NONE)
+    let range = fixed_array_of(iso, [number_from_u64(iso, estimate), number_from_u64(iso, upper)])
+    add_property(iso, r, intern(iso, "jsMemoryRange"), new_js_array_with_elements(iso, range, PACKED_ELEMENTS, 2), NONE)
+    r
+}
+/// MeasureMemoryDelegate::MeasurementComplete
+fn measure_report(iso: Iso, request: Val) -> Val needs { Rt } fails { JsThrow } {
+    let old = iso.root(R_CURRENT_CONTEXT)
+    let native = fa_get(request, MEASURE_CONTEXT)
+    iso.set_root(R_CURRENT_CONTEXT, native)
+    let contexts = fa_get(request, MEASURE_CONTEXTS)
+    let sizes = fa_get(request, MEASURE_SIZES)
+    let n = fa_len(contexts)
+    let shared = number_value(fa_get(sizes, n)).to_u64()
+    let total: u64 = 0
+    let current: u64 = 0
+    let others = new_array_list(iso, n)
+    for i in 0..n {
+        let size = number_value(fa_get(sizes, i)).to_u64()
+        if wfa_get(contexts, i).is_cleared() { continue }
+        total += size
+        if is_weak_to(contexts, i, native) { current = size } else { others = array_list_add(iso, others, measured(iso, size, size + shared)) }
+    }
+    let r = new_js_object(iso, nc(iso, NC_OBJECT_FUNCTION))
+    add_property(iso, r, intern(iso, "total"), measured(iso, total, total + shared), NONE)
+    if fa_get(request, MEASURE_DETAILED) == iso.boolean(true) {
+        add_property(iso, r, intern(iso, "current"), measured(iso, current, current + shared), NONE)
+        let list = array_list_to_fixed_array(iso, others)
+        add_property(iso, r, intern(iso, "other"), new_js_array_with_elements(iso, list, PACKED_ELEMENTS, fa_len(list)), NONE)
+    }
+    let done = try resolve_promise(iso, fa_get(request, MEASURE_PROMISE), r)
+    iso.set_root(R_CURRENT_CONTEXT, old)
+    done?
+    iso.undefined()
+}

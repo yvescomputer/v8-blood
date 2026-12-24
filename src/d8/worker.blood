@@ -12,7 +12,9 @@ const SHELL_OPTIONS: u64 = MUTEX_SIZE + 16
 /// The flags for V8, and the arguments of scripts: `texts_block`
 const SHELL_FLAGS: u64 = MUTEX_SIZE + 24
 const SHELL_ARGUMENTS: u64 = MUTEX_SIZE + 32
-const SHELL_SIZE: u64 = MUTEX_SIZE + 40
+/// The modules of bundles
+const SHELL_BUNDLED: u64 = MUTEX_SIZE + 40
+const SHELL_SIZE: u64 = MUTEX_SIZE + 48
 
 // A worker
 const WORKER_MUTEX: u64 = 0
@@ -56,7 +58,7 @@ const ENTRY_REGISTERED: u64 = 1
 const ENTRY_CONTEXT: u64 = 2
 const ENTRY_CALLBACK: u64 = 3
 /// Where a Worker has its internal field
-const WORKER_OBJECT_FIELD: u64 = 24
+const WORKER_OBJECT_FIELD: u64 = API_OBJECT_TEMPLATE
 pub const WORKER_OBJECT_SIZE: u64 = 32
 
 /// Like options.thread_stack_size, but for a stack as big as that of a main thread
@@ -246,6 +248,8 @@ fn worker_run(iso: Iso, w: u64, process: u64, options: u64) needs { Rt } {
     join_process(iso, process)
     install_shell(iso, options)
     d8_set(iso, D8_WORKER, number_from_u64(iso, w))
+    // Extensions are JavaScript, which must not be terminated: the realm comes before anybody can do that.
+    let realm = d8_new_realm(iso)
     // The worker is now ready to receive messages.
     lock_mutex(w + WORKER_MUTEX)
     st(w + WORKER_ISOLATE, iso.addr)
@@ -254,7 +258,7 @@ fn worker_run(iso: Iso, w: u64, process: u64, options: u64) needs { Rt } {
     notify_all(w + WORKER_CHANGED)
     unlock_mutex(w + WORKER_MUTEX)
     let script = bytes_at(ld(w + WORKER_SCRIPT), ld(w + WORKER_SCRIPT_SIZE))
-    worker_run_script(iso, script)
+    worker_run_script(iso, realm, script)
 
     lock_mutex(w + WORKER_MUTEX)
     st(w + WORKER_STATE, STATE_TERMINATED)
@@ -279,8 +283,7 @@ fn worker_run(iso: Iso, w: u64, process: u64, options: u64) needs { Rt } {
     release_worker(iso, w)
     iso.dispose()
 }
-fn worker_run_script(iso: Iso, script: [u8]) needs { Rt } {
-    let realm = d8_new_realm(iso)
+fn worker_run_script(iso: Iso, realm: Val, script: [u8]) needs { Rt } {
     iso.set_root(R_CURRENT_CONTEXT, realm)
     let global = ctx_get(realm, NC_GLOBAL_PROXY)
     let e = entry_id()
@@ -453,7 +456,7 @@ fn worker_new(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
 /// GetWorkerFromInternalField, after the check of the signature: the entry of the receiver
 fn worker_receiver(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
     let o = a.receiver()
-    if !has_type(o, JS_API_OBJECT_TYPE) { return type_error<Val>(iso, .IllegalInvocation, [])? }
+    if !has_type(o, JS_API_OBJECT_TYPE) || o.f(WORKER_OBJECT_FIELD).smi() < 0 { return type_error<Val>(iso, .IllegalInvocation, [])? }
     let i = o.f(WORKER_OBJECT_FIELD).usmi()
     if i == 0 { return d8_throw<Val>(iso, "Worker is defunct because main thread is terminating")? }
     al_get(d8_get(iso, D8_WORKERS), i - 1)
@@ -499,7 +502,7 @@ fn install_worker(iso: Iso, g: Val) needs { Rt } {
         }))),
         ("postMessage", Sys.entry(e, |i, a| js(i, try worker_js_post_message(i, a)))),
         ("getMessage", Sys.entry(e, |i, a| js(i, try worker_js_get_message(i, a)))),
-    ] { add_property(iso, prototype, intern(iso, name), create_builtin_function(iso, intern(iso, name), entry, 0, false), NONE) }
+    ] { add_property(iso, prototype, intern(iso, name), d8_template_method(iso, intern(iso, name), entry), NONE) }
     let name = intern(iso, "onmessage")
     let getter = create_builtin_function(iso, name, Sys.entry(e, |i, a| js(i, try { fa_get(worker_receiver(i, a)?, ENTRY_CALLBACK) })), 0, false)
     let setter = create_builtin_function(iso, name, Sys.entry(e, |i, a| js(i, try worker_js_set_onmessage(i, a))), 0, false)
