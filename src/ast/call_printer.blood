@@ -1,0 +1,348 @@
+/// Port of V8 src/ast/prettyprinter.h, src/ast/prettyprinter.cc: `CallPrinter`
+///
+/// Renders the expression at a position for error messages like `a.b(...).c is not a function`.
+namespace v8.ast
+
+@derive(Copy, Eq) @repr(u8) pub enum ErrorHint { None, NormalIterator, AsyncIterator, CallAndNormalIterator, CallAndAsyncIterator }
+
+pub struct CallPrinter {
+    out: Vec<u16> = []
+    num_prints: u32 = 0
+    position: i32
+    found: bool = false
+    done: bool = false
+    is_user_js: bool
+    is_iterator_error: bool = false
+    is_async_iterator_error: bool = false
+    is_call_error: bool = false
+    error_in_spread_args: bool
+    /// What a destructuring failed on: an index into the tree's `object_properties` (or -1), and the assignment.
+    pub destructuring_prop: i32 = -1
+    pub destructuring_assignment: NodeId = NodeId { raw: 0xFFFFFFFF }
+    /// The argument of the spread that failed.
+    pub spread_arg: NodeId = NodeId { raw: 0xFFFFFFFF }
+    function_kind: v8.objects.FunctionKind = .NormalFunction
+}
+
+/// Finds what is at `position` in the function and renders it. The rest of the answer is in the printer.
+/// `error_in_spread_args` tells that it was the spread in the arguments that failed, not the call.
+pub fn Ast.print_call(a: Ast, program: NodeId, position: i32, is_user_js: bool, error_in_spread_args: bool) -> CallPrinter {
+    let p = CallPrinter { position, is_user_js, error_in_spread_args }
+    p.find(a, program, false)
+    p
+}
+
+pub fn CallPrinter.text(p: CallPrinter) -> [u16] { p.out.view_of() }
+
+pub fn CallPrinter.error_hint(p: CallPrinter) -> ErrorHint {
+    if p.is_iterator_error { return if p.is_call_error { .CallAndNormalIterator } else { .NormalIterator } }
+    if p.is_async_iterator_error { return if p.is_call_error { .CallAndAsyncIterator } else { .AsyncIterator } }
+    .None
+}
+
+fn CallPrinter.find(mut p: CallPrinter, a: Ast, n: NodeId, print: bool) -> () {
+    if p.found {
+        if print {
+            let before = p.num_prints
+            p.visit(a, n)
+            if before != p.num_prints { return }
+        }
+        p.print("(intermediate value)")
+    } else {
+        p.visit(a, n)
+    }
+}
+
+fn CallPrinter.should_print(p: CallPrinter) -> bool { p.found && !p.done }
+
+fn CallPrinter.print(mut p: CallPrinter, s: str) -> () {
+    if !p.should_print() { return }
+    p.num_prints += 1
+    for b in std.bytes.of_str(s) { p.out.push(b.to_u16()) }
+}
+
+fn CallPrinter.string(mut p: CallPrinter, a: Ast, s: StringId, quote: bool) -> () {
+    if !p.should_print() || s.is_none() { return }
+    if quote { p.print("\"") }
+    p.num_prints += 1
+    for i in 0..a.strings.length(s) { p.out.push(a.strings.char_at(s, i).to_u16()) }
+    if quote { p.print("\"") }
+}
+
+fn CallPrinter.literal(mut p: CallPrinter, a: Ast, v: LiteralValue, quote: bool) -> () {
+    if !p.should_print() { return }
+    match v {
+        .TheHole => p.print("")
+        .String { value } => p.string(a, value, quote)
+        .ConsString { index } => {
+            if quote { p.print("\"") }
+            for s in a.list(a.cons_strings[index.to_u64()]) { p.string(a, StringId { raw: s }, false) }
+            if quote { p.print("\"") }
+        }
+        .Null => p.print("null")
+        .Boolean { value } => p.print("$value")
+        .Undefined => p.print("undefined")
+        .Smi { value } => p.print("$value")
+        .HeapNumber { .. } => p.print(number_text(v.as_number()))
+        // V8's `PrintLiteral` has no case for BigInts.
+        .BigInt { .. } => {}
+    }
+}
+
+fn CallPrinter.find_list(mut p: CallPrinter, a: Ast, l: NodeList) -> () { for x in a.list(l) { p.find(a, NodeId { raw: x }, false) } }
+fn CallPrinter.find_arguments(mut p: CallPrinter, a: Ast, l: NodeList) -> () { if !p.found { p.find_list(a, l) } }
+
+fn CallPrinter.finish_found(mut p: CallPrinter) -> () {
+    p.done = true
+    p.found = false
+}
+
+fn CallPrinter.binary(mut p: CallPrinter, a: Ast, op: v8.parsing.Token, left: NodeId, right: NodeId) -> () {
+    p.print("(")
+    p.find(a, left, true)
+    p.print(" ")
+    p.print(op.string())
+    p.print(" ")
+    p.find(a, right, true)
+    p.print(")")
+}
+
+/// The part that `VisitCall` and `VisitCallNew` share. Returns whether to go on, and with what.
+fn CallPrinter.enter_call(mut p: CallPrinter, a: Ast, n: NodeId, expression: NodeId, arguments: NodeList, mut was_found: bool) -> bool {
+    if a.pos(n) == p.position {
+        if p.error_in_spread_args && arguments.len != 0 {
+            if a.nodes[a.node_at(arguments, arguments.len.to_u64() - 1).ix()].kind is .Spread { expression: arg, .. } {
+                p.found = true
+                p.spread_arg = arg
+                p.find(a, arg, true)
+                p.finish_found()
+                return false
+            }
+        }
+        p.is_call_error = true
+        was_found = !p.found
+    }
+    if was_found {
+        if !p.is_user_js && a.is_variable_proxy(expression) {
+            p.done = true
+            return false
+        }
+        p.found = true
+    }
+    true
+}
+
+fn CallPrinter.assignment(mut p: CallPrinter, a: Ast, n: NodeId, target: NodeId, value: NodeId) -> () {
+    let was_found = false
+    if a.nodes[target.ix()].kind is .ObjectLiteral { index } {
+        if a.pos(target) == p.position {
+            was_found = !p.found
+            p.found = true
+            p.destructuring_assignment = n
+        } else {
+            for i in a.list(a.object_literals[index.to_u64()].properties) {
+                if a.pos(a.object_properties[i.to_u64()].value) == p.position {
+                    was_found = !p.found
+                    p.found = true
+                    p.destructuring_prop = i.to_i32()
+                    p.destructuring_assignment = n
+                    break
+                }
+            }
+        }
+    }
+    if was_found {
+        p.find(a, value, true)
+    } else {
+        if p.found {
+            p.find(a, target, true)
+            return
+        }
+        p.find(a, target, false)
+        if a.nodes[target.ix()].kind is .ArrayLiteral { .. } {
+            if a.pos(value) == p.position {
+                p.is_iterator_error = true
+                was_found = !p.found
+                p.found = true
+            }
+            p.find(a, value, true)
+        } else {
+            p.find(a, value, false)
+        }
+    }
+    if was_found { p.finish_found() }
+}
+
+fn CallPrinter.visit(mut p: CallPrinter, a: Ast, n: NodeId) -> () {
+    match a.nodes[n.ix()].kind {
+        .Block { statements, .. } => p.find_list(a, statements)
+        .IfStatement { condition, then_statement, else_statement } => {
+            p.find(a, condition, false)
+            p.find(a, then_statement, false)
+            if !a.is_empty_statement(else_statement) { p.find(a, else_statement, false) }
+        }
+        .ForOfStatement { each, subject, body, is_async, .. } => {
+            p.find(a, each, false)
+            let was_found = false
+            if a.pos(subject) == p.position {
+                p.is_async_iterator_error = is_async
+                p.is_iterator_error = !is_async
+                was_found = !p.found
+                p.found = true
+            }
+            p.find(a, subject, true)
+            if was_found { p.finish_found() }
+            p.find(a, body, false)
+        }
+        .FunctionLiteral { index } => {
+            let last = p.function_kind
+            p.function_kind = a.function_kind_of(n)
+            p.find_list(a, a.functions[index.to_u64()].body)
+            p.function_kind = last
+        }
+        .ClassLiteral { index } => {
+            let c = a.classes[index.to_u64()]
+            if c.extends.is_some() { p.find(a, c.extends, false) }
+            for i in a.list(c.public_members) { p.find(a, a.class_properties[i.to_u64()].value, false) }
+            for i in a.list(c.private_members) { p.find(a, a.class_properties[i.to_u64()].value, false) }
+        }
+        .InitializeClassMembersStatement { fields } => { for i in a.list(fields) { p.find(a, a.class_properties[i.to_u64()].value, false) } }
+        .InitializeClassStaticElementsStatement { elements } => {
+            for i in a.list(elements) {
+                match a.static_elements[i.to_u64()] {
+                    .Property { index } => p.find(a, a.class_properties[index.to_u64()].value, false)
+                    .StaticBlock { block } => p.find(a, block, false)
+                }
+            }
+        }
+        .Literal { value } => p.literal(a, value, true)
+        .RegExpLiteral { pattern, flags } => {
+            p.print("/")
+            p.string(a, pattern, false)
+            p.print("/")
+            if flags != 0 { p.print(regexp_flags_text(flags)) }
+        }
+        .ObjectLiteral { index } => {
+            p.print("{")
+            for i in a.list(a.object_literals[index.to_u64()].properties) { p.find(a, a.object_properties[i.to_u64()].value, false) }
+            p.print("}")
+        }
+        .ArrayLiteral { index } => {
+            p.print("[")
+            let values = a.array_literals[index.to_u64()].values
+            for i in 0..values.len.to_u64() {
+                if i != 0 { p.print(",") }
+                let element = a.node_at(values, i)
+                if a.nodes[element.ix()].kind is .Spread { expression, .. } && !p.found && p.position == a.pos(expression) {
+                    p.found = true
+                    p.is_iterator_error = true
+                    p.find(a, expression, true)
+                    p.done = true
+                    return
+                }
+                p.find(a, element, true)
+            }
+            p.print("]")
+        }
+        .VariableProxy { name, .. } => { if p.is_user_js { p.string(a, name, false) } else { p.print("(var)") } }
+        .Assignment { target, value, .. } | .CompoundAssignment { target, value, .. } => p.assignment(a, n, target, value)
+        .YieldStar { expression } => {
+            if !p.found && p.position == a.pos(expression) {
+                p.found = true
+                if p.function_kind.is_async_function() { p.is_async_iterator_error = true } else { p.is_iterator_error = true }
+                p.print("yield* ")
+            }
+            p.find(a, expression, false)
+        }
+        .Property { obj, key } => {
+            let link = a.has_flag(n, kNodeOptionalChainLink)
+            p.find(a, obj, true)
+            if a.is_string_literal(key) {
+                if link { p.print("?") }
+                p.print(".")
+                p.string(a, a.string_literal(key), false)
+            } else {
+                if link { p.print("?.") }
+                p.print("[")
+                p.find(a, key, true)
+                p.print("]")
+            }
+        }
+        .Call { expression, arguments } => {
+            let was_found = false
+            if !p.enter_call(a, n, expression, arguments, mut was_found) { return }
+            p.find(a, expression, true)
+            if !was_found && !p.is_iterator_error { p.print("(...)") }
+            p.find_arguments(a, arguments)
+            if was_found { p.finish_found() }
+        }
+        .CallNew { expression, arguments } => {
+            let was_found = false
+            if !p.enter_call(a, n, expression, arguments, mut was_found) { return }
+            p.find(a, expression, was_found || p.is_iterator_error)
+            p.find_arguments(a, arguments)
+            if was_found { p.finish_found() }
+        }
+        .CallRuntime { arguments, .. } => p.find_arguments(a, arguments)
+        .SuperCallForwardArgs { expression } => {
+            p.find(a, expression, true)
+            p.print("(...forwarded args...)")
+        }
+        .UnaryOperation { op, expression } => {
+            p.print("(")
+            p.print(op.string())
+            if op == .Delete || op == .TypeOf || op == .Void { p.print(" ") }
+            p.find(a, expression, true)
+            p.print(")")
+        }
+        .CountOperation { op, is_prefix, expression } => {
+            p.print("(")
+            if is_prefix { p.print(op.string()) }
+            p.find(a, expression, true)
+            if !is_prefix { p.print(op.string()) }
+            p.print(")")
+        }
+        .BinaryOperation { op, left, right } | .CompareOperation { op, left, right } => p.binary(a, op, left, right)
+        .NaryOperation { op, first, rest } => {
+            p.print("(")
+            p.find(a, first, true)
+            for i in 0..rest.len.to_u64() / 2 {
+                p.print(" ")
+                p.print(op.string())
+                p.print(" ")
+                p.find(a, a.node_at(rest, i * 2), true)
+            }
+            p.print(")")
+        }
+        .Spread { expression, .. } => {
+            p.print("(...")
+            p.find(a, expression, true)
+            p.print(")")
+        }
+        .TemplateLiteral { substitutions, .. } => { for s in a.list(substitutions) { p.find(a, NodeId { raw: s }, true) } }
+        .ImportCallExpression { specifier, phase, options } => {
+            p.print("import")
+            match phase {
+                .Source => p.print(".source")
+                .Defer => p.print(".defer")
+                .Evaluation => {}
+            }
+            p.print("(")
+            p.find(a, specifier, true)
+            if options.is_some() {
+                p.print(", ")
+                p.find(a, options, true)
+            }
+            p.print(")")
+        }
+        .ThisExpression => p.print("this")
+        .SuperCallReference { .. } => p.print("super")
+        .VariableDeclaration { .. } | .FunctionDeclaration { .. } | .GetTemplateObject { .. } | .SuperPropertyReference { .. } => {}
+        // Everything else looks into its children.
+        _ => {
+            let children: Vec<NodeId> = []
+            a.push_children(n, false, mut children)
+            for c in children { p.find(a, c, false) }
+        }
+    }
+}
