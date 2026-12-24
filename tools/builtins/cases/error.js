@@ -60,3 +60,41 @@ let F = function() {}; F.prototype = Object.create(Error.prototype); F.prototype
 let l = Error.stackTraceLimit; Error.stackTraceLimit = 0; let s = new Error("q").stack; Error.stackTraceLimit = l; s
 let l = Error.stackTraceLimit; Error.stackTraceLimit = "x"; let e = new Error("q"); Error.stackTraceLimit = l; [e.stack, Reflect.ownKeys(e)]
 let r; try { null.x } catch (e) { r = [e.constructor === TypeError, Reflect.ownKeys(e), Object.getOwnPropertyDescriptor(e, "message").enumerable] } r
+class E extends Error { constructor(m) { super(m); this.name = "E" } }; let e = new E("q"); [String(e), e instanceof E, e.stack.split("\n")[0], Reflect.ownKeys(e)]
+null.x
+undefined.foo.bar
+let a = {}; a.b.c()
+let a = {}; a.b()
+let a = 5; a()
+let o = { f: 1 }; o.f()
+let [x] = 5
+let { x } = null
+for (let x of 5) { }
+[...{}]
+new 5
+x; let x = 1
+const c = 1; c = 2
+"use strict"; undefinedVariable = 1
+"use strict"; Object.freeze({ a: 1 }).a = 2
+"use strict"; delete Object.freeze({ a: 1 }).a
+"use strict"; ({ get a() { return 1 } }).a = 2
+"use strict"; "abc".length = 1
+"use strict"; (5).foo = 1
+1 in 5
+({}) instanceof 5
+Symbol() + 1
+1n + 1
+BigInt(1.5)
+class A { #p; static t(o) { return o.#p } }; A.t({})
+class A { constructor() { this.x } }; class B extends A { constructor() { this.x } }; new B()
+function f() { f() }; f()
+"a".repeat(-1)
+new Array(-5)
+(1).toFixed(200)
+decodeURI("%")
+eval("var a b")
+eval("let q; let q")
+JSON.parse("{a")
+Error.prepareStackTrace = (e, s) => [String(e), s.length > 0, typeof s[0].getLineNumber(), s[0].getFunctionName(), s[0].isNative(), s[0].isToplevel()]; function f() { return new Error("z").stack }; let r = f(); Error.prepareStackTrace = undefined; r
+function f() { let o = {}; Error.captureStackTrace(o, f); return o.stack }; function g() { return f() }; [f().includes("at f ("), g().includes("at f ("), g().includes("at g (")]
+let o = {}; Error.captureStackTrace(o); o.stack.split("\n")[0]
