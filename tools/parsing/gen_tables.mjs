@@ -34,6 +34,11 @@ ${toks.map((t) => '    ' + t.n).join('\n')}
 /// The number of tokens.
 pub const kNumTokens: u64 = ${toks.length}
 
+/// Every token, in order.
+pub const kAllTokens: [Token; ${toks.length}] = [
+${toks.map((t) => `    .${t.n},`).join('\n')}
+]
+
 /// The token's ordinal in V8's list.
 pub fn Token.to_u8(t: Token) -> u8 {
     match t {
