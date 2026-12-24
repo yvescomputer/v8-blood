@@ -33,7 +33,6 @@
   check callback is the one of d8's tests.
 - `Object.assign` and spread use the general path (`copy_data_properties`), not FastAssign.
 - A failed store to a private member always throws. Context lookup traps where debug-evaluate's block lists would be used.
-- Error objects do not capture stack traces before there are frames.
 - `expected_properties` counts only what the shared function info already knows; nothing is compiled for it.
 
 ## Numbers, BigInts, dates, JSON
@@ -120,6 +119,20 @@ Behaviour that is left out or done elsewhere:
 - The coverage counters of a function are a byte array that is found by the unique id of its `SharedFunctionInfo`, not by a `DebugInfo`. The binary coverage modes are left out.
 - `--print-bytecode` prints objects of the constant pool by type and name, without addresses.
 - There is one compilation at a time, on the main thread.
+
+## Builtins of objects, functions, arrays, iterators, errors and proxies
+- An array method that V8 has as a fast and a slow Torque path is one function with a fast loop that hands over to the generic one.
+  The continuations for deoptimized code are left out, and so are allocation sites in `new Array` and in literals.
+- `CallSiteInfo` keeps bytecode offsets, and no code object. The raw stack of an error is a list of those, taken when the error is made.
+- The accessors of `stack` are recognized by their identity; V8 makes them from a `FunctionTemplateInfo`.
+- A builtin that V8 ends with a tail call into JavaScript (`Function.prototype.call`, `Reflect.apply`, traps) has a flag in its frame, and
+  stack traces leave such a frame out.
+- `Builtins::Generate` order: the properties of the global object are renumbered at the end of the setup (`order_globals`), since the areas
+  install themselves in another order than `Genesis::InitializeGlobal`.
+- Without Intl, methods like `Array.prototype.toLocaleString` pass no locale arguments on.
+- The `zipKeyed` helper has the type of the `zip` helper with keys, and `windows` keeps its window in a ring buffer.
+- The callbacks of an embedder that decide about code from strings are absent; only the flag of the context counts. There are no trace categories.
+- `%GetPrivateMember`, `%SetPrivateMember` and `%HasPrivateMember` are not there.
 
 ## Promises, collections, buffers, modules
 - Microtasks: one loop in Blood stands for the CSA builtin RunMicrotasks and the C++ entry around it. A queue that belongs to a context
