@@ -4,7 +4,7 @@
 //   node tools/test262.mjs [options] [FILTER...]
 //
 // A FILTER is a path below test262/test (a file or a folder), or a pattern with *. Without one, everything.
-//   --engine PROGRAM   d8 (default out/d8), or `node` to check the runner against a real V8
+//   --engine PROGRAM   d8 (default out/d8, from python3 tools/build/release.py -o out/d8), or `node` to check the runner against a real V8
 //   --shard I/N        the I-th (from 1) of N parts
 //   -j N               processes (default 8)
 //   --timeout SECONDS  per run (default 60)

@@ -5,7 +5,27 @@ engines as interpreters, workers and the collector. There is no Intl, no WebAsse
 no debugger, no snapshot and no public API. `docs/LEDGER.tsv` has the state of every file of V8, `docs/DEPARTURES.md` says where the port does things
 in another way.
 
-Measured on 2026-12-24 with commit 53d5767, `blood build v8.d8.main -o out/d8` (release), V8 9fc97780 and test262 3bdf15a6e2.
+Measured on 2026-12-24 with commit 53d5767, `python3 tools/build/release.py -o out/d8`, V8 9fc97780 and test262 3bdf15a6e2.
+
+## Building d8, and speed
+
+```
+python3 tools/build/release.py -o out/d8          # about 10 s; --symbols for a debugger
+```
+
+This is the only way to build a d8 for suites and timings. A plain `blood build` gives a program that is about 6 times slower, because
+Blood 0.0.22 inlines only a few unmarked functions across its shards; `release.py` marks them in a copy of the sources. All runners take
+`out/d8` by default. Interpreter only, user time, the middle of three runs on a Ryzen 9 9950X3D:
+
+| program | d8 | node --jitless | node |
+|---|---:|---:|---:|
+| `fib(32)`, recursive | 0.16 s | 0.11 s | 0.02 s |
+| 20 million reads of array elements, summed | 0.36 s | 0.19 s | 0.02 s |
+| 5 million `new P(i)` with a method call each | 0.42 s | 0.16 s | 0.02 s |
+| 1 million updates of a Map with 5000 string keys | 0.17 s | 0.09 s | 0.06 s |
+| 800000 properties `o['key' + i]` with fresh keys | 0.55 s | | 0.29 s |
+
+There is no machine code yet, so `node --jitless` is the fair comparison and plain `node` the goal.
 
 ## test262
 
@@ -169,16 +189,16 @@ flags and files that a test asks for.
 
 | | tests |
 |---|---:|
-| pass | 7300 |
+| pass | 7303 |
 | skip themselves (`assertOptimized` and `assertMaglevved` of mjsunit.js end a test early, because this engine reports lite mode) | 897 |
 | fail and are expected to by V8's status file | 3 |
 | fail an assertion about the tier that a function or a regexp has reached | 48 |
-| fail | 35 |
+| fail | 32 |
 | crash (all of them traps at a path that is not ported, `unimplemented: ..`) | 13 |
 | **run** | 8296 |
 
 
-Only 7300 of these tests say something about the engine. The 897 that end early check little more than that their first lines run.
+Only 7303 of these tests say something about the engine. The 897 that end early check little more than that their first lines run.
 
 Left out, 2408 tests:
 
@@ -194,7 +214,7 @@ Left out, 2408 tests:
 | 13 | Intl |
 | 5 | `bugs/`, which V8 expects to fail |
 
-The 48 tests that fail or crash, without those about tiers:
+The 45 tests that fail or crash, without those about tiers:
 
 | tests | what is missing |
 |---:|---|
@@ -209,16 +229,15 @@ The 48 tests that fail or crash, without those about tiers:
 | 2 | `%ShareObject` |
 | 1 | `%TakeHeapSnapshot` |
 | 1 | `%ForceFlush` does nothing, bytecode is not flushed (`regress-v8-13190`) |
-| 1 | `--max-semi-space-size` is not read (`regress-12657`) |
 | 1 | `cputracemark` |
 | 1 | an extension whose source comes from `--expose-gc-as` (`maglev/regress-590864023`) |
 | 1 | the suppression of `Math.pow` for the correctness fuzzer (`regress-564012076`) |
 | 1 | case folding of regexps as V8 does it without Intl; this engine always folds with the full Unicode tables (`es6/unicode-regexp-ignore-case-noi18n`) |
-| 5 | wrong results whose cause has not been found: `regress-577749896` and `maglev/regress/regress-584120805` (both overflow the stack on purpose), `regress-crbug-1442801` (`d8.terminate` during an import), `weakrefs/minor-gc-dirty-finalization-registry-two-gcs`, `weakrefs/minor-gc-weakref-deref-keeps-alive` |
+| 3 | wrong results whose cause has not been found: `regress-577749896` and `maglev/regress/regress-584120805` (both overflow the stack on purpose), `regress-crbug-1442801` (`d8.terminate` during an import) |
 
 ## Unit tests
 
-`blood test` and `blood test --release` pass on the measured commit: 1033 tests each, in 6 shards.
+`blood test` and `blood test --release` pass on the measured commit: 1054 tests each, in 6 shards.
 
 ## Audit of the ledger
 

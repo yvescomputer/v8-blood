@@ -1,0 +1,60 @@
+/// The limits of the heap, from the flags that set them.
+/// Port of V8 src/heap/heap.cc (ConfigureHeap, GenerationSizesFromHeapSize, YoungGenerationSizeFromHeapSize, YoungGenerationSizeFromSemiSpaceSize,
+/// SemiSpaceSizeFromYoungGenerationSize)
+///
+/// There are no semispaces. The size of one is how much may be allocated between two minor collections, which is what it decides in V8.
+/// Without a flag that is YOUNG_LIMIT, where V8 starts at 1 MB and grows up to 32 MB. --min-semi-space-size and --min-old-space-size only
+/// limit how V8 shrinks and grows its spaces, and have no meaning here.
+namespace v8
+
+const MB: u64 = 0x10_0000
+const NUMBER_OF_SEMI_SPACES: u64 = 2
+const NEW_LARGE_OBJECT_SPACE_TO_SEMI_SPACE_RATIO: u64 = 1
+const DEFAULT_MAX_SEMI_SPACE_SIZE: u64 = 0x200_0000
+/// HeapSizeToSemiSpaceRatio
+const HEAP_SIZE_TO_SEMI_SPACE_RATIO: u64 = 32
+/// MinOldGenerationSize: a page for each of the paged spaces that grow
+const MIN_OLD_GENERATION_SIZE: u64 = 3 * PAGE_SIZE
+
+fn young_generation_size_of(semi_space: u64) -> u64 { semi_space * (NUMBER_OF_SEMI_SPACES + NEW_LARGE_OBJECT_SPACE_TO_SEMI_SPACE_RATIO) }
+fn semi_space_size_of(young_generation: u64) -> u64 { young_generation / (NUMBER_OF_SEMI_SPACES + NEW_LARGE_OBJECT_SPACE_TO_SEMI_SPACE_RATIO) }
+/// The young part of GenerationSizesFromHeapSize; 0 if the heap is too small.
+fn young_generation_size_from_heap_size(heap: u64) -> u64 {
+    let semi_space = align_page(std.num.clamp(heap / HEAP_SIZE_TO_SEMI_SPACE_RATIO, 2 * MB, DEFAULT_MAX_SEMI_SPACE_SIZE))
+    let young = (young_generation_size_of(semi_space) + MB - 1) / MB * MB
+    if young < heap { young } else { 0 }
+}
+fn align_page(n: u64) -> u64 { (n + PAGE_SIZE - 1) / PAGE_SIZE * PAGE_SIZE }
+/// A flag that counts megabytes. More than the region has is as good as all of it.
+fn flag_megabytes(iso: Iso, id: u64) -> u64 needs { std.Unsafe } { std.num.min(iso.g(ISO_FLAGS + id * 8), REGION_SIZE / MB) * MB }
+
+/// Heap::ConfigureHeap
+pub fn configure_heap(iso: Iso) needs { std.Unsafe } {
+    let max_heap = flag_megabytes(iso, FLAG_MAX_HEAP_SIZE)
+    let max_old = flag_megabytes(iso, FLAG_MAX_OLD_SPACE_SIZE)
+    let semi = flag_megabytes(iso, FLAG_MAX_SEMI_SPACE_SIZE)
+    if semi == 0 && max_heap != 0 { semi = semi_space_size_of(if max_old != 0 { max_heap.saturating_sub(max_old) } else { young_generation_size_from_heap_size(max_heap) }) }
+    if semi != 0 || max_heap != 0 { semi = std.num.max(round_up_pow2(semi), 2 * PAGE_SIZE) }
+    let young = if semi == 0 { YOUNG_LIMIT } else { semi }
+    iso.s(ISO_YOUNG_LIMIT, young)
+
+    if max_old == 0 && max_heap != 0 { max_old = max_heap.saturating_sub(young_generation_size_of(semi)) }
+    let old = if max_old == 0 && max_heap == 0 { DEFAULT_MAX_HEAP } else { std.num.max(max_old, MIN_OLD_GENERATION_SIZE) }
+    // The check at an allocation counts young objects too.
+    iso.s(ISO_MAX_HEAP, if old == DEFAULT_MAX_HEAP { old } else { old + young })
+
+    let initial = flag_megabytes(iso, FLAG_INITIAL_OLD_SPACE_SIZE)
+    if initial == 0 {
+        let heap = flag_megabytes(iso, FLAG_INITIAL_HEAP_SIZE)
+        if heap != 0 { initial = std.num.max(heap.saturating_sub(young_generation_size_of(semi_space_size_of(young_generation_size_from_heap_size(heap)))), 1) }
+    }
+    if initial == 0 { initial = INITIAL_OLD_LIMIT }
+    initial = std.num.min(std.num.max(initial, MIN_OLD_GENERATION_SIZE), old / 2)
+    iso.s(ISO_INITIAL_OLD_LIMIT, initial)
+    iso.s(ISO_OLD_LIMIT, initial)
+}
+/// The least that the old generation grows to before a full collection
+const ISO_INITIAL_OLD_LIMIT: u64 = ISO_HEAP_MORE + 56
+/// The limit after a full collection. MemoryController::BoundAllocationLimit with a fixed growing factor of 2: V8 derives it from the speeds
+/// of the mutator and the collector.
+fn next_old_limit(iso: Iso) -> u64 needs { std.Unsafe } { std.num.max((iso.g(ISO_LIVE_BYTES) + iso.g(ISO_EXTERNAL_BYTES)) * 2, iso.g(ISO_INITIAL_OLD_LIMIT)) }

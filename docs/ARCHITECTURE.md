@@ -146,7 +146,8 @@ table is a FixedArray by `StringId`; keep it in a local.
 - Accessors on hot paths are `@inline(always)` (`@inline` is a hint); slow halves are `@cold`.
 - No function over ~500 statements; the interpreter loop stays under ~2000 lines, with Wide and ExtraWide in their own
   functions and only fast paths in its arms. Constant tables over 10,000 rows become parallel scalar arrays.
-- Run blood under `ulimit -s 65536`. Conformance runs use a release d8. Heap, objects, builtins and interpreter tests must pass
+- Run blood under `ulimit -s 65536`. The d8 for running JavaScript, suites and timings is built with `python3 tools/build/release.py -o out/d8`; a plain
+  `blood build` gives a program that is about 6 times slower. Heap, objects, builtins and interpreter tests must pass
   both in `blood test` and `blood test --release`, and under GC stress with the verifier on, before a file is `done`.
 - No stubs that pretend: unimplemented paths trap with `unimplemented: <what>` and are listed as such in the ledger.
 - `docs/LEDGER.tsv` tracks every V8 source file: `path lines status blood_file note`; status is

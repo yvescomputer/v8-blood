@@ -4,7 +4,7 @@
     tools/test262/run.py [-j JOBS] [-t SECONDS] [-v] [--runner PROGRAM] [--flags "V8 FLAGS"] PATH...
 
 A PATH is a file or a folder below test262/test. Prints the tests that fail and the totals; -v prints how each one failed.
-The program: blood build v8.test262.main -o PROGRAM. test262 is $TEST262, or ~/Projects/v8-blood-refs/test262.
+The program: python3 tools/build/release.py -o PROGRAM v8.test262.main. test262 is $TEST262, or ~/Projects/v8-blood-refs/test262.
 """
 import argparse, concurrent.futures, fnmatch, os, re, resource, subprocess, sys, tempfile
 

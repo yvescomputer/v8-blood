@@ -6,7 +6,7 @@
 A PATTERN is a test's name below test/mjsunit without its extension, and may have * and ?. Without one it runs all.
 What this engine cannot run is left out and counted by reason, never as passed.
 Prints what failed, grouped by the first line that says why, and the totals. Test files stay in the V8 checkout: $V8, or
-~/Projects/v8-blood-refs/v8. The shell: blood build -o D8.
+~/Projects/v8-blood-refs/v8. The shell: python3 tools/build/release.py -o out/d8.
 """
 import argparse, collections, concurrent.futures, fnmatch, json, os, re, resource, shlex, subprocess, sys
 

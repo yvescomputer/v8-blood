@@ -1,0 +1,111 @@
+/// Tests of the limits that flags put on the heap, and of the young generation that --handle-weak-ref-weakly-in-minor-gc makes visible.
+/// Cases from V8 test/unittests/heap/heap-unittest.cc (YoungGenerationSizeFrom*, HeapConfigure) and test/mjsunit/weakrefs/minor-gc-*.js
+namespace v8
+
+fn with_flagged_isolate(flags: [str], body: (Iso) -> ()) -> bool needs { Rt } {
+    match new_isolate_with_flags(flags) {
+        .Err(_) => false,
+        .Ok((iso, _)) => {
+            body(iso)
+            verify_heap(iso, false)
+            iso.dispose()
+            true
+        }
+    }
+}
+/// (the young limit, the old generation's part of the limit of the heap, the first old limit)
+fn limits_with(flags: [str]) -> (u64, u64, u64) needs { Rt } {
+    let r = (0u64, 0u64, 0u64)
+    assert with_flagged_isolate(flags) { iso =>
+        let young = iso.g(ISO_YOUNG_LIMIT)
+        r = (young, iso.g(ISO_MAX_HEAP) - young, iso.g(ISO_INITIAL_OLD_LIMIT))
+    }
+    r
+}
+test "heap limits: the flags" { provide { std.Unsafe } { provide { Sys } {
+    let mb = MB
+    assert with_flagged_isolate([]) { iso => assert iso.g(ISO_MAX_HEAP) == DEFAULT_MAX_HEAP && iso.g(ISO_YOUNG_LIMIT) == YOUNG_LIMIT && iso.g(ISO_INITIAL_OLD_LIMIT) == INITIAL_OLD_LIMIT }
+    assert limits_with(["--max-semi-space-size=1", "--max-old-space-size=64"]) == (mb, 64 * mb, 32 * mb)
+    // A semispace is rounded up to a power of two.
+    assert limits_with(["--max-semi-space-size=3", "--max-old-space-size=1000", "--initial-old-space-size=7"]) == (4 * mb, 1000 * mb, 7 * mb)
+    // 100 / 32 is 3.125 MB, three of which are the young generation: 10 MB. A third of that rounds up to 4 MB, and 12 MB are not old.
+    assert limits_with(["--max-heap-size=100"]) == (4 * mb, 88 * mb, 44 * mb)
+    assert limits_with(["--max-heap-size=100", "--max-old-space-size=52"]) == (16 * mb, 52 * mb, 26 * mb)
+    // Too small for a young generation of its own
+    assert limits_with(["--max-heap-size=1"]).1 == MIN_OLD_GENERATION_SIZE
+} } }
+test "heap limits: the young limit starts a minor collection" { provide { std.Unsafe } { provide { Sys } {
+    let collections: Vec<u64> = []
+    for size in [1u64, 8] {
+        assert with_flagged_isolate(["--max-semi-space-size=$size"]) { iso =>
+            for _ in 0..4000 { let _ = new_fixed_array(iso, 1000) }
+            collections.push(iso.g(ISO_MINOR_GCS) + iso.g(ISO_FULL_GCS))
+        }
+    }
+    // 32 MB. What is allocated between two collections also ends at the end of a linear area.
+    assert collections[0] >= 20 && collections[0] <= 34 && collections[1] >= 2 && collections[1] <= 4
+} } }
+test "heap limits: running into the limit" { provide { std.Unsafe, std.r#test.TrapChild } { provide { Sys } {
+    std.r#test.expect_trap_msg("Reached heap limit", || {
+        check(with_flagged_isolate(["--max-heap-size=24"], |iso| {
+            let list = RootList.new(iso)
+            for _ in 0..4000 { let _ = list.push(new_fixed_array(iso, 1000)) }
+        }), "never reached")
+    })
+    assert with_flagged_isolate(["--max-heap-size=48"]) { iso =>
+        let list = RootList.new(iso)
+        for _ in 0..4000 { let _ = list.push(new_fixed_array(iso, 1000)) }
+        list.release(iso)
+    }
+} } }
+
+/// What a minor collection does that looks at no native stack.
+fn minor(iso: Iso) needs { Rt } {
+    iso.s(ISO_SKIP_STACK, 1)
+    collect_garbage(iso, GC_MINOR)
+    iso.s(ISO_SKIP_STACK, 0)
+    verify_heap(iso, true)
+}
+test "young generation: old after the second minor collection" { provide { std.Unsafe } { provide { Sys } {
+    assert with_flagged_isolate(["--handle-weak-ref-weakly-in-minor-gc", "--verify-heap"]) { iso =>
+        let list = RootList.new(iso)
+        let _ = list.push(new_fixed_array(iso, 4))
+        let weak = new_weak_fixed_array(iso, 2)
+        let _ = list.push(weak)
+        minor(iso)
+        assert !is_marked(iso, list.get(0)) && !is_marked(iso, weak)
+        // One that is a collection younger, held by the older one.
+        fa_set(iso, list.get(0), 0, new_heap_number(iso, 1.5))
+        wfa_set(iso, weak, 0, fa_get(list.get(0), 0).weak())
+        minor(iso)
+        let number = fa_get(list.get(0), 0)
+        assert is_marked(iso, list.get(0)) && !is_marked(iso, number) && number_value(number) == 1.5
+        // It is still young, so without its holder it goes at a minor collection.
+        fa_set(iso, list.get(0), 0, SMI_ZERO)
+        minor(iso)
+        assert wfa_get(weak, 0).is_cleared()
+        // A young object that only an old one holds, through many collections
+        for i in 0..200u64 {
+            fa_set(iso, list.get(0), i % 4, new_heap_number(iso, i.to_f64()))
+            if i % 3 == 0 { minor(iso) }
+        }
+        for i in 196..200u64 { assert number_value(fa_get(list.get(0), i % 4)) == i.to_f64() }
+        collect_garbage(iso, GC_FULL)
+        verify_heap(iso, false)
+        minor(iso)
+        assert number_value(fa_get(list.get(0), 3)) == 199.0
+        list.release(iso)
+    }
+} } }
+test "young generation: a word on the native stack makes nothing old" { provide { std.Unsafe } { provide { Sys } {
+    assert with_flagged_isolate(["--handle-weak-ref-weakly-in-minor-gc", "--verify-heap"]) { iso =>
+        let v = new_fixed_array(iso, 3)
+        for _ in 0..4 { collect_garbage(iso, GC_MINOR) }
+        assert !is_marked(iso, v) && fa_len(v) == 3
+        let list = RootList.new(iso)
+        let _ = list.push(v)
+        collect_garbage(iso, GC_MINOR)
+        assert is_marked(iso, v)
+        list.release(iso)
+    }
+} } }

@@ -62,11 +62,15 @@
 - **Heap-free interfaces.** URI functions, number and BigInt parsing, JSON scanning and quoting work on slices and
   append to buffers. Whoever calls them flattens strings, throws the errors and allocates the results.
 - **The hash seed** is a value that the isolate owns, not a read-only root.
+- **Hashes of array indices are scrambled** (V8_ENABLE_SEEDED_ARRAY_INDEX_HASH, which V8's build leaves off). Without it the strings of consecutive
+  integers fill one run of the string table, and everything else that lands there probes for hundreds of slots: 800000 different `'key' + i` took
+  2 s instead of 0.5 s. The multipliers are those of the default secrets, as they are for all of the isolate's hashes. Generated code that reads the
+  index out of a hash field has to undo it (`decode_default_array_index_hash`).
 - **JSON.** `JSON.parse` always uses the iterative parser. The strings of preallocated numbers are made when they are first asked for.
 
 ## Strings, dates and regexps as builtins
-- **Intl is not ported** (todo). `toLocaleString` and its relatives give what Node gives for en-US, for Number, BigInt and Date, and only
-  without arguments that ask for something else: another locale or an option that needs Intl traps with "unimplemented". Temporal's
+- **Intl is not ported** (todo). `toLocaleString` and its relatives give what Node gives for en-US, for Number, BigInt and Date. They
+  ignore locales and options, also invalid ones, as a V8 built without Intl does. Temporal's
   `toLocaleString` is that of a V8 built without Intl, which is `toString`. `toLocaleLowerCase` and `toLocaleUpperCase` ignore Turkish,
   Azeri and Lithuanian rules.
 - **`localeCompare`** has no ICU. `src/strings/collation.blood` approximates the root collation: letters, accents, then case. Text outside Latin
@@ -161,7 +165,6 @@ Behaviour that is left out or done elsewhere:
 - Access checks know the security tokens of realms and the policies of `d8.test`'s objects. The functions of d8 themselves do not check their receiver.
 - An external string has a copy of its characters, which it owns, and no resource object. Strings in the young generation can be externalized.
 - With `--mock-arraybuffer-allocator` a big buffer has 64 KB, as in V8; `--multi-mapped-mock-allocator` is not there.
-- `gc({ type: 'minor' })` with `--handle-weak-ref-weakly-in-minor-gc` is a full collection.
 
 ## Bytecode compiler (`src/interpreter/bytecode_*`, `src/codegen/compiler.blood`)
 
@@ -193,8 +196,10 @@ Behaviour that is left out or done elsewhere:
   is found in a list on the side, not in the native context, and is never freed.
 - The collector cannot post a task. The cleanup task of finalization registries is posted before the next task is added and right after
   a task ran, before its microtasks, which gives the order that V8 has with a platform that posts during the collection.
-- A minor collection keeps what survived one collection; V8 needs two. With --handle-weak-ref-weakly-in-minor-gc d8's minor
-  collection is a full one.
+- A minor collection keeps what survived one collection; V8 needs two. With --handle-weak-ref-weakly-in-minor-gc, with which scripts can
+  tell the difference, it takes two here as well (`age_survivors` in `src/heap/gc.blood`).
+- The heap's limits come from V8's flags by V8's rules (`src/heap/configure.blood`), but the size of a semispace is only how much is allocated between two
+  minor collections. It does not grow by itself: 16 MB unless a flag says otherwise. `--min-semi-space-size` and `--min-old-space-size` do nothing.
 - All waiters of `Atomics.wait` and `Atomics.waitAsync` in the process are in one list in the order in which they came; V8 has a list for each location.
   Isolates share the state of the process by the address of a block, which a new isolate gets from the one that made it.
 - Builtins that V8 has twice (C++ and Torque, or fast and slow path with the same result) are here once.

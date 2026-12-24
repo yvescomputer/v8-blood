@@ -1,0 +1,62 @@
+/// Defects that were found by running programs, each with the case that showed it.
+namespace v8
+
+test "a map or set has a maximum size" { provide { std.Unsafe } { provide { Sys } {
+    // OrderedHashTable::MaxCapacity: 2 to the 24th for both, where V8 stops too
+    for width in [SET_ENTRY, MAP_ENTRY] { assert oht_max_capacity(width) >= 0x100_0000 && oht_max_capacity(width) < 0x200_0000 }
+    assert with_realm(0) { iso =>
+        assert thrown(iso, try new_ordered_table(iso, R_ORDERED_HASH_MAP_MAP, MAP_ENTRY, 0x100_0001)) == "RangeError: Map maximum size exceeded"
+        assert thrown(iso, try new_ordered_table(iso, R_ORDERED_HASH_SET_MAP, SET_ENTRY, 0x100_0001)) == "RangeError: Set maximum size exceeded"
+    }
+} } }
+/// The slots that finding each string of the table looks at, all in all
+@overflow(wrap)
+fn string_table_probes(iso: Iso) -> u64 needs { Rt } {
+    let table = iso.g(ISO_STRING_TABLE)
+    let mask = iso.g(ISO_STRING_TABLE_CAPACITY) - 1
+    let probes: u64 = 0
+    for i in 0..mask + 1 {
+        let s = Val { bits: ld(table + i * 8) }
+        if s.is_smi() { continue }
+        let e = (s.u32_at(NAME_RAW_HASH_FIELD) >> 2).to_u64() & mask
+        let count: u64 = 1
+        while e != i {
+            e = (e + count) & mask
+            count += 1
+        }
+        probes += count
+    }
+    probes
+}
+test "consecutive indices as strings do not fill runs of the string table" { provide { std.Unsafe } { provide { Sys } {
+    assert with_realm(0) { iso =>
+        let list = RootList.new(iso)
+        for i in 100_000..160_000u64 {
+            let _ = list.push(intern(iso, "$i"))
+            let _ = list.push(intern(iso, "key$i"))
+        }
+        let n = string_table_count(iso)
+        assert n > 120_000 && string_table_probes(iso) < n * 2
+        list.release(iso)
+    }
+} } }
+test "messages and arguments of the runtime without Intl" { provide { std.Unsafe } { provide { Sys } {
+    let cases = [
+        // The key of a failed store is left out when it would take a call to know it.
+        ("var u = void 0; u[[1]] = 1", "throws TypeError: Cannot set properties of undefined"),
+        ("var u = null; u[{}] = 1", "throws TypeError: Cannot set properties of null (setting '#<Object>')"),
+        ("var u = void 0; u.a = 1", "throws TypeError: Cannot set properties of undefined (setting 'a')"),
+        ("var u = void 0; u[7] = 1", "throws TypeError: Cannot set properties of undefined (setting '7')"),
+        ("var u = void 0; u[Symbol('q')] = 1", "throws TypeError: Cannot set properties of undefined (setting 'Symbol(q)')"),
+        // Without Intl, V8 looks at neither the locales nor the options.
+        ("(1234.5).toLocaleString('de-DE', { style: 'currency', get currency() { throw 1 } })", "\"1,234.5\""),
+        ("123n.toLocaleString('not a locale')", "\"123\""),
+        ("['a'.localeCompare('b', 'de', { numeric: true }), 'b'.localeCompare('a', '-----'), 'a'.localeCompare('a', null)]", "[-1, 1, 0]"),
+        ("[new Date(NaN).toLocaleString('de'), new Date(NaN).toLocaleDateString([], {}), new Date(NaN).toLocaleTimeString(null, 5)]", "[\"Invalid Date\", \"Invalid Date\", \"Invalid Date\"]"),
+        ("new Date(2020, 1, 3).toLocaleDateString('en-US', { weekday: 'long' }) === new Date(2020, 1, 3).toLocaleDateString()", "true"),
+        ("[1234.5, 2].toLocaleString('de', {}) + new Uint8Array([1]).toLocaleString('de', 1)", "\"1,234.5,21\""),
+        ("['I'.toLocaleLowerCase('tr'), 'i'.toLocaleUpperCase('-----')]", "[\"i\", \"I\"]"),
+    ]
+    assert with_realm(0) { iso => assert count_failures(iso, cases) == 0 }
+    assert with_realm(97) { iso => assert count_failures(iso, cases) == 0 }
+} } }

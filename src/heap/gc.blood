@@ -32,30 +32,70 @@ fn perform_gc(iso: Iso, sp: u64) needs { Rt } {
     let verify = iso.g(ISO_VERIFY_HEAP) != 0
     if verify { verify_heap(iso, !full) }
     iso.s(ISO_IN_GC, 1)
+    // V8's scavenger promotes what survives twice. Here once is enough, except with this flag, with which scripts can tell the difference.
+    let ages = !full && flag(iso, FLAG_HANDLE_WEAK_REF_WEAKLY_IN_MINOR_GC)
+    iso.s(ISO_COUNTS_AGES, if ages { 1 } else { 0 })
     if full {
         clear_mark_bits(iso)
         clear_remembered_set(iso)
+        forget_ages(iso)
         iso.s(ISO_FULL_GCS, iso.g(ISO_FULL_GCS) + 1)
     } else {
         mark_from_remembered_set(iso)
         iso.s(ISO_MINOR_GCS, iso.g(ISO_MINOR_GCS) + 1)
     }
     mark_roots(iso)
+    let certain = std.u64.MAX
+    if ages {
+        // V8's scavenger does not look at the native stack: a word there keeps an object, but does not make it old.
+        mark_transitive_closure(iso)
+        certain = rv_len(iso.addr + ISO_SURVIVORS)
+    }
     if iso.g(ISO_SKIP_STACK) == 0 { mark_from_stack(iso, sp) }
     mark_transitive_closure(iso)
     clear_non_live_references(iso)
     clear_stub_caches(iso)
-    clear_remembered_set(iso)
+    if !ages { clear_remembered_set(iso) }
     sweep(iso, full)
+    if ages { age_survivors(iso, certain) }
     iso.s(ISO_GC_EPOCH, iso.g(ISO_GC_EPOCH) + 1)
     iso.s(ISO_YOUNG_BYTES, 0)
-    if full {
-        // MemoryController::BoundAllocationLimit with a fixed growing factor of 2: V8 derives it from mutator and collector speed.
-        let live = iso.g(ISO_LIVE_BYTES) + iso.g(ISO_EXTERNAL_BYTES)
-        iso.s(ISO_OLD_LIMIT, if live * 2 > INITIAL_OLD_LIMIT { live * 2 } else { INITIAL_OLD_LIMIT })
-    }
+    if full { iso.s(ISO_OLD_LIMIT, next_old_limit(iso)) }
     iso.s(ISO_IN_GC, 0)
     if verify { verify_heap(iso, false) }
+}
+
+const ISO_COUNTS_AGES: u64 = ISO_HEAP_MORE
+/// What the running minor collection has marked, and the objects that have their bit in AGE_BITS: vectors of words.
+const ISO_SURVIVORS: u64 = ISO_HEAP_MORE + 8
+const ISO_AGED: u64 = ISO_HEAP_MORE + 32
+
+/// The semispace copy of V8's Scavenger::PromotingAllocation: an object that has survived its first minor collection stays young, the second
+/// makes it old. Being young means not being marked. Old objects stay in the remembered set from then on, whether or not they still point
+/// to young ones; the next full collection empties it. Survivors from `certain` on were found through the native stack only and stay young.
+fn age_survivors(iso: Iso, certain: u64) needs { Rt } {
+    let survivors = iso.addr + ISO_SURVIVORS
+    let n: u64 = 0
+    for i in 0..rv_len(survivors) {
+        let v = Val { bits: rv_get(survivors, i) }
+        if i < certain && has_bit(iso, AGE_BITS, v) { remember(iso, v) } else {
+            rv_set(survivors, n, v.bits)
+            n += 1
+        }
+    }
+    forget_ages(iso)
+    st(survivors + 8, n)
+    while rv_len(survivors) != 0 {
+        let v = Val { bits: rv_pop(survivors) }
+        let _ = try_set_bit(iso, AGE_BITS, v)
+        clear_bit(iso, 0, v)
+        st(pm(iso, page_of(iso, v.addr())) + PM_YOUNG, 1)
+        rv_push(iso.addr + ISO_AGED, v.bits)
+    }
+}
+fn forget_ages(iso: Iso) needs { Rt } {
+    let aged = iso.addr + ISO_AGED
+    while rv_len(aged) != 0 { clear_bit(iso, AGE_BITS, Val { bits: rv_pop(aged) }) }
 }
 
 fn clear_mark_bits(iso: Iso) needs { std.Unsafe } {
@@ -378,6 +418,8 @@ pub fn free_heap(iso: Iso) needs { Rt } {
         rv_free(rv_get(lists, i))
         let _ = Sys.munmap(rv_get(lists, i), 4096)
     }
+    rv_free(iso.addr + ISO_SURVIVORS)
+    rv_free(iso.addr + ISO_AGED)
     let v = iso.addr + ISO_WORKLIST
     while v <= stores {
         rv_free(v)
