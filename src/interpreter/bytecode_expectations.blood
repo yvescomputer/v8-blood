@@ -61,9 +61,9 @@ fn quoted(iso: v8.Iso, s: v8.Val) -> str needs { v8.Rt } {
     for i in 0..v8.str_len(s) {
         let c = v8.char_at(s, i).to_u32()
         out.push(match c {
-            10 => "\\n", 13 => "\\r", 9 => "\\t", 34 => "\\\"", 92 => "\\\\",
+            10 => "\\n", 13 => "\\r", 9 => "\\t", 34 => "\\\"",
             _ => {
-                if c >= 32 && c < 127 { std.text.from_scalar(c) } else {
+                if c >= 32 && c < 127 && c != 92 { std.text.from_scalar(c) } else {
                     let hex = v8.base.to_hex(c.to_u64())
                     let zeros = ""
                     for _ in hex.len()..4 { zeros.push("0") }
@@ -162,33 +162,34 @@ pub fn bytecode_array_lines(iso: v8.Iso, a: v8.Val) -> Vec<str> needs { v8.Rt } 
 }
 
 /// The outermost function of a script with this name
-fn find_function(iso: v8.Iso, script: v8.Val, name: str) -> v8.Val needs { v8.Rt } {
+fn find_function(iso: v8.Iso, script: v8.Val, name: str) -> Option<v8.Val> needs { v8.Rt } {
     let infos = script.f(v8.SCRIPT_INFOS)
     for i in 0..v8.fa_len(infos) {
         let m = v8.wfa_get(infos, i)
-        if m.is_weak() && v8.has_type(m.val(), v8.SHARED_FUNCTION_INFO_TYPE) && v8.string_text(iso, v8.sfi_name(iso, m.val())) == name { return m.val() }
+        if m.is_weak() && v8.has_type(m.val(), v8.SHARED_FUNCTION_INFO_TYPE) && v8.string_text(iso, v8.sfi_name(iso, m.val())) == name { return .Some(m.val()) }
     }
-    v8.fatal<v8.Val>("no function $name")
+    .None
 }
 fn compile_case(iso: v8.Iso, o: Options, snippet: str) -> Vec<str> needs { v8.Rt } {
     let source = if o.wrap { "function ${o.name}() {$snippet}\n${o.name}();" } else { snippet.clone() }
-    let details = v8.new_script_details(v8.NO_VAL)
-    if o.module { details.origin_options = v8.ORIGIN_IS_MODULE }
-    let compiled = try v8.compile_script(iso, v8.new_string(iso, source), details, false)
-    if compiled is .Ok(top) {
-        let shared = top
-        if o.print_callee {
-            let native = v8.native_context(iso)
-            let f = v8.new_js_function(iso, top, native)
-            if (try v8.call(iso, f, v8.ctx_get(native, v8.NC_GLOBAL_PROXY), [])) is .Ok(g) { shared = v8.function_shared(g) }
-        } else if !o.top_level { shared = find_function(iso, top.f(v8.SHARED_FUNCTION_INFO_SCRIPT), o.name) }
-        return bytecode_array_lines(iso, v8.sfi_data(shared))
-    }
+    let r = try { case_function(iso, o, source)? }
+    if r is .Ok(shared) { return bytecode_array_lines(iso, v8.sfi_data(shared)) }
     let e = iso.root(v8.R_PENDING_EXCEPTION)
     v8.clear_exception(iso)
     ["threw ${v8.string_text(iso, v8.no_side_effects_to_string(iso, e))}"]
 }
-
+/// The function of a case. V8 runs the script and takes the global function; one that can be found by its name does not need that.
+fn case_function(iso: v8.Iso, o: Options, source: str) -> v8.Val needs { v8.Rt } fails { v8.JsThrow } {
+    let details = v8.new_script_details(v8.NO_VAL)
+    if o.module { details.origin_options = v8.ORIGIN_IS_MODULE }
+    let top = v8.compile_script(iso, v8.new_string(iso, source), details, false)?
+    if o.top_level || o.module { return top }
+    if !o.print_callee { if find_function(iso, top.f(v8.SHARED_FUNCTION_INFO_SCRIPT), o.name) is .Some(f) { return f } }
+    let native = v8.native_context(iso)
+    let global = v8.ctx_get(native, v8.NC_GLOBAL_PROXY)
+    let r = v8.call(iso, v8.new_js_function(iso, top, native), global, [])?
+    v8.function_shared(if o.print_callee { r } else { v8.get_property(iso, global, v8.key_of_name(iso, v8.new_string(iso, o.name)))? })
+}
 /// The golden files are read by `main`, which may not touch memory by address. The rest starts behind a C function, which may.
 extern service Runner {
     fn run(text: [u8], name: [u8], options: u64) -> u64 = "v8b_run_golden";
