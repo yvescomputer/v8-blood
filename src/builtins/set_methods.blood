@@ -1,0 +1,260 @@
+/// The methods that combine a set with another collection: union, intersection, difference and so on.
+/// Port of V8 src/builtins/collections.tq and src/builtins/set-{difference,intersection,is-disjoint-from,is-subset-of,is-superset-of,
+/// symmetric-difference,union}.tq
+///
+/// With another Set or Map whose "has" and "keys" are the original ones, the methods read its table instead of calling anything.
+namespace v8
+
+/// The function data of the builtins MapPrototypeKeys and SetPrototypeValues
+pub const ISO_MAP_KEYS_BUILTIN: u64 = 984
+pub const ISO_SET_VALUES_BUILTIN: u64 = 992
+
+/// SetRecord
+@derive(Copy)
+struct SetRecord { object: Val, size: f64, has: Val, keys: Val }
+
+/// GetSetRecord
+fn get_set_record(iso: Iso, o: Val, method: str) -> SetRecord needs { Rt } fails { JsThrow } {
+    if !is_js_receiver(o) { return type_error<SetRecord>(iso, .ArgumentIsNonObject, [new_string(iso, method)])? }
+    let raw = get_named(iso, o, iso.root(R_SIZE_STRING))?
+    let size = number_value(to_number(iso, raw)?)
+    if std.f64.is_nan(size) { return type_error<SetRecord>(iso, .SizeIsNaN, [])? }
+    size = std.f64.trunc(size)
+    if size < 0.0 { return range_error<SetRecord>(iso, .InvalidSizeValue, [new_number(iso, size)])? }
+    let has = get_named(iso, o, iso.root(R_HAS_STRING))?
+    if !is_callable(has) { return throw_called_non_callable<SetRecord>(iso, iso.root(R_HAS_STRING))? }
+    let keys = get_named(iso, o, iso.root(R_KEYS_STRING))?
+    if !is_callable(keys) { return throw_called_non_callable<SetRecord>(iso, iso.root(R_KEYS_STRING))? }
+    SetRecord { object: o, size: size, has: has, keys: keys }
+}
+/// GetKeysIterator
+fn get_keys_iterator(iso: Iso, r: SetRecord) -> IteratorRecord needs { Rt } fails { JsThrow } {
+    let it = call(iso, r.keys, r.object, [])?
+    if !is_js_receiver(it) { return type_error<IteratorRecord>(iso, .KeysMethodInvalid, [])? }
+    let next = get_named(iso, it, iso.root(R_NEXT_STRING))?
+    if !is_callable(next) { return throw_called_non_callable<IteratorRecord>(iso, iso.root(R_NEXT_STRING))? }
+    IteratorRecord { object: it, next: next }
+}
+/// The set that is the receiver, after its check, and the record of the argument
+fn set_operands(iso: Iso, a: Args, method: str) -> (Val, SetRecord) needs { Rt } fails { JsThrow } {
+    let s = receiver_of_type(iso, a, JS_SET_TYPE, method)?
+    let r = get_set_record(iso, a.arg(iso, 0), method)?
+    (s, r)
+}
+/// JSSetWithNoCustomIteration and CheckSetRecordHasJSSetMethods, or the same for a map: whether the fast path can be taken
+fn has_original_methods(iso: Iso, r: SetRecord) -> bool needs { std.Unsafe } {
+    if has_type(r.object, JS_SET_TYPE) { return is_protector_intact(iso, R_SET_ITERATOR_PROTECTOR) && is_builtin_with(r.keys, Val { bits: iso.g(ISO_SET_VALUES_BUILTIN) }) && is_builtin_with(r.has, builtin_data(nc(iso, NC_SET_HAS))) }
+    has_type(r.object, JS_MAP_TYPE) && is_protector_intact(iso, R_MAP_ITERATOR_PROTECTOR) && is_builtin_with(r.keys, Val { bits: iso.g(ISO_MAP_KEYS_BUILTIN) }) && is_builtin_with(r.has, builtin_data(nc(iso, NC_MAP_HAS)))
+}
+/// What tells the builtin of a function: the same in every realm
+pub fn builtin_data(f: Val) -> Val needs { std.Unsafe } { f.f(JS_FUNCTION_SHARED_FUNCTION_INFO).f(SHARED_FUNCTION_INFO_UNTRUSTED_FUNCTION_DATA) }
+fn is_builtin_with(f: Val, data: Val) -> bool needs { std.Unsafe } { is_js_function(f) && builtin_data(f) == data }
+
+/// UnmodifiedOrderedHashSetIterator and UnmodifiedOrderedHashMapIterator: the keys of a table in order, while nothing changes it
+struct KeyCursor { table: Val, is_set: bool, at: u64 }
+fn keys_of(c: Val) -> KeyCursor needs { std.Unsafe } { KeyCursor { table: collection_table(c), is_set: has_type(c, JS_SET_TYPE), at: 0 } }
+/// The next key, or NO_VAL
+fn KeyCursor.next(mut c: KeyCursor, iso: Iso) -> Val needs { std.Unsafe } {
+    while c.at < oht_used(c.table) {
+        let key = if c.is_set { ordered_set_key(c.table, c.at) } else { ordered_map_key(c.table, c.at) }
+        c.at += 1
+        if key != iso.root(R_HASH_TABLE_HOLE_VALUE) { return key }
+    }
+    NO_VAL
+}
+/// Whether membership in the collection `in_` of every key of `c` is `wanted`
+fn all_keys_are(iso: Iso, c: Val, in_: Val, wanted: bool) -> bool needs { Rt } {
+    let keys = keys_of(c)
+    while true {
+        let key = keys.next(iso)
+        if key == NO_VAL { break }
+        if js_collection_has(iso, in_, key) != wanted { return false }
+    }
+    true
+}
+/// The keys of the receiver, for the slow paths: what they call may change the set, which the iterator follows.
+fn set_iterator(iso: Iso, table: Val) -> Val needs { Rt } { new_collection_iterator(iso, nc(iso, NC_SET_VALUE_ITERATOR_MAP), table, 0) }
+/// The next key of `set_iterator`, or NO_VAL
+fn next_key(iso: Iso, it: Val) -> Val needs { Rt } {
+    if !collection_iterator_has_more(iso, it) { return NO_VAL }
+    let key = collection_iterator_key(iso, it)
+    collection_iterator_move_next(it)
+    key
+}
+fn other_has(iso: Iso, r: SetRecord, key: Val) -> bool needs { Rt } fails { JsThrow } { boolean_value(iso, call(iso, r.has, r.object, [key])?) }
+/// CloneFixedArray of a set's table
+fn clone_set_table(iso: Iso, t: Val) -> Val needs { Rt } {
+    let n = fa_len(t)
+    let to = new_tagged_array(iso, R_ORDERED_HASH_SET_MAP, n, iso.undefined())
+    for i in 0..n { fa_set(iso, to, i, fa_get(t, i)) }
+    to
+}
+fn new_set_with_table(iso: Iso, t: Val) -> Val needs { Rt } {
+    let s = new_js_object_from_map(iso, nc(iso, NC_JS_SET_MAP))
+    store_field(iso, s, JS_COLLECTION_TABLE, t)
+    s
+}
+fn set_len(s: Val) -> f64 needs { std.Unsafe } { js_collection_size(s).to_f64() }
+
+/// SetPrototypeDifference
+fn set_difference(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let (s, r) = set_operands(iso, a, "Set.prototype.difference")?
+    let result = clone_set_table(iso, collection_table(s))
+    if has_original_methods(iso, r) {
+        if set_len(s) <= set_len(r.object) {
+            let keys = keys_of(s)
+            while true {
+                let key = keys.next(iso)
+                if key == NO_VAL { break }
+                if js_collection_has(iso, r.object, key) { let _ = oht_delete(iso, result, key) }
+            }
+        } else {
+            let keys = keys_of(r.object)
+            while true {
+                let key = keys.next(iso)
+                if key == NO_VAL { break }
+                let _ = oht_delete(iso, result, key)
+            }
+        }
+    } else if set_len(s) <= r.size {
+        let it = set_iterator(iso, result)
+        while true {
+            let key = next_key(iso, it)
+            if key == NO_VAL { break }
+            if other_has(iso, r, key)? { let _ = oht_delete(iso, result, key) }
+        }
+    } else {
+        let keys = get_keys_iterator(iso, r)?
+        while true {
+            let v = iterator_step_value(iso, keys)?
+            if v == NO_VAL { break }
+            let _ = oht_delete(iso, result, collection_key(iso, v))
+        }
+    }
+    new_set_with_table(iso, oht_shrink(iso, result))
+}
+/// SetPrototypeIntersection
+fn set_intersection(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let (s, r) = set_operands(iso, a, "Set.prototype.intersection")?
+    let result = new_ordered_hash_set(iso)
+    if has_original_methods(iso, r) {
+        let (small, large) = if set_len(s) <= set_len(r.object) { (s, r.object) } else { (r.object, s) }
+        let keys = keys_of(small)
+        while true {
+            let key = keys.next(iso)
+            if key == NO_VAL { break }
+            if js_collection_has(iso, large, key) { result = ordered_set_add(iso, result, key)? }
+        }
+    } else if set_len(s) <= r.size {
+        let it = set_iterator(iso, collection_table(s))
+        while true {
+            let key = next_key(iso, it)
+            if key == NO_VAL { break }
+            if other_has(iso, r, key)? { result = ordered_set_add(iso, result, key)? }
+        }
+    } else {
+        let keys = get_keys_iterator(iso, r)?
+        while true {
+            let v = iterator_step_value(iso, keys)?
+            if v == NO_VAL { break }
+            if js_collection_has(iso, s, v) { result = ordered_set_add(iso, result, collection_key(iso, v))? }
+        }
+    }
+    new_set_with_table(iso, result)
+}
+/// SetPrototypeIsDisjointFrom
+fn set_is_disjoint_from(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let (s, r) = set_operands(iso, a, "Set.prototype.isDisjointFrom")?
+    if has_original_methods(iso, r) {
+        let (small, large) = if set_len(s) <= set_len(r.object) { (s, r.object) } else { (r.object, s) }
+        return iso.boolean(all_keys_are(iso, small, large, false))
+    }
+    if set_len(s) <= r.size {
+        let it = set_iterator(iso, collection_table(s))
+        while true {
+            let key = next_key(iso, it)
+            if key == NO_VAL { break }
+            if other_has(iso, r, key)? { return iso.boolean(false) }
+        }
+        return iso.boolean(true)
+    }
+    set_against_keys(iso, s, r, false)?
+}
+/// Whether membership in `s` of every key of the other collection is `wanted`. At the first that differs the iterator is closed.
+fn set_against_keys(iso: Iso, s: Val, r: SetRecord, wanted: bool) -> Val needs { Rt } fails { JsThrow } {
+    let keys = get_keys_iterator(iso, r)?
+    while true {
+        let v = iterator_step_value(iso, keys)?
+        if v == NO_VAL { break }
+        if js_collection_has(iso, s, v) != wanted {
+            iterator_close(iso, keys.object)?
+            return iso.boolean(false)
+        }
+    }
+    iso.boolean(true)
+}
+/// SetPrototypeIsSubsetOf
+fn set_is_subset_of(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let (s, r) = set_operands(iso, a, "Set.prototype.isSubsetOf")?
+    if set_len(s) > r.size { return iso.boolean(false) }
+    if has_original_methods(iso, r) { return iso.boolean(all_keys_are(iso, s, r.object, true)) }
+    let it = set_iterator(iso, collection_table(s))
+    while true {
+        let key = next_key(iso, it)
+        if key == NO_VAL { break }
+        if !other_has(iso, r, key)? { return iso.boolean(false) }
+    }
+    iso.boolean(true)
+}
+/// SetPrototypeIsSupersetOf
+fn set_is_superset_of(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let (s, r) = set_operands(iso, a, "Set.prototype.isSupersetOf")?
+    if set_len(s) < r.size { return iso.boolean(false) }
+    if has_original_methods(iso, r) { return iso.boolean(all_keys_are(iso, r.object, s, true)) }
+    set_against_keys(iso, s, r, true)?
+}
+/// SetPrototypeSymmetricDifference
+fn set_symmetric_difference(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let (s, r) = set_operands(iso, a, "Set.prototype.symmetricDifference")?
+    // V8 gets the iterator even for the fast path.
+    let keys = get_keys_iterator(iso, r)?
+    let result = clone_set_table(iso, collection_table(s))
+    if has_original_methods(iso, r) {
+        let keys = keys_of(r.object)
+        while true {
+            let key = keys.next(iso)
+            if key == NO_VAL { break }
+            if !oht_delete(iso, result, key) { result = ordered_set_add(iso, result, key)? }
+        }
+    } else {
+        while true {
+            let v = iterator_step_value(iso, keys)?
+            if v == NO_VAL { break }
+            let key = collection_key(iso, v)
+            if js_collection_has(iso, s, key) { let _ = oht_delete(iso, result, key) } else { result = ordered_set_add(iso, result, key)? }
+        }
+    }
+    new_set_with_table(iso, oht_shrink(iso, result))
+}
+/// SetPrototypeUnion
+fn set_union(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let (s, r) = set_operands(iso, a, "Set.prototype.union")?
+    if has_original_methods(iso, r) {
+        let result = clone_set_table(iso, collection_table(s))
+        let keys = keys_of(r.object)
+        while true {
+            let key = keys.next(iso)
+            if key == NO_VAL { break }
+            result = ordered_set_add(iso, result, key)?
+        }
+        return new_set_with_table(iso, result)
+    }
+    let keys = get_keys_iterator(iso, r)?
+    let result = clone_set_table(iso, collection_table(s))
+    while true {
+        let v = iterator_step_value(iso, keys)?
+        if v == NO_VAL { break }
+        result = ordered_set_add(iso, result, collection_key(iso, v))?
+    }
+    new_set_with_table(iso, result)
+}

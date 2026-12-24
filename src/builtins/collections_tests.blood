@@ -1,0 +1,174 @@
+/// Tests of Map, Set, WeakMap and WeakSet by native calls. The expected values are those of Node 26 for the same JavaScript.
+namespace v8
+
+fn collection_of(iso: Iso, slot: u64, entries: Val) -> Val needs { Rt } fails { JsThrow } { construct(iso, nc(iso, slot), [entries], nc(iso, slot))? }
+fn smi_array(iso: Iso, values: [i32]) -> Val needs { Rt } {
+    let a = new_js_array(iso, PACKED_ELEMENTS, 0, 0)
+    for v in values { let _ = no_throw(iso, try array_push(iso, a, [smi(v)])) }
+    a
+}
+fn set_of(iso: Iso, values: [i32]) -> Val needs { Rt } { no_throw(iso, try collection_of(iso, NC_JS_SET_FUN, smi_array(iso, values))) }
+fn pair(iso: Iso, a: Val, b: Val) -> Val needs { Rt } { js_array_from(iso, [a, b]) }
+/// What the iterator that `method` returns gives, joined with commas
+fn listed(iso: Iso, c: Val, method: str) -> str needs { Rt } {
+    let it = no_throw(iso, try invoke(iso, c, method, []))
+    let s = ""
+    while true {
+        let r = no_throw(iso, try invoke(iso, it, "next", []))
+        if look(iso, r, "done") == iso.boolean(true) { break }
+        let v = look(iso, r, "value")
+        let t = if has_type(v, JS_ARRAY_TYPE) { "${text_of(iso, element(iso, v, 0))}=${text_of(iso, element(iso, v, 1))}" } else { text_of(iso, v) }
+        s = if s == "" { t } else { "$s,$t" }
+    }
+    s
+}
+
+test "collections: maps" { provide { std.Unsafe } { provide { Sys } {
+    assert with_realm(5) { iso =>
+        let nan = new_heap_number(iso, std.f64.NAN)
+        let entries = js_array_from(iso, [pair(iso, smi(1), str(iso, "a")), pair(iso, smi(2), str(iso, "b")), pair(iso, nan, str(iso, "n")), pair(iso, new_heap_number(iso, -0.0), str(iso, "z"))])
+        let m = no_throw(iso, try collection_of(iso, NC_JS_MAP_FUN, entries))
+        assert listed(iso, m, "entries") == "1=a,2=b,NaN=n,0=z" && look(iso, m, "size") == smi(4)
+        assert collection_iterator_key(iso, new_collection_iterator(iso, nc(iso, NC_MAP_KEY_ITERATOR_MAP), collection_table(m), 3)) == SMI_ZERO
+        assert text_of(iso, no_throw(iso, try invoke(iso, m, "get", [new_heap_number(iso, std.f64.NAN)]))) == "n"
+        assert no_throw(iso, try invoke(iso, m, "delete", [smi(2)])) == iso.boolean(true) && no_throw(iso, try invoke(iso, m, "delete", [smi(2)])) == iso.boolean(false)
+        assert listed(iso, m, "values") == "a,n,z"
+        assert no_throw(iso, try invoke(iso, m, "getOrInsert", [smi(1), smi(7)])) != smi(7) && no_throw(iso, try invoke(iso, m, "getOrInsert", [smi(8), smi(7)])) == smi(7)
+        let log = new_log(iso)
+        assert no_throw(iso, try invoke(iso, m, "getOrInsertComputed", [new_heap_number(iso, -0.0), log_as(iso, log, "no")])) == element(iso, element(iso, entries, 3), 1)
+        assert no_throw(iso, try invoke(iso, m, "getOrInsertComputed", [smi(5), log_and_give(iso, log, "c", smi(6), false)])) == smi(6)
+        assert drained(iso, log) == "c:5" && listed(iso, m, "entries") == "1=a,NaN=n,0=z,8=7,5=6"
+        // A slow start: the entries come from an iterator, and "set" is looked up.
+        assert listed(iso, no_throw(iso, try collection_of(iso, NC_JS_MAP_FUN, iterable_of(iso, log, [pair(iso, smi(3), smi(4))]))), "entries") == "3=4"
+        assert thrown(iso, try collection_of(iso, NC_JS_MAP_FUN, iterable_of(iso, log, [smi(3)]))) == "TypeError: Iterator value 3 is not an entry object" && drained(iso, log) == "closed"
+        let groups = no_throw(iso, try invoke(iso, nc(iso, NC_JS_MAP_FUN), "groupBy", [smi_array(iso, [4, 5, 6]), log_and_give(iso, log, "g", smi(1), false)]))
+        assert drained(iso, log) == "g:4 g:5 g:6" && look(iso, groups, "size") == smi(1) && element(iso, no_throw(iso, try invoke(iso, groups, "get", [smi(1)])), 2) == smi(6)
+    }
+} } }
+
+/// forEach callback: deletes 2 and adds 9 at 1; clears and adds 5 at 9.
+fn meddle(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let m = a.arg(iso, 2)
+    write_log(iso, look(iso, a.target(), "log"), "${text_of(iso, a.arg(iso, 1))}${text_of(iso, a.arg(iso, 0))}")
+    if a.arg(iso, 1) == smi(1) {
+        let _ = invoke(iso, m, "delete", [smi(2)])?
+        for i in 9i32..40 { let _ = invoke(iso, m, "set", [smi(i), smi(0)])? }
+    }
+    if a.arg(iso, 1) == smi(9) {
+        let _ = invoke(iso, m, "clear", [])?
+        let _ = invoke(iso, m, "set", [smi(5), smi(6)])?
+    }
+    iso.undefined()
+}
+test "collections: forEach follows changes" { provide { std.Unsafe } { provide { Sys } {
+    assert with_realm(5) { iso =>
+        let log = new_log(iso)
+        let f = create_builtin_function(iso, str(iso, "meddle"), Sys.entry(entry_id(), |i, a| js(i, try meddle(i, a))), 3, false)
+        put(iso, f, "log", log)
+        let m = no_throw(iso, try collection_of(iso, NC_JS_MAP_FUN, js_array_from(iso, [pair(iso, smi(1), smi(1)), pair(iso, smi(2), smi(2)), pair(iso, smi(3), smi(3))])))
+        let _ = no_throw(iso, try invoke(iso, m, "forEach", [f]))
+        assert drained(iso, log) == "11 33 90 56"
+    }
+} } }
+
+/// A set-like object with the methods "has" and "keys", which log what is asked
+fn set_like(iso: Iso, log: Val, values: [i32]) -> Val needs { Rt } {
+    let o = new_object(iso)
+    put(iso, o, "log", log)
+    put(iso, o, "size", smi_u(values.len()))
+    put(iso, o, "set", set_of(iso, values))
+    put(iso, o, "has", create_builtin_function(iso, str(iso, "has"), Sys.entry(entry_id(), |i, a| js(i, try set_like_has(i, a))), 1, true))
+    put(iso, o, "keys", create_builtin_function(iso, str(iso, "keys"), Sys.entry(entry_id(), |i, a| js(i, try set_like_keys(i, a))), 0, true))
+    o
+}
+fn set_like_has(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    write_log(iso, look(iso, a.receiver(), "log"), "h${text_of(iso, a.arg(iso, 0))}")
+    invoke(iso, look(iso, a.receiver(), "set"), "has", [a.arg(iso, 0)])?
+}
+fn set_like_keys(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    write_log(iso, look(iso, a.receiver(), "log"), "k")
+    invoke(iso, look(iso, a.receiver(), "set"), "values", [])?
+}
+
+test "collections: methods that combine sets" { provide { std.Unsafe } { provide { Sys } {
+    assert with_realm(11) { iso =>
+        let log = new_log(iso)
+        let others = RootList.new(iso)
+        let _ = others.push(set_of(iso, [3, 1, 4]))
+        let _ = others.push(set_of(iso, [1, 3, 5, 6]))
+        let _ = others.push(no_throw(iso, try collection_of(iso, NC_JS_MAP_FUN, js_array_from(iso, [pair(iso, smi(4), smi(0)), pair(iso, smi(3), smi(0))]))))
+        let _ = others.push(set_like(iso, log, [4, 3]))
+        let _ = others.push(set_like(iso, log, [1, 3, 4, 5]))
+        let _ = others.push(set_of(iso, []))
+        let expected = [
+            ("union", "1,2,3,4 | 1,2,3,4,5,6 | 1,2,3,4 | 1,2,3,4 | 1,2,3,4,5 | 1,2,3,4", "k k"),
+            ("intersection", "3,1,4 | 1,3 | 4,3 | 4,3 | 1,3,4 | ", "k h1 h2 h3 h4"),
+            ("difference", "2 | 2,4 | 1,2 | 1,2 | 2 | 1,2,3,4", "k h1 h2 h3 h4"),
+            ("symmetricDifference", "2 | 2,4,5,6 | 1,2 | 1,2 | 2,5 | 1,2,3,4", "k k"),
+            ("isSubsetOf", "false | false | false | false | false | false", "h1 h2"),
+            ("isSupersetOf", "true | false | true | true | false | true", "k k"),
+            ("isDisjointFrom", "false | false | false | false | false | true", "k h1"),
+        ]
+        for (method, results, calls) in expected {
+            let s = ""
+            for i in 0..others.len() {
+                let r = no_throw(iso, try invoke(iso, set_of(iso, [1, 2, 3, 4]), method, [others.get(i)]))
+                let t = if has_type(r, JS_SET_TYPE) { listed(iso, r, "values") } else { text_of(iso, r) }
+                s = if i == 0 { t } else { "$s | $t" }
+            }
+            assert s == results
+            assert drained(iso, log) == calls
+        }
+        // A result with many deleted entries is a smaller table.
+        let many: Vec<i32> = []
+        for i in 0i32..100 { many.push(i) }
+        let left = no_throw(iso, try invoke(iso, set_of(iso, many[..]), "difference", [set_of(iso, many[..])]))
+        assert js_collection_size(left) == 0 && oht_capacity(collection_table(left)) == 64
+    }
+} } }
+
+test "collections: errors" { provide { std.Unsafe } { provide { Sys } {
+    assert with_realm(0) { iso =>
+        assert thrown(iso, try call(iso, nc(iso, NC_JS_MAP_FUN), iso.undefined(), [])) == "TypeError: Constructor Map requires 'new'"
+        assert thrown(iso, try collection_of(iso, NC_JS_MAP_FUN, smi_array(iso, [1]))) == "TypeError: Iterator value 1 is not an entry object"
+        assert thrown(iso, try collection_of(iso, NC_JS_WEAK_MAP_FUN, js_array_from(iso, [pair(iso, smi(1), smi(2))]))) == "TypeError: Invalid value used as weak map key"
+        assert thrown(iso, try collection_of(iso, NC_JS_WEAK_SET_FUN, smi_array(iso, [1]))) == "TypeError: Invalid value used in weak set"
+        let m = no_throw(iso, try collection_of(iso, NC_JS_MAP_FUN, iso.undefined()))
+        let s = set_of(iso, [])
+        assert thrown(iso, try call(iso, nc(iso, NC_MAP_GET), new_object(iso), [])) == "TypeError: Method Map.prototype.get called on incompatible receiver #<Object>"
+        assert thrown(iso, try call(iso, nc(iso, NC_SET_ADD), m, [])) == "TypeError: Method Set.prototype.add called on incompatible receiver #<Map>"
+        assert thrown(iso, try invoke(iso, m, "getOrInsertComputed", [])) == "TypeError: Map.prototype.getOrInsertComputed is not a function"
+        assert thrown(iso, try invoke(iso, s, "union", [smi(1)])) == "TypeError: Set.prototype.union argument must be an object"
+        let o = new_object(iso)
+        put(iso, o, "size", str(iso, "x"))
+        assert thrown(iso, try invoke(iso, s, "union", [o])) == "TypeError: The .size property is NaN"
+        put(iso, o, "size", smi(-1))
+        assert thrown(iso, try invoke(iso, s, "union", [o])) == "RangeError: '-1' is an invalid size"
+        put(iso, o, "size", smi(1))
+        assert thrown(iso, try invoke(iso, s, "union", [o])) == "TypeError: string \"has\" is not a function"
+        let f = log_as(iso, new_log(iso), "f")
+        put(iso, o, "has", f)
+        assert thrown(iso, try invoke(iso, s, "union", [o])) == "TypeError: string \"keys\" is not a function"
+        put(iso, o, "keys", f)
+        assert thrown(iso, try invoke(iso, s, "union", [o])) == "TypeError: Result of the keys method is not an object"
+        // Someone changed "add": then it is called, and has to be a function.
+        put(iso, function_prototype(nc(iso, NC_JS_SET_FUN)), "add", smi(3))
+        assert thrown(iso, try collection_of(iso, NC_JS_SET_FUN, smi_array(iso, [1]))) == "TypeError: '3' returned for property 'add' of object '#<Set>' is not a function"
+    }
+} } }
+
+test "collections: weak ones" { provide { std.Unsafe } { provide { Sys } {
+    assert with_realm(5) { iso =>
+        let k1 = new_object(iso)
+        let k2 = new_object(iso)
+        let m = no_throw(iso, try collection_of(iso, NC_JS_WEAK_MAP_FUN, js_array_from(iso, [pair(iso, k1, smi(4))])))
+        assert no_throw(iso, try invoke(iso, m, "get", [k1])) == smi(4) && no_throw(iso, try invoke(iso, m, "get", [k2])) == iso.undefined() && no_throw(iso, try invoke(iso, m, "has", [smi(1)])) == iso.boolean(false)
+        assert no_throw(iso, try invoke(iso, m, "set", [k2, smi(5)])) == m && no_throw(iso, try invoke(iso, m, "getOrInsert", [k2, smi(6)])) == smi(5)
+        assert no_throw(iso, try invoke(iso, m, "delete", [k2])) == iso.boolean(true) && no_throw(iso, try invoke(iso, m, "has", [k2])) == iso.boolean(false)
+        let log = new_log(iso)
+        assert no_throw(iso, try invoke(iso, m, "getOrInsertComputed", [k2, log_and_give(iso, log, "c", smi(8), false)])) == smi(8) && drained(iso, log) == "c:#<Object>"
+        let s = no_throw(iso, try collection_of(iso, NC_JS_WEAK_SET_FUN, iterable_of(iso, log, [k1])))
+        assert no_throw(iso, try invoke(iso, s, "has", [k1])) == iso.boolean(true) && no_throw(iso, try invoke(iso, s, "delete", [k1])) == iso.boolean(true) && no_throw(iso, try invoke(iso, s, "delete", [k1])) == iso.boolean(false)
+        assert thrown(iso, try invoke(iso, s, "add", [smi(1)])) == "TypeError: Invalid value used in weak set"
+    }
+} } }
