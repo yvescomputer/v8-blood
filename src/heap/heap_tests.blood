@@ -1,0 +1,137 @@
+/// Heap tests: allocation, marking, sweeping, weak references, stress mode with the verifier.
+/// Cases from V8 test/unittests/heap/heap-unittest.cc, spaces-unittest.cc and test/cctest/heap/test-heap.cc
+namespace v8
+
+/// Runs `body` with a new isolate and disposes it.
+fn with_isolate(stress: u64, body: (Iso) -> ()) needs { Rt } {
+    let iso = new_isolate(IsolateOptions { random_seed: 42, hash_seed: 0, stress_interval: stress, verify_heap: stress != 0 })
+    body(iso)
+    verify_heap(iso, false)
+    iso.dispose()
+}
+
+/// The value of `r`; an exception fails the test with its text.
+fn no_throw<T>(iso: Iso, move r: Result<T, JsThrow>) -> T needs { Rt } {
+    match r {
+        .Ok(v) => v,
+        .Err(_) => fatal<T>("uncaught exception ${string_text(iso, no_side_effects_to_string(iso, iso.root(R_PENDING_EXCEPTION)))}"),
+    }
+}
+
+test "heap: an isolate starts and its heap is consistent" { provide { std.Unsafe } { provide { Sys } {
+    with_isolate(0) { iso =>
+        verify_heap(iso, false)
+        assert string_is(iso.root(R_LENGTH_STRING), "length")
+        assert iso.undefined().f(ODDBALL_TO_STRING) == iso.root(R_UNDEFINED_STRING)
+        assert iso.empty_fixed_array().map() == iso.root(R_FIXED_ARRAY_MAP)
+        assert fa_len(iso.empty_fixed_array()) == 0
+        assert in_read_only_space(iso, iso.undefined())
+        assert !in_read_only_space(iso, iso.root(R_SCRIPT_LIST)) || iso.root(R_SCRIPT_LIST) == iso.root(R_EMPTY_WEAK_ARRAY_LIST)
+    }
+} } }
+
+test "heap: garbage is freed and live objects keep their contents" { provide { std.Unsafe } { provide { Sys } {
+    with_isolate(0) { iso =>
+        let list = RootList.new(iso)
+        for i in 0..1000u64 {
+            let a = new_fixed_array(iso, i % 50 + 1)
+            fa_set(iso, a, 0, smi_u(i))
+            if i % 10 == 0 { let _ = list.push(a) }
+        }
+        collect_garbage(iso, GC_FULL)
+        verify_heap(iso, false)
+        let before = iso.g(ISO_LIVE_BYTES)
+        for _ in 0..200 { for i in 0..500u64 { let _ = new_fixed_array(iso, i) } }
+        collect_garbage(iso, GC_FULL)
+        verify_heap(iso, false)
+        assert iso.g(ISO_LIVE_BYTES) < before + 200_000
+        for i in 0..list.len() {
+            assert fa_get(list.get(i), 0) == smi_u(i * 10)
+            assert fa_len(list.get(i)) == i * 10 % 50 + 1
+        }
+        list.release(iso)
+    }
+} } }
+
+test "heap: old objects remember young ones across minor collections" { provide { std.Unsafe } { provide { Sys } {
+    with_isolate(0) { iso =>
+        let list = RootList.new(iso)
+        let old = new_fixed_array(iso, 100)
+        let _ = list.push(old)
+        collect_garbage(iso, GC_FULL)
+        assert is_marked(iso, old)
+        for i in 0..100u64 {
+            let h = new_heap_number(iso, i.to_f64())
+            fa_set(iso, old, i, h)
+            if i % 7 == 0 { collect_garbage(iso, GC_MINOR) }
+        }
+        collect_garbage(iso, GC_MINOR)
+        verify_heap(iso, false)
+        for i in 0..100u64 { assert number_value(fa_get(old, i)) == i.to_f64() }
+        assert iso.g(ISO_MINOR_GCS) >= 15
+        list.release(iso)
+    }
+} } }
+
+test "heap: large objects" { provide { std.Unsafe } { provide { Sys } {
+    with_isolate(0) { iso =>
+        let list = RootList.new(iso)
+        for i in 0..20u64 {
+            let a = new_fixed_array(iso, 40_000 + i * 1000)
+            fa_set(iso, a, 39_999, smi_u(i))
+            fa_set(iso, a, 0, new_heap_number(iso, 0.5))
+            if i % 2 == 0 { let _ = list.push(a) }
+        }
+        collect_garbage_without_stack(iso)
+        verify_heap(iso, false)
+        for i in 0..10u64 {
+            assert fa_get(list.get(i), 39_999) == smi_u(i * 2)
+            assert number_value(fa_get(list.get(i), 0)) == 0.5
+        }
+        assert iso.g(ISO_LIVE_BYTES) < 10 * 60_000 * 8 + 1_000_000
+        list.truncate(0)
+        collect_garbage_without_stack(iso)
+        assert iso.g(ISO_LIVE_BYTES) < 2_000_000
+        list.release(iso)
+    }
+} } }
+
+test "heap: weak arrays drop dead objects" { provide { std.Unsafe } { provide { Sys } {
+    with_isolate(0) { iso =>
+        let list = RootList.new(iso)
+        let w = new_weak_fixed_array(iso, 100)
+        let _ = list.push(w)
+        for i in 0..100u64 {
+            let h = new_heap_number(iso, i.to_f64())
+            wfa_set(iso, w, i, h.weak())
+            if i % 2 == 0 { let _ = list.push(h) }
+        }
+        scrub_stack()
+        collect_garbage_without_stack(iso)
+        verify_heap(iso, false)
+        for i in 0..100u64 {
+            let m = wfa_get(w, i)
+            if i % 2 == 0 { assert m.is_weak() && number_value(m.val()) == i.to_f64() } else { assert m.is_cleared() }
+        }
+        list.release(iso)
+    }
+} } }
+fn scrub_stack() {}
+
+test "heap: stress mode collects at every allocation" { provide { std.Unsafe } { provide { Sys } {
+    with_isolate(1) { iso =>
+        let list = RootList.new(iso)
+        for i in 0..150u64 {
+            let a = new_fixed_array(iso, 3)
+            fa_set(iso, a, 0, new_heap_number(iso, i.to_f64()))
+            fa_set(iso, a, 1, new_string(iso, "s$i"))
+            let _ = list.push(a)
+        }
+        for i in 0..150u64 {
+            assert number_value(fa_get(list.get(i), 0)) == i.to_f64()
+            assert string_is(fa_get(list.get(i), 1), "s$i")
+        }
+        assert iso.g(ISO_FULL_GCS) + iso.g(ISO_MINOR_GCS) >= 450
+        list.release(iso)
+    }
+} } }

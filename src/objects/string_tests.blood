@@ -1,0 +1,171 @@
+/// String tests: random cons/slice trees against a plain model, hashing, interning, comparing and searching.
+/// Cases from V8 test/cctest/test-strings.cc and test/unittests/objects/strings-unittest.cc
+namespace v8
+
+/// A small random generator for the model tests.
+struct TestRng { state: u64 }
+fn TestRng.new(seed: u64) -> TestRng { TestRng { state: hash64(seed + 1) | 1 } }
+@overflow(wrap)
+fn TestRng.next(mut r: TestRng) -> u64 {
+    r.state ^= r.state << 13
+    r.state ^= r.state >> 7
+    r.state ^= r.state << 17
+    r.state
+}
+fn TestRng.below(mut r: TestRng, n: u64) -> u64 { (r.next() >> 11) % n }
+
+fn units_equal(iso: Iso, s: Val, model: [u16]) -> bool needs { Rt } {
+    if str_len(s) != model.len() { return false }
+    for i in 0..model.len() { if char_at(s, i) != model[i] { return false } }
+    true
+}
+
+test "string: random trees of cons, sliced and flat strings match a model" (seed: u64) { provide { std.Unsafe } { provide { Sys } {
+    with_isolate(if seed % 2 == 0 { 7 } else { 0 }) { iso =>
+        no_throw(iso, try random_string_trees(iso, seed))
+    }
+} } }
+fn random_string_trees(iso: Iso, seed: u64) needs { Rt } fails { JsThrow } {
+    let rng = TestRng.new(seed)
+    let list = RootList.new(iso)
+    let models: Vec<Vec<u16>> = []
+    for i in 0..10u64 {
+        let m: Vec<u16> = []
+        let wide = i % 3 == 0
+        for _ in 0..rng.below(30) { m.push(if wide { (0x400 + rng.below(50)).to_u16() } else { (97 + rng.below(4)).to_u16() }) }
+        let _ = list.push(new_string_utf16(iso, m))
+        models.push(m)
+    }
+    for _ in 0..150 {
+        let a = rng.below(models.len())
+        let b = rng.below(models.len())
+        let m: Vec<u16> = []
+        let s = SMI_ZERO
+        if rng.below(2) == 0 {
+            for u in models[a] { m.push(u) }
+            for u in models[b] { m.push(u) }
+            if m.len() > 5000 { continue }
+            s = string_concat(iso, list.get(a), list.get(b))?
+        } else {
+            let n = models[a].len()
+            let from = rng.below(n + 1)
+            let to = from + rng.below(n - from + 1)
+            for i in from..to { m.push(models[a][i]) }
+            s = substring(iso, list.get(a), from, to)
+        }
+        let k = list.push(s)
+        if rng.below(3) == 0 {
+            s = flatten(iso, s)
+            assert is_flat(s)
+        }
+        assert units_equal(iso, s, m)
+        if rng.below(4) == 0 {
+            let u = internalize_string(iso, list.get(k))
+            assert is_internalized(u)
+            assert units_equal(iso, u, m)
+            assert units_equal(iso, list.get(k), m)
+            assert internalize_string(iso, new_string_utf16(iso, m)) == u
+        }
+        // Equal content means equal hash, whatever the representation.
+        let flat = new_string_utf16(iso, m)
+        assert name_hash(iso, flat) == name_hash(iso, list.get(k))
+        assert string_equals(iso, flat, list.get(k))
+        models.push(m)
+    }
+    // Comparison and search against the model.
+    for _ in 0..300 {
+        let a = rng.below(models.len())
+        let b = rng.below(models.len())
+        assert string_compare(iso, list.get(a), list.get(b)) == model_compare(models[a], models[b])
+        assert string_equals(iso, list.get(a), list.get(b)) == (model_compare(models[a], models[b]) == 0)
+        let start = rng.below(models[a].len() + 1)
+        assert string_index_of(iso, list.get(a), list.get(b), start) == model_index_of(models[a], models[b], start)
+        assert string_last_index_of(iso, list.get(a), list.get(b), start) == model_last_index_of(models[a], models[b], start)
+    }
+    list.release(iso)
+}
+fn model_compare(a: [u16], b: [u16]) -> i32 {
+    for i in 0..std.num.min(a.len(), b.len()) { if a[i] != b[i] { return if a[i] < b[i] { -1 } else { 1 } } }
+    if a.len() == b.len() { 0 } else if a.len() < b.len() { -1 } else { 1 }
+}
+fn model_match(a: [u16], b: [u16], i: u64) -> bool {
+    if i + b.len() > a.len() { return false }
+    for j in 0..b.len() { if a[i + j] != b[j] { return false } }
+    true
+}
+fn model_index_of(a: [u16], b: [u16], start: u64) -> i64 {
+    for i in start..a.len() + 1 { if model_match(a, b, i) { return i.to_i64() } }
+    -1
+}
+fn model_last_index_of(a: [u16], b: [u16], start: u64) -> i64 {
+    let i = start + 1
+    while i > 0 {
+        i -= 1
+        if model_match(a, b, i) { return i.to_i64() }
+    }
+    -1
+}
+
+test "string: one byte content in two byte strings is internalized as one byte" { provide { std.Unsafe } { provide { Sys } {
+    with_isolate(0) { iso =>
+        let two = new_raw_two_byte_string(iso, 5)
+        for i in 0..5u64 { st16(seq_string_data(two) + i * 2, (104 + i).to_u16()) }
+        let u = internalize_string(iso, two)
+        assert str_is_one_byte(u)
+        assert u == intern(iso, "hijkl")
+    }
+} } }
+
+test "string: array index and integer index hashes" { provide { std.Unsafe } { provide { Sys } {
+    with_isolate(0) { iso =>
+        assert string_as_array_index(iso, new_string(iso, "0")) == 0
+        assert string_as_array_index(iso, new_string(iso, "4294967294")) == 4294967294
+        assert string_as_array_index(iso, new_string(iso, "4294967295")) == NOT_FOUND
+        assert string_as_integer_index(iso, new_string(iso, "4294967295")) == 4294967295
+        assert string_as_integer_index(iso, new_string(iso, "9007199254740991")) == 9007199254740991
+        assert string_as_integer_index(iso, new_string(iso, "9007199254740992")) == NOT_FOUND
+        for bad in ["", "00", "01", "-1", "1.0", " 1", "a", "99999999999999999999"] {
+            assert string_as_integer_index(iso, new_string(iso, bad)) == NOT_FOUND
+        }
+    }
+} } }
+
+test "string: numbers to strings" { provide { std.Unsafe } { provide { Sys } {
+    with_isolate(3) { iso =>
+        for i in 0..400i32 {
+            assert string_is(number_to_string(iso, smi(i * 77 - 5000)), "${i * 77 - 5000}")
+            assert string_is(number_to_string(iso, smi(i * 77 - 5000)), "${i * 77 - 5000}")
+        }
+        assert string_is(number_to_string(iso, new_heap_number(iso, 0.1)), "0.1")
+        assert string_is(number_to_string(iso, new_heap_number(iso, 1e21)), "1e+21")
+        assert string_is(number_to_string(iso, new_heap_number(iso, 5.0)), "5")
+        assert string_is(number_to_string(iso, iso.root(R_MINUS_ZERO_VALUE)), "0")
+        assert string_is(number_to_string(iso, iso.root(R_NAN_VALUE)), "NaN")
+        assert string_is(number_to_string(iso, iso.root(R_MINUS_INFINITY_VALUE)), "-Infinity")
+        assert string_is(index_to_string(iso, 4294967295), "4294967295")
+    }
+} } }
+
+test "string: line ends and script positions" { provide { std.Unsafe } { provide { Sys } {
+    with_isolate(0) { iso =>
+        let s = new_script(iso, new_string(iso, "a\nbc\r\nd\re"))
+        let p = script_position_info(iso, s, 3, false)
+        assert p.valid && p.line == 1 && p.column == 1 && p.line_start == 2 && p.line_end == 4
+        p = script_position_info(iso, s, 8, false)
+        assert p.valid && p.line == 3 && p.column == 0
+        p = script_position_info(iso, s, 0, false)
+        assert p.line == 0 && p.column == 0
+        assert !script_position_info(iso, s, 10, false).valid
+    }
+} } }
+
+test "string: messages" { provide { std.Unsafe } { provide { Sys } {
+    with_isolate(0) { iso =>
+        let m = format_message(iso, .NotDefined, [new_string(iso, "x")])
+        assert string_text(iso, m) == "x is not defined"
+        assert string_text(iso, no_side_effects_to_string(iso, new_bigint(iso, [0, 1], true))) == "-18446744073709551616"
+        let y = new_symbol(iso)
+        assert string_text(iso, no_side_effects_to_string(iso, y)) == "Symbol()"
+        assert string_text(iso, no_side_effects_to_string(iso, iso.undefined())) == "undefined"
+    }
+} } }
