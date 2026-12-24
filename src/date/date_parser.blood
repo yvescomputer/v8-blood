@@ -1,0 +1,476 @@
+/// Port of V8 src/date/dateparser.h, src/date/dateparser-inl.h, src/date/dateparser.cc
+namespace v8.date
+
+/// What a date string says. The month counts from 0, and the time zone's offset is in seconds.
+@derive(Copy, Eq)
+pub struct ParsedDate {
+    pub year: i32
+    pub month: i32
+    pub day: i32
+    pub hour: i32
+    pub minute: i32
+    pub second: i32
+    pub millisecond: i32
+    pub utc_offset: Option<i32>
+    /// Whether the string isn't in ECMAScript's format; V8 counts such uses.
+    pub legacy: bool
+}
+
+/// A missing value.
+priv const NONE: i32 = 0x7FFF_FFFF
+/// Further digits of a number are ignored.
+priv const MAX_SIGNIFICANT_DIGITS: i32 = 9
+
+@inline
+priv fn between(x: i32, lo: i32, hi: i32) -> bool { x >= lo && x <= hi }
+priv fn is_month(x: i32) -> bool { between(x, 1, 12) }
+priv fn is_day(x: i32) -> bool { between(x, 1, 31) }
+priv fn is_hour(x: i32) -> bool { between(x, 0, 23) }
+priv fn is_minute(x: i32) -> bool { between(x, 0, 59) }
+priv fn is_second(x: i32) -> bool { between(x, 0, 59) }
+priv fn is_millisecond(x: i32) -> bool { between(x, 0, 999) }
+
+@derive(Copy, Eq)
+priv enum KeywordType { Invalid, MonthName, TimeZoneName, TimeSeparator, AmPm }
+
+@derive(Copy, Eq)
+priv enum TokenTag { Invalid, Unknown, WhiteSpace, Number, Symbol, EndOfInput, Keyword(KeywordType) }
+
+@derive(Copy)
+priv struct DateToken { tag: TokenTag, length: i32, value: i32 }
+
+priv fn DateToken.is_symbol(t: DateToken, c: i32) -> bool { t.tag == .Symbol && t.value == c }
+priv fn DateToken.is_ascii_sign(t: DateToken) -> bool { t.is_symbol('-') || t.is_symbol('+') }
+/// 1 for "+" and -1 for "-".
+priv fn DateToken.ascii_sign(t: DateToken) -> i32 { 44 - t.value }
+priv fn DateToken.is_fixed_length_number(t: DateToken, length: i32) -> bool { t.tag == .Number && t.length == length }
+priv fn DateToken.is_keyword_z(t: DateToken) -> bool { t.tag == .Keyword(.TimeZoneName) && t.length == 1 && t.value == 0 }
+
+/// Three characters of the keyword, its type and its value.
+priv const KEYWORDS: [([u32; 3], KeywordType, i32); 27] = [
+    (['j', 'a', 'n'], .MonthName, 1),
+    (['f', 'e', 'b'], .MonthName, 2),
+    (['m', 'a', 'r'], .MonthName, 3),
+    (['a', 'p', 'r'], .MonthName, 4),
+    (['m', 'a', 'y'], .MonthName, 5),
+    (['j', 'u', 'n'], .MonthName, 6),
+    (['j', 'u', 'l'], .MonthName, 7),
+    (['a', 'u', 'g'], .MonthName, 8),
+    (['s', 'e', 'p'], .MonthName, 9),
+    (['o', 'c', 't'], .MonthName, 10),
+    (['n', 'o', 'v'], .MonthName, 11),
+    (['d', 'e', 'c'], .MonthName, 12),
+    (['a', 'm', 0], .AmPm, 0),
+    (['p', 'm', 0], .AmPm, 12),
+    (['u', 't', 0], .TimeZoneName, 0),
+    (['u', 't', 'c'], .TimeZoneName, 0),
+    (['z', 0, 0], .TimeZoneName, 0),
+    (['g', 'm', 't'], .TimeZoneName, 0),
+    (['c', 'd', 't'], .TimeZoneName, -5),
+    (['c', 's', 't'], .TimeZoneName, -6),
+    (['e', 'd', 't'], .TimeZoneName, -4),
+    (['e', 's', 't'], .TimeZoneName, -5),
+    (['m', 'd', 't'], .TimeZoneName, -6),
+    (['m', 's', 't'], .TimeZoneName, -7),
+    (['p', 'd', 't'], .TimeZoneName, -7),
+    (['p', 's', 't'], .TimeZoneName, -8),
+    (['t', 0, 0], .TimeSeparator, 0),
+]
+
+/// The keyword that a word starts with. Only names of months may be longer than their prefix.
+priv fn lookup_keyword(prefix: [u32; 3], length: i32) -> (KeywordType, i32) {
+    for i in 0..KEYWORDS.len() {
+        let (word, kind, value) = KEYWORDS[i]
+        if word == prefix && (length <= 3 || kind == .MonthName) { return (kind, value) }
+    }
+    (.Invalid, 0)
+}
+
+/// `InputReader` and `DateStringTokenizer`. The string is passed to every call.
+priv struct Tokenizer { index: u64, ch: u32, next: DateToken }
+
+priv fn Tokenizer.new<C: v8.strings.Unit + Copy>(s: [C]) -> Tokenizer {
+    let t = Tokenizer { index: 0, ch: 0, next: DateToken { tag: .Invalid, length: 0, value: -1 } }
+    t.advance(s)
+    t.next = t.scan(s)
+    t
+}
+
+/// The end reads as the character 0, and so does a real one.
+priv fn Tokenizer.advance<C: v8.strings.Unit + Copy>(mut t: Tokenizer, s: [C]) {
+    t.ch = if t.index < s.len() { s[t.index].code() } else { 0 }
+    t.index += 1
+}
+
+priv fn Tokenizer.read_unsigned_numeral<C: v8.strings.Unit + Copy>(mut t: Tokenizer, s: [C]) -> i32 {
+    while t.ch == '0' { t.advance(s) }
+    let n: i32 = 0
+    let i: i32 = 0
+    while v8.strings.is_decimal_digit(t.ch) {
+        if i < MAX_SIGNIFICANT_DIGITS { n = n * 10 + (t.ch - '0').to_i32() }
+        i += 1
+        t.advance(s)
+    }
+    n
+}
+
+priv fn Tokenizer.scan<C: v8.strings.Unit + Copy>(mut t: Tokenizer, s: [C]) -> DateToken {
+    let start = t.index
+    let c = t.ch
+    if c == 0 { return DateToken { tag: .EndOfInput, length: 0, value: -1 } }
+    if v8.strings.is_decimal_digit(c) {
+        let value = t.read_unsigned_numeral(s)
+        return DateToken { tag: .Number, length: (t.index - start).to_i32(), value }
+    }
+    if c == ':' || c == '-' || c == '+' || c == '.' || c == ')' {
+        t.advance(s)
+        return DateToken { tag: .Symbol, length: 1, value: c.to_i32() }
+    }
+    if c >= 'A' && !v8.strings.is_white_space(c) {
+        let prefix = [0u32; 3]
+        let length: u64 = 0
+        while t.ch >= 'A' && !v8.strings.is_white_space(t.ch) {
+            if length < 3 { prefix[length] = v8.strings.ascii_alpha_to_lower(t.ch) }
+            length += 1
+            t.advance(s)
+        }
+        let (kind, value) = lookup_keyword(prefix, length.to_i32())
+        return DateToken { tag: .Keyword(kind), length: length.to_i32(), value }
+    }
+    if v8.strings.is_white_space_or_line_terminator(c) {
+        t.advance(s)
+        return DateToken { tag: .WhiteSpace, length: 1, value: -1 }
+    }
+    if c == '(' {
+        // Skip to the parenthesis that closes it.
+        let balance: i64 = 0
+        loop {
+            if t.ch == ')' {
+                balance -= 1
+            } else if t.ch == '(' {
+                balance += 1
+            }
+            t.advance(s)
+            if balance <= 0 || t.ch == 0 { break }
+        }
+        return DateToken { tag: .Unknown, length: 1, value: -1 }
+    }
+    t.advance(s)
+    DateToken { tag: .Unknown, length: 1, value: -1 }
+}
+
+priv fn Tokenizer.take<C: v8.strings.Unit + Copy>(mut t: Tokenizer, s: [C]) -> DateToken {
+    let r = t.next
+    t.next = t.scan(s)
+    r
+}
+
+priv fn Tokenizer.skip_symbol<C: v8.strings.Unit + Copy>(mut t: Tokenizer, s: [C], c: i32) -> bool {
+    if !t.next.is_symbol(c) { return false }
+    t.next = t.scan(s)
+    true
+}
+
+priv struct TimeZoneComposer { sign: i32, hour: i32, minute: i32 }
+
+priv fn TimeZoneComposer.set(mut z: TimeZoneComposer, offset_in_hours: i32) {
+    z.sign = if offset_in_hours < 0 { -1 } else { 1 }
+    z.hour = offset_in_hours * z.sign
+    z.minute = 0
+}
+priv fn TimeZoneComposer.is_expecting(z: TimeZoneComposer, n: i32) -> bool { z.hour != NONE && z.minute == NONE && is_minute(n) }
+priv fn TimeZoneComposer.is_utc(z: TimeZoneComposer) -> bool { z.hour == 0 && z.minute == 0 }
+
+/// Whether the offset is representable, and the offset if there is one.
+priv fn TimeZoneComposer.write(z: TimeZoneComposer) -> (bool, Option<i32>) {
+    if z.sign == NONE { return (true, .None) }
+    let hour = if z.hour == NONE { 0 } else { z.hour }
+    let minute = if z.minute == NONE { 0 } else { z.minute }
+    let total = hour.to_u32().wrapping_mul(3600).wrapping_add(minute.to_u32() * 60)
+    if total > 0x7FFF_FFFF { return (false, .None) }
+    (true, .Some(if z.sign < 0 { -total.to_i32() } else { total.to_i32() }))
+}
+
+priv struct TimeComposer { comp: [i32; 4], index: u64, hour_offset: i32 }
+
+priv fn TimeComposer.is_expecting(t: TimeComposer, n: i32) -> bool {
+    (t.index == 1 && is_minute(n)) || (t.index == 2 && is_second(n)) || (t.index == 3 && is_millisecond(n))
+}
+
+priv fn TimeComposer.add(mut t: TimeComposer, n: i32) -> bool {
+    if t.index >= 4 { return false }
+    t.comp[t.index] = n
+    t.index += 1
+    true
+}
+
+/// Adds the last part; those that are left out are 0.
+priv fn TimeComposer.add_final(mut t: TimeComposer, n: i32) {
+    if t.add(n) { t.index = 4 }
+}
+
+priv fn TimeComposer.write(mut t: TimeComposer) -> bool {
+    if t.hour_offset != NONE {
+        if !between(t.comp[0], 0, 12) { return false }
+        t.comp[0] = t.comp[0] % 12 + t.hour_offset
+    }
+    if is_hour(t.comp[0]) && is_minute(t.comp[1]) && is_second(t.comp[2]) && is_millisecond(t.comp[3]) { return true }
+    // The 24th hour is its first instant only.
+    t.comp == [24, 0, 0, 0]
+}
+
+priv struct DayComposer { comp: [i32; 3], index: u64, named_month: i32, is_iso_date: bool }
+
+priv fn DayComposer.add(mut d: DayComposer, n: i32) -> bool {
+    if d.index >= 3 { return false }
+    d.comp[d.index] = n
+    d.index += 1
+    true
+}
+
+/// (year, month from 1, day)
+priv fn DayComposer.write(d: DayComposer) -> Option<(i32, i32, i32)> {
+    if d.index < 1 { return .None }
+    // Missing parts are 1.
+    let c = d.comp
+    // The default year is 0, which means 2000.
+    let year: i32 = 0
+    let month = NONE
+    let day = NONE
+    if d.named_month == NONE {
+        // V8 fills in missing parts before it looks at their number, so that this is always 3.
+        if d.is_iso_date || !is_day(c[0]) {
+            year = c[0]
+            month = c[1]
+            day = c[2]
+        } else {
+            month = c[0]
+            day = c[1]
+            year = c[2]
+        }
+    } else {
+        month = d.named_month
+        if !is_day(c[0]) {
+            year = c[0]
+            day = c[1]
+        } else {
+            day = c[0]
+            year = c[1]
+        }
+    }
+    if !d.is_iso_date {
+        if between(year, 0, 49) {
+            year += 2000
+        } else if between(year, 50, 99) {
+            year += 1900
+        }
+    }
+    if !is_month(month) || !is_day(day) { return .None }
+    .Some((year, month, day))
+}
+
+/// The first three digits of a numeral, seen as a fraction, from its value and its length.
+priv fn read_milliseconds(token: DateToken) -> i32 {
+    let number = token.value
+    let length = token.length
+    if length == 1 { return number * 100 }
+    if length == 2 { return number * 10 }
+    if length > MAX_SIGNIFICANT_DIGITS { length = MAX_SIGNIFICANT_DIGITS }
+    while length > 3 {
+        number /= 10
+        length -= 1
+    }
+    number
+}
+
+priv struct Composers { day: DayComposer, time: TimeComposer, tz: TimeZoneComposer }
+
+/// ECMAScript's format. Gives the token with which the legacy parser goes on, `EndOfInput` if there is
+/// nothing left to do, or `Invalid` if the string can't be a date.
+priv fn parse_es5_date_time<C: v8.strings.Unit + Copy>(mut t: Tokenizer, s: [C], mut c: Composers) -> DateToken {
+    let invalid = DateToken { tag: .Invalid, length: 0, value: -1 }
+    // [('-'|'+')yy]yyyy[-MM[-DD]]
+    if t.next.is_ascii_sign() {
+        // The legacy parser gets the sign if it isn't used here.
+        let sign_token = t.take(s)
+        if !t.next.is_fixed_length_number(6) { return sign_token }
+        let sign = sign_token.ascii_sign()
+        let year = t.take(s).value
+        if sign < 0 && year == 0 { return sign_token }
+        let _ok = c.day.add(sign * year)
+    } else if t.next.is_fixed_length_number(4) {
+        let _ok = c.day.add(t.take(s).value)
+    } else {
+        return t.take(s)
+    }
+    if t.skip_symbol(s, '-') {
+        if !t.next.is_fixed_length_number(2) || !is_month(t.next.value) { return t.take(s) }
+        let _ok = c.day.add(t.take(s).value)
+        if t.skip_symbol(s, '-') {
+            if !t.next.is_fixed_length_number(2) || !is_day(t.next.value) { return t.take(s) }
+            let _ok2 = c.day.add(t.take(s).value)
+        }
+    }
+    // THH:mm[:ss[.sss]][Z|(+|-)hh:mm]
+    if t.next.tag != .Keyword(.TimeSeparator) {
+        if t.next.tag != .EndOfInput { return t.take(s) }
+    } else {
+        let _t = t.take(s)
+        if !t.next.is_fixed_length_number(2) || !between(t.next.value, 0, 24) { return invalid }
+        // 24:00:00.000 is the only time after 23:59.
+        let hour_is_24 = t.next.value == 24
+        let _hour = c.time.add(t.take(s).value)
+        if !t.skip_symbol(s, ':') { return invalid }
+        if !t.next.is_fixed_length_number(2) || !is_minute(t.next.value) || (hour_is_24 && t.next.value > 0) { return invalid }
+        let _minute = c.time.add(t.take(s).value)
+        if t.skip_symbol(s, ':') {
+            if !t.next.is_fixed_length_number(2) || !is_second(t.next.value) || (hour_is_24 && t.next.value > 0) { return invalid }
+            let _second = c.time.add(t.take(s).value)
+            if t.skip_symbol(s, '.') {
+                if t.next.tag != .Number || (hour_is_24 && t.next.value > 0) { return invalid }
+                // More or fewer than three digits are fine.
+                let _ms = c.time.add(read_milliseconds(t.take(s)))
+            }
+        }
+        if t.next.is_keyword_z() {
+            let _z = t.take(s)
+            c.tz.set(0)
+        } else if t.next.is_ascii_sign() {
+            c.tz.sign = t.take(s).ascii_sign()
+            if t.next.is_fixed_length_number(4) {
+                // hhmm is an extension.
+                let hour_minute = t.take(s).value
+                if !is_hour(hour_minute / 100) || !is_minute(hour_minute % 100) { return invalid }
+                c.tz.hour = hour_minute / 100
+                c.tz.minute = hour_minute % 100
+            } else {
+                if !t.next.is_fixed_length_number(2) || !is_hour(t.next.value) { return invalid }
+                c.tz.hour = t.take(s).value
+                if !t.skip_symbol(s, ':') { return invalid }
+                if !t.next.is_fixed_length_number(2) || !is_minute(t.next.value) { return invalid }
+                c.tz.minute = t.take(s).value
+            }
+        }
+        if t.next.tag != .EndOfInput { return invalid }
+    }
+    // Dates without a time are in UTC, and those with one in local time.
+    if c.tz.hour == NONE && c.time.index == 0 { c.tz.set(0) }
+    c.day.is_iso_date = true
+    DateToken { tag: .EndOfInput, length: 0, value: -1 }
+}
+
+/// Parses ECMAScript's date-time strings, and legacy dates compatible with Safari:
+///
+/// Any unrecognized word before the first number is ignored, and so is text in parentheses. A number that
+/// ":" or "." follows is a part of the time, and others are parts of the date. A word with the same first
+/// three letters as a month's name is that month. UTC offsets are "(+|-)(hhmm|hh:mm)". After a number, no
+/// extra signs or unmatched ")" are allowed.
+pub fn parse_date<C: v8.strings.Unit + Copy>(s: [C]) -> Option<ParsedDate> {
+    let t = Tokenizer.new(s)
+    let c = Composers {
+        day: DayComposer { comp: [1; 3], index: 0, named_month: NONE, is_iso_date: false },
+        time: TimeComposer { comp: [0; 4], index: 0, hour_offset: NONE },
+        tz: TimeZoneComposer { sign: NONE, hour: NONE, minute: NONE },
+    }
+    let token = parse_es5_date_time(mut t, s, mut c)
+    if token.tag == .Invalid { return .None }
+    let has_read_number = c.day.index != 0
+    let legacy = false
+    while token.tag != .EndOfInput {
+        match token.tag {
+            .Number => {
+                legacy = true
+                has_read_number = true
+                if !legacy_number(mut t, s, mut c, token.value) { return .None }
+            }
+            .Keyword(kind) => {
+                legacy = true
+                if kind == .AmPm && c.time.index != 0 {
+                    c.time.hour_offset = token.value
+                } else if kind == .MonthName {
+                    c.day.named_month = token.value
+                    let _dash = t.skip_symbol(s, '-')
+                } else if kind == .TimeZoneName && has_read_number {
+                    c.tz.set(token.value)
+                } else if has_read_number || t.next.tag == .Number {
+                    // Garbage words end at the first number, which has to be separate from them.
+                    return .None
+                }
+            }
+            _ => {
+                if token.is_ascii_sign() && (c.tz.is_utc() || c.time.index != 0) {
+                    legacy = true
+                    has_read_number = true
+                    c.tz.sign = token.ascii_sign()
+                    if !legacy_utc_offset(mut t, s, mut c) { return .None }
+                } else if (token.is_ascii_sign() || token.is_symbol(')')) && has_read_number {
+                    return .None
+                }
+            }
+        }
+        token = t.take(s)
+    }
+    let (year, month, day) = match c.day.write() {
+        .Some(d) => d,
+        .None => { return .None }
+    }
+    if !c.time.write() { return .None }
+    let (ok, utc_offset) = c.tz.write()
+    if !ok { return .None }
+    let h = c.time.comp
+    .Some(ParsedDate { year, month: month - 1, day, hour: h[0], minute: h[1], second: h[2], millisecond: h[3], utc_offset, legacy })
+}
+
+priv fn legacy_number<C: v8.strings.Unit + Copy>(mut t: Tokenizer, s: [C], mut c: Composers, n: i32) -> bool {
+    if t.skip_symbol(s, ':') {
+        if t.skip_symbol(s, ':') {
+            // n::
+            if c.time.index != 0 { return false }
+            return c.time.add(n) && c.time.add(0)
+        }
+        if !c.time.add(n) { return false }
+        let _dot = t.skip_symbol(s, '.')
+        return true
+    }
+    if t.skip_symbol(s, '.') && c.time.is_expecting(n) {
+        let _ok = c.time.add(n)
+        if t.next.tag != .Number { return false }
+        c.time.add_final(read_milliseconds(t.take(s)))
+    } else if c.tz.is_expecting(n) {
+        c.tz.minute = n
+    } else if c.time.is_expecting(n) {
+        c.time.add_final(n)
+        // Only these may follow the time directly.
+        return t.next.tag == .EndOfInput || t.next.tag == .WhiteSpace || t.next.is_keyword_z() || t.next.is_ascii_sign()
+    } else {
+        if !c.day.add(n) { return false }
+        let _dash = t.skip_symbol(s, '-')
+    }
+    true
+}
+
+/// The rest of a UTC offset after its sign.
+priv fn legacy_utc_offset<C: v8.strings.Unit + Copy>(mut t: Tokenizer, s: [C], mut c: Composers) -> bool {
+    // There may be no number.
+    let n: i32 = 0
+    let length: i32 = 0
+    if t.next.tag == .Number {
+        let number = t.take(s)
+        n = number.value
+        length = number.length
+    }
+    if t.next.is_symbol(':') {
+        c.tz.hour = n
+        c.tz.minute = NONE
+    } else if length == 1 || length == 2 {
+        // GMT-8
+        c.tz.hour = n
+        c.tz.minute = 0
+    } else if length == 3 || length == 4 {
+        c.tz.hour = n / 100
+        c.tz.minute = n % 100
+    } else {
+        return false
+    }
+    true
+}

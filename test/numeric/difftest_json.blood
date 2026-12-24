@@ -1,0 +1,148 @@
+/// Operations of the differential driver for src/json.
+///
+/// The scanner's callers build objects. This one writes what it parses as compact JSON instead, and calls
+/// the scanner in the same order as `JsonParser::ParseJsonValueRecursive`.
+namespace v8.difftest.numeric
+
+priv fn parse_value<C: v8.strings.Unit + v8.json.JsonUnit + Copy>(mut p: v8.json.JsonScanner, s: [C], mut out: Vec<u16>) {
+    p.get_next_non_whitespace_token(s)
+    match p.next {
+        .Number => {
+            let text = std.bytes.Bytes.new()
+            match p.parse_number(s) {
+                .Smi(i) => text.push_i64(i.to_i64()),
+                .Double(d) => v8.json.serialize_double(d, mut text),
+            }
+            push_word(mut out, text.view_of())
+        }
+        .String => {
+            p.cursor += 1
+            if p.scan_string(s) is .Some(string) { push_string(s, string, mut out) }
+        }
+        .TrueLiteral => { if p.scan_literal(s, b"true") { push_word(mut out, b"true") } }
+        .FalseLiteral => { if p.scan_literal(s, b"false") { push_word(mut out, b"false") } }
+        .NullLiteral => { if p.scan_literal(s, b"null") { push_word(mut out, b"null") } }
+        .LeftBrace => parse_object(mut p, s, mut out),
+        .LeftBracket => {
+            p.cursor += 1
+            push_word(mut out, b"[")
+            if !p.check(s, .RightBracket) {
+                parse_value(mut p, s, mut out)
+                while !p.has_error() && p.check(s, .Comma) {
+                    push_word(mut out, b",")
+                    parse_value(mut p, s, mut out)
+                }
+                let _ok = p.has_error() || p.expect(s, .RightBracket, .Some(.ExpectedCommaOrRBrack))
+            }
+            push_word(mut out, b"]")
+        }
+        _ => {
+            let c = p.current_character(s)
+            p.report_unexpected_character(s, c)
+        }
+    }
+}
+
+priv fn parse_object<C: v8.strings.Unit + v8.json.JsonUnit + Copy>(mut p: v8.json.JsonScanner, s: [C], mut out: Vec<u16>) {
+    p.cursor += 1
+    push_word(mut out, b"{")
+    let message = v8.json.JsonMessage.ExpectedPropNameOrRBrace
+    if p.current_character(s) == '"' || !p.check(s, .RightBrace) {
+        loop {
+            if !p.expect_next(s, .String, .Some(message)) { return }
+            message = .ExpectedDoubleQuotedPropertyName
+            match p.scan_property_key(s) {
+                .Some(.Index(i)) => {
+                    let text = std.bytes.Bytes.new()
+                    text.push_byte('"')
+                    text.push_u64(i.to_u64())
+                    text.push_byte('"')
+                    push_word(mut out, text.view_of())
+                }
+                .Some(.Name(name)) => push_string(s, name, mut out),
+                .None => {}
+            }
+            if !p.expect_next(s, .Colon, .Some(.ExpectedColonAfterPropertyName)) { return }
+            push_word(mut out, b":")
+            parse_value(mut p, s, mut out)
+            if p.has_error() { return }
+            if !p.check(s, .Comma) { break }
+            push_word(mut out, b",")
+        }
+        if !p.expect(s, .RightBrace, .Some(.ExpectedCommaOrRBrace)) { return }
+    }
+    push_word(mut out, b"}")
+}
+
+priv fn push_word(mut out: Vec<u16>, word: [u8]) { for i in 0..word.len() { out.push(word[i].to_u16()) } }
+
+/// Decodes and quotes the string.
+priv fn push_string<C: v8.strings.Unit + v8.json.JsonUnit + Copy>(s: [C], string: v8.json.JsonString, mut out: Vec<u16>) {
+    if string.is_one_byte {
+        let narrow: Vec<u8> = []
+        v8.json.decode_string(s, string, mut narrow)
+        let _escaped = v8.json.serialize_string(narrow, mut out)
+    } else {
+        let wide: Vec<u16> = []
+        v8.json.decode_string(s, string, mut wide)
+        let _escaped = v8.json.serialize_string(wide, mut out)
+    }
+}
+
+priv fn parse_text<C: v8.strings.Unit + v8.json.JsonUnit + Copy>(s: [C], mut out: Vec<u16>) {
+    let p = v8.json.JsonScanner.new()
+    parse_value(mut p, s, mut out)
+    if !p.has_error() { let _ok = p.expect_next(s, .EndOfString, .Some(.UnexpectedNonWhiteSpaceCharacter)) }
+    if p.error is .Some(e) {
+        out.clear()
+        push_word(mut out, b"SyntaxError: ")
+        e.push_message(s, mut out)
+    }
+}
+
+pub fn run_json(op: str, a: [u8], mut out: std.bytes.Bytes) -> bool {
+    if op == "json" {
+        let s = units(a)
+        let r: Vec<u16> = []
+        parse_text(s, mut r)
+        if latin1(s) is .Some(l) {
+            let r1: Vec<u16> = []
+            parse_text(l, mut r1)
+            if r1 != r { out.push_str("one-byte differs ") }
+        }
+        push_units(mut out, r)
+    } else if op == "jsonquote" {
+        let s = units(a)
+        let r: Vec<u16> = []
+        let escaped = v8.json.serialize_string(s, mut r)
+        if latin1(s) is .Some(l) {
+            let narrow: Vec<u8> = []
+            let wide: Vec<u16> = []
+            if v8.json.serialize_string(l, mut narrow) != escaped || v8.json.serialize_string(l, mut wide) != escaped
+                || v8.json.string_does_not_contain_escape_characters(l) == escaped || wide != r || units_of(narrow) != r {
+                out.push_str("one-byte differs ")
+            }
+        }
+        push_units(mut out, r)
+    } else if op == "rawjson" {
+        let s = units(a)
+        let r = v8.json.check_raw_json(s)
+        if latin1(s) is .Some(l) {
+            if v8.json.check_raw_json(l) != r { out.push_str("one-byte differs ") }
+        }
+        let text: Vec<u16> = []
+        if r is .Some(e) { e.push_message(s, mut text) } else { text.push('o') }
+        push_units(mut out, text)
+    } else if op == "gap" {
+        out.push_u64(v8.json.gap_length(f64.from_bits(hex_u64(a))).to_u64())
+    } else {
+        return false
+    }
+    true
+}
+
+priv fn units_of(s: [u8]) -> Vec<u16> {
+    let r: Vec<u16> = []
+    push_word(mut r, s)
+    r
+}

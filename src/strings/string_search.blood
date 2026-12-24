@@ -1,0 +1,269 @@
+/// Port of V8 src/strings/string-search.h
+///
+/// The strategies of a build without `V8_SIMD_ONE_BYTE_SEARCH`: a linear search that counts how much work
+/// it does, and that changes to Boyer-Moore-Horspool and then to Boyer-Moore when it does too much. Tables
+/// belong to the searcher instead of the isolate, and are made when they are first needed.
+namespace v8.strings
+
+/// Shorter patterns don't make up for the cost of the tables.
+priv const BM_MIN_PATTERN_LENGTH: u64 = 7
+/// The tables cover this many characters at the pattern's end.
+priv const BM_MAX_SHIFT: u64 = 250
+/// Characters are equated modulo this in the bad-character table.
+priv const ALPHABET_SIZE: u64 = 256
+
+@derive(Copy, Eq)
+priv enum SearchStrategy { Fail, SingleChar, Linear, Initial, BoyerMooreHorspool, BoyerMoore }
+
+/// Searches for one pattern, repeatedly. Every call takes the pattern that made the searcher.
+pub struct StringSearch {
+    priv strategy: SearchStrategy
+    /// Where the part of the pattern that the tables cover starts.
+    priv start: u64
+    /// The last index in the pattern of each character class, or -1.
+    priv bad_char: Vec<i64>
+    /// Biased by `start`.
+    priv good_suffix_shift: Vec<u64>
+}
+
+priv fn subject_may_contain<P: Unit + Copy, S: Unit + Copy>(pattern: [P]) -> bool {
+    if Unit.max_code<P>() <= Unit.max_code<S>() { return true }
+    for i in 0..pattern.len() {
+        if pattern[i].code() > Unit.max_code<S>() { return false }
+    }
+    true
+}
+
+/// For a pattern that isn't empty and subjects of units `S`.
+pub fn StringSearch.new<P: Unit + Copy, S: Unit + Copy>(pattern: [P], _subject: [S]) -> StringSearch requires pattern.len() > 0 {
+    let n = pattern.len()
+    let strategy = if !subject_may_contain<P, S>(pattern) {
+        SearchStrategy.Fail
+    } else if n == 1 {
+        SearchStrategy.SingleChar
+    } else if n < BM_MIN_PATTERN_LENGTH {
+        SearchStrategy.Linear
+    } else {
+        SearchStrategy.Initial
+    }
+    StringSearch { strategy, start: n.saturating_sub(BM_MAX_SHIFT), bad_char: [], good_suffix_shift: [] }
+}
+
+/// Goes straight to Boyer-Moore-Horspool, for callers that know it to pay off.
+pub fn StringSearch.use_boyer_moore_horspool<P: Unit + Copy>(mut s: StringSearch, pattern: [P]) requires pattern.len() >= BM_MIN_PATTERN_LENGTH {
+    s.populate_boyer_moore_horspool_table(pattern)
+    s.strategy = .BoyerMooreHorspool
+}
+
+/// The first match at `index` or later.
+pub fn StringSearch.search<P: Unit + Copy, S: Unit + Copy>(mut s: StringSearch, pattern: [P], subject: [S], index: u64) -> Option<u64> {
+    if subject.len() < pattern.len() || index > subject.len() - pattern.len() { return .None }
+    match s.strategy {
+        .Fail => .None,
+        .SingleChar => {
+            let i = Unit.find(subject, index, subject.len(), Unit.from_code<S>(pattern[0].code()))
+            if i < subject.len() { .Some(i) } else { .None }
+        }
+        .Linear => linear_search(pattern, subject, index),
+        .Initial => initial_search(mut s, pattern, subject, index),
+        .BoyerMooreHorspool => boyer_moore_horspool_search(mut s, pattern, subject, index),
+        .BoyerMoore => boyer_moore_search(s, pattern, subject, index),
+    }
+}
+
+/// One search. An empty pattern matches at `start_index`, if that is in the subject or at its end.
+pub fn search_string<S: Unit + Copy, P: Unit + Copy>(subject: [S], pattern: [P], start_index: u64) -> Option<u64> {
+    if pattern.len() == 0 { return if start_index <= subject.len() { .Some(start_index) } else { .None } }
+    let s = StringSearch.new(pattern, subject)
+    s.search(pattern, subject, start_index)
+}
+
+@inline
+priv fn matches_at<P: Unit + Copy, S: Unit + Copy>(pattern: [P], subject: [S], at: u64) -> u64 {
+    let j: u64 = 1
+    while j < pattern.len() && pattern[j].code() == subject[at + j].code() { j += 1 }
+    j
+}
+
+priv fn linear_search<P: Unit + Copy, S: Unit + Copy>(pattern: [P], subject: [S], index: u64) -> Option<u64> {
+    // Where a match can't start any more.
+    let end = subject.len() - pattern.len() + 1
+    let first = Unit.from_code<S>(pattern[0].code())
+    let i = index
+    while i < end {
+        i = Unit.find(subject, i, end, first)
+        if i == end { return .None }
+        if matches_at(pattern, subject, i) == pattern.len() { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// A linear search that measures its work ("badness").
+priv fn initial_search<P: Unit + Copy, S: Unit + Copy>(mut s: StringSearch, pattern: [P], subject: [S], index: u64) -> Option<u64> {
+    let end = subject.len() - pattern.len() + 1
+    let first = Unit.from_code<S>(pattern[0].code())
+    let badness = -10 - (pattern.len().to_i64() << 2)
+    let i = index
+    while i < end {
+        badness += 1
+        if badness > 0 {
+            s.populate_boyer_moore_horspool_table(pattern)
+            s.strategy = .BoyerMooreHorspool
+            return boyer_moore_horspool_search(mut s, pattern, subject, i)
+        }
+        i = Unit.find(subject, i, end, first)
+        if i == end { return .None }
+        let j = matches_at(pattern, subject, i)
+        if j == pattern.len() { return .Some(i) }
+        badness += j.to_i64()
+        i += 1
+    }
+    .None
+}
+
+/// The last index in the pattern of the class of `c`.
+@inline
+priv fn char_occurrence<P: Unit + Copy>(bad_char: [i64], pattern: [P], c: u32) -> i64 {
+    if Unit.max_code<P>() == 0xFF && c > 0xFF { return -1 }
+    bad_char[(c % 256).to_u64()]
+}
+
+priv fn boyer_moore_horspool_search<P: Unit + Copy, S: Unit + Copy>(mut s: StringSearch, pattern: [P], subject: [S], start_index: u64) -> Option<u64> {
+    let n = pattern.len()
+    let end = subject.len() - n + 1
+    let badness = -n.to_i64()
+    let last_char = pattern[n - 1].code()
+    let last = n.to_i64() - 1
+    let last_char_shift = last - char_occurrence(s.bad_char, pattern, last_char)
+    let index = start_index
+    while index < end {
+        loop {
+            let c = subject[index + n - 1].code()
+            if c == last_char { break }
+            let shift = last - char_occurrence(s.bad_char, pattern, c)
+            index += shift.to_u64()
+            // At most zero is added.
+            badness += 1 - shift
+            if index >= end { return .None }
+        }
+        // How many characters at the end match.
+        let j = n - 1
+        while j > 0 && pattern[j - 1].code() == subject[index + j - 1].code() { j -= 1 }
+        if j == 0 { return .Some(index) }
+        index += last_char_shift.to_u64()
+        // This grows by the characters compared and shrinks by those skipped.
+        badness += (n - (j - 1)).to_i64() - last_char_shift
+        if badness > 0 {
+            s.populate_boyer_moore_table(pattern)
+            s.strategy = .BoyerMoore
+            if index >= end { return .None }
+            return boyer_moore_search(s, pattern, subject, index)
+        }
+    }
+    .None
+}
+
+priv fn boyer_moore_search<P: Unit + Copy, S: Unit + Copy>(s: StringSearch, pattern: [P], subject: [S], start_index: u64) -> Option<u64> {
+    let n = pattern.len()
+    let end = subject.len() - n + 1
+    let last_char = pattern[n - 1].code()
+    let last = n.to_i64() - 1
+    let index = start_index
+    while index < end {
+        loop {
+            let c = subject[index + n - 1].code()
+            if c == last_char { break }
+            index += (last - char_occurrence(s.bad_char, pattern, c)).to_u64()
+            if index >= end { return .None }
+        }
+        let j = n
+        while j > 0 && pattern[j - 1].code() == subject[index + j - 1].code() { j -= 1 }
+        if j == 0 { return .Some(index) }
+        let bad = j - 1
+        if bad < s.start {
+            // More matches than the tables cover: shift like Boyer-Moore-Horspool.
+            index += (last - char_occurrence(s.bad_char, pattern, last_char)).to_u64()
+        } else {
+            let gs_shift = s.good_suffix_shift[bad + 1 - s.start].to_i64()
+            let shift = bad.to_i64() - char_occurrence(s.bad_char, pattern, subject[index + bad].code())
+            index += std.num.max(gs_shift, shift).to_u64()
+        }
+    }
+    .None
+}
+
+priv fn StringSearch.populate_boyer_moore_horspool_table<P: Unit + Copy>(mut s: StringSearch, pattern: [P]) {
+    s.bad_char = []
+    for _i in 0..ALPHABET_SIZE { s.bad_char.push(s.start.to_i64() - 1) }
+    // The last instance of each class is what counts, but not the last character.
+    for i in s.start..pattern.len() - 1 { s.bad_char[(pattern[i].code() % 256).to_u64()] = i.to_i64() }
+}
+
+priv fn StringSearch.populate_boyer_moore_table<P: Unit + Copy>(mut s: StringSearch, pattern: [P]) {
+    let n = pattern.len()
+    let start = s.start
+    let length = n - start
+    // Indices into both tables are biased by `start`.
+    let shift: Vec<u64> = []
+    let suffixes: Vec<u64> = []
+    for _i in 0..length + 1 {
+        shift.push(length)
+        suffixes.push(0)
+    }
+    shift[length] = 1
+    suffixes[length] = n + 1
+    let last_char = pattern[n - 1].code()
+    let suffix = n + 1
+    let i = n
+    while i > start {
+        let c = pattern[i - 1].code()
+        while suffix <= n && c != pattern[suffix - 1].code() {
+            if shift[suffix - start] == length { shift[suffix - start] = suffix - i }
+            suffix = suffixes[suffix - start]
+        }
+        i -= 1
+        suffix -= 1
+        suffixes[i - start] = suffix
+        if suffix == n {
+            // No suffix to extend, so look for the last character only.
+            while i > start && pattern[i - 1].code() != last_char {
+                if shift[length] == length { shift[length] = n - i }
+                i -= 1
+                suffixes[i - start] = n
+            }
+            if i > start {
+                i -= 1
+                suffix -= 1
+                suffixes[i - start] = suffix
+            }
+        }
+    }
+    if suffix < n {
+        for k in start..=n {
+            if shift[k - start] == length { shift[k - start] = suffix - start }
+            if k == suffix { suffix = suffixes[suffix - start] }
+        }
+    }
+    s.good_suffix_shift = shift
+}
+
+test "string search strategies" {
+    // Makes the searcher change its strategy twice.
+    let subject: Vec<u8> = []
+    for _i in 0..500 { subject.push('a') }
+    let pattern: Vec<u8> = []
+    for i in 0..301 { pattern.push(if i == 150 { 'b' } else { 'a' }) }
+    assert search_string(subject, pattern, 0) is .None
+    let s = StringSearch.new(pattern, subject)
+    assert s.search(pattern, subject, 0) is .None
+    assert s.strategy == .BoyerMoore
+    subject[273] = 'b'
+    assert s.search(pattern, subject, 0) is .Some(123)
+    assert s.search(pattern, subject, 124) is .None
+    let wide: [u16; 2] = ['a', 0x3b1]
+    assert search_string(b"abc", wide, 0) is .None
+    let empty: Vec<u8> = []
+    assert search_string(b"abc", empty, 3) is .Some(3)
+    assert search_string(b"abc", b"c", 0) is .Some(2)
+}

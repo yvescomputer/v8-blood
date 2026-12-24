@@ -1,0 +1,70 @@
+/// Port of V8 src/strings/string-case.h, src/strings/string-case.cc
+///
+/// Eight bytes at a time. Unlike V8's, these need no aligned addresses.
+namespace v8.strings
+
+priv const ONE_IN_EVERY_BYTE: u64 = 0x0101_0101_0101_0101
+priv const ASCII_MASK: u64 = 0x8080_8080_8080_8080
+
+/// Sets the high bit of every byte of `w` between `low` and `high`, both exclusive. All bytes are ASCII.
+@inline(always)
+@overflow(wrap)
+priv fn ascii_range_mask(w: u64, low: u64, high: u64) -> u64 {
+    // The high bit is set in every byte less than `high`, and in every byte greater than `low`.
+    let below = ONE_IN_EVERY_BYTE * (0x7F + high) - w
+    let above = w + ONE_IN_EVERY_BYTE * (0x7F - low)
+    below & above & ASCII_MASK
+}
+
+/// The length of the prefix that is ASCII and that conversion doesn't change.
+pub fn fast_ascii_case_prefix_length(src: [u8], to_lower: bool) -> u64 {
+    let lo: u8 = if to_lower { 'A' - 1 } else { 'a' - 1 }
+    let hi: u8 = if to_lower { 'Z' + 1 } else { 'z' + 1 }
+    let i: u64 = 0
+    while i + 8 <= src.len() {
+        let w = std.bytes.load_u64_le(src, i)
+        if (w & ASCII_MASK) != 0 || ascii_range_mask(w, lo.to_u64(), hi.to_u64()) != 0 { break }
+        i += 8
+    }
+    while i < src.len() && src[i] < 0x80 && !(lo < src[i] && src[i] < hi) { i += 1 }
+    i
+}
+
+/// Appends the conversion of the ASCII prefix of `src` to `out`, and gives the prefix's length.
+pub fn fast_ascii_convert(mut out: Vec<u8>, src: [u8], to_lower: bool) -> u64 {
+    let lo: u8 = if to_lower { 'A' - 1 } else { 'a' - 1 }
+    let hi: u8 = if to_lower { 'Z' + 1 } else { 'z' + 1 }
+    let i: u64 = 0
+    out.reserve(src.len())
+    while i + 8 <= src.len() {
+        let w = std.bytes.load_u64_le(src, i)
+        if (w & ASCII_MASK) != 0 { break }
+        // The cases differ in the bit with the value 32.
+        let r = w ^ (ascii_range_mask(w, lo.to_u64(), hi.to_u64()) >> 2)
+        for k in 0..8u64 { out.push((r >> (8 * k)).to_u8()) }
+        i += 8
+    }
+    while i < src.len() && src[i] < 0x80 {
+        out.push(if lo < src[i] && src[i] < hi { src[i] ^ 0x20 } else { src[i] })
+        i += 1
+    }
+    i
+}
+
+test "ascii case conversion" {
+    let src: Vec<u8> = []
+    for c in 0..128u64 { src.push(c.to_u8()) }
+    src.push(200)
+    for to_lower in [true, false] {
+        for from in 0..20u64 {
+            let out: Vec<u8> = []
+            assert fast_ascii_convert(mut out, src[from..], to_lower) == 128 - from
+            for i in 0..out.len() {
+                let c = src[from + i].to_u32()
+                let want = if to_lower && is_ascii_upper(c) { c + 32 } else if !to_lower && is_ascii_lower(c) { c - 32 } else { c }
+                assert out[i].to_u32() == want
+            }
+            assert fast_ascii_case_prefix_length(src[from..], to_lower) == (if to_lower { 65 } else { 97 }) - from
+        }
+    }
+}

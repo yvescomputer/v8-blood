@@ -1,0 +1,126 @@
+/// Port of V8 src/base/division-by-constant.h, src/base/division-by-constant.cc
+///
+/// From "Hacker's Delight" by Henry S. Warren, Jr., chapter 10. A width of 32 or 64 bits takes the place of
+/// the type parameter, and the numbers of 32 bits are zero-extended.
+namespace v8.base
+
+/// Dividing by d is multiplying by `multiplier`, keeping the high half, adding the dividend if `add`,
+/// and shifting right.
+@derive(Copy, Eq)
+pub struct MagicNumbersForDivision { pub multiplier: u64, pub shift: u64, pub add: bool }
+
+/// For division of signed numbers by d, which isn't -1, 0 or 1. Negative divisors are in two's complement.
+pub fn signed_division_by_constant(d: u64, bits: u64) -> MagicNumbersForDivision requires d > 1 {
+    let mask = std.u64.MAX >> (64 - bits)
+    let min = 1u64 << (bits - 1)
+    let neg = (min & d) != 0
+    let ad = if neg { d.wrapping_neg() & mask } else { d }
+    let t = min + (d >> (bits - 1))
+    // The absolute value of nc
+    let anc = t - 1 - t % ad
+    let p = bits - 1
+    let q1 = min / anc
+    let r1 = min - q1 * anc
+    let q2 = min / ad
+    let r2 = min - q2 * ad
+    loop {
+        p += 1
+        q1 = q1.wrapping_mul(2) & mask
+        r1 = r1.wrapping_mul(2) & mask
+        if r1 >= anc {
+            q1 += 1
+            r1 -= anc
+        }
+        q2 = q2.wrapping_mul(2) & mask
+        r2 = r2.wrapping_mul(2) & mask
+        if r2 >= ad {
+            q2 += 1
+            r2 -= ad
+        }
+        let delta = ad - r2
+        if !(q1 < delta || (q1 == delta && r1 == 0)) { break }
+    }
+    let mul = q2.wrapping_add(1) & mask
+    MagicNumbersForDivision { multiplier: if neg { mul.wrapping_neg() & mask } else { mul }, shift: p - bits, add: false }
+}
+
+/// For division by d of unsigned numbers with at least `leading_zeros` leading zeros.
+pub fn unsigned_division_by_constant(d: u64, bits: u64, leading_zeros: u64) -> MagicNumbersForDivision requires d != 0 {
+    let mask = std.u64.MAX >> (64 - bits)
+    let ones = mask >> leading_zeros
+    let min = 1u64 << (bits - 1)
+    let max = mask >> 1
+    let nc = ones - (ones.wrapping_sub(d) & mask) % d
+    let add = false
+    let p = bits - 1
+    let q1 = min / nc
+    let r1 = min - q1 * nc
+    let q2 = max / d
+    let r2 = max - q2 * d
+    loop {
+        p += 1
+        if r1 >= nc - r1 {
+            q1 = (q1.wrapping_mul(2) + 1) & mask
+            r1 = r1.wrapping_mul(2).wrapping_sub(nc) & mask
+        } else {
+            q1 = q1.wrapping_mul(2) & mask
+            r1 = r1.wrapping_mul(2) & mask
+        }
+        if r2 + 1 >= d - r2 {
+            if q2 >= max { add = true }
+            q2 = (q2.wrapping_mul(2) + 1) & mask
+            r2 = r2.wrapping_mul(2).wrapping_add(1).wrapping_sub(d) & mask
+        } else {
+            if q2 >= min { add = true }
+            q2 = q2.wrapping_mul(2) & mask
+            r2 = (r2.wrapping_mul(2) + 1) & mask
+        }
+        let delta = d - 1 - r2
+        if !(p < bits * 2 && (q1 < delta || (q1 == delta && r1 == 0))) { break }
+    }
+    MagicNumbersForDivision { multiplier: q2.wrapping_add(1) & mask, shift: p - bits, add }
+}
+
+fn m(multiplier: u64, shift: u64, add: bool) -> MagicNumbersForDivision { MagicNumbersForDivision { multiplier, shift, add } }
+fn s32(d: i32) -> MagicNumbersForDivision { signed_division_by_constant(d.to_u32().to_u64(), 32) }
+fn s64(d: i64) -> MagicNumbersForDivision { signed_division_by_constant(d.to_u64(), 64) }
+fn u32_(d: u64) -> MagicNumbersForDivision { unsigned_division_by_constant(d, 32, 0) }
+fn u64_(d: u64) -> MagicNumbersForDivision { unsigned_division_by_constant(d, 64, 0) }
+
+test "signed division by constants" {
+    assert s32(-5) == m(0x99999999, 1, false) && s32(-3) == m(0x55555555, 1, false)
+    for k in 1..=31i64 { assert s32((-1i64 << k).to_i32()) == m(0x7FFFFFFF, (k - 1).to_u64(), false) }
+    for k in 1..=30i64 { assert s32((1i64 << k).to_i32()) == m(0x80000001, (k - 1).to_u64(), false) }
+    let cases: [(i32, u64, u64); 11] = [
+        (3, 0x55555556, 0), (5, 0x66666667, 1), (6, 0x2AAAAAAB, 0), (7, 0x92492493, 2), (9, 0x38E38E39, 1), (10, 0x66666667, 2),
+        (11, 0x2E8BA2E9, 1), (12, 0x2AAAAAAB, 1), (25, 0x51EB851F, 3), (125, 0x10624DD3, 3), (625, 0x68DB8BAD, 8),
+    ]
+    for (d, mul, shift) in cases { assert s32(d) == m(mul, shift, false) }
+    assert s64(-5) == m(0x9999999999999999, 1, false) && s64(-3) == m(0x5555555555555555, 1, false)
+    for k in 1..=63i64 { assert s64(-1i64 << k) == m(0x7FFFFFFFFFFFFFFF, (k - 1).to_u64(), false) }
+    for k in 1..=62i64 { assert s64(1i64 << k) == m(0x8000000000000001, (k - 1).to_u64(), false) }
+    let wide: [(i64, u64, u64); 11] = [
+        (3, 0x5555555555555556, 0), (5, 0x6666666666666667, 1), (6, 0x2AAAAAAAAAAAAAAB, 0), (7, 0x4924924924924925, 1),
+        (9, 0x1C71C71C71C71C72, 0), (10, 0x6666666666666667, 2), (11, 0x2E8BA2E8BA2E8BA3, 1), (12, 0x2AAAAAAAAAAAAAAB, 1),
+        (25, 0xA3D70A3D70A3D70B, 4), (125, 0x20C49BA5E353F7CF, 4), (625, 0x346DC5D63886594B, 7),
+    ]
+    for (d, mul, shift) in wide { assert s64(d) == m(mul, shift, false) }
+}
+
+test "unsigned division by constants" {
+    assert u32_(1) == m(0, 0, true) && u64_(1) == m(0, 0, true)
+    for k in 1..=30u64 { assert u32_(1u64 << k) == m(1u64 << (32 - k), 0, false) }
+    for k in 1..=62u64 { assert u64_(1u64 << k) == m(1u64 << (64 - k), 0, false) }
+    let cases: [(u64, u64, u64, bool); 11] = [
+        (3, 0xAAAAAAAB, 1, false), (5, 0xCCCCCCCD, 2, false), (6, 0xAAAAAAAB, 2, false), (7, 0x24924925, 3, true),
+        (9, 0x38E38E39, 1, false), (10, 0xCCCCCCCD, 3, false), (11, 0xBA2E8BA3, 3, false), (12, 0xAAAAAAAB, 3, false),
+        (25, 0x51EB851F, 3, false), (125, 0x10624DD3, 3, false), (625, 0xD1B71759, 9, false),
+    ]
+    for (d, mul, shift, add) in cases { assert u32_(d) == m(mul, shift, add) }
+    let wide: [(u64, u64, u64, bool); 11] = [
+        (3, 0xAAAAAAAAAAAAAAAB, 1, false), (5, 0xCCCCCCCCCCCCCCCD, 2, false), (6, 0xAAAAAAAAAAAAAAAB, 2, false), (7, 0x2492492492492493, 3, true),
+        (9, 0xE38E38E38E38E38F, 3, false), (10, 0xCCCCCCCCCCCCCCCD, 3, false), (11, 0x2E8BA2E8BA2E8BA3, 1, false), (12, 0xAAAAAAAAAAAAAAAB, 3, false),
+        (25, 0x47AE147AE147AE15, 5, true), (125, 0x0624DD2F1A9FBE77, 7, true), (625, 0x346DC5D63886594B, 7, false),
+    ]
+    for (d, mul, shift, add) in wide { assert u64_(d) == m(mul, shift, add) }
+}

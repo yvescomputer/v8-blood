@@ -1,0 +1,88 @@
+/// Port of V8 src/json/json-common-inl.h, and of the parts of src/json/json-stringifier.cc that write
+/// numbers and strings
+namespace v8.json
+
+priv const MASK_0X01: u64 = 0x0101_0101_0101_0101
+
+/// Whether one of eight one-byte characters is a control character, a quote or a backslash.
+@inline
+@overflow(wrap)
+priv fn needs_escape(input: u64) -> bool {
+    let has_lt_0x20 = input - MASK_0X01 * 0x20
+    let has_0x22 = (input ^ (MASK_0X01 * 0x22)) - MASK_0X01
+    let has_0x5c = (input ^ (MASK_0X01 * 0x5C)) - MASK_0X01
+    // Characters above 0x7F never match.
+    (has_lt_0x20 | has_0x22 | has_0x5c) & ~input & (MASK_0X01 << 7) != 0
+}
+
+/// Whether a code unit is itself in a JSON string. Surrogates need a look at their neighbours.
+@inline
+pub fn do_not_escape(c: u32) -> bool { c >= 0x20 && c != '"' && c != '\\' && (c < 0xD800 || c > 0xDFFF) }
+
+/// Whether a one-byte string can be copied to JSON as it is.
+pub fn string_does_not_contain_escape_characters(s: [u8]) -> bool {
+    let i = JsonUnit.skip_plain_blocks(s, 0)
+    while i < s.len() {
+        if !do_not_escape(s[i].to_u32()) { return false }
+        i += 1
+    }
+    true
+}
+
+/// Appends a string in quotes, and tells whether it has escapes. `D` must hold all of its characters.
+pub fn serialize_string<C: v8.strings.Unit + JsonUnit + Copy, D: v8.strings.Unit + Copy>(s: [C], mut out: Vec<D>) -> bool {
+    let required_escaping = false
+    out.push(v8.strings.Unit.from_code<D>('"'))
+    let i: u64 = 0
+    while i < s.len() {
+        let plain = JsonUnit.skip_plain_blocks(s, i)
+        while plain < s.len() && do_not_escape(s[plain].code()) { plain += 1 }
+        while i < plain {
+            out.push(v8.strings.Unit.from_code<D>(s[i].code()))
+            i += 1
+        }
+        if i == s.len() { break }
+        required_escaping = true
+        let c = s[i].code()
+        i += 1
+        if c >= 0xD800 && c <= 0xDBFF && i < s.len() && s[i].code() >= 0xDC00 && s[i].code() <= 0xDFFF {
+            out.push(v8.strings.Unit.from_code<D>(c))
+            out.push(v8.strings.Unit.from_code<D>(s[i].code()))
+            i += 1
+            continue
+        }
+        push_escape(mut out, c)
+    }
+    out.push(v8.strings.Unit.from_code<D>('"'))
+    required_escaping
+}
+
+priv fn push_escape<D: v8.strings.Unit + Copy>(mut out: Vec<D>, c: u32) {
+    out.push(v8.strings.Unit.from_code<D>('\\'))
+    let short: u32 = match c {
+        0x08 => 'b',
+        0x09 => 't',
+        0x0A => 'n',
+        0x0C => 'f',
+        0x0D => 'r',
+        '"' | '\\' => c,
+        _ => 'u',
+    }
+    out.push(v8.strings.Unit.from_code<D>(short))
+    if short != 'u' { return }
+    for k in 0..4u32 {
+        let digit = (c >> (12 - 4 * k)) & 15
+        out.push(v8.strings.Unit.from_code<D>(if digit < 10 { '0' + digit } else { 'a' + digit - 10 }))
+    }
+}
+
+/// Appends a number, or "null" if it isn't finite.
+pub fn serialize_double(x: f64, mut out: std.bytes.Bytes) {
+    if x.is_finite() { v8.numbers.double_to_string(x, mut out) } else { out.push_str("null") }
+}
+
+/// The number of spaces that a number as the third argument of `JSON.stringify` stands for.
+pub fn gap_length(value: f64) -> u32 {
+    let v = if 10.0 < value { 10.0 } else { value }
+    if v > 0.0 { v8.numbers.double_to_uint32(v) } else { 0 }
+}

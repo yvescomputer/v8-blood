@@ -1,0 +1,350 @@
+/// Port of V8 src/base/timezone-cache.h (`TimezoneCache`)
+///
+/// V8 has several implementations of this interface. The default one asks ICU, so this one answers like
+/// `ICUTimezoneCache` in src/objects/intl-objects.cc, but reads the zones' data from the files of the
+/// operating system (TZif, RFC 9636).
+namespace v8.date
+
+/// A kind of time that a zone has, such as Central European Summer Time.
+@derive(Copy, Eq)
+priv struct LocalTimeType { offset: i64, is_dst: bool }
+
+/// A day of the year, and a time in seconds, at which daylight saving time starts or ends.
+@derive(Copy, Eq)
+priv enum RuleDay {
+    /// Weekday `day` of the week `week` of the month; week 5 is the last one.
+    MonthWeekDay { month: i64, week: i64, day: i64 }
+    /// 1 to 365; February 29 doesn't count.
+    JulianDay(i64)
+    /// 0 to 365
+    ZeroBasedDay(i64)
+}
+
+@derive(Copy, Eq)
+priv struct DstRule { dst_offset: i64, start: RuleDay, start_time: i64, end: RuleDay, end_time: i64 }
+
+/// The POSIX TZ string that says what comes after the last transition.
+@derive(Copy)
+priv struct TimeZoneRule { std_offset: i64, dst: Option<DstRule> }
+
+/// All that is needed to convert times of one zone. Times are in seconds since the epoch.
+pub struct TimeZone {
+    priv name: str
+    /// The time before the first transition.
+    priv initial: LocalTimeType
+    priv transitions: Vec<i64>
+    /// What starts with each transition.
+    priv types: Vec<LocalTimeType>
+    priv rule: Option<TimeZoneRule>
+}
+
+/// The data of a time zone make no sense.
+@derive(Copy, Eq)
+pub struct MalformedTimeZone {}
+
+pub fn TimeZone.utc() -> TimeZone {
+    TimeZone { name: "UTC", initial: LocalTimeType { offset: 0, is_dst: false }, transitions: [], types: [], rule: .None }
+}
+
+pub fn TimeZone.name(z: TimeZone) -> str { z.name.clone() }
+
+priv fn i64_be(b: [u8], at: u64) -> i64 {
+    let r: u64 = 0
+    for i in 0..8u64 { r = (r << 8) | b[at + i].to_u64() }
+    r.to_i64()
+}
+
+priv fn u32_be(b: [u8], at: u64) -> u64 {
+    (b[at].to_u64() << 24) | (b[at + 1].to_u64() << 16) | (b[at + 2].to_u64() << 8) | b[at + 3].to_u64()
+}
+
+/// Reads a TZif file of version 2 or later.
+pub fn TimeZone.parse(name: str, b: [u8]) -> TimeZone fails { MalformedTimeZone } {
+    // Skip the data for 32-bit programs.
+    let first = tzif_block(b, 0, 4)?
+    let block = tzif_block(b, first.end, 8)?
+    if block.types.len() == 0 { fail MalformedTimeZone {} }
+    let rule: Option<TimeZoneRule> = .None
+    if block.end < b.len() && b[block.end] == '\n' {
+        let end = std.bytes.find_byte(b, block.end + 1, b.len(), '\n')
+        if end > block.end + 1 { rule = .Some(parse_rule(b[block.end + 1..end])?) }
+    }
+    let types: Vec<LocalTimeType> = []
+    for i in 0..block.indices.len() { types.push(block.types[block.indices[i]]) }
+    let z = TimeZone { name: name.clone(), initial: block.types[0], transitions: block.transitions, types, rule }
+    z.normalize_dst()
+    z
+}
+
+/// Where systems keep the time zone database.
+pub const TIME_ZONE_DIRECTORY: str = "/usr/share/zoneinfo"
+
+/// Reads the zone `name` from a directory with the time zone database.
+pub fn TimeZone.load(directory: str, name: str) -> TimeZone needs { std.sys.Fs } fails { MalformedTimeZone, std.sys.IoError } {
+    // The name may come from the environment: don't leave the database's directory.
+    if std.text.starts_with(name, "/") || std.text.contains(name, "..") { fail MalformedTimeZone {} }
+    let data = std.sys.Fs.read("$directory/$name")?
+    let z = TimeZone.parse(name, data)?
+    for i in 0..PERMANENT_DST.len() {
+        if PERMANENT_DST[i] == name { z.make_dst_permanent() }
+    }
+    z
+}
+
+/// The name of the zone the system is in: what `TZ` says, or where /etc/localtime points to.
+pub fn host_time_zone_name() -> str needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var_non_empty("TZ") is .Some(tz) { return std.text.strip_prefix(tz, ":") ?? tz }
+    let path = std.sys.Fs.read_link("/etc/localtime") ?? "UTC"
+    try { std.text.split_once(path, "zoneinfo/")?.after } catch { std.NotFound => "UTC" }
+}
+
+priv struct TzifBlock { transitions: Vec<i64>, indices: Vec<u64>, types: Vec<LocalTimeType>, end: u64 }
+
+priv fn tzif_block(b: [u8], at0: u64, time_size: u64) -> TzifBlock fails { MalformedTimeZone } {
+    if b.len() < 44 || at0 > b.len() - 44 || b[at0..at0 + 4] != b"TZif" || b[at0 + 4] < '2' { fail MalformedTimeZone {} }
+    let isutcnt = u32_be(b, at0 + 20)
+    let isstdcnt = u32_be(b, at0 + 24)
+    let leapcnt = u32_be(b, at0 + 28)
+    let timecnt = u32_be(b, at0 + 32)
+    let typecnt = u32_be(b, at0 + 36)
+    let charcnt = u32_be(b, at0 + 40)
+    let at = at0 + 44
+    let end = at + timecnt * (time_size + 1) + typecnt * 6 + charcnt + leapcnt * (time_size + 4) + isstdcnt + isutcnt
+    if end > b.len() { fail MalformedTimeZone {} }
+    let r = TzifBlock { transitions: [], indices: [], types: [], end }
+    // Only the block with 64-bit times is of interest.
+    if time_size != 8 { return r }
+    for i in 0..timecnt { r.transitions.push(i64_be(b, at + 8 * i)) }
+    at += 8 * timecnt
+    for i in 0..timecnt {
+        let k = b[at + i].to_u64()
+        if k >= typecnt { fail MalformedTimeZone {} }
+        r.indices.push(k)
+    }
+    at += timecnt
+    for i in 0..typecnt {
+        let offset = u32_be(b, at + 6 * i).to_u32().to_i32().to_i64()
+        r.types.push(LocalTimeType { offset, is_dst: b[at + 6 * i + 4] != 0 })
+    }
+    r
+}
+
+/// A reader of POSIX TZ strings such as "CET-1CEST,M3.5.0,M10.5.0/3".
+priv struct RuleReader { at: u64 }
+
+priv fn RuleReader.skip(mut r: RuleReader, s: [u8], c: u8) -> bool {
+    if r.at >= s.len() || s[r.at] != c { return false }
+    r.at += 1
+    true
+}
+
+priv fn RuleReader.number(mut r: RuleReader, s: [u8]) -> i64 fails { MalformedTimeZone } {
+    let start = r.at
+    let n: i64 = 0
+    while r.at < s.len() && s[r.at] >= '0' && s[r.at] <= '9' && r.at - start < 6 {
+        n = n * 10 + (s[r.at] - '0').to_i64()
+        r.at += 1
+    }
+    if r.at == start { fail MalformedTimeZone {} }
+    n
+}
+
+priv fn RuleReader.name(mut r: RuleReader, s: [u8]) fails { MalformedTimeZone } {
+    let start = r.at
+    if r.skip(s, '<') {
+        while r.at < s.len() && s[r.at] != '>' { r.at += 1 }
+        if !r.skip(s, '>') { fail MalformedTimeZone {} }
+        return
+    }
+    while r.at < s.len() && ((s[r.at] | 0x20) >= 'a' && (s[r.at] | 0x20) <= 'z') { r.at += 1 }
+    if r.at - start < 3 { fail MalformedTimeZone {} }
+}
+
+/// [+|-]hh[:mm[:ss]] in seconds
+priv fn RuleReader.time(mut r: RuleReader, s: [u8]) -> i64 fails { MalformedTimeZone } {
+    let neg = r.skip(s, '-')
+    if !neg { let _plus = r.skip(s, '+') }
+    let t = r.number(s)? * 3600
+    if r.skip(s, ':') {
+        t += r.number(s)? * 60
+        if r.skip(s, ':') { t += r.number(s)? }
+    }
+    if neg { -t } else { t }
+}
+
+/// ,date[/time]
+priv fn RuleReader.date(mut r: RuleReader, s: [u8]) -> (RuleDay, i64) fails { MalformedTimeZone } {
+    if !r.skip(s, ',') { fail MalformedTimeZone {} }
+    let day = if r.skip(s, 'M') {
+        let month = r.number(s)?
+        if !r.skip(s, '.') { fail MalformedTimeZone {} }
+        let week = r.number(s)?
+        if !r.skip(s, '.') { fail MalformedTimeZone {} }
+        let day = r.number(s)?
+        if month < 1 || month > 12 || week < 1 || week > 5 || day > 6 { fail MalformedTimeZone {} }
+        RuleDay.MonthWeekDay { month, week, day }
+    } else if r.skip(s, 'J') {
+        RuleDay.JulianDay(r.number(s)?)
+    } else {
+        RuleDay.ZeroBasedDay(r.number(s)?)
+    }
+    let time = if r.skip(s, '/') { r.time(s)? } else { 7200 }
+    (day, time)
+}
+
+priv fn parse_rule(s: [u8]) -> TimeZoneRule fails { MalformedTimeZone } {
+    let r = RuleReader { at: 0 }
+    r.name(s)?
+    // Offsets in these strings are positive west of Greenwich.
+    let std_offset = -r.time(s)?
+    if r.at == s.len() { return TimeZoneRule { std_offset, dst: .None } }
+    r.name(s)?
+    let dst_offset = std_offset + 3600
+    if r.at < s.len() && s[r.at] != ',' { dst_offset = -r.time(s)? }
+    let (start, start_time) = r.date(s)?
+    let (end, end_time) = r.date(s)?
+    if r.at != s.len() { fail MalformedTimeZone {} }
+    TimeZoneRule { std_offset, dst: .Some(DstRule { dst_offset, start, start_time, end, end_time }) }
+}
+
+/// Days since the epoch of the first day of a month from 0 to 11.
+priv fn days_from_civil(year: i64, month: i64) -> i64 { days_from_year_month(year.to_i32(), month.to_i32()).to_i64() }
+
+/// The start of a day in the year, in seconds since the epoch.
+priv fn RuleDay.in_year(d: RuleDay, year: i64) -> i64 {
+    let days = match d {
+        .MonthWeekDay { month, week, day } => {
+            let first = days_from_civil(year, month - 1)
+            // 1970-01-01 was a Thursday.
+            let first_weekday = ((first + 4) % 7 + 7) % 7
+            let r = first + (day - first_weekday + 7) % 7 + (week - 1) * 7
+            let next = days_from_civil(year, month)
+            while r >= next { r -= 7 }
+            r
+        }
+        .JulianDay(n) => days_from_civil(year, 0) + n - 1 + (if is_leap(year.to_i32()) && n >= 60 { 1 } else { 0 }),
+        .ZeroBasedDay(n) => days_from_civil(year, 0) + n,
+    }
+    days * 86400
+}
+
+/// How long a stretch of daylight saving time can be.
+priv const SECONDS_PER_YEAR: i64 = 365 * 86400
+
+/// The database can describe a zone as having "negative" daylight saving time in winter, as Ireland has by
+/// law. ICU doesn't know that: in its data the summer is what has daylight saving time.
+priv fn TimeZone.normalize_dst(mut z: TimeZone) {
+    let n = z.types.len()
+    let original = z.types.clone()
+    for i in 1..n {
+        if !original[i].is_dst { continue }
+        // How the time before was, skipping other daylight saving times.
+        if original[i - 1].is_dst || original[i].offset >= original[i - 1].offset { continue }
+        z.types[i].is_dst = false
+        if i >= 2 && z.transitions[i] - z.transitions[i - 1] < SECONDS_PER_YEAR && original[i - 2].is_dst { z.types[i - 1].is_dst = true }
+        if i + 1 < n && !original[i + 1].is_dst && original[i + 1].offset == original[i - 1].offset {
+            let end = if i + 2 < n { z.transitions[i + 2] } else { std.i64.MAX }
+            // The last one goes on for ever, unless a rule says how long.
+            let is_short = if end == std.i64.MAX { z.has_dst_rule() } else { end - z.transitions[i + 1] < SECONDS_PER_YEAR }
+            if is_short { z.types[i + 1].is_dst = true }
+        }
+    }
+    if z.rule is .Some(rule) {
+        if rule.dst is .Some(d) {
+            if d.dst_offset < rule.std_offset {
+                let swapped = DstRule { dst_offset: rule.std_offset, start: d.end, start_time: d.end_time, end: d.start, end_time: d.start_time }
+                z.rule = .Some(TimeZoneRule { std_offset: d.dst_offset, dst: .Some(swapped) })
+            }
+        }
+    }
+}
+
+/// Makes the last change of the zone, which doesn't change the clocks, one within daylight saving time.
+priv fn TimeZone.make_dst_permanent(mut z: TimeZone) {
+    let n = z.types.len()
+    if n < 2 || z.has_dst_rule() || !z.types[n - 2].is_dst || z.types[n - 2].offset != z.types[n - 1].offset { return }
+    z.types[n - 1].is_dst = true
+    z.rule = .None
+}
+
+priv fn TimeZone.has_dst_rule(z: TimeZone) -> bool {
+    match z.rule {
+        .Some(r) => r.dst is .Some(_),
+        .None => false,
+    }
+}
+
+/// Where a transition is on the axis of UTC, or of local time. Local times that a transition skips or
+/// repeats belong to the time before it (`UCAL_TZ_LOCAL_FORMER`).
+@inline
+priv fn transition_key(t: i64, before: i64, after: i64, is_utc: bool) -> i64 {
+    if is_utc { t } else { t.saturating_add(std.num.max(before, after)) }
+}
+
+/// The kind of time at `t` seconds, which are in local time unless `is_utc`.
+priv fn TimeZone.type_at(z: TimeZone, t: i64, is_utc: bool) -> LocalTimeType {
+    // Find the last transition that isn't after t.
+    let lo: u64 = 0
+    let hi = z.transitions.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let before = if mid == 0 { z.initial.offset } else { z.types[mid - 1].offset }
+        if transition_key(z.transitions[mid], before, z.types[mid].offset, is_utc) <= t { lo = mid + 1 } else { hi = mid }
+    }
+    let r = if lo == 0 { z.initial } else { z.types[lo - 1] }
+    if lo < z.transitions.len() { return r }
+    match z.rule {
+        .Some(rule) => rule.type_at(t, is_utc, r, if lo == 0 { std.i64.MIN } else { z.transitions[lo - 1] }),
+        .None => r,
+    }
+}
+
+/// `last` is what started at `last_transition`, the end of the table.
+priv fn TimeZoneRule.type_at(rule: TimeZoneRule, t: i64, is_utc: bool, last: LocalTimeType, last_transition: i64) -> LocalTimeType {
+    let std_type = LocalTimeType { offset: rule.std_offset, is_dst: false }
+    let d = match rule.dst {
+        .Some(d) => d,
+        .None => { return std_type }
+    }
+    let dst_type = LocalTimeType { offset: d.dst_offset, is_dst: true }
+    let year = year_of_day(days_from_time(t * 1000)).to_i64()
+    let r = last
+    let best = last_transition
+    for y in [year - 1, year, year + 1] {
+        let start = d.start.in_year(y) + d.start_time - rule.std_offset
+        let end = d.end.in_year(y) + d.end_time - d.dst_offset
+        if start > best && transition_key(start, rule.std_offset, d.dst_offset, is_utc) <= t {
+            best = start
+            r = dst_type
+        }
+        if end > best && transition_key(end, d.dst_offset, rule.std_offset, is_utc) <= t {
+            best = end
+            r = std_type
+        }
+    }
+    r
+}
+
+priv fn floor_seconds(time_ms: i64) -> i64 { if time_ms >= 0 { time_ms / 1000 } else { (time_ms - 999) / 1000 } }
+
+/// What to add to UTC to get the local time, in milliseconds. The time is local unless `is_utc`.
+pub fn TimeZone.local_time_offset(z: TimeZone, time_ms: i64, is_utc: bool) -> i64 { z.type_at(floor_seconds(time_ms), is_utc).offset * 1000 }
+
+pub fn TimeZone.is_daylight_saving_time(z: TimeZone, time_ms: i64) -> bool { z.type_at(floor_seconds(time_ms), true).is_dst }
+
+/// The zone's English name.
+pub fn TimeZone.display_name(z: TimeZone, is_dst: bool) -> str {
+    let lo: u64 = 0
+    let hi = TIME_ZONES.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let (name, std_name, dst_name) = TIME_ZONES[mid]
+        if name == z.name {
+            let r = TIME_ZONE_NAMES[(if is_dst { dst_name } else { std_name }).to_u64()]
+            // The table has no name for daylight saving time that a zone had only before 1970.
+            return if r.is_empty() { TIME_ZONE_NAMES[std_name.to_u64()] } else { r }
+        }
+        if name < z.name { lo = mid + 1 } else { hi = mid }
+    }
+    z.name.clone()
+}

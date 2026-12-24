@@ -1,0 +1,122 @@
+/// Tests of src/date, some of them from V8 test/unittests/date/date-unittest.cc
+namespace v8.date
+
+priv fn tz(rule: str) -> TimeZone fails { MalformedTimeZone } {
+    TimeZone { name: "Test", initial: LocalTimeType { offset: 0, is_dst: false }, transitions: [], types: [], rule: .Some(parse_rule(std.bytes.of_str(rule))?) }
+}
+
+priv fn time_from_year_month_day(year: i32, month: i32, day: i32) -> i64 { (days_from_year_month(year, month) + day - 1).to_i64() * MS_PER_DAY }
+
+priv fn check_dst(mut c: DateCache, time: i64) {
+    let expected = time + c.time_zone.local_time_offset(time, true)
+    assert c.to_local(time) == expected
+}
+
+/// 02:00 of a day in 2010 at 10 hours west, in seconds.
+priv fn at(month: i32, day: i32) -> i64 { time_from_year_month_day(2010, month, day) / 1000 + 36000 + 7200 }
+
+test "DateTest.DaylightSavingsTime" {
+    // Ten hours west, with daylight saving time from March to November, except from August 20 to September 10 in 2010.
+    let rule = parse_rule(b"HST10HDT,M3.1.0,M11.1.0")?
+    let dst = LocalTimeType { offset: -32400, is_dst: true }
+    let std_type = LocalTimeType { offset: -36000, is_dst: false }
+    let zone = TimeZone {
+        name: "Test",
+        initial: std_type,
+        transitions: [at(2, 7), at(7, 20) - 3600, at(8, 10), at(10, 7) - 3600],
+        types: [dst, std_type, dst, std_type],
+        rule: .Some(rule),
+    }
+    let c = DateCache.new(zone)
+    let start_of_2010 = time_from_year_month_day(2010, 0, 1)
+    let august_20 = time_from_year_month_day(2010, 7, 20)
+    let september_10 = time_from_year_month_day(2010, 8, 10)
+    let days = [(august_20 + september_10) / 2, september_10, september_10 + 7200000, september_10 + 7199000, august_20 + 7200000, august_20 + 7199000, august_20]
+    for t in days { check_dst(mut c, t) }
+    let time = time_from_year_month_day(2011, 0, 1) + 7200000
+    while time >= start_of_2010 {
+        check_dst(mut c, time)
+        check_dst(mut c, time - 1000)
+        check_dst(mut c, time + 1000)
+        time -= MS_PER_DAY
+    }
+    for i in 0..91i32 { check_dst(mut c, time_from_year_month_day(2100 - i, 5, 5)) }
+    for t in days { check_dst(mut c, t) }
+}
+
+priv fn is_legacy(s: str) -> bool {
+    match parse_date(std.bytes.of_str(s)) {
+        .Some(d) => d.legacy,
+        .None => false,
+    }
+}
+
+test "DateTest.DateParseLegacyUseCounter" {
+    assert !is_legacy("2015-02-31")
+    assert !is_legacy("2015-02-31T11:22:33.444Z01:23")
+    assert !is_legacy("2015-02-31T11:22:33.444")
+    assert is_legacy("2000 01 01")
+    assert !is_legacy("2015-02-31T11:22:33.444     ")
+}
+
+test "date: every day of 800 years, and the equivalent year" {
+    let c = DateCache.new(TimeZone.utc())
+    let days = days_from_year_month(1600, 0)
+    for y in 1600..2400i32 {
+        for m in 0..12i32 {
+            let n = if m == 1 && is_leap(y) { 29 } else { DAYS_IN_MONTHS[m.to_u64()] }
+            assert days_from_year_month(y, m) == days
+            for d in 1..n + 1 {
+                assert year_month_day_from_days(days) == YearMonthDay { year: y, month: m, day: d }
+                assert c.year_month_day(days) == YearMonthDay { year: y, month: m, day: d }
+                days += 1
+            }
+        }
+        let e = equivalent_year(y)
+        assert e >= 2008 && e <= 2035 && is_leap(e) == is_leap(y)
+        assert weekday(days_from_year_month(e, 0)) == weekday(days_from_year_month(y, 0))
+    }
+}
+
+test "time zone rules" {
+    // In Switzerland the clocks change at 01:00 UTC.
+    let z = tz("CET-1CEST,M3.5.0,M10.5.0/3")?
+    let spring = time_from_year_month_day(2050, 2, 27) + 3600000
+    let autumn = time_from_year_month_day(2050, 9, 30) + 3600000
+    assert z.local_time_offset(spring - 1, true) == 3600000 && z.local_time_offset(spring, true) == 7200000
+    assert z.local_time_offset(autumn - 1, true) == 7200000 && z.local_time_offset(autumn, true) == 3600000
+    // Skipped and repeated local times have the offset from before the change.
+    assert z.local_time_offset(spring + 5400000, false) == 3600000 && z.local_time_offset(spring + 7200000, false) == 7200000
+    assert z.local_time_offset(autumn + 5400000, false) == 7200000 && z.local_time_offset(autumn + 7200000, false) == 3600000
+    // Days of the year, and zones without daylight saving time.
+    let j = tz("AAA3BBB2:30,J60/0,300/-1:30:10")?
+    let march = time_from_year_month_day(2052, 2, 1) + 3 * 3600000
+    assert !j.is_daylight_saving_time(march - 1) && j.is_daylight_saving_time(march)
+    let october = time_from_year_month_day(2052, 0, 301) - 5410000 + 9000000
+    assert j.is_daylight_saving_time(october - 1) && !j.is_daylight_saving_time(october)
+    assert tz("<-02>2")?.local_time_offset(0, true) == -7200000
+    for s in ["", "CE-1", "CET", "CET-1CEST", "CET-1CEST,M13.5.0,M10.5.0", "CET-1CEST,M3.5.0", "CET-1CEST,M3.5.0,M10.5.0/3x", "<+03-3"] {
+        assert try { let _ = tz(s)?; false } catch { MalformedTimeZone {} => true }
+    }
+}
+
+test "time zones of the system" {
+    provide { std.sys.Host } {
+        let z = TimeZone.load(TIME_ZONE_DIRECTORY, "Europe/Zurich")?
+        assert z.name() == "Europe/Zurich"
+        assert z.display_name(false) == "Central European Standard Time" && z.display_name(true) == "Central European Summer Time"
+        let c = DateCache.new(z)
+        let out = std.bytes.Bytes.new()
+        to_date_string(mut out, 0.0, mut c, .LocalDateAndTime)
+        assert std.text.from_utf8_lossy(out.view_of()) == "Thu Jan 01 1970 01:00:00 GMT+0100 (Central European Standard Time)"
+        assert parse_date_time_string(b"2024-07-01T12:00", mut c) == 1719828000000.0
+        // Daylight saving time in winter is what ICU calls standard time.
+        let dublin = TimeZone.load(TIME_ZONE_DIRECTORY, "Europe/Dublin")?
+        assert dublin.is_daylight_saving_time(1719828000000) && !dublin.is_daylight_saving_time(1704067200000)
+        assert dublin.is_daylight_saving_time(1719828000000 + 100 * 365 * MS_PER_DAY)
+        for name in ["../../../etc/passwd", "/etc/passwd", "zone.tab"] {
+            assert try { let _ = TimeZone.load(TIME_ZONE_DIRECTORY, name)?; false } catch { MalformedTimeZone {} => true, _ => ? }
+        }
+        assert host_time_zone_name().len() > 0
+    }
+}
