@@ -1,0 +1,316 @@
+/// Port of V8 src/numbers/conversions.cc, src/numbers/conversions.h (strings to numbers)
+///
+/// Strings are slices of one-byte or two-byte units. BigInt parsing is in bigint_literal.blood and
+/// number formatting in double_to_string.blood.
+namespace v8.numbers
+
+@derive(Copy, Eq)
+pub enum ConversionFlag {
+    NoConversionFlag
+    /// `0x`, `0o` and `0b` prefixes work, as in `Number("0x10")`.
+    AllowNonDecimalPrefix
+    /// Stop at the first character that doesn't fit, as in `parseFloat`.
+    AllowTrailingJunk
+}
+
+/// The NaN that stands for "not a number literal".
+priv fn junk_string_value() -> f64 { std.f64.NAN }
+
+priv fn signed_zero(negative: bool) -> f64 { if negative { -0.0 } else { 0.0 } }
+
+@inline
+priv fn digit_value(c: u32) -> u32 {
+    let d = c.wrapping_sub('0')
+    if d <= 9 { return d }
+    let a = (c | 0x20).wrapping_sub('a')
+    if a <= 25 { a + 10 } else { 0xFFFF }
+}
+
+@inline
+priv fn is_digit(c: u32, radix: u32) -> bool { digit_value(c) < radix }
+
+/// The index of the first character at or after `at` that isn't white space, or the length.
+priv fn advance_to_nonspace<C: v8.strings.Unit + Copy>(s: [C], at: u64) -> u64 {
+    let i = at
+    while i < s.len() && v8.strings.is_white_space_or_line_terminator(s[i].code()) { i += 1 }
+    i
+}
+
+/// Parses `s[from..]` in radix `2^log2`, rounding to nearest even. `from` must be in bounds.
+priv fn internal_string_to_int_double<C: v8.strings.Unit + Copy>(s: [C], from: u64, log2: u32, negative: bool, allow_trailing_junk: bool) -> f64 {
+    let n = s.len()
+    assert from < n
+    let at = from
+    while s[at].code() == '0' {
+        at += 1
+        if at == n { return signed_zero(negative) }
+    }
+    let radix = 1u32 << log2
+    let number: u64 = 0
+    let exponent: u64 = 0
+    while at < n {
+        let digit = digit_value(s[at].code())
+        if digit >= radix {
+            if at == from { return junk_string_value() }
+            if allow_trailing_junk || advance_to_nonspace(s, at) == n { break }
+            return junk_string_value()
+        }
+        number = (number << log2.to_u64()) + digit.to_u64()
+        let overflow = number >> 53
+        if overflow == 0 {
+            at += 1
+            continue
+        }
+        // More than 53 bits: drop the extra ones and look at the rest to round.
+        let overflow_bits = 64 - overflow.leading_zeros()
+        let dropped = number & ((1u64 << overflow_bits) - 1)
+        number = number >> overflow_bits
+        exponent = overflow_bits
+        let zero_tail = true
+        at += 1
+        while at < n && is_digit(s[at].code(), radix) {
+            zero_tail = zero_tail && s[at].code() == '0'
+            if exponent <= 1024 { exponent += log2.to_u64() }
+            at += 1
+        }
+        if !allow_trailing_junk && advance_to_nonspace(s, at) != n { return junk_string_value() }
+        let middle = 1u64 << (overflow_bits - 1)
+        if dropped > middle || (dropped == middle && ((number & 1) != 0 || !zero_tail)) { number += 1 }
+        if (number & (1u64 << 53)) != 0 {
+            exponent += 1
+            number = number >> 1
+        }
+        break
+    }
+    let v = number.to_f64()
+    if exponent != 0 {
+        // The significand is at least 2^52 here, so the scaling is exact or overflows.
+        v = if exponent > 1023 { std.f64.INFINITY } else { v * std.f64.from_bits((exponent + 1023) << 52) }
+    }
+    if negative { -v } else { v }
+}
+
+/// What the scan of an integer's prefix found.
+@derive(Copy, Eq)
+priv enum State { Running, Junk, Empty, Zero }
+
+@derive(Copy, Eq)
+priv enum Sign { Negative, Positive, None }
+
+priv struct IntScan { state: State, sign: Sign, radix: u32, cursor: u64 }
+
+/// Skips white space, sign, radix prefix and leading zeros. A `radix0` of 0 detects the radix.
+priv fn detect_radix<C: v8.strings.Unit + Copy>(s: [C], radix0: u32, allow_binary_and_octal_prefixes: bool, allow_trailing_junk: bool) -> IntScan {
+    let n = s.len()
+    let r = IntScan { state: .Running, sign: .None, radix: radix0, cursor: 0 }
+    let at = advance_to_nonspace(s, 0)
+    if at == n {
+        r.state = .Empty
+        return r
+    }
+    if s[at].code() == '+' || s[at].code() == '-' {
+        let sign: Sign = if s[at].code() == '-' { .Negative } else { .Positive }
+        at += 1
+        if at == n {
+            r.state = .Junk
+            return r
+        }
+        r.sign = sign
+    }
+    let leading_zero = false
+    if r.radix == 0 || r.radix == 16 {
+        let detect = r.radix == 0
+        if detect { r.radix = 10 }
+        if s[at].code() == '0' {
+            at += 1
+            if at == n {
+                r.state = .Zero
+                return r
+            }
+            let c = s[at].code() | 0x20
+            let prefix: u32 = if c == 'x' {
+                16
+            } else if detect && allow_binary_and_octal_prefixes && c == 'o' {
+                8
+            } else if detect && allow_binary_and_octal_prefixes && c == 'b' {
+                2
+            } else {
+                0
+            }
+            if prefix != 0 {
+                r.radix = prefix
+                at += 1
+                if at == n {
+                    r.state = .Junk
+                    return r
+                }
+            } else {
+                leading_zero = true
+            }
+        }
+    }
+    while s[at].code() == '0' {
+        leading_zero = true
+        at += 1
+        if at == n {
+            r.state = .Zero
+            return r
+        }
+    }
+    let digit = is_digit(s[at].code(), r.radix)
+    if leading_zero && allow_trailing_junk && !digit {
+        r.state = .Zero
+        return r
+    }
+    if !leading_zero && !digit {
+        r.state = .Junk
+        return r
+    }
+    r.cursor = at
+    r
+}
+
+/// Radixes other than 10 and powers of two. The specification allows an approximation, and V8's
+/// accumulates rounding errors above 2^56 or so, which this reproduces.
+@overflow(wrap)
+priv fn parse_generic_radix<C: v8.strings.Unit + Copy>(s: [C], from: u64, radix: u32) -> f64 {
+    let n = s.len()
+    let at = from
+    let result: f64 = 0.0
+    let done = false
+    while !done {
+        // The longest part whose multiplier fits in 32 bits.
+        let part: u32 = 0
+        let multiplier: u32 = 1
+        while true {
+            let d = digit_value(s[at].code())
+            if d >= radix {
+                done = true
+                break
+            }
+            let m = multiplier * radix
+            if m > 119304647 { break }
+            part = part * radix + d
+            multiplier = m
+            at += 1
+            if at == n {
+                done = true
+                break
+            }
+        }
+        result = result * multiplier.to_f64() + part.to_f64()
+    }
+    result
+}
+
+/// `parseInt(s, radix)`; a radix of 0 means 10, or 16 after `0x`. The caller has already mapped
+/// radixes outside 2..=36 to NaN.
+pub fn string_to_int<C: v8.strings.Unit + Copy>(s: [C], radix: u32) -> f64 {
+    assert radix == 0 || (radix >= 2 && radix <= 36)
+    let scan = detect_radix(s, radix, false, true)
+    let negative = scan.sign == .Negative
+    match scan.state {
+        .Junk | .Empty => return junk_string_value(),
+        .Zero => return signed_zero(negative),
+        .Running => {}
+    }
+    let v = if scan.radix == 10 {
+        // The decimal point is '0', which can't follow the integer digits, so parsing ends there.
+        let options = v8.third_party.fast_float.Options { decimal_point: '0', scientific: false, allow_leading_plus: false }
+        let .Some(p) = v8.third_party.fast_float.from_chars(s[scan.cursor..], options) else {
+            return junk_string_value()
+        }
+        p.value
+    } else if (scan.radix & (scan.radix - 1)) == 0 {
+        internal_string_to_int_double(s, scan.cursor, scan.radix.trailing_zeros(), false, true)
+    } else {
+        parse_generic_radix(s, scan.cursor, scan.radix)
+    }
+    if negative { -v } else { v }
+}
+
+/// If `s[at..]` starts with "Infinity", the index after it.
+priv fn match_infinity<C: v8.strings.Unit + Copy>(s: [C], at: u64) -> Option<u64> {
+    let word: [u8] = "Infinity"
+    if s.len() - at < word.len() { return .None }
+    for i in 0..word.len() {
+        if s[at + i].code() != word[i].to_u32() { return .None }
+    }
+    .Some(at + word.len())
+}
+
+/// Converts a string to a number: ToNumber with `.AllowNonDecimalPrefix`, `parseFloat` with
+/// `.AllowTrailingJunk`. Junk gives NaN, and white space only gives `empty_string_val`.
+pub fn string_to_double<C: v8.strings.Unit + Copy>(s: [C], flag: ConversionFlag, empty_string_val: f64) -> f64 {
+    let n = s.len()
+    let at = advance_to_nonspace(s, 0)
+    if at == n { return empty_string_val }
+    if flag == .AllowNonDecimalPrefix && s[at].code() == '0' {
+        if at + 1 == n { return 0.0 }
+        let c = s[at + 1].code() | 0x20
+        let log2: u32 = if c == 'x' { 4 } else if c == 'o' { 3 } else if c == 'b' { 1 } else { 0 }
+        if log2 != 0 {
+            if at + 2 == n { return junk_string_value() }
+            return internal_string_to_int_double(s, at + 2, log2, false, false)
+        }
+    }
+    let junk_ok = flag == .AllowTrailingJunk
+    let options = v8.third_party.fast_float.Options { decimal_point: '.', scientific: true, allow_leading_plus: true }
+    if v8.third_party.fast_float.from_chars(s[at..], options) is .Some(p) {
+        if !junk_ok && advance_to_nonspace(s, at + p.end) != n { return junk_string_value() }
+        return p.value
+    }
+    let c = s[at].code()
+    let word = if c == '+' || c == '-' { at + 1 } else { at }
+    let .Some(end) = match_infinity(s, word) else { return junk_string_value() }
+    if !junk_ok && advance_to_nonspace(s, end) != n { return junk_string_value() }
+    if c == '-' { std.f64.NEG_INFINITY } else { std.f64.INFINITY }
+}
+
+/// The value of a `0b...` literal; the caller has checked the prefix.
+pub fn binary_string_to_double<C: v8.strings.Unit + Copy>(s: [C]) -> f64 { internal_string_to_int_double(s, 2, 1, false, false) }
+
+/// The value of a `0o...` literal.
+pub fn octal_string_to_double<C: v8.strings.Unit + Copy>(s: [C]) -> f64 { internal_string_to_int_double(s, 2, 3, false, false) }
+
+/// The value of a `0x...` literal.
+pub fn hex_string_to_double<C: v8.strings.Unit + Copy>(s: [C]) -> f64 { internal_string_to_int_double(s, 2, 4, false, false) }
+
+/// The value of a legacy octal literal such as `017`.
+pub fn implicit_octal_string_to_double<C: v8.strings.Unit + Copy>(s: [C]) -> f64 { internal_string_to_int_double(s, 0, 3, false, false) }
+
+/// Whether `s` is a canonical numeric string, `ToString(ToNumber(s)) == s` or "-0". Such keys are
+/// special on typed arrays.
+pub fn is_special_index<C: v8.strings.Unit + Copy>(s: [C]) -> bool {
+    let n = s.len()
+    if n == 0 || n > 24 { return false }
+    let c0 = s[0].code()
+    let offset: u64 = 0
+    if !v8.strings.is_decimal_digit(c0) {
+        if c0 == '-' {
+            if n == 1 { return false }
+            let c1 = s[1].code()
+            if !v8.strings.is_decimal_digit(c1) && !(c1 == 'I' && n == 9) { return false }
+            offset = 1
+        } else if c0 == 'N' && n == 3 {
+            return s[1].code() == 'a' && s[2].code() == 'N'
+        } else if !(c0 == 'I' && n == 8) {
+            return false
+        }
+    }
+    if n - offset <= 15 {
+        let matches = true
+        for i in offset..n { matches = matches && v8.strings.is_decimal_digit(s[i].code()) }
+        if matches { return s[offset].code() != '0' || offset == n - 1 }
+    }
+    let d = string_to_double(s, .NoConversionFlag, 0.0)
+    if d.is_nan() { return false }
+    let text = std.bytes.Bytes.with_capacity(32)
+    double_to_string(d, mut text)
+    let t: [u8] = text.view_of()
+    if t.len() != n { return false }
+    for i in 0..n {
+        if s[i].code() != t[i].to_u32() { return false }
+    }
+    true
+}

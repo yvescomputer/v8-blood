@@ -1,0 +1,185 @@
+/// Port of V8 src/base/numbers/bignum-dtoa.cc, src/base/numbers/bignum-dtoa.h
+///
+/// Exact digit generation with big integers: `v = numerator / denominator * 10^decimal_point`.
+namespace v8.base.numbers
+
+@derive(Copy, Eq)
+pub enum DtoaMode {
+    /// The shortest digits that read back as the same double.
+    Shortest
+    /// A given number of digits after the decimal point.
+    Fixed
+    /// A given number of significant digits.
+    Precision
+}
+
+/// The state of a digit generation. `delta_minus` and `delta_plus` are the distances to the
+/// neighbouring doubles' boundaries, on the numerator's scale, and only used for `.Shortest`.
+priv struct Scaled {
+    numerator: Bignum
+    denominator: Bignum
+    delta_minus: Bignum
+    delta_plus: Bignum
+}
+
+priv fn normalized_exponent(significand: u64, exponent: i32) -> i32 {
+    assert significand != 0
+    exponent - (significand.leading_zeros().to_i32() - 11)
+}
+
+/// An estimate of `ceil(log10(v))` for a normalized `v = f * 2^exponent`, which is right or one too
+/// small.
+priv fn estimate_power(exponent: i32) -> i32 {
+    ((exponent + SIGNIFICAND_SIZE - 1).to_f64() * D_1_LOG2_10 - 1e-10).ceil().to_i32()
+}
+
+/// Sets up `v / 10^estimated_power` as a fraction, and the boundary distances if needed.
+priv fn initial_scaled_start_values(v: f64, estimated_power: i32, need_deltas: bool) -> Scaled {
+    let d = Double.of(v)
+    let significand = d.significand()
+    let exponent = d.exponent()
+    let numerator = Bignum.new()
+    let denominator = Bignum.new()
+    let delta_minus = Bignum.new()
+    let delta_plus = Bignum.new()
+    if exponent >= 0 {
+        assert estimated_power >= 0
+        numerator.assign_u64(significand)
+        numerator.shift_left(exponent.to_u64())
+        denominator.assign_power_u16(10, estimated_power.to_u64())
+        if need_deltas {
+            delta_plus.assign_u16(1)
+            delta_plus.shift_left(exponent.to_u64())
+            delta_minus.assign_bignum(delta_plus)
+        }
+    } else if estimated_power >= 0 {
+        numerator.assign_u64(significand)
+        denominator.assign_power_u16(10, estimated_power.to_u64())
+        denominator.shift_left((-exponent).to_u64())
+        if need_deltas {
+            delta_plus.assign_u16(1)
+            delta_minus.assign_u16(1)
+        }
+    } else {
+        numerator.assign_power_u16(10, (-estimated_power).to_u64())
+        if need_deltas {
+            delta_plus.assign_bignum(numerator)
+            delta_minus.assign_bignum(numerator)
+        }
+        numerator.multiply_by_u64(significand)
+        denominator.assign_u16(1)
+        denominator.shift_left((-exponent).to_u64())
+    }
+    if need_deltas {
+        // A common factor of 2 makes the half-distances integral.
+        numerator.shift_left(1)
+        denominator.shift_left(1)
+        // The lower boundary is closer at powers of two, except next to the denormals.
+        if (d.bits & SIGNIFICAND_MASK) == 0 && (d.bits & EXPONENT_MASK) != HIDDEN_BIT {
+            numerator.shift_left(1)
+            denominator.shift_left(1)
+            delta_plus.shift_left(1)
+        }
+    }
+    Scaled { numerator, denominator, delta_minus, delta_plus }
+}
+
+/// Corrects an estimated power that was one too small. Returns the decimal point.
+priv fn fixup_multiply10(estimated_power: i32, is_even: bool, mut s: Scaled) -> i32 {
+    let c = Bignum.plus_compare(s.numerator, s.delta_plus, s.denominator)
+    if (is_even && c >= 0) || c > 0 { return estimated_power + 1 }
+    s.numerator.times10()
+    s.delta_minus.times10()
+    s.delta_plus.times10()
+    estimated_power
+}
+
+priv fn generate_shortest_digits(mut s: Scaled, is_even: bool, mut buffer: [u8]) -> u64 {
+    let length: u64 = 0
+    while true {
+        let digit = s.numerator.divide_modulo_int_bignum(s.denominator)
+        assert digit <= 9
+        buffer[length] = '0' + digit.to_u8()
+        length += 1
+        let minus = Bignum.compare(s.numerator, s.delta_minus)
+        let plus = Bignum.plus_compare(s.numerator, s.delta_plus, s.denominator)
+        let in_minus = minus < 0 || (is_even && minus == 0)
+        let in_plus = plus > 0 || (is_even && plus == 0)
+        if !in_minus && !in_plus {
+            s.numerator.times10()
+            s.delta_minus.times10()
+            s.delta_plus.times10()
+        } else {
+            let up = if in_minus && in_plus {
+                // Both neighbours read back as v: take the closer one, and the even digit on a tie.
+                let half = Bignum.plus_compare(s.numerator, s.numerator, s.denominator)
+                half > 0 || (half == 0 && (digit & 1) == 1)
+            } else {
+                in_plus
+            }
+            if up {
+                assert buffer[length - 1] != '9'
+                buffer[length - 1] += 1
+            }
+            break
+        }
+    }
+    length
+}
+
+/// Generates `count` digits, rounding half up.
+priv fn generate_counted_digits(count: u64, mut point: i32, mut s: Scaled, mut buffer: [u8]) -> u64 {
+    assert count > 0
+    for i in 0..count - 1 {
+        let digit = s.numerator.divide_modulo_int_bignum(s.denominator)
+        assert digit <= 9
+        buffer[i] = '0' + digit.to_u8()
+        s.numerator.times10()
+    }
+    let digit = s.numerator.divide_modulo_int_bignum(s.denominator)
+    if Bignum.plus_compare(s.numerator, s.numerator, s.denominator) >= 0 { digit += 1 }
+    buffer[count - 1] = '0' + digit.to_u8()
+    if propagate_carry(mut buffer, count) { point += 1 }
+    count
+}
+
+priv fn bignum_to_fixed(requested: u64, mut point: i32, mut s: Scaled, mut buffer: [u8]) -> u64 {
+    let digits = requested.to_i32()
+    if -point > digits {
+        // Too small to print any digit, even after rounding.
+        point = -digits
+        return 0
+    }
+    if -point == digits {
+        // Only the rounding of the first digit matters.
+        s.denominator.times10()
+        if Bignum.plus_compare(s.numerator, s.numerator, s.denominator) >= 0 {
+            buffer[0] = '1'
+            point += 1
+            return 1
+        }
+        return 0
+    }
+    generate_counted_digits((point + digits).to_u64(), mut point, mut s, mut buffer)
+}
+
+/// Exact version of dtoa for a positive, finite `v`. `requested` is ignored for `.Shortest`.
+pub fn bignum_dtoa(v: f64, mode: DtoaMode, requested: u64, mut buffer: [u8]) -> Decimal {
+    assert v > 0.0
+    let d = Double.of(v)
+    assert !d.is_special()
+    let significand = d.significand()
+    let is_even = (significand & 1) == 0
+    let estimated_power = estimate_power(normalized_exponent(significand, d.exponent()))
+    if mode == .Fixed && -estimated_power - 1 > requested.to_i32() {
+        return Decimal { length: 0, point: -requested.to_i32() }
+    }
+    let s = initial_scaled_start_values(v, estimated_power, mode == .Shortest)
+    let point = fixup_multiply10(estimated_power, is_even, mut s)
+    let length = match mode {
+        .Shortest => generate_shortest_digits(mut s, is_even, mut buffer),
+        .Fixed => bignum_to_fixed(requested, mut point, mut s, mut buffer),
+        .Precision => generate_counted_digits(requested, mut point, mut s, mut buffer),
+    }
+    Decimal { length, point }
+}

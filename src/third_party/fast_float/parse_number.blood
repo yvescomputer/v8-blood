@@ -1,0 +1,395 @@
+/// Port of fast_float (third_party/fast_float/src/include/fast_float/{parse_number, ascii_number,
+/// decimal_to_binary, digit_comparison}.h, pinned by V8's DEPS), for binary64 results.
+/// Copyright 2021 The fast_float authors, Apache-2.0, Boost or MIT.
+///
+/// The Eisel-Lemire algorithm: multiply by a 128-bit power of five, and fall back to big integers
+/// only for inputs with more than 19 digits whose truncation matters.
+namespace v8.third_party.fast_float
+
+/// Which grammar [[from_chars]] accepts, the parts of `parse_options_t` V8 uses.
+@derive(Copy)
+pub struct Options {
+    decimal_point: u32
+    /// Accept an exponent part.
+    scientific: bool
+    /// Accept a leading `+`; a leading `-` always works.
+    allow_leading_plus: bool
+}
+
+/// A parsed number and the index one past its last character.
+@derive(Copy)
+pub struct Parsed { value: f64, end: u64 }
+
+/// A significand with 52 explicit bits, or 64 bits before rounding, and a biased binary exponent.
+@derive(Copy, Eq)
+priv struct Adjusted { mantissa: u64, power2: i32 }
+
+priv const MANTISSA_BITS: u64 = 52
+priv const MINIMUM_EXPONENT: i32 = -1023
+priv const INFINITE_POWER: i32 = 0x7FF
+priv const INVALID_AM_BIAS: i32 = -0x8000
+priv const MAX_DIGITS: u64 = 769
+
+priv const POWERS_OF_TEN: [f64; 23] = [
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11,
+    1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+]
+
+priv struct ParsedString {
+    mantissa: u64
+    exponent: i64
+    negative: bool
+    too_many_digits: bool
+    /// Positions of the integer digits and of the fraction digits.
+    int_start: u64
+    int_end: u64
+    frac_start: u64
+    frac_end: u64
+    end: u64
+}
+
+@inline
+priv fn is_digit(c: u32) -> bool { c.wrapping_sub('0') <= 9 }
+
+/// Scans `[sign] digits [. digits] [e [sign] digits]`. `.None` if there is no digit.
+@overflow(wrap)
+priv fn parse_number_string<C: v8.strings.Unit + Copy>(s: [C], options: Options) -> Option<ParsedString> {
+    let n = s.len()
+    if n == 0 { return .None }
+    let p: u64 = 0
+    let first = s[0].code()
+    let negative = first == '-'
+    if negative || (options.allow_leading_plus && first == '+') {
+        p = 1
+        if p == n { return .None }
+        let c = s[p].code()
+        if !is_digit(c) && c != options.decimal_point { return .None }
+    }
+    let int_start = p
+    let i: u64 = 0
+    while p < n && is_digit(s[p].code()) {
+        i = 10 * i + (s[p].code() - '0').to_u64()
+        p += 1
+    }
+    let int_end = p
+    let digit_count = int_end - int_start
+    let exponent: i64 = 0
+    let frac_start = p
+    let frac_end = p
+    if p < n && s[p].code() == options.decimal_point {
+        p += 1
+        frac_start = p
+        while p < n && is_digit(s[p].code()) {
+            i = 10 * i + (s[p].code() - '0').to_u64()
+            p += 1
+        }
+        frac_end = p
+        digit_count += frac_end - frac_start
+        exponent = -(frac_end - frac_start).to_i64()
+    }
+    if digit_count == 0 { return .None }
+    let exp_number: i64 = 0
+    if options.scientific && p < n && (s[p].code() | 0x20) == 'e' {
+        let location_of_e = p
+        p += 1
+        let neg_exp = false
+        if p < n && s[p].code() == '-' {
+            neg_exp = true
+            p += 1
+        } else if p < n && s[p].code() == '+' {
+            p += 1
+        }
+        if p == n || !is_digit(s[p].code()) {
+            // Not an exponent after all: the number ends before the 'e'.
+            p = location_of_e
+        } else {
+            while p < n && is_digit(s[p].code()) {
+                // Saturate far beyond what any digit run can bring back into range.
+                if exp_number < 0x0800_0000_0000_0000 {
+                    exp_number = 10 * exp_number + (s[p].code() - '0').to_i64()
+                }
+                p += 1
+            }
+            if neg_exp { exp_number = -exp_number }
+            exponent += exp_number
+        }
+    }
+    let end = p
+    let too_many_digits = false
+    if digit_count > 19 {
+        // Leading zeros don't count.
+        let q = int_start
+        while q < n && (s[q].code() == '0' || s[q].code() == options.decimal_point) {
+            if s[q].code() == '0' { digit_count -= 1 }
+            q += 1
+        }
+        // `digit_count` may have dropped below zero when an all-zero number is followed by more zeros
+        // or points, so compare it as signed.
+        if digit_count.to_i64() > 19 {
+            // Start again and stop at 19 digits, before the overflow.
+            too_many_digits = true
+            i = 0
+            p = int_start
+            while i < 1_000_000_000_000_000_000 && p < int_end {
+                i = i * 10 + (s[p].code() - '0').to_u64()
+                p += 1
+            }
+            if i >= 1_000_000_000_000_000_000 {
+                exponent = (int_end - p).to_i64() + exp_number
+            } else {
+                p = frac_start
+                while i < 1_000_000_000_000_000_000 && p < frac_end {
+                    i = i * 10 + (s[p].code() - '0').to_u64()
+                    p += 1
+                }
+                exponent = exp_number - (p - frac_start).to_i64()
+            }
+        }
+    }
+    .Some(ParsedString { mantissa: i, exponent, negative, too_many_digits, int_start, int_end, frac_start, frac_end, end })
+}
+
+/// `floor(q * log2(10)) + 63`
+priv fn power(q: i32) -> i32 { ((217706 * q) >> 16) + 63 }
+
+/// The top 128 bits of `w * 5^q`, exact enough to round to 55 bits.
+@overflow(wrap)
+priv fn compute_product_approximation(q: i64, w: u64) -> (u64, u64) {
+    let (hi5, lo5) = POWER_OF_FIVE_128[(q - SMALLEST_POWER_OF_FIVE).to_u64()]
+    let first = w.mul_wide(hi5)
+    let hi = first.hi
+    let lo = first.lo
+    if (hi & 0x1FF) == 0x1FF {
+        let second = w.mul_hi(lo5)
+        lo += second
+        if second > lo { hi += 1 }
+    }
+    (hi, lo)
+}
+
+/// `w * 10^q` without rounding, for the slow path.
+priv fn compute_error(q: i64, w: u64) -> Adjusted {
+    let lz = w.leading_zeros()
+    let (hi, _) = compute_product_approximation(q, w << lz)
+    let hilz = (hi >> 63) ^ 1
+    let bias = MANTISSA_BITS.to_i32() - MINIMUM_EXPONENT
+    Adjusted {
+        mantissa: hi << hilz,
+        power2: power(q.to_i32()) + bias - hilz.to_i32() - lz.to_i32() - 62 + INVALID_AM_BIAS,
+    }
+}
+
+/// `w * 10^q` correctly rounded.
+priv fn compute_float(q: i64, w0: u64) -> Adjusted {
+    if w0 == 0 || q < SMALLEST_POWER_OF_FIVE { return Adjusted { mantissa: 0, power2: 0 } }
+    if q > 308 { return Adjusted { mantissa: 0, power2: INFINITE_POWER } }
+    let lz = w0.leading_zeros()
+    let (hi, lo) = compute_product_approximation(q, w0 << lz)
+    let upperbit = hi >> 63
+    let shift = upperbit + 9
+    let mantissa = hi >> shift
+    let power2 = power(q.to_i32()) + upperbit.to_i32() - lz.to_i32() - MINIMUM_EXPONENT
+    if power2 <= 0 {
+        // A subnormal, or zero if the exponent is far too small.
+        if 1 - power2 >= 64 { return Adjusted { mantissa: 0, power2: 0 } }
+        mantissa = mantissa >> (1 - power2).to_u64()
+        mantissa = (mantissa + (mantissa & 1)) >> 1
+        // Rounding may have reached the smallest normal.
+        return Adjusted { mantissa, power2: if mantissa < (1u64 << MANTISSA_BITS) { 0 } else { 1 } }
+    }
+    // Round half up, except for exact ties on an even significand, which need 5^q to fit in 64 bits.
+    if lo <= 1 && q >= -4 && q <= 23 && (mantissa & 3) == 1 && (mantissa << shift) == hi {
+        mantissa = mantissa & ~1
+    }
+    mantissa = (mantissa + (mantissa & 1)) >> 1
+    if mantissa >= (2u64 << MANTISSA_BITS) {
+        mantissa = 1u64 << MANTISSA_BITS
+        power2 += 1
+    }
+    mantissa = mantissa & ~(1u64 << MANTISSA_BITS)
+    if power2 >= INFINITE_POWER { return Adjusted { mantissa: 0, power2: INFINITE_POWER } }
+    Adjusted { mantissa, power2 }
+}
+
+priv fn scientific_exponent(mantissa: u64, exponent: i32) -> i32 {
+    loop (m: u64 = mantissa, e: i32 = exponent) {
+        if m < 10 { break e }
+        continue(m / 10, e + 1)
+    }
+}
+
+/// How [[round]] treats the bits it shifts out.
+@derive(Copy, Eq)
+priv enum Rounding {
+    Down
+    /// To nearest even, where `sticky` says that more nonzero bits follow.
+    Nearest { sticky: bool }
+    /// By an exact comparison with the halfway point: above, below, or equal (then to even).
+    Ordered { ord: i32 }
+}
+
+priv fn shift_and_round(am: Adjusted, shift: i32, how: Rounding) -> Adjusted {
+    let s = shift.to_u64()
+    let mask = if s == 64 { std.u64.MAX } else { (1u64 << s) - 1 }
+    let halfway = if s == 0 { 0u64 } else { 1u64 << (s - 1) }
+    let truncated = am.mantissa & mask
+    let mantissa = if s == 64 { 0u64 } else { am.mantissa >> s }
+    let is_odd = (mantissa & 1) == 1
+    let up = match how {
+        .Down => false,
+        .Nearest { sticky } => truncated > halfway || (truncated == halfway && (sticky || is_odd)),
+        .Ordered { ord } => ord > 0 || (ord == 0 && is_odd),
+    }
+    Adjusted { mantissa: if up { mantissa + 1 } else { mantissa }, power2: am.power2 + shift }
+}
+
+/// Rounds a 64-bit significand to a machine float.
+priv fn round(am: Adjusted, how: Rounding) -> Adjusted {
+    let mantissa_shift: i32 = 11
+    if -am.power2 >= mantissa_shift {
+        let r = shift_and_round(am, std.num.min(1 - am.power2, 64), how)
+        return Adjusted { mantissa: r.mantissa, power2: if r.mantissa < (1u64 << MANTISSA_BITS) { 0 } else { 1 } }
+    }
+    let r = shift_and_round(am, mantissa_shift, how)
+    if r.mantissa >= (2u64 << MANTISSA_BITS) {
+        r.mantissa = 1u64 << MANTISSA_BITS
+        r.power2 += 1
+    }
+    r.mantissa = r.mantissa & ~(1u64 << MANTISSA_BITS)
+    if r.power2 >= INFINITE_POWER { return Adjusted { mantissa: 0, power2: INFINITE_POWER } }
+    r
+}
+
+/// Collects the significant digits into a big integer, at most 769 of them; further nonzero digits
+/// are folded into a trailing 1. Returns the digit count.
+priv fn parse_mantissa<C: v8.strings.Unit + Copy>(mut result: Big, s: [C], num: ParsedString) -> u64 {
+    let digits: u64 = 0
+    let value: u64 = 0
+    let scale: u64 = 1
+    let p = num.int_start
+    let in_fraction = false
+    let truncated = false
+    while true {
+        if !in_fraction && p == num.int_end {
+            in_fraction = true
+            p = num.frac_start
+        }
+        if in_fraction && p == num.frac_end { break }
+        let d = (s[p].code() - '0').to_u64()
+        p += 1
+        if digits == 0 && d == 0 { continue }
+        if digits == MAX_DIGITS {
+            if d != 0 {
+                truncated = true
+                break
+            }
+            continue
+        }
+        value = value * 10 + d
+        scale *= 10
+        digits += 1
+        // 10^19 is the largest power of ten in a limb.
+        if scale == 10_000_000_000_000_000_000 {
+            result.mul(scale)
+            result.add(value)
+            value = 0
+            scale = 1
+        }
+    }
+    if scale != 1 {
+        result.mul(scale)
+        result.add(value)
+    }
+    if truncated {
+        result.mul(10)
+        result.add(1)
+        digits += 1
+    }
+    digits
+}
+
+priv fn to_float(negative: bool, am: Adjusted) -> f64 {
+    let bits = am.mantissa | (am.power2.to_u64() << MANTISSA_BITS)
+    std.f64.from_bits(if negative { bits | (1u64 << 63) } else { bits })
+}
+
+/// Rounds by comparing all digits against the halfway point between two floats.
+priv fn digit_comp<C: v8.strings.Unit + Copy>(s: [C], num: ParsedString, am0: Adjusted) -> Adjusted {
+    let am = Adjusted { mantissa: am0.mantissa, power2: am0.power2 - INVALID_AM_BIAS }
+    let sci_exp = scientific_exponent(num.mantissa, num.exponent.to_i32())
+    let big = Big.from_u64(0)
+    let digits = parse_mantissa(mut big, s, num)
+    let exponent = sci_exp + 1 - digits.to_i32()
+    let bias = MANTISSA_BITS.to_i32() - MINIMUM_EXPONENT
+    if exponent >= 0 {
+        big.pow10(exponent.to_u64())
+        let (hi, sticky) = big.hi64()
+        return round(Adjusted { mantissa: hi, power2: big.bit_length() - 64 + bias }, Rounding.Nearest { sticky })
+    }
+    // Compare m * 10^e with b + h, the halfway point above the rounded-down float.
+    let b = to_float(false, round(am, .Down)).to_bits()
+    let exp_bits = (b >> MANTISSA_BITS).to_i32()
+    let theor_mantissa = b & 0x000F_FFFF_FFFF_FFFF
+    let theor_exp = 1 - bias
+    if exp_bits != 0 {
+        theor_mantissa = theor_mantissa | (1u64 << MANTISSA_BITS)
+        theor_exp = exp_bits - bias
+    }
+    let theor = Big.from_u64((theor_mantissa << 1) + 1)
+    theor.pow5((-exponent).to_u64())
+    let pow2_exp = theor_exp - 1 - exponent
+    if pow2_exp > 0 {
+        theor.pow2(pow2_exp.to_u64())
+    } else if pow2_exp < 0 {
+        big.pow2((-pow2_exp).to_u64())
+    }
+    round(am, Rounding.Ordered { ord: Big.compare(big, theor) })
+}
+
+/// Parses the longest number at the start of `s`, correctly rounded. Overflow gives an infinity and
+/// underflow a zero. `.None` if `s` doesn't start with a number.
+pub fn from_chars<C: v8.strings.Unit + Copy>(s: [C], options: Options) -> Option<Parsed> {
+    let .Some(num) = parse_number_string(s, options) else { return .None }
+    let end = num.end
+    // Clinger's fast path: both operands are exact.
+    if !num.too_many_digits && num.exponent >= -22 && num.exponent <= 22 && num.mantissa <= (2u64 << MANTISSA_BITS) {
+        let m = num.mantissa.to_f64()
+        let v = if num.exponent < 0 {
+            m / POWERS_OF_TEN[(-num.exponent).to_u64()]
+        } else {
+            m * POWERS_OF_TEN[num.exponent.to_u64()]
+        }
+        return .Some(Parsed { value: if num.negative { -v } else { v }, end })
+    }
+    let am = compute_float(num.exponent, num.mantissa)
+    if num.too_many_digits && am != compute_float(num.exponent, num.mantissa + 1) {
+        am = digit_comp(s, num, compute_error(num.exponent, num.mantissa))
+    }
+    .Some(Parsed { value: to_float(num.negative, am), end })
+}
+
+priv const GENERAL: Options = Options { decimal_point: '.', scientific: true, allow_leading_plus: true }
+
+priv fn parse_test(s: str) -> f64 {
+    let b: [u8] = s
+    let .Some(p) = from_chars(b, GENERAL) else { return std.f64.NAN }
+    assert p.end == b.len()
+    p.value
+}
+
+test "from_chars: fast, slow and boundary cases" {
+    assert parse_test("1") == 1.0
+    assert parse_test("-12.5e-1") == -1.25
+    assert parse_test(".5") == 0.5
+    assert parse_test("5.") == 5.0
+    assert parse_test("1e400") == std.f64.INFINITY
+    assert parse_test("1e-400") == 0.0
+    assert parse_test("9007199254740993") == 9007199254740992.0
+    assert parse_test("9007199254740993.00000000000000000000000000001") == 9007199254740994.0
+    assert parse_test("2.2250738585072011e-308").to_bits() == 0x000F_FFFF_FFFF_FFFF
+    assert parse_test("1.7976931348623158e308") == std.f64.MAX
+    assert parse_test("1.7976931348623159e308") == std.f64.INFINITY
+    assert parse_test("2.4703282292062327208828439643411068618252990130716238221279284125033775363510437593264991818081799618989828234772285886546332835517796989819938739800539093906315035659515570226392290858392449105184435931802849936536152500319370457678249219365623669863658480757001585769269903706311928279558551332927834338409351978015531246597263579574622766465272827220056374006485499977096599470454020828166226237857393450736339007967761930577506740176324673600968951340535537458516661134223766678604162159680461914467291840300530057530849048765391711386591646239524912623653881879636239373280423891018672348497668235089863388587925628302755995657524455507255189313690836254779186948667994968324049705821028513185451396213837722826145437693412532098591327667236328125e-324") == 0.0
+    assert parse_test("2.47032822920623272088284396434110686182529901307162382212792841250337753635104375932649918180817996189898282347722858865463328355177969898199387398005390939063150356595155702263922908583924491051844359318028499365361525003193704576782492193656236698636584807570015857692699037063119282795585513329278343384093519780155312465972635795746227664652728272200563740064854999770965994704540208281662262378573934507363390079677619305775067401763246736009689513405355374585166611342237666786041621596804619144672918403005300575308490487653917113865916462395249126236538818796362393732804238910186723484976682350898633885879256283027559956575244555072551893136908362547791869486679949683240497058210285131854513962138377228261454376934125320985913276672363281250001e-324").to_bits() == 1
+    assert parse_test("2.4703282292062327208828439643411068618252990130716238221279284125033775363510437593264991818081799618989828234772285886546332835517796989819938739800539093906315035659515570226392290858392449105184435931802849936536152500319370457678249219365623669863658480757001585769269903706311928279558551332927834338409351978015531246597263579574622766465272827220056374006485499977096599470454020828166226237857393450736339007967761930577506740176324673600968951340535537458516661134223766678604162159680461914467291840300530057530849048765391711386591646239524912623653881879636239373280423891018672348497668235089863388587925628302755995657524455507255189313690836254779186948667994968324049705821028513185451396213837722826145437693412532098591327667236328124e-324").to_bits() == 0
+}

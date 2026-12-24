@@ -1,0 +1,153 @@
+/// Port of dragonbox (third_party/dragonbox/src/include/dragonbox/dragonbox.h, pinned by V8's DEPS),
+/// specialised to what V8 uses: binary64, nearest-to-even reading, ties to even, full cache and
+/// trailing zeros removed. Copyright 2020-2024 Junekey Jeon, Apache-2.0 with LLVM exception or Boost
+/// Software License 1.0.
+namespace v8.third_party.dragonbox
+
+/// `significand * 10^exponent`; the sign is the caller's business. The significand has at most 17
+/// digits and does not end in zero.
+@derive(Copy, Eq)
+pub struct Decimal { significand: u64, exponent: i32 }
+
+priv const SIGNIFICAND_BITS: u64 = 52
+priv const KAPPA: i32 = 2
+
+priv fn floor_log10_pow2(e: i32) -> i32 { (e * 315653) >> 20 }
+priv fn floor_log2_pow10(e: i32) -> i32 { (e * 1741647) >> 19 }
+priv fn floor_log10_pow2_minus_log10_4_over_3(e: i32) -> i32 { (e * 631305 - 261663) >> 21 }
+
+/// The upper 128 bits of the 192-bit product `x * (hi, lo)`.
+@inline
+@overflow(wrap)
+priv fn umul192_upper128(x: u64, hi: u64, lo: u64) -> (u64, u64) {
+    let r = x.mul_wide(hi)
+    let low = r.lo + x.mul_hi(lo)
+    (if low < r.lo { r.hi + 1 } else { r.hi }, low)
+}
+
+/// Bit `64 - beta` of the product's high half, and whether everything below it down to `beta` more
+/// bits is zero.
+@inline
+@overflow(wrap)
+priv fn compute_mul_parity(two_f: u64, hi: u64, lo: u64, beta: u64) -> (bool, bool) {
+    let w = two_f.mul_wide(lo)
+    let high = two_f * hi + w.hi
+    (((high >> (64 - beta)) & 1) != 0, ((high << beta) | (w.lo >> (64 - beta))) == 0)
+}
+
+@overflow(wrap)
+priv fn remove_trailing_zeros(significand: u64, exponent: i32) -> Decimal {
+    let n = significand
+    let s: i32 = 0
+    let r = (n * 28999941890838049).rotate_right(8)
+    if r < 184467440738 {
+        s += 8
+        n = r
+    }
+    r = (n * 182622766329724561).rotate_right(4)
+    if r < 1844674407370956 {
+        s += 4
+        n = r
+    }
+    r = (n * 10330176681277348905).rotate_right(2)
+    if r < 184467440737095517 {
+        s += 2
+        n = r
+    }
+    r = (n * 14757395258967641293).rotate_right(1)
+    if r < 1844674407370955162 {
+        s += 1
+        n = r
+    }
+    Decimal { significand: n, exponent: exponent + s }
+}
+
+/// The shortest decimal that reads back as `|x|`, closest to it. `x` must be finite and nonzero.
+@overflow(wrap)
+pub fn to_decimal(x: f64) -> Decimal {
+    let bits = x.to_bits()
+    let two_fc = (bits & 0x000F_FFFF_FFFF_FFFF) << 1
+    let e = ((bits >> SIGNIFICAND_BITS) & 0x7FF).to_i32()
+    assert e != 0x7FF && (bits << 1) != 0
+    let is_even = (bits & 1) == 0
+    if e != 0 {
+        e -= 1075
+        if two_fc == 0 { return shorter_interval(e) }
+        two_fc = two_fc | (1u64 << (SIGNIFICAND_BITS + 1))
+    } else {
+        e = -1074
+    }
+
+    // Step 1: Schubfach multiplier calculation.
+    let minus_k = floor_log10_pow2(e) - KAPPA
+    let (hi, lo) = CACHE[(-minus_k - MIN_K).to_u64()]
+    let beta = (e + floor_log2_pow10(-minus_k)).to_u64()
+    // 10^kappa <= deltai < 10^(kappa + 1)
+    let deltai = hi >> (63 - beta)
+    let (zi, z_low) = umul192_upper128((two_fc | 1) << beta, hi, lo)
+    let z_is_integer = z_low == 0
+
+    // Step 2: try the larger divisor.
+    let significand = zi / 1000
+    let r = zi - 1000 * significand
+    let done = if r < deltai {
+        if r == 0 && z_is_integer && !is_even {
+            // The right endpoint is excluded.
+            significand -= 1
+            r = 1000
+            false
+        } else {
+            true
+        }
+    } else if r > deltai {
+        false
+    } else {
+        // r == deltai; compare the fractional parts.
+        let (parity, is_integer) = compute_mul_parity(two_fc - 1, hi, lo, beta)
+        parity || (is_integer && is_even)
+    }
+    if done { return remove_trailing_zeros(significand, minus_k + KAPPA + 1) }
+
+    // Step 3: find the significand with the smaller divisor.
+    significand *= 10
+    let dist = r - deltai / 2 + 50
+    let approx_y_parity = ((dist ^ 50) & 1) != 0
+    let prod = dist * 656
+    let divisible = (prod & 0xFFFF) < 656
+    significand += prod >> 16
+    if divisible {
+        let (parity, is_integer) = compute_mul_parity(two_fc, hi, lo, beta)
+        // Either the estimate was one too large, or y is a tie and the even digit wins.
+        if parity != approx_y_parity || (is_integer && (significand & 1) != 0) { significand -= 1 }
+    }
+    Decimal { significand, exponent: minus_k + KAPPA }
+}
+
+/// Powers of two: the interval below is half as wide. Proceeds like Schubfach.
+priv fn shorter_interval(e: i32) -> Decimal {
+    let minus_k = floor_log10_pow2_minus_log10_4_over_3(e)
+    let (hi, _) = CACHE[(-minus_k - MIN_K).to_u64()]
+    let beta = (e + floor_log2_pow10(-minus_k)).to_u64()
+    let xi = (hi - (hi >> (SIGNIFICAND_BITS + 2))) >> (63 - SIGNIFICAND_BITS - beta)
+    let zi = (hi + (hi >> (SIGNIFICAND_BITS + 1))) >> (63 - SIGNIFICAND_BITS - beta)
+    // The interval is closed; the left endpoint is an integer only for these exponents.
+    if !(e >= 2 && e <= 3) { xi += 1 }
+    let significand = zi / 10
+    if significand * 10 >= xi { return remove_trailing_zeros(significand, minus_k + 1) }
+    significand = ((hi >> (62 - SIGNIFICAND_BITS - beta)) + 1) / 2
+    if (significand & 1) != 0 && e == -77 {
+        significand -= 1
+    } else if significand < xi {
+        significand += 1
+    }
+    Decimal { significand, exponent: minus_k }
+}
+
+test "shortest decimals" {
+    assert to_decimal(1.0) == Decimal { significand: 1, exponent: 0 }
+    assert to_decimal(0.3) == Decimal { significand: 3, exponent: -1 }
+    assert to_decimal(5e-324) == Decimal { significand: 5, exponent: -324 }
+    assert to_decimal(1.7976931348623157e308) == Decimal { significand: 17976931348623157, exponent: 292 }
+    assert to_decimal(2.2250738585072014e-308) == Decimal { significand: 22250738585072014, exponent: -324 }
+    assert to_decimal(9007199254740992.0) == Decimal { significand: 9007199254740992, exponent: 0 }
+}
