@@ -1,0 +1,488 @@
+/// Regular expressions on the heap: JSRegExp, the compiled pattern behind it (RegExpData), running it, and what a match leaves behind.
+/// Port of V8 src/objects/js-regexp.cc, src/regexp/regexp.cc (Compile, the Exec functions, SetLastMatchInfo, ResultsCache),
+/// src/regexp/regexp-utils.cc, and the JSRegExp parts of src/heap/factory.cc
+///
+/// RegExpData keeps the bytecode for one-byte and for two-byte subjects as byte arrays of 32-bit words: CODE_HEADER words with the
+/// filters that reject a start position quickly, then the code. The atom of an ATOM regexp is in the slot of the bytecode.
+namespace v8
+
+pub const REGEXP_ATOM: Val = SMI_ZERO
+const REGEXP_IRREGEXP: u64 = 1
+const REGEXP_EXPERIMENTAL: u64 = 2
+/// Words before the code: has_quick_check, mask, value, 8 words of rejected characters, padding
+const CODE_HEADER: u64 = 12
+
+/// RegExpMatchInfo: a fixed array with these slots and then the capture registers.
+pub const MATCH_REGISTER_COUNT: u64 = 0
+pub const MATCH_LAST_SUBJECT: u64 = 1
+pub const MATCH_LAST_INPUT: u64 = 2
+pub const MATCH_REGISTERS: u64 = 3
+
+/// Entries of the cache of compiled patterns, which is behind R_REGEXP_REGISTRY. A power of two.
+const COMPILATION_CACHE_SIZE: u64 = 128
+
+/// The flags that the regexp compiler looks at.
+fn regexp_config(iso: Iso) -> v8.regexp.Config needs { Rt } {
+    v8.regexp.Config {
+        optimization: flag(iso, FLAG_REGEXP_OPTIMIZATION), atomic_loop: flag(iso, FLAG_REGEXP_ATOMIC_LOOP), unroll: flag(iso, FLAG_REGEXP_UNROLL),
+        masked_dispatch: flag(iso, FLAG_REGEXP_MASKED_DISPATCH), quick_check: flag(iso, FLAG_REGEXP_QUICK_CHECK),
+        static_frequencies: flag(iso, FLAG_REGEXP_STATIC_FREQUENCIES), peephole_optimization: flag(iso, FLAG_REGEXP_PEEPHOLE_OPTIMIZATION),
+        simd_in_rc: flag(iso, FLAG_REGEXP_SIMD_IN_RC), possessive_quantifier: flag(iso, FLAG_REGEXP_POSSESSIVE_QUANTIFIER),
+        buffer_boundaries: flag(iso, FLAG_JS_REGEXP_BUFFER_BOUNDARIES), unaligned_accesses: flag(iso, FLAG_ENABLE_REGEXP_UNALIGNED_ACCESSES),
+        experimental_engine: flag(iso, FLAG_ENABLE_EXPERIMENTAL_REGEXP_ENGINE), default_to_experimental: flag(iso, FLAG_DEFAULT_TO_EXPERIMENTAL_REGEXP_ENGINE),
+        experimental_capture_group_opt: flag(iso, FLAG_EXPERIMENTAL_REGEXP_ENGINE_CAPTURE_GROUP_OPT),
+        experimental_capture_group_opt_max_memory_usage: flag_int(iso, FLAG_EXPERIMENTAL_REGEXP_ENGINE_CAPTURE_GROUP_OPT_MAX_MEMORY_USAGE).to_u64(),
+        experimental_on_excessive_backtracks: flag(iso, FLAG_ENABLE_EXPERIMENTAL_REGEXP_ENGINE_ON_EXCESSIVE_BACKTRACKS),
+        backtracks_before_fallback: flag_int(iso, FLAG_REGEXP_BACKTRACKS_BEFORE_FALLBACK).to_u32(),
+    }
+}
+
+pub fn regexp_data(rx: Val) -> Val needs { std.Unsafe } { rx.f(JS_REG_EXP_DATA) }
+/// JSRegExp::flags
+@inline(always)
+pub fn regexp_flags(rx: Val) -> v8.regexp.Flags needs { std.Unsafe } { v8.regexp.Flags { bits: rx.f(JS_REG_EXP_FLAGS).usmi().to_u32() } }
+/// RegExpData::capture_count, without the match itself
+pub fn regexp_capture_count(data: Val) -> u64 needs { std.Unsafe } { data.f(REG_EXP_DATA_CAPTURE_COUNT).usmi() }
+pub fn is_js_regexp(v: Val) -> bool needs { std.Unsafe } { has_type(v, JS_REG_EXP_TYPE) }
+/// The names of capture groups and their indices in turn, or Smi 0.
+pub fn regexp_capture_names(data: Val) -> Val needs { std.Unsafe } { data.f(REG_EXP_DATA_CAPTURE_NAME_MAP) }
+
+/// JSRegExp::StringFromFlags
+pub fn regexp_flags_string(iso: Iso, bits: u32) -> Val needs { Rt } { intern(iso, (v8.regexp.Flags { bits: bits }).show_str()) }
+/// JSRegExp::FlagsFromString
+fn regexp_flags_from_string(iso: Iso, s0: Val) -> Option<v8.regexp.Flags> needs { Rt } {
+    // A longer flags string cannot be valid.
+    if str_len(s0) > 9 { return .None }
+    let s = flatten(iso, s0)
+    let c = flat_chars(s)
+    let bits: u32 = 0
+    for i in 0..c.len {
+        let bit = v8.regexp.flag_from_char(c.at(i).to_u32())
+        if bit == 0 || (bits & bit) != 0 || (bit == v8.regexp.FLAG_LINEAR && !flag(iso, FLAG_ENABLE_EXPERIMENTAL_REGEXP_ENGINE)) { return .None }
+        bits |= bit
+    }
+    let flags = v8.regexp.Flags { bits: bits }
+    if v8.regexp.verify_flags(flags) { .Some(flags) } else { .None }
+}
+
+/// RegExp::ThrowRegExpException
+fn throw_malformed_regexp<T>(iso: Iso, source: Val, flags: v8.regexp.Flags, error: v8.regexp.Error) -> T needs { Rt } fails { JsThrow } {
+    throw(iso, new_error(iso, NC_SYNTAX_ERROR_FUNCTION, .MalformedRegExp, [source, regexp_flags_string(iso, flags.bits), new_string(iso, error.message())]))?
+    fatal<T>("unreachable: after a throw")
+}
+
+/// RegExp::Compile: the data for a pattern, from the compilation cache if it has been compiled before.
+pub fn regexp_compile(iso: Iso, source0: Val, flags: v8.regexp.Flags) -> Val needs { Rt } fails { JsThrow } {
+    let source = flatten(iso, source0)
+    if iso.root(R_REGEXP_REGISTRY) == iso.undefined() { iso.set_root(R_REGEXP_REGISTRY, new_fixed_array(iso, COMPILATION_CACHE_SIZE)) }
+    let cache = iso.root(R_REGEXP_REGISTRY)
+    let slot = (name_hash(iso, source) + flags.bits.to_u64()) % COMPILATION_CACHE_SIZE
+    let cached = fa_get(cache, slot)
+    if cached != iso.undefined() && cached.f(REG_EXP_DATA_FLAGS) == smi_u(flags.bits.to_u64()) && string_equals(iso, cached.f(REG_EXP_DATA_SOURCE), source) { return cached }
+    let units = flat_chars(source).to_units()
+    keep_alive(source)
+    let re = match (try v8.regexp.RegExp.compile(units, flags, regexp_config(iso), 0)) {
+        .Ok(r) => r,
+        .Err(e) => return throw_malformed_regexp<Val>(iso, source, flags, e)?,
+    }
+    let data = new_struct(iso, R_REG_EXP_DATA_MAP, REG_EXP_DATA_SIZE)
+    for offset in [REG_EXP_DATA_BYTECODE, REG_EXP_DATA_UC16_BYTECODE, REG_EXP_DATA_CODE, REG_EXP_DATA_UC16_CODE, REG_EXP_DATA_CAPTURE_NAME_MAP, REG_EXP_DATA_TICKS_UNTIL_TIER_UP] { store_init(data, offset, SMI_ZERO) }
+    let tag: u64 = match re.engine {
+        .Atom => 0,
+        .Irregexp => 1,
+        .Experimental => 2,
+    }
+    store_field(iso, data, REG_EXP_DATA_TYPE_TAG, smi_u(tag))
+    store_field(iso, data, REG_EXP_DATA_SOURCE, source)
+    store_field(iso, data, REG_EXP_DATA_FLAGS, smi_u(flags.bits.to_u64()))
+    store_field(iso, data, REG_EXP_DATA_CAPTURE_COUNT, smi(re.capture_count))
+    store_field(iso, data, REG_EXP_DATA_MAX_REGISTER_COUNT, SMI_ZERO)
+    store_field(iso, data, REG_EXP_DATA_BACKTRACK_LIMIT, smi_u(re.backtrack_limit.to_u64()))
+    let escaped = v8.regexp.escape_source(units)
+    store_field(iso, data, REG_EXP_DATA_ESCAPED_SOURCE, if escaped == units { source } else { new_string_utf16(iso, escaped) })
+    if tag == 0 { store_field(iso, data, REG_EXP_DATA_BYTECODE, if re.atom == units { source } else { new_string_utf16(iso, re.atom) }) }
+    if re.capture_names.len() > 0 {
+        // CreateCaptureNameMap
+        let names = new_fixed_array(iso, re.capture_names.len() * 2)
+        for i in 0..re.capture_names.len() {
+            fa_set(iso, names, i * 2, internalize_utf16(iso, re.capture_names[i].name))
+            fa_set(iso, names, i * 2 + 1, smi(re.capture_names[i].index))
+        }
+        store_field(iso, data, REG_EXP_DATA_CAPTURE_NAME_MAP, names)
+    }
+    fa_set(iso, iso.root(R_REGEXP_REGISTRY), slot, data)
+    data
+}
+
+/// The regexp of `data` as the compiler and the linear engine want it.
+fn regexp_of_data(iso: Iso, data: Val) -> v8.regexp.RegExp needs { Rt } {
+    v8.regexp.RegExp.for_code(
+        flat_chars(data.f(REG_EXP_DATA_SOURCE)).to_units(), v8.regexp.Flags { bits: data.f(REG_EXP_DATA_FLAGS).usmi().to_u32() }, regexp_config(iso)
+        regexp_capture_count(data).to_i32(), data.f(REG_EXP_DATA_BACKTRACK_LIMIT).usmi().to_u32()
+    )
+}
+/// RegExpImpl::EnsureCompiledIrregexp: the code for subjects like `c`. The code depends on a sample of the subject.
+fn regexp_code(iso: Iso, data: Val, c: Chars) -> Val needs { Rt } fails { JsThrow } {
+    let offset = if c.one_byte { REG_EXP_DATA_BYTECODE } else { REG_EXP_DATA_UC16_BYTECODE }
+    let known = data.f(offset)
+    if known != SMI_ZERO { return known }
+    let re = regexp_of_data(iso, data)
+    let sample = c.with(|b| v8.regexp.sample_of(b), |u| v8.regexp.sample_of(u))
+    if (try re.compile_for(c.one_byte, sample)) is .Err(e) { return throw_malformed_regexp<Val>(iso, data.f(REG_EXP_DATA_SOURCE), re.flags, e)? }
+    let words = if c.one_byte { re.latin1_code.words } else { re.uc16_code.words }
+    let code = new_byte_array(iso, (CODE_HEADER + words.len()) * 4)
+    let to = byte_array_data(code)
+    let q = re.filters
+    let header: [u32; 12] = [
+        if q.has_quick_check { 1 } else { 0 }, q.mask, q.value, (q.reject0 & 0xffff_ffff).to_u32(), (q.reject0 >> 32).to_u32(), (q.reject1 & 0xffff_ffff).to_u32(),
+        (q.reject1 >> 32).to_u32(), (q.reject2 & 0xffff_ffff).to_u32(), (q.reject2 >> 32).to_u32(), (q.reject3 & 0xffff_ffff).to_u32(), (q.reject3 >> 32).to_u32(), 0,
+    ]
+    for i in 0..CODE_HEADER { st32(to + i * 4, header[i]) }
+    for i in 0..words.len() { st32(to + (CODE_HEADER + i) * 4, words[i]) }
+    store_field(iso, data, offset, code)
+    let registers = std.num.max(data.f(REG_EXP_DATA_MAX_REGISTER_COUNT).usmi(), re.max_register_count.to_u64())
+    store_field(iso, data, REG_EXP_DATA_MAX_REGISTER_COUNT, smi_u(registers))
+    code
+}
+/// The filters in the header of a code array.
+fn code_filters(at: u64) -> v8.regexp.QuickCheckFilters needs { std.Unsafe } {
+    v8.regexp.QuickCheckFilters {
+        has_quick_check: true, mask: ld32(at + 4), value: ld32(at + 8), reject0: ld32(at + 12).to_u64() | (ld32(at + 16).to_u64() << 32),
+        reject1: ld32(at + 20).to_u64() | (ld32(at + 24).to_u64() << 32), reject2: ld32(at + 28).to_u64() | (ld32(at + 32).to_u64() << 32),
+        reject3: ld32(at + 36).to_u64() | (ld32(at + 40).to_u64() << 32),
+    }
+}
+
+/// RegExp::Exec: searches a flat subject from `index` on, for as many matches as fit into `out`. Returns their number.
+pub fn regexp_exec_raw(iso: Iso, data: Val, subject: Val, index: u64, mut out: [i32], mut scratch: v8.regexp.MatchScratch) -> u64 needs { Rt } fails { JsThrow } {
+    let c = flat_chars(subject)
+    let from = index.to_i32()
+    let flags = v8.regexp.Flags { bits: data.f(REG_EXP_DATA_FLAGS).usmi().to_u32() }
+    let tag = data.f(REG_EXP_DATA_TYPE_TAG).usmi()
+    if tag == 0 {
+        let p = flat_chars(data.f(REG_EXP_DATA_BYTECODE))
+        let back = flags.should_step_back_to_lead_surrogate()
+        let n = if p.one_byte {
+            with_bytes(p.addr, p.len, |pattern| -> i32 {
+                if c.one_byte { with_bytes(c.addr, c.len, |s| v8.regexp.atom_exec(pattern, s, from, back, mut out)) } else { with_units(c.addr, c.len, |s| v8.regexp.atom_exec(pattern, s, from, back, mut out)) }
+            })
+        } else {
+            with_units(p.addr, p.len, |pattern| -> i32 {
+                if c.one_byte { with_bytes(c.addr, c.len, |s| v8.regexp.atom_exec(pattern, s, from, back, mut out)) } else { with_units(c.addr, c.len, |s| v8.regexp.atom_exec(pattern, s, from, back, mut out)) }
+            })
+        }
+        keep_alive(subject)
+        keep_alive(data)
+        return n.to_u64()
+    }
+    if tag == REGEXP_EXPERIMENTAL { return regexp_exec_linear(iso, data, subject, from, mut out)? }
+    let code = regexp_code(iso, data, c)?
+    let at = byte_array_data(code)
+    if c.one_byte && ld32(at) != 0 {
+        let q = code_filters(at)
+        if with_bytes(c.addr, c.len, |s| v8.regexp.quick_check_rejects(q, s, index)) { return 0 }
+    }
+    let words = byte_array_len(code) / 4 - CODE_HEADER
+    let per_match = (regexp_capture_count(data).to_i32() + 1) * 2
+    let registers = data.f(REG_EXP_DATA_MAX_REGISTER_COUNT).usmi().to_i32()
+    let limit = data.f(REG_EXP_DATA_BACKTRACK_LIMIT).usmi().to_u32()
+    let unicode = flags.is_either_unicode()
+    let r = with_u32s(at + CODE_HEADER * 4, words, |w| -> (v8.regexp.MatchResult, i32) {
+        if c.one_byte {
+            with_bytes(c.addr, c.len, |s| v8.regexp.match_words(w, s, mut scratch, mut out, per_match, registers, from, unicode, limit))
+        } else {
+            with_units(c.addr, c.len, |s| v8.regexp.match_words(w, s, mut scratch, mut out, per_match, registers, from, unicode, limit))
+        }
+    })
+    keep_alive(code)
+    keep_alive(subject)
+    match r.0 {
+        .Success | .Failure => r.1.to_u64(),
+        .FallbackToExperimental => regexp_exec_linear(iso, data, subject, from, mut out)?,
+        .Exception | .Retry => {
+            throw_stack_overflow(iso)?
+            0
+        }
+    }
+}
+/// ExperimentalRegExp::OneshotExec. The code of the linear engine is not kept.
+fn regexp_exec_linear(iso: Iso, data: Val, subject: Val, from: i32, mut out: [i32]) -> u64 needs { Rt } fails { JsThrow } {
+    let re = regexp_of_data(iso, data)
+    let c = flat_chars(subject)
+    let r = if c.one_byte { with_bytes(c.addr, c.len, |s| try re.oneshot_exec(s, from, mut out)) } else { with_units(c.addr, c.len, |s| try re.oneshot_exec(s, from, mut out)) }
+    keep_alive(subject)
+    match r {
+        .Ok(n) => n.to_u64(),
+        .Err(.Compile { error }) => throw_malformed_regexp<u64>(iso, data.f(REG_EXP_DATA_SOURCE), re.flags, error)?,
+        .Err(.StackOverflow) => {
+            throw_stack_overflow(iso)?
+            0
+        }
+    }
+}
+
+/// RegExp::Exec_Single: one match from `index` on, whose registers go to the last match info, which is the result. None without a match.
+pub fn regexp_exec_single(iso: Iso, data: Val, subject0: Val, index: u64) -> Option<Val> needs { Rt } fails { JsThrow } {
+    if index > str_len(subject0) { return .None }
+    let subject = flatten(iso, subject0)
+    let scratch = v8.regexp.MatchScratch {}
+    let count = (regexp_capture_count(data) + 1) * 2
+    if count <= 16 {
+        let few: [i32; 16] = [0; 16]
+        if regexp_exec_raw(iso, data, subject, index, mut few[0..count], mut scratch)? == 0 { return .None }
+        return .Some(set_last_match_info(iso, subject0, few[0..count]))
+    }
+    let out: Vec<i32> = Vec.filled(count, 0i32)
+    if regexp_exec_raw(iso, data, subject, index, mut out, mut scratch)? == 0 { return .None }
+    .Some(set_last_match_info(iso, subject0, out))
+}
+
+/// RegExpMatchInfo::New
+pub fn new_match_info(iso: Iso, registers: u64) -> Val needs { Rt } {
+    let m = new_tagged_array(iso, R_REGEXP_MATCH_INFO_MAP, MATCH_REGISTERS + registers, SMI_ZERO)
+    fa_init(m, MATCH_REGISTER_COUNT, smi_u(registers))
+    fa_init(m, MATCH_LAST_SUBJECT, iso.root(R_EMPTY_STRING))
+    fa_init(m, MATCH_LAST_INPUT, iso.undefined())
+    m
+}
+/// RegExp::SetLastMatchInfo
+pub fn set_last_match_info(iso: Iso, subject: Val, registers: [i32]) -> Val needs { Rt } {
+    let m = nc(iso, NC_REGEXP_LAST_MATCH_INFO)
+    if fa_len(m) < MATCH_REGISTERS + registers.len() {
+        m = new_match_info(iso, registers.len())
+        ctx_set(iso, native_context(iso), NC_REGEXP_LAST_MATCH_INFO, m)
+    }
+    fa_init(m, MATCH_REGISTER_COUNT, smi_u(registers.len()))
+    fa_set(iso, m, MATCH_LAST_SUBJECT, subject)
+    fa_set(iso, m, MATCH_LAST_INPUT, subject)
+    for i in 0..registers.len() { fa_init(m, MATCH_REGISTERS + i, smi(registers[i])) }
+    m
+}
+/// RegExpMatchInfo::capture
+@inline(always)
+pub fn match_register(m: Val, i: u64) -> i32 needs { std.Unsafe } { fa_get(m, MATCH_REGISTERS + i).smi() }
+pub fn match_register_count(m: Val) -> u64 needs { std.Unsafe } { fa_get(m, MATCH_REGISTER_COUNT).usmi() }
+/// Utils::GenericCaptureGetter: the text of capture `i`, or None if there is no such capture or it didn't take part.
+pub fn match_capture(iso: Iso, m: Val, i: u64) -> Option<Val> needs { Rt } {
+    if i * 2 >= match_register_count(m) { return .None }
+    let start = match_register(m, i * 2)
+    let end = match_register(m, i * 2 + 1)
+    if start == -1 || end == -1 { return .None }
+    .Some(substring(iso, fa_get(m, MATCH_LAST_SUBJECT), start.to_u64(), end.to_u64()))
+}
+
+/// GlobalExecRunner: the matches of a regexp in a flat subject one after the other, fetched in batches.
+pub struct RegExpRunner { data: Val, subject: Val, per_match: u64, registers: Vec<i32>, matches: u64, current: u64, last: Vec<i32>, unicode: bool, done: bool, scratch: v8.regexp.MatchScratch }
+pub fn RegExpRunner.new(data: Val, subject: Val) -> RegExpRunner needs { Rt } {
+    let per_match = (regexp_capture_count(data) + 1) * 2
+    let flags = v8.regexp.Flags { bits: data.f(REG_EXP_DATA_FLAGS).usmi().to_u32() }
+    RegExpRunner {
+        data: data, subject: subject, per_match: per_match, registers: Vec.filled(std.num.max(1, 64 / per_match) * per_match, 0i32), matches: 0, current: 0, last: [],
+        unicode: flags.is_either_unicode(), done: false, scratch: v8.regexp.MatchScratch {},
+    }
+}
+/// FetchNext: whether there is another match, whose registers `at` then reads.
+pub fn RegExpRunner.next(mut r: RegExpRunner, iso: Iso) -> bool needs { Rt } fails { JsThrow } {
+    if r.done { return false }
+    if r.current + 1 < r.matches {
+        r.current += 1
+        return true
+    }
+    let from: u64 = 0
+    if r.matches > 0 {
+        let base = r.current * r.per_match
+        r.last = r.registers[base..base + r.per_match].to_vec()
+        // The last batch was not full.
+        if r.matches * r.per_match < r.registers.len() {
+            r.done = true
+            return false
+        }
+        from = r.last[1].to_u64()
+        // After an empty match, go on behind the next character.
+        if r.last[0] == r.last[1] { from = advance_string_index(r.subject, from, r.unicode) }
+    }
+    r.matches = if from > str_len(r.subject) { 0 } else { regexp_exec_raw(iso, r.data, r.subject, from, mut r.registers, mut r.scratch)? }
+    r.current = 0
+    r.done = r.matches == 0
+    !r.done
+}
+@inline(always)
+pub fn RegExpRunner.at(r: RegExpRunner, i: u64) -> i32 { r.registers[r.current * r.per_match + i] }
+/// LastSuccessfulMatch, once `next` returned false. Empty if nothing matched.
+pub fn RegExpRunner.last_match(r: RegExpRunner) -> [i32] { r.last }
+
+/// Utils::AdvanceStringIndex
+pub fn advance_string_index(s: Val, index: u64, unicode: bool) -> u64 needs { Rt } {
+    if unicode && index + 1 < str_len(s) && v8.strings.is_lead_surrogate(char_at(s, index).to_u32()) && v8.strings.is_trail_surrogate(char_at(s, index + 1).to_u32()) { return index + 2 }
+    index + 1
+}
+
+// ---- JSRegExp
+
+/// Whether `rx` still has the map that RegExp gives to its instances.
+@inline(always)
+pub fn has_initial_regexp_map(iso: Iso, rx: Val) -> bool needs { std.Unsafe } { rx.map() == function_initial_map(nc(iso, NC_REGEXP_FUNCTION)) }
+
+/// JSRegExp::Initialize with parsed flags: compiles `source` into the regexp `rx`, which may have been initialized before.
+fn regexp_initialize_with(iso: Iso, rx: Val, source: Val, flags: v8.regexp.Flags) needs { Rt } fails { JsThrow } {
+    let data = regexp_compile(iso, source, flags)?
+    store_field(iso, rx, JS_REG_EXP_DATA, data)
+    store_field(iso, rx, JS_REG_EXP_SOURCE, data.f(REG_EXP_DATA_ESCAPED_SOURCE))
+    store_field(iso, rx, JS_REG_EXP_FLAGS, smi_u(flags.bits.to_u64()))
+    regexp_set_last_index(iso, rx, SMI_ZERO)?
+}
+/// JSRegExp::Initialize
+pub fn regexp_initialize(iso: Iso, rx: Val, source: Val, flags_string: Val) needs { Rt } fails { JsThrow } {
+    match regexp_flags_from_string(iso, flags_string) {
+        .Some(flags) => regexp_initialize_with(iso, rx, source, flags)?,
+        .None => throw(iso, new_error(iso, NC_SYNTAX_ERROR_FUNCTION, .InvalidRegExpFlags, [flags_string]))?,
+    }
+}
+/// A regexp object without its pattern.
+fn new_empty_regexp(iso: Iso, map: Val) -> Val needs { Rt } {
+    let rx = if map_is_dictionary(map) { new_slow_js_object_from_map(iso, map, 0) } else { new_js_object_from_map(iso, map) }
+    store_init(rx, JS_REG_EXP_LAST_INDEX, SMI_ZERO)
+    rx
+}
+/// JSRegExp::New: for regexp literals, whose flags are known.
+pub fn new_js_regexp(iso: Iso, source: Val, flag_bits: u32) -> Val needs { Rt } fails { JsThrow } {
+    let rx = new_empty_regexp(iso, function_initial_map(nc(iso, NC_REGEXP_FUNCTION)))
+    regexp_initialize_with(iso, rx, source, v8.regexp.Flags { bits: flag_bits })?
+    rx
+}
+/// RegExpCreate: `pattern` is any value.
+pub fn regexp_create(iso: Iso, pattern: Val, flags_string: Val) -> Val needs { Rt } fails { JsThrow } {
+    let source = if pattern == iso.undefined() { iso.root(R_EMPTY_STRING) } else { to_string(iso, pattern)? }
+    let rx = new_empty_regexp(iso, function_initial_map(nc(iso, NC_REGEXP_FUNCTION)))
+    regexp_initialize(iso, rx, source, flags_string)?
+    rx
+}
+
+/// Utils::SetLastIndex, for any receiver
+pub fn regexp_set_last_index(iso: Iso, rx: Val, v: Val) needs { Rt } fails { JsThrow } {
+    if has_initial_regexp_map(iso, rx) {
+        store_field(iso, rx, JS_REG_EXP_LAST_INDEX, v)
+    } else {
+        let _ = set_property(iso, rx, key_of_name(iso, iso.root(R_LASTINDEX_STRING)), v, .Throw)?
+    }
+}
+/// Utils::GetLastIndex
+pub fn regexp_last_index(iso: Iso, rx: Val) -> Val needs { Rt } fails { JsThrow } {
+    if has_initial_regexp_map(iso, rx) { rx.f(JS_REG_EXP_LAST_INDEX) } else { get_named(iso, rx, iso.root(R_LASTINDEX_STRING))? }
+}
+
+// ---- The results of a match as objects
+
+/// ConstructNewResultFromMatchInfo: the array that `exec` returns.
+pub fn new_regexp_result(iso: Iso, data: Val, m: Val, subject: Val, last_index: Val) -> Val needs { Rt } {
+    let n = match_register_count(m) / 2
+    let elements = new_fixed_array(iso, n)
+    for i in 0..n { match match_capture(iso, m, i) { .Some(s) => fa_set(iso, elements, i, s), .None => {} } }
+    let has_indices = data.f(REG_EXP_DATA_FLAGS).usmi().to_u32() & v8.regexp.FLAG_HAS_INDICES != 0
+    let r = new_js_object_from_map(iso, nc(iso, if has_indices { NC_REGEXP_RESULT_WITH_INDICES_MAP } else { NC_REGEXP_RESULT_MAP }))
+    store_field(iso, r, JS_OBJECT_ELEMENTS, elements)
+    store_field(iso, r, JS_ARRAY_LENGTH, smi_u(n))
+    store_field(iso, r, REGEXP_RESULT_INDEX, smi(match_register(m, 0)))
+    store_field(iso, r, REGEXP_RESULT_INPUT, subject)
+    store_field(iso, r, REGEXP_RESULT_REGEXP_INPUT, subject)
+    store_field(iso, r, REGEXP_RESULT_REGEXP_LAST_INDEX, last_index)
+    if regexp_capture_names(data) != SMI_ZERO { store_field(iso, r, REGEXP_RESULT_GROUPS, new_groups_object(iso, regexp_capture_names(data), elements)) }
+    if has_indices { store_field(iso, r, REGEXP_RESULT_INDICES, new_result_indices(iso, data, m)) }
+    r
+}
+/// ConstructNamedCaptureGroupsObject: an object without a prototype that maps the names of groups to the values in `captures`. Of groups
+/// with the same name at most one takes part in a match.
+pub fn new_groups_object(iso: Iso, names: Val, captures: Val) -> Val needs { Rt } {
+    let count = fa_len(names) / 2
+    let groups = new_slow_js_object_from_map(iso, nc(iso, NC_SLOW_OBJECT_WITH_NULL_PROTOTYPE_MAP), count)
+    for i in 0..count {
+        let name = fa_get(names, i * 2)
+        let value = fa_get(captures, fa_get(names, i * 2 + 1).usmi())
+        let d = groups.f(JS_RECEIVER_PROPERTIES_OR_HASH)
+        let e = nd_find(iso, d, name)
+        if e == NOT_FOUND {
+            store_field(iso, groups, JS_RECEIVER_PROPERTIES_OR_HASH, nd_add(iso, d, name, value, dictionary_details(KIND_DATA, NONE, MUTABLE)))
+        } else if value != iso.undefined() {
+            nd_set_value(iso, d, e, value)
+        }
+    }
+    groups
+}
+/// JSRegExpResultIndices::BuildIndices
+fn new_result_indices(iso: Iso, data: Val, m: Val) -> Val needs { Rt } {
+    let n = match_register_count(m) / 2
+    let elements = new_fixed_array(iso, n)
+    for i in 0..n {
+        if match_register(m, i * 2) == -1 { continue }
+        let pair = fixed_array_of(iso, [smi(match_register(m, i * 2)), smi(match_register(m, i * 2 + 1))])
+        fa_set(iso, elements, i, new_js_array_with_elements(iso, pair, PACKED_SMI_ELEMENTS, 2))
+    }
+    let r = new_js_object_from_map(iso, nc(iso, NC_REGEXP_RESULT_INDICES_MAP))
+    store_field(iso, r, JS_OBJECT_ELEMENTS, elements)
+    store_field(iso, r, JS_ARRAY_LENGTH, smi_u(n))
+    if regexp_capture_names(data) != SMI_ZERO { store_field(iso, r, JS_ARRAY_SIZE, new_groups_object(iso, regexp_capture_names(data), elements)) }
+    r
+}
+pub const REGEXP_RESULT_INDEX: u64 = JS_ARRAY_SIZE
+pub const REGEXP_RESULT_INPUT: u64 = JS_ARRAY_SIZE + 8
+pub const REGEXP_RESULT_GROUPS: u64 = JS_ARRAY_SIZE + 16
+const REGEXP_RESULT_REGEXP_INPUT: u64 = JS_ARRAY_SIZE + 24
+const REGEXP_RESULT_REGEXP_LAST_INDEX: u64 = JS_ARRAY_SIZE + 32
+const REGEXP_RESULT_INDICES: u64 = JS_ARRAY_SIZE + 40
+
+/// The maps for results: the end of Genesis::InstallABunchOfRandomThings.
+pub fn create_regexp_result_maps(iso: Iso, native: Val) needs { Rt } {
+    let names = [iso.root(R_INDEX_STRING), iso.root(R_INPUT_STRING), iso.root(R_GROUPS_STRING), iso.root(R_REGEXP_RESULT_REGEXP_INPUT_SYMBOL), iso.root(R_REGEXP_RESULT_REGEXP_LAST_INDEX_SYMBOL), iso.root(R_INDICES_STRING)]
+    ctx_set(iso, native, NC_REGEXP_RESULT_MAP, array_subclass_map(iso, native, names[0..5]))
+    ctx_set(iso, native, NC_REGEXP_RESULT_WITH_INDICES_MAP, array_subclass_map(iso, native, names))
+    ctx_set(iso, native, NC_REGEXP_RESULT_INDICES_MAP, array_subclass_map(iso, native, [iso.root(R_GROUPS_STRING)]))
+}
+/// CreateInitialMapForArraySubclass, with in-object fields of these names after the length.
+fn array_subclass_map(iso: Iso, native: Val, names: [Val]) -> Val needs { Rt } {
+    let array = ctx_get(native, NC_ARRAY_FUNCTION)
+    let m = new_js_map(iso, JS_ARRAY_TYPE, JS_ARRAY_SIZE + names.len() * 8, TERMINAL_FAST_ELEMENTS_KIND, names.len())
+    map_set_constructor(iso, m, array)
+    map_set_prototype(iso, m, function_prototype(array), true)
+    ensure_descriptor_slack(iso, m, names.len() + 1)
+    let from = map_descriptors(function_initial_map(array))
+    map_append_descriptor(iso, m, Descriptor { key: iso.root(R_LENGTH_STRING), value: da_value(from, 0), details: da_details(from, 0) })
+    for name in names { map_append_descriptor(iso, m, data_field_descriptor(name, next_free_field_location(m), if is_symbol(name) { DONT_ENUM } else { NONE })) }
+    m
+}
+
+// ---- Caches of results
+
+/// ResultsCache::Lookup in the cache behind root `cache`: the elements and the registers of the last match, or Smi 0 twice. Keys are an
+/// internalized subject, and an internalized separator or the data of a regexp.
+pub fn results_cache_lookup(iso: Iso, cache: u64, key_string: Val, key_pattern: Val) -> (Val, Val) needs { Rt } {
+    if !flag(iso, FLAG_REGEXP_RESULTS_CACHE) || !is_internalized(key_string) || is_string(key_pattern) && !is_internalized(key_pattern) { return (SMI_ZERO, SMI_ZERO) }
+    let c = iso.root(cache)
+    let index = results_cache_index(iso, c, key_string)
+    for at in [index, (index + 4) & (fa_len(c) - 1)] { if fa_get(c, at) == key_string && fa_get(c, at + 1) == key_pattern { return (fa_get(c, at + 2), fa_get(c, at + 3)) } }
+    (SMI_ZERO, SMI_ZERO)
+}
+fn results_cache_index(iso: Iso, c: Val, key_string: Val) -> u64 needs { Rt } { name_hash(iso, key_string) & (fa_len(c) - 1) & 0xffff_ffff_ffff_fffc }
+/// ResultsCache::Enter. Makes `values` a copy-on-write array.
+pub fn results_cache_enter(iso: Iso, cache: u64, key_string: Val, key_pattern: Val, values: Val, last_match: Val) needs { Rt } {
+    if !flag(iso, FLAG_REGEXP_RESULTS_CACHE) || !is_internalized(key_string) || is_string(key_pattern) && !is_internalized(key_pattern) { return }
+    // The empty array is shared and must stay as it is.
+    if fa_len(values) == 0 { return }
+    let c = iso.root(cache)
+    let index = results_cache_index(iso, c, key_string)
+    let second = (index + 4) & (fa_len(c) - 1)
+    let at = index
+    if fa_get(c, index) != SMI_ZERO {
+        if fa_get(c, second) == SMI_ZERO {
+            at = second
+        } else {
+            for i in 0u64..4 { fa_init(c, second + i, SMI_ZERO) }
+        }
+    }
+    fa_set(iso, c, at, key_string)
+    fa_set(iso, c, at + 1, key_pattern)
+    fa_set(iso, c, at + 2, values)
+    fa_set(iso, c, at + 3, last_match)
+    // A reasonably short list of substrings becomes a list of internalized strings.
+    if cache == R_STRING_SPLIT_CACHE && fa_len(values) < 100 { for i in 0..fa_len(values) { fa_set(iso, values, i, internalize_string(iso, fa_get(values, i))) } }
+    store_init(values, 0, iso.root(R_FIXED_COW_ARRAY_MAP))
+}

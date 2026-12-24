@@ -1,0 +1,619 @@
+/// A small tree-walking evaluator that lets tests of builtins be written in JavaScript before there is an interpreter. It is not a part of
+/// the engine. It knows what the cases of tools/builtins use: ordinary expressions, functions, and simple statements; one scope per
+/// function, no hoisting, no temporal dead zone.
+///
+/// A program becomes a tree of fixed arrays on the heap: [operation, ...]. Scopes are objects whose prototype is the outer scope.
+namespace v8
+
+const EV_LITERAL: u64 = 0
+const EV_NAME: u64 = 1
+const EV_PROPERTY: u64 = 2
+const EV_CALL: u64 = 3
+const EV_NEW: u64 = 4
+const EV_ARRAY: u64 = 5
+const EV_OBJECT: u64 = 6
+const EV_FUNCTION: u64 = 7
+const EV_ASSIGN: u64 = 8
+const EV_COMPOUND: u64 = 9
+const EV_BINARY: u64 = 10
+const EV_LOGICAL: u64 = 11
+const EV_CONDITIONAL: u64 = 12
+const EV_UNARY: u64 = 13
+const EV_COUNT: u64 = 14
+const EV_BLOCK: u64 = 15
+const EV_EXPRESSION: u64 = 16
+const EV_IF: u64 = 17
+const EV_RETURN: u64 = 18
+const EV_LOOP: u64 = 19
+const EV_THROW: u64 = 20
+const EV_TRY: u64 = 21
+const EV_TEMPLATE: u64 = 22
+const EV_TAG_OBJECT: u64 = 23
+const EV_REGEXP: u64 = 24
+const EV_THIS: u64 = 25
+const EV_NOTHING: u64 = 26
+const EV_COMMA: u64 = 27
+const EV_SPREAD: u64 = 28
+const EV_DECLARE: u64 = 29
+const EV_FOR_OF: u64 = 30
+const EV_DO: u64 = 31
+
+struct Lowering { iso: Iso, table: Val, ast: v8.ast.Ast }
+
+fn ev(iso: Iso, op: u64, parts: [Val]) -> Val needs { Rt } {
+    let a = new_fixed_array(iso, parts.len() + 1)
+    fa_init(a, 0, smi_u(op))
+    for i in 0..parts.len() { fa_init(a, i + 1, parts[i]) }
+    a
+}
+fn Lowering.text(l: Lowering, id: v8.ast.StringId) -> Val needs { Rt } { ast_string(l.iso, l.table, l.ast.strings, id) }
+fn Lowering.list(mut l: Lowering, ids: v8.ast.NodeList) -> Val needs { Rt } {
+    let a = new_fixed_array(l.iso, ids.len.to_u64())
+    for i in 0..ids.len.to_u64() { fa_set(l.iso, a, i, l.node(l.ast.node_at(ids, i))) }
+    a
+}
+/// A name for a variable that the parser made.
+fn Lowering.unnamed(l: Lowering, v: v8.ast.VarId) -> Val needs { Rt } { intern(l.iso, "%${v.ix()}") }
+fn token_code(t: v8.parsing.Token) -> Val { smi_u(t.to_u8().to_u64()) }
+fn Lowering.node(mut l: Lowering, n: v8.ast.NodeId) -> Val needs { Rt } {
+    let iso = l.iso
+    if n.raw == 0xffff_ffff { return ev(iso, EV_NOTHING, []) }
+    match l.ast.kind(n) {
+        .Literal { value } => ev(iso, EV_LITERAL, [match value {
+            .Smi { value } => smi(value),
+            .HeapNumber { lo, hi } => new_number(iso, std.f64.from_bits(lo.to_u64() | (hi.to_u64() << 32))),
+            .BigInt { text } => bigint_from_literal(iso, l.ast.strings.one_byte_chars(text)),
+            .String { value } => l.text(value),
+            .Boolean { value } => iso.boolean(value),
+            .Undefined => iso.undefined(),
+            .Null => iso.null(),
+            .TheHole => iso.the_hole(),
+            _ => fatal<Val>("a literal the test evaluator does not know"),
+        }]),
+        .VariableProxy { .. } => ev(iso, EV_NAME, [if l.ast.strings.length(l.ast.proxy_name(n)) == 0 { l.unnamed(l.ast.proxy_var(n)) } else { l.text(l.ast.proxy_name(n)) }]),
+        .Property { obj, key } => {
+            let o = l.node(obj)
+            ev(iso, EV_PROPERTY, [o, l.node(key), iso.boolean(l.ast.has_flag(n, v8.ast.kNodeOptionalChainLink))])
+        }
+        .OptionalChain { expression } => l.node(expression),
+        .Call { expression, arguments } => {
+            let f = l.node(expression)
+            ev(iso, EV_CALL, [f, l.list(arguments)])
+        }
+        .CallNew { expression, arguments } => {
+            let f = l.node(expression)
+            ev(iso, EV_NEW, [f, l.list(arguments)])
+        }
+        .Spread { expression, .. } => ev(iso, EV_SPREAD, [l.node(expression)]),
+        .ArrayLiteral { index } => ev(iso, EV_ARRAY, [l.list(l.ast.array_literals[index.to_u64()].values)]),
+        .ObjectLiteral { index } => {
+            let list = l.ast.object_literals[index.to_u64()].properties
+            let a = new_fixed_array(iso, list.len.to_u64() * 3)
+            for i in 0..list.len.to_u64() {
+                let p = l.ast.object_properties[l.ast.list_at(list, i).to_u64()]
+                fa_set(iso, a, i * 3, l.node(p.key))
+                fa_set(iso, a, i * 3 + 1, l.node(p.value))
+                fa_set(iso, a, i * 3 + 2, smi_u(match p.kind { .Getter => 1, .Setter => 2, .Prototype => 3, .Spread => 4, _ => 0 }))
+            }
+            ev(iso, EV_OBJECT, [a])
+        }
+        .FunctionLiteral { index } => {
+            let f = l.ast.functions[index.to_u64()]
+            let count = l.ast.scopes[f.scope.ix()].params.len()
+            let names = new_fixed_array(iso, count)
+            for i in 0..count {
+                let v = l.ast.scopes[f.scope.ix()].params[i]
+                let name = l.ast.vars[v.ix()].name
+                fa_set(iso, names, i, if l.ast.strings.length(name) == 0 { l.unnamed(v) } else { l.text(name) })
+            }
+            let body = l.list(f.body)
+            let kind = if is_arrow_function(l.ast.scopes[f.scope.ix()].function_kind.to_u32()) { 1 } else if f.syntax_kind == .AccessorOrMethod { 2 } else { 0 }
+            ev(iso, EV_FUNCTION, [names, body, smi_u(kind), iso.boolean(l.ast.scopes[f.scope.ix()].has_rest), smi_u(f.function_length.to_u64())])
+        }
+        .Assignment { op, target, value } => {
+            let t = l.node(target)
+            ev(iso, if op == .Init { EV_DECLARE } else { EV_ASSIGN }, [t, l.node(value)])
+        }
+        .CompoundAssignment { target, binary, .. } => {
+            let t = l.node(target)
+            let .BinaryOperation { op, right, .. } = l.ast.kind(binary) else { return fatal<Val>("a compound assignment") }
+            ev(iso, EV_COMPOUND, [token_code(op), t, l.node(right)])
+        }
+        .BinaryOperation { op, left, right } => {
+            let a = l.node(left)
+            let kind = if op == .And || op == .Or || op == .Nullish { EV_LOGICAL } else if op == .Comma { EV_COMMA } else { EV_BINARY }
+            ev(iso, kind, [token_code(op), a, l.node(right)])
+        }
+        .CompareOperation { op, left, right } => {
+            let a = l.node(left)
+            ev(iso, EV_BINARY, [token_code(op), a, l.node(right)])
+        }
+        .NaryOperation { op, first, rest } => {
+            let a = l.node(first)
+            let kind = if op == .And || op == .Or || op == .Nullish { EV_LOGICAL } else if op == .Comma { EV_COMMA } else { EV_BINARY }
+            for i in 0..rest.len.to_u64() / 2 { a = ev(iso, kind, [token_code(op), a, l.node(l.ast.node_at(rest, i * 2))]) }
+            a
+        }
+        .Conditional { condition, then_expression, else_expression } => {
+            let c = l.node(condition)
+            let t = l.node(then_expression)
+            ev(iso, EV_CONDITIONAL, [c, t, l.node(else_expression)])
+        }
+        .UnaryOperation { op, expression } => ev(iso, EV_UNARY, [token_code(op), l.node(expression)]),
+        .CountOperation { op, is_prefix, expression } => ev(iso, EV_COUNT, [iso.boolean(op == .Inc), iso.boolean(is_prefix), l.node(expression)]),
+        .TemplateLiteral { string_parts, substitutions } => {
+            let parts = new_fixed_array(iso, string_parts.len.to_u64())
+            for i in 0..string_parts.len.to_u64() { fa_set(iso, parts, i, l.text(v8.ast.StringId { raw: l.ast.list_at(string_parts, i) })) }
+            ev(iso, EV_TEMPLATE, [parts, l.list(substitutions)])
+        }
+        .GetTemplateObject { cooked, raw_strings } => {
+            let c = new_fixed_array(iso, cooked.len.to_u64())
+            let r = new_fixed_array(iso, cooked.len.to_u64())
+            for i in 0..cooked.len.to_u64() {
+                let id = v8.ast.StringId { raw: l.ast.list_at(cooked, i) }
+                if id.is_some() { fa_set(iso, c, i, l.text(id)) }
+                fa_set(iso, r, i, l.text(v8.ast.StringId { raw: l.ast.list_at(raw_strings, i) }))
+            }
+            ev(iso, EV_TAG_OBJECT, [c, r])
+        }
+        .RegExpLiteral { pattern, flags } => ev(iso, EV_REGEXP, [l.text(pattern), smi_u(flags.to_u64())]),
+        .ThisExpression => ev(iso, EV_THIS, []),
+        .Block { statements, .. } => ev(iso, EV_BLOCK, [l.list(statements)]),
+        .ExpressionStatement { expression } => ev(iso, EV_EXPRESSION, [l.node(expression)]),
+        .EmptyStatement => ev(iso, EV_NOTHING, []),
+        .IfStatement { condition, then_statement, else_statement } => {
+            let c = l.node(condition)
+            let t = l.node(then_statement)
+            ev(iso, EV_IF, [c, t, l.node(else_statement)])
+        }
+        .ReturnStatement { expression, .. } => ev(iso, EV_RETURN, [l.node(expression)]),
+        .WhileStatement { cond, body } => {
+            let c = l.node(cond)
+            ev(iso, EV_LOOP, [ev(iso, EV_NOTHING, []), c, ev(iso, EV_NOTHING, []), l.node(body)])
+        }
+        .DoWhileStatement { cond, body } => {
+            let c = l.node(cond)
+            ev(iso, EV_DO, [c, l.node(body)])
+        }
+        .ForStatement { init, cond, next, body } => {
+            let i = l.node(init)
+            let c = l.node(cond)
+            let x = l.node(next)
+            ev(iso, EV_LOOP, [i, c, x, l.node(body)])
+        }
+        .ForOfStatement { each, subject, body, .. } => {
+            let e = l.node(each)
+            let s = l.node(subject)
+            ev(iso, EV_FOR_OF, [e, s, l.node(body)])
+        }
+        .Throw { exception } => ev(iso, EV_THROW, [l.node(exception)]),
+        .TryCatchStatement { try_block, scope, catch_block, .. } => {
+            let t = l.node(try_block)
+            let vars = l.ast.scopes[scope.ix()].variables
+            let c = l.node(catch_block)
+            ev(iso, EV_TRY, [t, c])
+        }
+        _ => fatal<Val>("a node the test evaluator does not know: ${l.ast.print_node(n)}"),
+    }
+}
+
+/// A function's scope: `this` and the result are under names that no program has.
+struct Frame { iso: Iso, scope: Val, this: Val, result: Val }
+
+fn new_scope(iso: Iso, outer: Val) -> Val needs { Rt } {
+    let o = new_slow_js_object_from_map(iso, nc(iso, NC_SLOW_OBJECT_WITH_NULL_PROTOTYPE_MAP), 4)
+    if outer != NO_VAL { force_set_prototype(iso, o, outer) }
+    o
+}
+fn part(n: Val, i: u64) -> Val needs { std.Unsafe } { fa_get(n, i + 1) }
+fn opcode(n: Val) -> u64 needs { std.Unsafe } { fa_get(n, 0).usmi() }
+
+fn Frame.name(mut f: Frame, name: Val) -> Val needs { Rt } fails { JsThrow } {
+    let k = key_of_name(f.iso, name)
+    if has_property(f.iso, f.scope, k)? { return get_property(f.iso, f.scope, k)? }
+    let global = nc(f.iso, NC_GLOBAL_PROXY)
+    if !has_property(f.iso, global, k)? { throw_reference_error(f.iso, .NotDefined, [name])? }
+    get_property(f.iso, global, k)?
+}
+fn Frame.assign_to(mut f: Frame, target: Val, v: Val) needs { Rt } fails { JsThrow } {
+    let iso = f.iso
+    if opcode(target) == EV_PROPERTY {
+        let o = f.eval(part(target, 0))?
+        let k = key_from(iso, f.eval(part(target, 1))?)?
+        let _ = set_property(iso, o, k, v, .Throw)?
+        return
+    }
+    let k = key_of_name(iso, part(target, 0))
+    let o = f.scope
+    while o != iso.null() {
+        if has_own_property(iso, o, k)? {
+            let _ = set_property(iso, o, k, v, .Throw)?
+            return
+        }
+        o = map_prototype(o.map())
+    }
+    let _ = set_property(iso, nc(iso, NC_GLOBAL_PROXY), k, v, .Throw)?
+}
+fn Frame.arguments(mut f: Frame, list: Val) -> ValueList needs { Rt } fails { JsThrow } {
+    let l = new_value_list(f.iso)
+    for i in 0..fa_len(list) {
+        let n = fa_get(list, i)
+        if opcode(n) == EV_SPREAD {
+            let items = iterable_to_list_with_symbol_lookup(f.iso, f.eval(part(n, 0))?)?
+            for j in 0..items.len { l.add(f.iso, fa_get(items.array, j)) }
+        } else {
+            l.add(f.iso, f.eval(n)?)
+        }
+    }
+    l
+}
+fn call_closure(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    stack_check(iso)?
+    let code = get_named(iso, a.target(), iso.root(R_ERROR_STACK_SYMBOL))?
+    let n = code.f(JS_OBJECT_ELEMENTS)
+    let node = fa_get(n, 0)
+    let scope = new_scope(iso, fa_get(n, 1))
+    let names = part(node, 0)
+    for i in 0..fa_len(names) {
+        let v = if i + 1 == fa_len(names) && part(node, 3) == iso.boolean(true) { js_array_from(iso, a.rest(i)) } else { a.arg(iso, i) }
+        let _ = set_own_property(iso, scope, key_of_name(iso, fa_get(names, i)), v, NONE)?
+    }
+    let arguments = new_js_array(iso, PACKED_ELEMENTS, 0, 0)
+    for v in a.rest(0) { let _ = array_push(iso, arguments, [v])? }
+    let _ = set_own_property(iso, scope, key_of_name(iso, iso.root(R_ARGUMENTS_STRING)), arguments, NONE)?
+    let this = fa_get(n, 2)
+    if this == iso.undefined() { this = a.receiver() }
+    if a.is_construct(iso) { this = new_js_object_from_map(iso, derived_map(iso, a.target(), a.new_target())?) }
+    let f = Frame { iso: iso, scope: scope, this: this, result: iso.undefined() }
+    if f.block(part(node, 1))? == 1 { return f.result }
+    if a.is_construct(iso) { this } else { iso.undefined() }
+}
+/// Statements: 0 to go on, 1 for a return, whose value is in `result`.
+fn Frame.block(mut f: Frame, list: Val) -> u64 needs { Rt } fails { JsThrow } {
+    for i in 0..fa_len(list) { if f.run(fa_get(list, i))? == 1 { return 1 } }
+    0
+}
+fn Frame.run(mut f: Frame, n: Val) -> u64 needs { Rt } fails { JsThrow } {
+    let iso = f.iso
+    match opcode(n) {
+        EV_BLOCK => return f.block(part(n, 0))?,
+        EV_EXPRESSION => f.result = f.eval(part(n, 0))?,
+        EV_IF => return if boolean_value(iso, f.eval(part(n, 0))?) { f.run(part(n, 1))? } else { f.run(part(n, 2))? },
+        EV_RETURN => {
+            f.result = f.eval(part(n, 0))?
+            return 1
+        }
+        EV_LOOP => {
+            let _ = f.run(part(n, 0))?
+            while opcode(part(n, 1)) == EV_NOTHING || boolean_value(iso, f.eval(part(n, 1))?) {
+                if f.run(part(n, 3))? == 1 { return 1 }
+                let _ = f.run(part(n, 2))?
+            }
+        }
+        EV_DO => while true {
+            if f.run(part(n, 1))? == 1 { return 1 }
+            if !boolean_value(iso, f.eval(part(n, 0))?) { break }
+        },
+        EV_FOR_OF => {
+            let items = iterable_to_list_with_symbol_lookup(iso, f.eval(part(n, 1))?)?
+            for i in 0..items.len {
+                let _ = set_own_property(iso, f.scope, key_of_name(iso, part(part(n, 0), 0)), fa_get(items.array, i), NONE)?
+                if f.run(part(n, 2))? == 1 { return 1 }
+            }
+        }
+        EV_TRY => match try f.run(part(n, 0)) {
+            .Ok(r) => return r,
+            .Err(_) => {
+                let e = iso.root(R_PENDING_EXCEPTION)
+                clear_exception(iso)
+                let _ = set_own_property(iso, f.scope, key_of_name(iso, intern(iso, "e")), e, NONE)?
+                return f.run(part(n, 1))?
+            }
+        },
+        EV_NOTHING => {}
+        _ => { let _ = f.eval(n)? }
+    }
+    0
+}
+fn Frame.binary(mut f: Frame, op: u8, a0: Val, b0: Val) -> Val needs { Rt } fails { JsThrow } {
+    let iso = f.iso
+    let a = a0
+    let b = b0
+    let t = v8.parsing.Token.EqStrict
+    if op == t.to_u8() { return iso.boolean(strict_equals(a, b)) }
+    if op == v8.parsing.Token.NotEqStrict.to_u8() { return iso.boolean(!strict_equals(a, b)) }
+    if op == v8.parsing.Token.Eq.to_u8() { return iso.boolean(loose_equals(iso, a, b)?) }
+    if op == v8.parsing.Token.NotEq.to_u8() { return iso.boolean(!loose_equals(iso, a, b)?) }
+    if op == v8.parsing.Token.InstanceOf.to_u8() { return iso.boolean(instance_of(iso, a, b)?) }
+    if op == v8.parsing.Token.In.to_u8() { return iso.boolean(has_property(iso, b, key_from(iso, a)?)?) }
+    if op == v8.parsing.Token.Add.to_u8() {
+        a = to_primitive(iso, a, .Default)?
+        b = to_primitive(iso, b, .Default)?
+        if is_string(a) || is_string(b) {
+            let s = to_string(iso, a)?
+            return string_concat(iso, s, to_string(iso, b)?)?
+        }
+    }
+    let x = to_numeric(iso, a)?
+    let y = to_numeric(iso, b)?
+    if is_bigint(x) || is_bigint(y) {
+        if op == v8.parsing.Token.Add.to_u8() { return bigint_binary_operation(iso, OP_ADD, x, y)? }
+        if op == v8.parsing.Token.Sub.to_u8() { return bigint_binary_operation(iso, OP_SUBTRACT, x, y)? }
+        if op == v8.parsing.Token.Mul.to_u8() { return bigint_binary_operation(iso, OP_MULTIPLY, x, y)? }
+        if op == v8.parsing.Token.Exp.to_u8() { return bigint_binary_operation(iso, OP_EXPONENTIATE, x, y)? }
+        if op == v8.parsing.Token.Shl.to_u8() { return bigint_binary_operation(iso, OP_SHIFT_LEFT, x, y)? }
+        return fatal<Val>("a BigInt operation the test evaluator does not know")
+    }
+    let p = number_value(x)
+    let q = number_value(y)
+    let i = v8.numbers.double_to_int32(p)
+    let j = v8.numbers.double_to_int32(q)
+    let s = j.to_u32() & 31
+    let r = match op {
+        _ if op == v8.parsing.Token.Add.to_u8() => p + q,
+        _ if op == v8.parsing.Token.Sub.to_u8() => p - q,
+        _ if op == v8.parsing.Token.Mul.to_u8() => p * q,
+        _ if op == v8.parsing.Token.Div.to_u8() => p / q,
+        _ if op == v8.parsing.Token.Mod.to_u8() => v8.numbers.modulo(p, q),
+        _ if op == v8.parsing.Token.Exp.to_u8() => v8.numbers.pow(p, q),
+        _ if op == v8.parsing.Token.BitOr.to_u8() => (i | j).to_f64(),
+        _ if op == v8.parsing.Token.BitAnd.to_u8() => (i & j).to_f64(),
+        _ if op == v8.parsing.Token.BitXor.to_u8() => (i ^ j).to_f64(),
+        _ if op == v8.parsing.Token.Shl.to_u8() => (i.to_u32() << s).to_i32().to_f64(),
+        _ if op == v8.parsing.Token.Sar.to_u8() => (i >> s.to_i32()).to_f64(),
+        _ if op == v8.parsing.Token.Shr.to_u8() => (i.to_u32() >> s).to_f64(),
+        _ if op == v8.parsing.Token.LessThan.to_u8() => return iso.boolean(p < q),
+        _ if op == v8.parsing.Token.GreaterThan.to_u8() => return iso.boolean(p > q),
+        _ if op == v8.parsing.Token.LessThanEq.to_u8() => return iso.boolean(p <= q),
+        _ if op == v8.parsing.Token.GreaterThanEq.to_u8() => return iso.boolean(p >= q),
+        _ => return fatal<Val>("an operator the test evaluator does not know"),
+    }
+    new_number(iso, r)
+}
+fn Frame.eval(mut f: Frame, n: Val) -> Val needs { Rt } fails { JsThrow } {
+    let iso = f.iso
+    match opcode(n) {
+        EV_LITERAL => part(n, 0),
+        EV_NAME => f.name(part(n, 0))?,
+        EV_PROPERTY => {
+            let o = f.eval(part(n, 0))?
+            if part(n, 2) == iso.boolean(true) && is_null_or_undefined(iso, o) { return iso.undefined() }
+            get_object_property(iso, o, f.eval(part(n, 1))?)?
+        }
+        EV_CALL => {
+            let callee = part(n, 0)
+            let this = iso.undefined()
+            let g = this
+            if opcode(callee) == EV_PROPERTY {
+                this = f.eval(part(callee, 0))?
+                if part(callee, 2) == iso.boolean(true) && is_null_or_undefined(iso, this) { return iso.undefined() }
+                g = get_object_property(iso, this, f.eval(part(callee, 1))?)?
+            } else {
+                g = f.eval(callee)?
+            }
+            let l = f.arguments(part(n, 1))?
+            if !is_callable(g) { throw_type_error(iso, .CalledNonCallable, [if opcode(callee) == EV_PROPERTY { part(part(callee, 1), 0) } else { g }])? }
+            call(iso, g, this, l.values())?
+        }
+        EV_NEW => {
+            let g = f.eval(part(n, 0))?
+            let l = f.arguments(part(n, 1))?
+            if !is_constructor(g) { throw_type_error(iso, .NotConstructor, [g])? }
+            construct(iso, g, l.values(), g)?
+        }
+        EV_ARRAY => {
+            let l = f.arguments(part(n, 0))?
+            let a = new_js_array(iso, PACKED_ELEMENTS, 0, 0)
+            for i in 0..l.len {
+                let v = fa_get(l.array, i)
+                if v == iso.the_hole() { let _ = set_property(iso, a, key_of_name(iso, iso.root(R_LENGTH_STRING)), smi_u(i + 1), .Throw)? } else { let _ = create_data_property(iso, a, key_of_index(i), v, .Throw)? }
+            }
+            a
+        }
+        EV_OBJECT => {
+            let list = part(n, 0)
+            let o = new_js_object(iso, nc(iso, NC_OBJECT_FUNCTION))
+            for i in 0..fa_len(list) / 3 {
+                let k = key_from(iso, f.eval(fa_get(list, i * 3))?)?
+                let v = f.eval(fa_get(list, i * 3 + 1))?
+                match fa_get(list, i * 3 + 2).usmi() {
+                    1 => define_own_accessor(iso, o, k, v, iso.the_hole(), NONE),
+                    2 => define_own_accessor(iso, o, k, iso.the_hole(), v, NONE),
+                    3 => if is_js_receiver(v) || v == iso.null() { force_set_prototype(iso, o, v) },
+                    4 => { let _ = fatal<u64>("spread in an object") }
+                    _ => { let _ = create_data_property(iso, o, k, v, .Throw)? }
+                }
+            }
+            o
+        }
+        EV_FUNCTION => {
+            let entry = Sys.entry(entry_id(), |i, a| js(i, try call_closure(i, a)))
+            let name = iso.root(R_EMPTY_STRING)
+            let length = part(n, 4).usmi()
+            let g = if part(n, 2) == SMI_ZERO { create_constructor(iso, name, JS_OBJECT_TYPE, JS_OBJECT_SIZE + 32, 4, iso.the_hole(), entry, length) } else { create_builtin_function(iso, name, entry, length, false) }
+            let c = js_array_from(iso, [n, f.scope, if part(n, 2) == smi(1) { f.this } else { iso.undefined() }])
+            add_property(iso, g, iso.root(R_ERROR_STACK_SYMBOL), c, DONT_ENUM)
+            g
+        }
+        EV_ASSIGN => {
+            let v = f.eval(part(n, 1))?
+            f.assign_to(part(n, 0), v)?
+            v
+        }
+        EV_DECLARE => {
+            let v = f.eval(part(n, 1))?
+            let _ = set_own_property(iso, f.scope, key_of_name(iso, part(part(n, 0), 0)), v, NONE)?
+            f.result
+        }
+        EV_COMPOUND => {
+            let old = f.eval(part(n, 1))?
+            let v = f.binary(part(n, 0).usmi().to_u8(), old, f.eval(part(n, 2))?)?
+            f.assign_to(part(n, 1), v)?
+            v
+        }
+        EV_BINARY => {
+            let a = f.eval(part(n, 1))?
+            f.binary(part(n, 0).usmi().to_u8(), a, f.eval(part(n, 2))?)?
+        }
+        EV_LOGICAL => {
+            let a = f.eval(part(n, 1))?
+            let op = part(n, 0).usmi().to_u8()
+            let stop = if op == v8.parsing.Token.And.to_u8() { !boolean_value(iso, a) } else if op == v8.parsing.Token.Or.to_u8() { boolean_value(iso, a) } else { !is_null_or_undefined(iso, a) }
+            if stop { a } else { f.eval(part(n, 2))? }
+        }
+        EV_COMMA => {
+            let _ = f.eval(part(n, 1))?
+            f.eval(part(n, 2))?
+        }
+        EV_CONDITIONAL => if boolean_value(iso, f.eval(part(n, 0))?) { f.eval(part(n, 1))? } else { f.eval(part(n, 2))? },
+        EV_UNARY => {
+            let op = part(n, 0).usmi().to_u8()
+            let e = part(n, 1)
+            if op == v8.parsing.Token.TypeOf.to_u8() { return type_of(iso, f.eval(e)?) }
+            if op == v8.parsing.Token.Delete.to_u8() {
+                let o = f.eval(part(e, 0))?
+                return iso.boolean(delete_property(iso, o, key_from(iso, f.eval(part(e, 1))?)?, .Throw)?)
+            }
+            let v = f.eval(e)?
+            if op == v8.parsing.Token.Not.to_u8() { return iso.boolean(!boolean_value(iso, v)) }
+            if op == v8.parsing.Token.Void.to_u8() { return iso.undefined() }
+            v = to_numeric(iso, v)?
+            if is_bigint(v) { return if op == v8.parsing.Token.Sub.to_u8() { bigint_unary_minus(iso, v) } else { bigint_bitwise_not(iso, v)? } }
+            let x = number_value(v)
+            new_number(iso, if op == v8.parsing.Token.Sub.to_u8() { -x } else if op == v8.parsing.Token.BitNot.to_u8() { (~v8.numbers.double_to_int32(x)).to_f64() } else { x })
+        }
+        EV_COUNT => {
+            let old = to_numeric(iso, f.eval(part(n, 2))?)?
+            let v = f.binary(if part(n, 0) == iso.boolean(true) { v8.parsing.Token.Add.to_u8() } else { v8.parsing.Token.Sub.to_u8() }, old, smi(1))?
+            f.assign_to(part(n, 2), v)?
+            if part(n, 1) == iso.boolean(true) { v } else { old }
+        }
+        EV_TEMPLATE => {
+            let r = fa_get(part(n, 0), 0)
+            for i in 0..fa_len(part(n, 1)) {
+                let v = f.eval(fa_get(part(n, 1), i))?
+                r = string_concat(iso, r, to_string(iso, v)?)?
+                r = string_concat(iso, r, fa_get(part(n, 0), i + 1))?
+            }
+            r
+        }
+        EV_TAG_OBJECT => {
+            let c = new_js_array_with_elements(iso, part(n, 0), PACKED_ELEMENTS, fa_len(part(n, 0)))
+            add_property(iso, c, iso.root(R_RAW_STRING), new_js_array_with_elements(iso, part(n, 1), PACKED_ELEMENTS, fa_len(part(n, 1))), DONT_ENUM)
+            c
+        }
+        EV_REGEXP => new_js_regexp(iso, part(n, 0), part(n, 1).usmi().to_u32())?,
+        EV_THIS => f.this,
+        EV_THROW => {
+            throw(iso, f.eval(part(n, 0))?)?
+            iso.undefined()
+        }
+        EV_NOTHING => iso.undefined(),
+        _ => fatal<Val>("an expression the test evaluator does not know"),
+    }
+}
+
+/// Runs a program and returns the value of its last expression statement.
+fn js_eval(iso: Iso, source: str) -> Val needs { Rt } fails { JsThrow } {
+    let flags = v8.parsing.UnoptimizedCompileFlags.for_toplevel_compile(.Sloppy, false, false, false)
+    let p = v8.parsing.Parser.new(v8.ast.Ast.new(0x5bd1e995), v8.parsing.CharStream.of_utf8(std.bytes.of_str(source)), flags)
+    p.parse_program([], 0)
+    if !p.literal.is_some() {
+        throw(iso, new_error(iso, NC_SYNTAX_ERROR_FUNCTION, .MalformedRegExpFlags, []))?
+        return iso.undefined()
+    }
+    let l = Lowering { iso: iso, table: new_ast_string_table(iso, p.ast.strings), ast: std.mem.replace(mut p.ast, v8.ast.Ast.new(1)) }
+    let .FunctionLiteral { index } = l.ast.kind(p.literal) else { return iso.undefined() }
+    let body = l.list(l.ast.functions[index.to_u64()].body)
+    let f = Frame { iso: iso, scope: new_scope(iso, NO_VAL), this: nc(iso, NC_GLOBAL_PROXY), result: iso.undefined() }
+    let _ = f.block(body)?
+    f.result
+}
+
+/// A value as text, the way tools/builtins/show.mjs writes it for Node.
+fn show_value(iso: Iso, v: Val, depth: u64) -> str needs { Rt } {
+    if is_string(v) { return show_text(iso, v) }
+    if is_symbol(v) { return text_of(iso, v) }
+    if is_number(v) { return if number_value(v).to_bits() == 0x8000_0000_0000_0000 { "-0" } else { text_of(iso, v) } }
+    if is_bigint(v) { return "${text_of(iso, v)}n" }
+    if !is_js_receiver(v) { return text_of(iso, v) }
+    if is_callable(v) { return "function" }
+    if depth > 4 { return "..." }
+    if is_js_regexp(v) { return "regexp ${text_of(iso, no_throw(iso, try invoke(iso, v, "toString", [])))}" }
+    if has_type(v, JS_ERROR_TYPE) { return text_of(iso, v) }
+    let out = if is_js_array(v) { "[" } else { "{" }
+    let keys = no_throw(iso, try own_property_keys(iso, v))
+    let first = true
+    for i in 0..fa_len(keys) {
+        let k = fa_get(keys, i)
+        let key = no_throw(iso, try key_from(iso, k))
+        if is_js_array(v) && is_string(k) && string_text(iso, k) == "length" { continue }
+        if !first { out.push(", ") }
+        first = false
+        if !is_js_array(v) || key.index == NO_INDEX { out.push("${text_of(iso, k)}: ") } else if i > 0 && key.index != i { out.push("${text_of(iso, k)}: ") }
+        out.push(show_value(iso, no_throw(iso, try get_property(iso, v, key)), depth + 1))
+    }
+    out.push(if is_js_array(v) { "]" } else { "}" })
+    out
+}
+fn show_text(iso: Iso, s: Val) -> str needs { Rt } {
+    let f = flatten(iso, s)
+    let out = "\""
+    for i in 0..str_len(f) {
+        let c = char_at(f, i)
+        if c >= 32 && c < 127 && c != '"' && c != '\\' { out.push(std.text.from_utf8_slice([c.to_u8()]) ?? "") } else { out.push("\\u${hex4(c)}") }
+    }
+    out.push("\"")
+    out
+}
+fn hex4(c: u16) -> str {
+    let digits = std.bytes.of_str("0123456789abcdef")
+    let out: Vec<u8> = []
+    for i in 0u16..4 { out.push(digits[((c >> ((3 - i) * 4)) & 15).to_u64()]) }
+    std.text.from_utf8_slice(out) ?? ""
+}
+/// Adds what programs need and nothing installs yet: the constants of the global object, and Symbol.
+fn complete_realm(iso: Iso) needs { Rt } {
+    let global = nc(iso, NC_GLOBAL_PROXY)
+    for (name, v) in [("undefined", iso.undefined()), ("NaN", iso.root(R_NAN_VALUE)), ("Infinity", iso.root(R_INFINITY_VALUE))] {
+        if !no_throw(iso, try has_property(iso, global, key(iso, name))) { define(iso, global, name, v, DONT_ENUM | DONT_DELETE | READ_ONLY) }
+    }
+    let symbol = global_constructor(iso, NC_SYMBOL_FUNCTION)
+    if !no_throw(iso, try has_property(iso, symbol, key(iso, "match"))) {
+        set_builtin_code(iso, symbol, Sys.entry(entry_id(), |i, a| js(i, try test_symbol(i, a))))
+        for (name, root) in [
+            ("iterator", R_ITERATOR_SYMBOL), ("match", R_MATCH_SYMBOL), ("matchAll", R_MATCH_ALL_SYMBOL), ("replace", R_REPLACE_SYMBOL), ("search", R_SEARCH_SYMBOL), ("split", R_SPLIT_SYMBOL),
+            ("species", R_SPECIES_SYMBOL), ("toPrimitive", R_TO_PRIMITIVE_SYMBOL), ("toStringTag", R_TO_STRING_TAG_SYMBOL),
+        ] { define(iso, symbol, name, iso.root(root), DONT_ENUM | DONT_DELETE | READ_ONLY) }
+    }
+    let iterators = nc(iso, NC_INITIAL_ITERATOR_PROTOTYPE)
+    if !no_throw(iso, try has_property(iso, iterators, key_of_name(iso, iso.root(R_ITERATOR_SYMBOL)))) {
+        let _ = install_function_as(iso, iterators, iso.root(R_ITERATOR_SYMBOL), "[Symbol.iterator]", Sys.entry(entry_id(), |i, a| a.receiver()), 0, true, DONT_ENUM)
+    }
+}
+fn test_symbol(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let s = to_string(iso, a.arg(iso, 0))?
+    let r = new_symbol(iso)
+    store_field(iso, r, SYMBOL_DESCRIPTION, s)
+    r
+}
+/// Runs cases, which are a program and what Node shows for it, and prints those that differ. Returns their number.
+fn count_failures(iso: Iso, cases: [(str, str)]) -> u64 needs { Rt } {
+    complete_realm(iso)
+    let failures: u64 = 0
+    for (source, expected) in cases {
+        let r = match try js_eval(iso, source) {
+            .Ok(v) => show_value(iso, v, 0),
+            .Err(_) => {
+                let e = iso.root(R_PENDING_EXCEPTION)
+                clear_exception(iso)
+                "throws ${show_value(iso, e, 0)}"
+            }
+        }
+        if r != expected {
+            failures += 1
+            let _ = Sys.write(2, std.bytes.of_str("$source\n    is       $r\n    expected $expected\n"))
+        }
+    }
+    failures
+}
