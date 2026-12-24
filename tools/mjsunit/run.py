@@ -26,8 +26,7 @@ class Variables(dict):
 
 
 def rules():
-    v = Variables(arch='x64', system='linux', mode='release', byteorder='little', simulator_run=False, lite_mode=False, jitless=False,
-                  has_maglev=False, has_turbofan=False, has_webassembly=False, i18n=False, variant='default')
+    v = Variables(arch='x64', system='linux', mode='release', byteorder='little')
     text = open(os.path.join(ROOT, 'mjsunit.status')).read()
     exact, prefix = statusfile.ReadStatusFile(text, v)
     return exact[''], prefix['']
@@ -52,7 +51,6 @@ def command(path, args):
 
 
 def limit():
-    resource.setrlimit(resource.RLIMIT_AS, (12 << 30, 12 << 30))
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 
 
