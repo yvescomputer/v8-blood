@@ -1,0 +1,127 @@
+/// Builds a string piece by piece, on the heap: a sequential string that grows, and that is cut to its length at the end.
+/// Port of IncrementalStringBuilder of V8 src/strings/string-builder-inl.h and src/strings/string-builder.cc. V8 chains parts of up to
+/// 16 KB to a cons string; here the buffer doubles, so that the result is flat.
+///
+/// The builder is a local of its user, where the collector sees `part`.
+namespace v8
+
+pub struct StringBuilder { part: Val, len: u64, capacity: u64, one_byte: bool }
+
+pub fn StringBuilder.new() -> StringBuilder { StringBuilder { part: SMI_ZERO, len: 0, capacity: 0, one_byte: true } }
+/// With room for `n` characters.
+pub fn StringBuilder.sized(iso: Iso, n: u64) -> StringBuilder needs { Rt } {
+    let b = StringBuilder.new()
+    if n > 0 && n <= STRING_MAX_LENGTH { b.move_to(iso, n, true) }
+    b
+}
+@inline(always)
+pub fn StringBuilder.length(b: StringBuilder) -> u64 { b.len }
+@inline(always)
+@overflow(wrap)
+priv fn StringBuilder.address(b: StringBuilder, i: u64) -> u64 { seq_string_data(b.part) + if b.one_byte { i } else { i * 2 } }
+/// What is there so far.
+@inline(always)
+fn StringBuilder.chars(b: StringBuilder) -> Chars { Chars { addr: seq_string_data(b.part), len: b.len, one_byte: b.one_byte } }
+
+/// Into a new buffer.
+priv fn StringBuilder.move_to(mut b: StringBuilder, iso: Iso, capacity: u64, one_byte: bool) needs { Rt } {
+    let part = if one_byte { new_raw_one_byte_string(iso, capacity) } else { new_raw_two_byte_string(iso, capacity) }
+    if b.len > 0 { copy_chars(seq_string_data(part), one_byte, b.chars()) }
+    b.part = part
+    b.capacity = capacity
+    b.one_byte = one_byte
+}
+/// Makes room for `n` more characters.
+@inline(always)
+@overflow(wrap)
+fn StringBuilder.reserve(mut b: StringBuilder, iso: Iso, n: u64) needs { Rt } fails { JsThrow } { if b.capacity - b.len < n { b.grow(iso, n)? } }
+@cold
+priv fn StringBuilder.grow(mut b: StringBuilder, iso: Iso, n: u64) needs { Rt } fails { JsThrow } {
+    if b.len + n > STRING_MAX_LENGTH { let _ = throw_string_too_long(iso)? }
+    b.move_to(iso, std.num.min(STRING_MAX_LENGTH, std.num.max(b.len + n, std.num.max(b.capacity * 2, 32))), b.one_byte)
+}
+@cold
+priv fn StringBuilder.widen(mut b: StringBuilder, iso: Iso) needs { Rt } { b.move_to(iso, std.num.max(b.capacity, 16), false) }
+
+pub fn StringBuilder.push_unit(mut b: StringBuilder, iso: Iso, c: u16) needs { Rt } fails { JsThrow } {
+    b.reserve(iso, 1)?
+    if b.one_byte {
+        if c <= 0xff {
+            st8(b.address(b.len), c.to_u8())
+            b.len += 1
+            return
+        }
+        b.widen(iso)
+    }
+    st16(b.address(b.len), c)
+    b.len += 1
+}
+pub fn StringBuilder.push_code_point(mut b: StringBuilder, iso: Iso, c: u32) needs { Rt } fails { JsThrow } {
+    if c > 0xffff {
+        b.push_unit(iso, v8.strings.lead_surrogate(c))?
+        b.push_unit(iso, v8.strings.trail_surrogate(c))?
+    } else { b.push_unit(iso, c.to_u16())? }
+}
+/// ASCII text.
+pub fn StringBuilder.push_text(mut b: StringBuilder, iso: Iso, text: str) needs { Rt } fails { JsThrow } {
+    b.reserve(iso, text.len())?
+    for i in 0..text.len() {
+        if b.one_byte { st8(b.address(b.len + i), text.byte(i)) } else { st16(b.address(b.len + i), text.byte(i).to_u16()) }
+    }
+    b.len += text.len()
+}
+/// Characters outside of the heap, or in an object that the caller keeps alive.
+pub fn StringBuilder.push_chars(mut b: StringBuilder, iso: Iso, c: Chars) needs { Rt } fails { JsThrow } {
+    if c.len == 0 { return }
+    b.reserve(iso, c.len)?
+    if b.one_byte && !c.one_byte && !c.only_8_bit() { b.widen(iso) }
+    copy_chars(b.address(b.len), b.one_byte, c)
+    b.len += c.len
+}
+/// The characters `from` to `to` of a flat string.
+pub fn StringBuilder.push_part(mut b: StringBuilder, iso: Iso, s: Val, from: u64, to: u64) needs { Rt } fails { JsThrow } {
+    if from < to { b.push_chars(iso, flat_chars(s).sub(from, to - from))? }
+    keep_alive(s)
+}
+/// A string of any kind.
+pub fn StringBuilder.push_string(mut b: StringBuilder, iso: Iso, s: Val) needs { Rt } fails { JsThrow } {
+    let n = str_len(s)
+    if n == 0 { return }
+    b.reserve(iso, n)?
+    if b.one_byte && !str_is_one_byte(s) { b.widen(iso) }
+    write_to_flat(s, b.address(b.len), b.one_byte, 0, n)
+    b.len += n
+}
+pub fn StringBuilder.push_bytes(mut b: StringBuilder, iso: Iso, bytes: [u8]) needs { Rt } fails { JsThrow } {
+    b.reserve(iso, bytes.len())?
+    if b.one_byte { let _ = Sys.install(b.address(b.len), bytes) } else { for i in 0..bytes.len() { st16(b.address(b.len + i), bytes[i].to_u16()) } }
+    b.len += bytes.len()
+}
+/// Drops the characters from `n` on.
+pub fn StringBuilder.truncate(mut b: StringBuilder, n: u64) requires n <= b.len { b.len = n }
+
+/// IncrementalStringBuilder::Finish. The builder is empty again.
+pub fn StringBuilder.finish(mut b: StringBuilder, iso: Iso) -> Val needs { Rt } {
+    let n = b.len
+    let s = b.part
+    let one_byte = b.one_byte
+    b.part = SMI_ZERO
+    let capacity = b.capacity
+    b.len = 0
+    b.capacity = 0
+    b.one_byte = true
+    if n == 0 { return iso.root(R_EMPTY_STRING) }
+    if n == 1 { return single_character_string(iso, flat_chars(s).at(0)) }
+    cut_string(iso, s, n)
+}
+/// SeqString::Truncate: a sequential string nobody else has seen yet, cut to `n` characters.
+@overflow(wrap)
+pub fn cut_string(iso: Iso, s: Val, n: u64) -> Val needs { Rt } {
+    let width: u64 = if str_is_one_byte(s) { 1 } else { 2 }
+    let old_size = align8(SEQ_STRING_SIZE + str_len(s) * width)
+    let size = align8(SEQ_STRING_SIZE + n * width)
+    for i in SEQ_STRING_SIZE + n * width..size { s.set_u8(i, 0) }
+    trim_tail(iso, s, old_size, size)
+    s.set_u32(STRING_LENGTH, n.to_u32())
+    s
+}

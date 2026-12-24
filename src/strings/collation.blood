@@ -1,0 +1,83 @@
+/// Comparison of text as String.prototype.localeCompare and the default Intl.Collator of en-US do it.
+/// Port of FastCompareFlatString of V8 src/objects/intl-objects.cc for ASCII, with ICU's order there.
+///
+/// Other text goes to ICU in V8. Without it, characters are ordered like this, which gives ICU's answer for accents, case, compatibility
+/// characters, and for scripts whose letters stand in alphabetical order in Unicode: decomposed (NFKD), then compared by base letter
+/// (code points of the lowercase after all of ASCII), by marks, and by case.
+namespace v8.strings
+
+const COLLATION_L1: [u8; 128] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    6, 12, 16, 28, 38, 29, 27, 15, 17, 18, 24, 32, 9, 8, 14, 25, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 11, 10, 33, 34, 35, 13,
+    23, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 19, 26, 20, 31, 7,
+    30, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 21, 36, 22, 37, 0,
+]
+
+/// The weights of a character on the levels 1 and 3. ß counts as two letters s.
+@overflow(wrap)
+priv fn primary_weight(c: u32) -> u32 {
+    if c < 0x80 { return COLLATION_L1[c.to_u64()].to_u32() }
+    if c < 0xa0 || combining_class(c) != 0 { return 0 }
+    simple_lower(c) + 0x100
+}
+@inline(always)
+priv fn tertiary_weight(c: u32) -> u32 { if simple_lower(c) != c { 1 } else { 0 } }
+
+struct Weights { primary: Vec<u32>, secondary: Vec<u32>, tertiary: Vec<u32> }
+@overflow(wrap)
+priv fn weights_of(s: [u16]) -> Weights {
+    let w = Weights { primary: [], secondary: [], tertiary: [] }
+    let text = normalize(s, .NFKD)
+    let i: u64 = 0
+    while i < text.len() {
+        let c = code_point_at(text, i)
+        i += units_of(c)
+        let p = primary_weight(c)
+        if p != 0 {
+            let n: u64 = if c == 0xdf { 2 } else { 1 }
+            for k in 0..n {
+                w.primary.push(if c == 0xdf { COLLATION_L1['s'].to_u32() } else { p })
+                w.secondary.push(0)
+                w.tertiary.push(if c == 0xdf { 2 } else { tertiary_weight(c) })
+            }
+        } else if c >= 0xa0 { w.secondary.push(c) }
+    }
+    w
+}
+/// A weight that is missing is the lowest.
+priv fn compare_level(a: [u32], b: [u32]) -> i32 {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n { if a[i] != b[i] { return if a[i] < b[i] { -1 } else { 1 } } }
+    if a.len() == b.len() { 0 } else if a.len() < b.len() { -1 } else { 1 }
+}
+/// Intl::CompareStrings: -1, 0 or 1.
+pub fn locale_compare(a: [u16], b: [u16]) -> i32 {
+    // All of it that is ASCII with a weight is decided in one pass.
+    let n = std.num.min(a.len(), b.len())
+    let l3: i32 = 0
+    let i: u64 = 0
+    let ascii = loop {
+        if i == n {
+            // What follows may be a mark or an ignorable character.
+            break (i == a.len() || (a[i] < 0x80 && COLLATION_L1[a[i].to_u64()] != 0)) && (i == b.len() || (b[i] < 0x80 && COLLATION_L1[b[i].to_u64()] != 0))
+        }
+        if a[i] >= 0x80 || b[i] >= 0x80 { break false }
+        let x = COLLATION_L1[a[i].to_u64()]
+        let y = COLLATION_L1[b[i].to_u64()]
+        if x == 0 || y == 0 { break false }
+        if x != y {
+            let next_plain = (i + 1 >= a.len() || a[i + 1] < 0x80) && (i + 1 >= b.len() || b[i + 1] < 0x80)
+            if next_plain { return if x < y { -1 } else { 1 } }
+            break false
+        }
+        if l3 == 0 && a[i] != b[i] { l3 = if tertiary_weight(a[i].to_u32()) < tertiary_weight(b[i].to_u32()) { -1 } else { 1 } }
+        i += 1
+    }
+    if ascii { return if a.len() != b.len() { if a.len() < b.len() { -1 } else { 1 } } else { l3 } }
+    let x = weights_of(a)
+    let y = weights_of(b)
+    let r = compare_level(x.primary, y.primary)
+    if r == 0 { r = compare_level(x.secondary, y.secondary) }
+    if r == 0 { r = compare_level(x.tertiary, y.tertiary) }
+    r
+}

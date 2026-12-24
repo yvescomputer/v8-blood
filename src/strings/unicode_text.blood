@@ -1,0 +1,247 @@
+/// Case mapping and normalization of UTF-16 text, which V8 has ICU do (src/objects/intl-objects.cc for case,
+/// Normalizer2 in src/builtins/builtins-intl.cc). Written from chapter 3 of the Unicode Standard; the data is that of ICU 78.
+/// Unpaired surrogates stay as they are.
+namespace v8.strings
+
+/// The code point at `i`; a lone surrogate counts as one.
+@overflow(wrap)
+fn code_point_at(s: [u16], i: u64) -> u32 {
+    let c = s[i].to_u32()
+    if is_lead_surrogate(c) && i + 1 < s.len() && is_trail_surrogate(s[i + 1].to_u32()) { combine_surrogate_pair(c, s[i + 1].to_u32()) } else { c }
+}
+/// The code point that ends before `i`.
+@overflow(wrap)
+fn code_point_before(s: [u16], i: u64) -> u32 {
+    let c = s[i - 1].to_u32()
+    if is_trail_surrogate(c) && i >= 2 && is_lead_surrogate(s[i - 2].to_u32()) { combine_surrogate_pair(s[i - 2].to_u32(), c) } else { c }
+}
+@inline(always)
+fn units_of(c: u32) -> u64 { if c > 0xffff { 2 } else { 1 } }
+pub fn push_code_point(mut out: Vec<u16>, c: u32) {
+    if c > 0xffff {
+        out.push(lead_surrogate(c))
+        out.push(trail_surrogate(c))
+    } else { out.push(c.to_u16()) }
+}
+
+/// The row of `width` numbers whose first two hold `c` between them, or the table's length.
+@overflow(wrap)
+priv fn row_of(table: [u32], width: u64, c: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = table.len() / width
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if c < table[mid * width] { hi = mid } else if c > table[mid * width + 1] { lo = mid + 1 } else { return mid * width }
+    }
+    table.len()
+}
+@overflow(wrap)
+priv fn simple_mapping(table: [u32], c: u32) -> u32 {
+    let r = row_of(table, 4, c)
+    if r == table.len() || (c - table[r]) % table[r + 3] != 0 { c } else { c + table[r + 2] }
+}
+/// The index of `c` in a sorted table, or the table's length.
+@overflow(wrap)
+priv fn key_index(keys: [u32], c: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = keys.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if c < keys[mid] { hi = mid } else if c > keys[mid] { lo = mid + 1 } else { return mid }
+    }
+    keys.len()
+}
+
+/// Simple_Lowercase_Mapping
+pub fn simple_lower(c: u32) -> u32 { if c < 0x80 { ascii_lower_of(c) } else { simple_mapping(SIMPLE_LOWER, c) } }
+/// Simple_Uppercase_Mapping
+pub fn simple_upper(c: u32) -> u32 { if c < 0x80 { if 'a' <= c && c <= 'z' { c - 32 } else { c } } else { simple_mapping(SIMPLE_UPPER, c) } }
+@inline(always)
+priv fn ascii_lower_of(c: u32) -> u32 { if 'A' <= c && c <= 'Z' { c + 32 } else { c } }
+
+/// Whether the capital sigma at `i` ends a word: Final_Sigma of SpecialCasing.txt.
+@overflow(wrap)
+priv fn is_final_sigma(s: [u16], i: u64) -> bool {
+    let k = i
+    let before = loop {
+        if k == 0 { break false }
+        let c = code_point_before(s, k)
+        k -= units_of(c)
+        if !in_ranges(CASE_IGNORABLE, c) { break in_ranges(CASED, c) }
+    }
+    if !before { return false }
+    k = i + 1
+    loop {
+        if k >= s.len() { return true }
+        let c = code_point_at(s, k)
+        k += units_of(c)
+        if !in_ranges(CASE_IGNORABLE, c) { return !in_ranges(CASED, c) }
+    }
+}
+
+/// String.prototype.toLowerCase of a two-byte string.
+@overflow(wrap)
+pub fn to_lower(s: [u16]) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = code_point_at(s, i)
+        if c < 0x80 { out.push(ascii_lower_of(c).to_u16()) } else if c == 0x3a3 {
+            out.push(if is_final_sigma(s, i) { 0x3c2 } else { 0x3c3 })
+        } else if c == 0x130 {
+            // The only character whose lowercase is two.
+            out.push('i')
+            out.push(0x307)
+        } else { push_code_point(mut out, simple_mapping(SIMPLE_LOWER, c)) }
+        i += units_of(c)
+    }
+    out
+}
+/// String.prototype.toUpperCase. `sharp_s`, the lone one of Latin-1 with a longer uppercase, is in FULL_UPPER too.
+@overflow(wrap)
+pub fn to_upper(s: [u16]) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = code_point_at(s, i)
+        i += units_of(c)
+        if c < 0x80 {
+            out.push(simple_upper(c).to_u16())
+            continue
+        }
+        let k = if c == 0xdf || c >= 0x149 { key_index(FULL_UPPER_KEYS, c) } else { FULL_UPPER_KEYS.len() }
+        if k == FULL_UPPER_KEYS.len() { push_code_point(mut out, simple_mapping(SIMPLE_UPPER, c)) } else {
+            for j in FULL_UPPER_AT[k].to_u64()..FULL_UPPER_AT[k + 1].to_u64() { push_code_point(mut out, FULL_UPPER_DATA[j]) }
+        }
+    }
+    out
+}
+/// Lowercase of a Latin-1 character, which is one again.
+@inline(always)
+@overflow(wrap)
+pub fn latin1_lower(c: u8) -> u8 { if ('A' <= c && c <= 'Z') || (0xc0 <= c && c <= 0xde && c != 0xd7) { c + 32 } else { c } }
+/// Uppercase of a Latin-1 character that has one in Latin-1: not for U+00DF, U+00B5 and U+00FF.
+@inline(always)
+@overflow(wrap)
+pub fn latin1_upper(c: u8) -> u8 { if ('a' <= c && c <= 'z') || (0xe0 <= c && c <= 0xfe && c != 0xf7) { c - 32 } else { c } }
+
+/// The four forms of String.prototype.normalize
+@derive(Copy, Eq)
+pub enum NormalizationForm { NFC, NFD, NFKC, NFKD }
+
+const HANGUL_S: u32 = 0xac00
+const HANGUL_L: u32 = 0x1100
+const HANGUL_V: u32 = 0x1161
+const HANGUL_T: u32 = 0x11a7
+
+/// Canonical_Combining_Class
+fn combining_class(c: u32) -> u32 {
+    if c < 0x300 { return 0 }
+    let r = row_of(COMBINING_CLASS, 3, c)
+    if r == COMBINING_CLASS.len() { 0 } else { COMBINING_CLASS[r + 2] }
+}
+/// Appends the full decomposition of `c`.
+@overflow(wrap)
+priv fn decompose(mut out: Vec<u32>, c: u32, compatibility: bool) {
+    if c < 0xa0 {
+        out.push(c)
+        return
+    }
+    if c >= HANGUL_S && c < HANGUL_S + 11172 {
+        let i = c - HANGUL_S
+        out.push(HANGUL_L + i / 588)
+        out.push(HANGUL_V + i % 588 / 28)
+        if i % 28 != 0 { out.push(HANGUL_T + i % 28) }
+        return
+    }
+    if compatibility {
+        let k = key_index(COMPATIBILITY_KEYS, c)
+        if k != COMPATIBILITY_KEYS.len() {
+            for j in COMPATIBILITY_AT[k].to_u64()..COMPATIBILITY_AT[k + 1].to_u64() { out.push(COMPATIBILITY_DATA[j]) }
+            return
+        }
+    }
+    let k = key_index(CANONICAL_KEYS, c)
+    if k == CANONICAL_KEYS.len() { out.push(c) } else {
+        for j in CANONICAL_AT[k].to_u64()..CANONICAL_AT[k + 1].to_u64() { out.push(CANONICAL_DATA[j]) }
+    }
+}
+/// The primary composite of two characters, or 0.
+@overflow(wrap)
+fn compose(a: u32, b: u32) -> u32 {
+    if a >= HANGUL_L && a < HANGUL_L + 19 { return if b >= HANGUL_V && b < HANGUL_V + 21 { HANGUL_S + ((a - HANGUL_L) * 21 + b - HANGUL_V) * 28 } else { 0 } }
+    if a >= HANGUL_S && a < HANGUL_S + 11172 { return if (a - HANGUL_S) % 28 == 0 && b > HANGUL_T && b < HANGUL_T + 28 { a + b - HANGUL_T } else { 0 } }
+    let lo: u64 = 0
+    let hi = COMPOSITION.len() / 3
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let x = COMPOSITION[mid * 3]
+        let y = COMPOSITION[mid * 3 + 1]
+        if a < x || (a == x && b < y) { hi = mid } else if a > x || b > y { lo = mid + 1 } else { return COMPOSITION[mid * 3 + 2] }
+    }
+    0
+}
+/// Characters below this one are the same in the form, and nothing composes with them on the right.
+pub fn NormalizationForm.first_changed(f: NormalizationForm) -> u16 {
+    match f {
+        .NFC => 0x300,
+        .NFD => 0xc0,
+        _ => 0xa0,
+    }
+}
+
+/// The text in the form `f`.
+@overflow(wrap)
+pub fn normalize(s: [u16], f: NormalizationForm) -> Vec<u16> {
+    let compatibility = f == .NFKC || f == .NFKD
+    let cs: Vec<u32> = Vec.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = code_point_at(s, i)
+        i += units_of(c)
+        decompose(mut cs, c, compatibility)
+    }
+    // Canonical ordering: a stable sort of every run of nonstarters by class.
+    let classes: Vec<u8> = Vec.with_capacity(cs.len())
+    for c in cs { classes.push(combining_class(c).to_u8()) }
+    i = 1
+    while i < cs.len() {
+        let j = i
+        while j > 0 && classes[j] != 0 && classes[j - 1] > classes[j] {
+            cs.swap(j - 1, j)
+            classes.swap(j - 1, j)
+            j -= 1
+        }
+        i += 1
+    }
+    let out: Vec<u16> = Vec.with_capacity(cs.len())
+    if f == .NFD || f == .NFKD {
+        for c in cs { push_code_point(mut out, c) }
+        return out
+    }
+    // Canonical composition, in place: `starter` is where the last starter is, `last` the class of what stands before the current one.
+    let n: u64 = 0
+    let starter: u64 = 0
+    let has_starter = false
+    let last: u8 = 0
+    for k in 0..cs.len() {
+        let c = cs[k]
+        let class = classes[k]
+        if has_starter && (n == starter + 1 || last < class) {
+            let composite = compose(cs[starter], c)
+            if composite != 0 {
+                cs[starter] = composite
+                continue
+            }
+        }
+        if class == 0 {
+            starter = n
+            has_starter = true
+        }
+        last = class
+        cs[n] = c
+        n += 1
+    }
+    for k in 0..n { push_code_point(mut out, cs[k]) }
+    out
+}
