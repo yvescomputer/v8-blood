@@ -101,3 +101,7 @@ class A { constructor(x) { this.x = x } }; let P = new Proxy(A, {}); class B ext
 let { a, ...r } = new Proxy({ a: 1, b: 2, c: 3 }, { get: (t, k) => t[k] * 2 }); [a, r]
 let l = []; for (let k in new Proxy({ a: 1, b: 2 }, { ownKeys(t) { l.push("ownKeys"); return Reflect.ownKeys(t) }, getOwnPropertyDescriptor(t, k) { l.push(k); return Reflect.getOwnPropertyDescriptor(t, k) } })) l.push("for " + k); l
 [...new Proxy([1, 2, 3], {})]
+new Proxy(Object.create(null), {}).__lookupGetter__ === undefined && [Object.prototype.__lookupGetter__.call(new Proxy(Object.create(null), {}), "x"), Object.prototype.__lookupSetter__.call(new Proxy(Object.create(null), {}), "x")].map(String)
+let p = new Proxy({}, {}); p.__proto__ = p; try { p instanceof Object } catch (e) { e.constructor === RangeError }
+let n = 0, a = [3]; Object.defineProperty(a, Symbol.iterator, { get() { n++; return Array.prototype[Symbol.iterator] } }); let f = (...x) => x, r = []; for (let g of [() => f(...a), () => new Array(...a), () => f(1, ...a), () => f(...a, 2)]) { n = 0; g(); r.push(n) } r
+let c = 0, old = Object.getPrototypeOf(globalThis), r = []; try { Object.setPrototypeOf(globalThis, new Proxy({}, { has(t, k) { if (k === "missing1") c++; return k in Object.prototype }, get(t, k) { return Object.prototype[k] } })); function f() { missing1 } for (let i = 0; i < 60; i++) try { f(); r.push("no") } catch (e) { if (i % 20 === 0) r.push(e.message) } } catch (e) { r.push(e.message) } finally { try { Object.setPrototypeOf(globalThis, old) } catch { } } r.push(c); r
