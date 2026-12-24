@@ -34,6 +34,8 @@ pub struct RegExp {
     capture_names: Vec<CaptureName>
     /// The literal that `Engine.Atom` searches for
     atom: Vec<u16>
+    /// The same in Latin-1, empty if it doesn't fit
+    atom_latin1: Vec<u8> = []
     can_be_zero_length: bool
     is_linear_executable: bool
     backtrack_limit: u32
@@ -95,17 +97,23 @@ pub fn RegExp.compile(source: [u16], flags: Flags, config: Config, backtrack_lim
     let case_or_sticky = flags.is_ignore_case() || flags.is_sticky()
     if parsed.simple && !case_or_sticky && !has_few_different_characters(source) {
         // The parse tree is a single atom that is equal to the pattern.
-        re.engine = .Atom
-        re.atom = source.to_vec()
+        re.set_atom(source.to_vec())
     } else if tree.kind is .Atom && !case_or_sticky && parsed.capture_count == 0 {
         // The source may contain escape sequences, but they are resolved in the atom.
         let atom: Vec<u16> = [parsed.zone.atom_char(tree, i) for i in 0..tree.data_len.to_u64()]
         if !has_few_different_characters(atom) {
-            re.engine = .Atom
-            re.atom = move atom
+            re.set_atom(move atom)
         }
     }
     re
+}
+
+priv fn RegExp.set_atom(mut re: RegExp, move atom: Vec<u16>) {
+    re.engine = .Atom
+    let narrow = true
+    for u in atom { if u > 0xff { narrow = false } }
+    re.atom_latin1 = if narrow { [u.to_u8() for u in atom] } else { [] }
+    re.atom = move atom
 }
 
 /// The part of `RegExpImpl::Compile` that all backends share: compiles the pattern for one-byte or two-byte subjects
@@ -223,10 +231,14 @@ pub fn RegExp.exec_utf16(mut re: RegExp, subject: [u16], index: i32, mut output:
 
 /// Searches from `index` and writes capture offsets (-1 for captures that didn't take part) to `output`, which holds
 /// any whole number of matches; more than one asks for successive matches. Returns the number of matches.
-priv fn exec<C: CodeUnit + Copy>(mut re: RegExp, subject: [C], one_byte: bool, index: i32, mut output: [i32]) -> i32 fails { ExecError } {
+priv fn exec<C: CodeUnit + Copy>(
+    mut re: RegExp, subject: [C], one_byte: bool, index: i32, mut output: [i32]
+) -> i32 fails { ExecError } {
     assert index >= 0 && index.to_u64() <= subject.len()
     match re.engine {
-        .Atom => atom_exec(re.atom, subject, index, re.flags.should_step_back_to_lead_surrogate(), mut output)
+        .Atom => {
+            atom_exec(re.atom, re.atom_latin1, subject, index, re.flags.should_step_back_to_lead_surrogate(), mut output)
+        }
         .Experimental => nfa_exec(mut re, subject, index, mut output)?
         .Irregexp => {
             ensure_compiled(mut re, subject, one_byte)?
@@ -256,7 +268,9 @@ priv fn irregexp_exec_raw<C: CodeUnit + Copy>(
 }
 
 /// `AtomExecRaw`: the search for a literal, with as many matches as fit into `output`.
-priv fn atom_exec<C: CodeUnit + Copy>(pattern: [u16], subject: [C], start: i32, step_back: bool, mut output: [i32]) -> i32 {
+priv fn atom_exec<C: CodeUnit + Copy>(
+    pattern: [u16], narrow: [u8], subject: [C], start: i32, step_back: bool, mut output: [i32]
+) -> i32 {
     let index = start.to_u64()
     let n = pattern.len()
     assert n > 0
@@ -266,7 +280,7 @@ priv fn atom_exec<C: CodeUnit + Copy>(pattern: [u16], subject: [C], start: i32, 
             // See https://github.com/tc39/ecma262/issues/128.
             if is_trail_surrogate(subject[index].unit()) && is_lead_surrogate(subject[index - 1].unit()) { index -= 1 }
         }
-        let at = atom_search(pattern, subject, index)
+        let at = CodeUnit.search<C>(subject, index, pattern, narrow)
         if at == subject.len() { break }
         index = at + n
         output[count * 2] = at.to_i32()
@@ -274,20 +288,4 @@ priv fn atom_exec<C: CodeUnit + Copy>(pattern: [u16], subject: [C], start: i32, 
         count += 1
     }
     count.to_i32()
-}
-
-/// The first occurrence at or after `from`, or the subject's length.
-priv fn atom_search<C: CodeUnit + Copy>(pattern: [u16], subject: [C], from: u64) -> u64 {
-    let n = pattern.len()
-    let first = pattern[0].to_u32()
-    let i = from
-    while i + n <= subject.len() {
-        if subject[i].unit() == first {
-            let k: u64 = 1
-            while k < n && subject[i + k].unit() == pattern[k].to_u32() { k += 1 }
-            if k == n { return i }
-        }
-        i += 1
-    }
-    subject.len()
 }
