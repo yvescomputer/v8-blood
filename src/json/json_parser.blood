@@ -1,0 +1,327 @@
+/// JSON.parse: builds objects from what `v8.json.JsonScanner` reads, and applies the reviver.
+/// Port of V8 src/json/json-parser.cc, src/json/json-parser.h
+///
+/// V8 parses recursively, guided by the map of the previous object in an array, and falls back to a loop with a stack of its own when the
+/// native stack runs out. Here it is always the loop. The transitions of the maps do what the feedback does: an object starts with the map
+/// for its number of properties, and adding a property follows the transition.
+namespace v8
+
+/// An object or an array that isn't complete
+@derive(Copy)
+priv struct JsonFrame { is_object: bool, start: u64, named: u64 }
+
+struct JsonParser { iso: Iso, scanner: v8.json.JsonScanner, source: Val, track: bool, stack: ValueList, nodes: ValueList, frames: Vec<JsonFrame>, node: Val }
+
+/// JsonParser::ParseJson of a flat string. With `track` the second result is a tree that has the source text of every primitive value, along
+/// with the value: for an array [node, value, ...], for an object a dictionary from the key to [node, value].
+pub fn json_parse(iso: Iso, source: Val, track: bool) -> (Val, Val) needs { Rt } fails { JsThrow } {
+    let p = JsonParser {
+        iso: iso, scanner: v8.json.JsonScanner.new(), source: source, track: track, stack: new_value_list(iso), nodes: new_value_list(iso), frames: [],
+        node: iso.undefined(),
+    }
+    let c = flat_chars(source)
+    let v = if c.one_byte {
+        let s: Vec<u8> = with_bytes(c.addr, c.len, |b| b.to_vec())
+        p.parse(s)?
+    } else {
+        let s: Vec<u16> = with_units(c.addr, c.len, |u| u.to_vec())
+        p.parse(s)?
+    }
+    keep_alive(source)
+    (v, p.node)
+}
+
+/// Throws the scanner's error if there is one.
+priv fn JsonParser.check_error<C: v8.strings.Unit + Copy>(p: JsonParser, s: [C]) needs { Rt } fails { JsThrow } {
+    if p.scanner.error is .Some(e) { throw_json_error(p.iso, e, p.source)? }
+}
+/// ReportUnexpectedToken
+fn throw_json_error(iso: Iso, e: v8.json.JsonError, source: Val) needs { Rt } fails { JsThrow } {
+    let n = str_len(source)
+    let around: u64 = 10
+    let template = match e.message {
+        .UnexpectedEOS => v8.common.MessageTemplate.JsonParseUnexpectedEOS,
+        .UnexpectedTokenNumber => v8.common.MessageTemplate.JsonParseUnexpectedTokenNumber,
+        .UnexpectedTokenString => v8.common.MessageTemplate.JsonParseUnexpectedTokenString,
+        .UnterminatedString => v8.common.MessageTemplate.JsonParseUnterminatedString,
+        .ExpectedPropNameOrRBrace => v8.common.MessageTemplate.JsonParseExpectedPropNameOrRBrace,
+        .ExpectedCommaOrRBrack => v8.common.MessageTemplate.JsonParseExpectedCommaOrRBrack,
+        .ExpectedCommaOrRBrace => v8.common.MessageTemplate.JsonParseExpectedCommaOrRBrace,
+        .ExpectedDoubleQuotedPropertyName => v8.common.MessageTemplate.JsonParseExpectedDoubleQuotedPropertyName,
+        .ExponentPartMissingNumber => v8.common.MessageTemplate.JsonParseExponentPartMissingNumber,
+        .ExpectedColonAfterPropertyName => v8.common.MessageTemplate.JsonParseExpectedColonAfterPropertyName,
+        .UnterminatedFractionalNumber => v8.common.MessageTemplate.JsonParseUnterminatedFractionalNumber,
+        .UnexpectedNonWhiteSpaceCharacter => v8.common.MessageTemplate.JsonParseUnexpectedNonWhiteSpaceCharacter,
+        .BadEscapedCharacter => v8.common.MessageTemplate.JsonParseBadEscapedCharacter,
+        .BadControlCharacter => v8.common.MessageTemplate.JsonParseBadControlCharacter,
+        .BadUnicodeEscape => v8.common.MessageTemplate.JsonParseBadUnicodeEscape,
+        .NoNumberAfterMinusSign => v8.common.MessageTemplate.JsonParseNoNumberAfterMinusSign,
+        .ShortString => v8.common.MessageTemplate.JsonParseShortString,
+        .UnexpectedTokenShortString => v8.common.MessageTemplate.JsonParseUnexpectedTokenShortString,
+        .UnexpectedTokenSurroundStringWithContext => v8.common.MessageTemplate.JsonParseUnexpectedTokenSurroundStringWithContext,
+        .UnexpectedTokenEndStringWithContext => v8.common.MessageTemplate.JsonParseUnexpectedTokenEndStringWithContext,
+        .UnexpectedTokenStartStringWithContext => v8.common.MessageTemplate.JsonParseUnexpectedTokenStartStringWithContext,
+        .InvalidRawJsonValue => v8.common.MessageTemplate.InvalidRawJsonValue,
+    }
+    let error = match e.message {
+        .UnexpectedEOS | .InvalidRawJsonValue => new_error(iso, NC_SYNTAX_ERROR_FUNCTION, template, []),
+        .ShortString => new_error(iso, NC_SYNTAX_ERROR_FUNCTION, template, [source]),
+        .UnexpectedTokenShortString => json_token_error(iso, template, char_at(source, e.pos), source),
+        .UnexpectedTokenSurroundStringWithContext => json_token_error(iso, template, char_at(source, e.pos), substring(iso, source, e.pos - around, e.pos + around)),
+        .UnexpectedTokenEndStringWithContext => json_token_error(iso, template, char_at(source, e.pos), substring(iso, source, e.pos - around, n)),
+        .UnexpectedTokenStartStringWithContext => json_token_error(iso, template, char_at(source, e.pos), substring(iso, source, 0, e.pos + around)),
+        _ => new_error(iso, NC_SYNTAX_ERROR_FUNCTION, template, [number_from_u64(iso, e.pos), number_from_u64(iso, e.line), number_from_u64(iso, e.column)]),
+    }
+    throw(iso, error)?
+}
+fn json_token_error(iso: Iso, template: v8.common.MessageTemplate, token: u16, context: Val) -> Val needs { Rt } {
+    new_error(iso, NC_SYNTAX_ERROR_FUNCTION, template, [single_character_string(iso, token), context])
+}
+
+/// ParseJsonValue
+priv fn JsonParser.parse<C: v8.strings.Unit + v8.json.JsonUnit + Copy>(mut p: JsonParser, s: [C]) -> Val needs { Rt } fails { JsThrow } {
+    let iso = p.iso
+    loop {
+        // One value, or the start of an object or array and then its first value
+        p.scanner.get_next_non_whitespace_token(s)
+        let start = p.scanner.cursor
+        let value = iso.undefined()
+        match p.scanner.next {
+            .String => {
+                p.scanner.cursor += 1
+                match p.scanner.scan_string(s) {
+                    .Some(string) => value = p.make_string(s, string, false),
+                    .None => {}
+                }
+                p.track_source(start)
+            }
+            .Number => {
+                match p.scanner.parse_number(s) {
+                    .Smi(i) => value = smi(i),
+                    .Double(x) => value = new_heap_number(iso, x),
+                }
+                p.track_source(start)
+            }
+            .TrueLiteral => {
+                let _ = p.scanner.scan_literal(s, b"true")
+                value = iso.boolean(true)
+                p.node = iso.root(R_TRUE_STRING)
+            }
+            .FalseLiteral => {
+                let _ = p.scanner.scan_literal(s, b"false")
+                value = iso.boolean(false)
+                p.node = iso.root(R_FALSE_STRING)
+            }
+            .NullLiteral => {
+                let _ = p.scanner.scan_literal(s, b"null")
+                value = iso.null()
+                p.node = iso.root(R_NULL_STRING)
+            }
+            .LeftBrace => {
+                p.scanner.cursor += 1
+                if p.scanner.check(s, .RightBrace) {
+                    value = new_js_object(iso, nc(iso, NC_OBJECT_FUNCTION))
+                    p.node = if p.track { new_name_dictionary(iso, 0) } else { iso.undefined() }
+                } else {
+                    p.frames.push(JsonFrame { is_object: true, start: p.stack.len, named: 0 })
+                    if p.scanner.expect(s, .String, .Some(.ExpectedPropNameOrRBrace)) { p.key(s) }
+                    p.check_error(s)?
+                    continue
+                }
+            }
+            .LeftBracket => {
+                p.scanner.cursor += 1
+                if p.scanner.check(s, .RightBracket) {
+                    value = new_js_array(iso, PACKED_SMI_ELEMENTS, 0, 0)
+                    p.node = iso.empty_fixed_array()
+                } else {
+                    p.frames.push(JsonFrame { is_object: false, start: p.stack.len, named: 0 })
+                    continue
+                }
+            }
+            _ => p.scanner.report_unexpected_character(s, p.scanner.current_character(s)),
+        }
+        p.check_error(s)?
+        // What the value completes
+        loop {
+            let n = p.frames.len()
+            if n == 0 {
+                let _ = p.scanner.expect_next(s, .EndOfString, .Some(.UnexpectedNonWhiteSpaceCharacter))
+                p.check_error(s)?
+                return value
+            }
+            p.stack.add(iso, value)
+            if p.track { p.nodes.add(iso, p.node) }
+            if p.scanner.check(s, .Comma) {
+                if p.frames[n - 1].is_object {
+                    if p.scanner.expect_next(s, .String, .Some(.ExpectedDoubleQuotedPropertyName)) { p.key(s) }
+                    p.check_error(s)?
+                }
+                break
+            }
+            let f = p.frames[n - 1]
+            if f.is_object {
+                let _ = p.scanner.expect(s, .RightBrace, .Some(.ExpectedCommaOrRBrace))
+                p.check_error(s)?
+                value = p.build_object(f)?
+            } else {
+                let _ = p.scanner.expect(s, .RightBracket, .Some(.ExpectedCommaOrRBrack))
+                p.check_error(s)?
+                value = p.build_array(f.start)
+            }
+            p.stack.len = f.start
+            p.frames.truncate(n - 1)
+        }
+    }
+}
+/// A property's key, whose quote was read, and the colon. Keys and values alternate on the stack.
+priv fn JsonParser.key<C: v8.strings.Unit + v8.json.JsonUnit + Copy>(mut p: JsonParser, s: [C]) needs { Rt } {
+    let .Some(key) = p.scanner.scan_property_key(s) else { return }
+    match key {
+        .Index(i) => p.stack.add(p.iso, number_from_u64(p.iso, i.to_u64())),
+        .Name(string) => {
+            let name = p.make_string(s, string, true)
+            p.stack.add(p.iso, name)
+            p.frames[p.frames.len() - 1].named += 1
+        }
+    }
+    if p.track { p.nodes.add(p.iso, p.iso.undefined()) }
+    let _ = p.scanner.expect_next(s, .Colon, .Some(.ExpectedColonAfterPropertyName))
+}
+priv fn JsonParser.track_source(mut p: JsonParser, start: u64) needs { Rt } {
+    if p.track && !p.scanner.has_error() { p.node = substring(p.iso, p.source, start, p.scanner.cursor) }
+}
+/// MakeString. Names are internalized.
+priv fn JsonParser.make_string<C: v8.strings.Unit + v8.json.JsonUnit + Copy>(p: JsonParser, s: [C], string: v8.json.JsonString, name: bool) -> Val needs { Rt } {
+    let iso = p.iso
+    if string.length == 0 { return iso.root(R_EMPTY_STRING) }
+    if string.is_one_byte {
+        let out: Vec<u8> = std.Vec.with_capacity(string.length)
+        v8.json.decode_string(s, string, mut out)
+        return if name { internalize_latin1(iso, out) } else { new_string_latin1(iso, out) }
+    }
+    let out: Vec<u16> = std.Vec.with_capacity(string.length)
+    v8.json.decode_string(s, string, mut out)
+    if name { internalize_utf16(iso, out) } else { new_string_utf16(iso, out) }
+}
+/// BuildJsonObject
+priv fn JsonParser.build_object(mut p: JsonParser, f: JsonFrame) -> Val needs { Rt } fails { JsThrow } {
+    let iso = p.iso
+    let native = native_context(iso)
+    let o = if f.named < OBJECT_MAP_CACHE_SIZE { new_js_object_from_map(iso, object_literal_map(iso, native, f.named)) } else { new_slow_js_object_from_map(iso, object_literal_map(iso, native, f.named), f.named) }
+    let list = p.stack.array
+    let i = f.start
+    while i < p.stack.len {
+        let k = fa_get(list, i)
+        let _ = create_data_property(iso, o, if is_string(k) { key_of_name(iso, k) } else { key_from(iso, k)? }, fa_get(list, i + 1), .Throw)?
+        i += 2
+    }
+    if p.track {
+        let nodes = p.nodes.array
+        let d = new_name_dictionary(iso, (p.stack.len - f.start) / 2)
+        i = f.start
+        while i < p.stack.len {
+            let k = fa_get(list, i)
+            let name = unique_name(iso, if is_string(k) { k } else { number_to_string(iso, k) })
+            let both = fixed_array_of(iso, [fa_get(nodes, i + 1), fa_get(list, i + 1)])
+            let e = nd_find(iso, d, name)
+            if e == NOT_FOUND { d = nd_add(iso, d, name, both, dictionary_details(KIND_DATA, NONE, MUTABLE)) } else { nd_set_value(iso, d, e, both) }
+            i += 2
+        }
+        p.node = d
+        p.nodes.len = f.start
+    }
+    o
+}
+/// BuildJsonArray
+priv fn JsonParser.build_array(mut p: JsonParser, start: u64) -> Val needs { Rt } {
+    let iso = p.iso
+    let list = p.stack.array
+    let n = p.stack.len - start
+    let kind = PACKED_SMI_ELEMENTS
+    for i in start..p.stack.len {
+        let v = fa_get(list, i)
+        if v.is_smi() { continue }
+        if !is_number(v) {
+            kind = PACKED_ELEMENTS
+            break
+        }
+        kind = PACKED_DOUBLE_ELEMENTS
+    }
+    let elements = NO_VAL
+    if kind == PACKED_DOUBLE_ELEMENTS {
+        elements = new_fixed_double_array(iso, n)
+        for i in 0..n { fda_set(elements, i, number_value(fa_get(list, start + i))) }
+    } else {
+        elements = new_fixed_array(iso, n)
+        for i in 0..n { fa_set(iso, elements, i, fa_get(list, start + i)) }
+    }
+    if p.track {
+        let nodes = new_fixed_array(iso, n * 2)
+        for i in 0..n {
+            fa_set(iso, nodes, i * 2, fa_get(p.nodes.array, start + i))
+            fa_set(iso, nodes, i * 2 + 1, fa_get(list, start + i))
+        }
+        p.node = nodes
+        p.nodes.len = start
+    }
+    new_js_array_with_elements(iso, elements, kind, n)
+}
+
+// ---- JsonParseInternalizer
+
+/// Whether the reviver gets a third argument, and whether that has the source text of the value.
+const REVIVE_WITHOUT_CONTEXT: u64 = 0
+const REVIVE_WITH_SOURCE: u64 = 1
+const REVIVE_WITHOUT_SOURCE: u64 = 2
+
+/// JsonParseInternalizer::Internalize
+pub fn json_internalize(iso: Iso, result: Val, reviver: Val, node: Val, context: bool) -> Val needs { Rt } fails { JsThrow } {
+    let holder = new_js_object(iso, nc(iso, NC_OBJECT_FUNCTION))
+    add_property(iso, holder, iso.root(R_EMPTY_STRING), result, NONE)
+    internalize_json_property(iso, reviver, holder, iso.root(R_EMPTY_STRING), node, result, if context { REVIVE_WITH_SOURCE } else { REVIVE_WITHOUT_CONTEXT })?
+}
+/// InternalizeJsonProperty. If the value isn't the one that was parsed any more, neither it nor what is in it has a source.
+fn internalize_json_property(iso: Iso, reviver: Val, holder: Val, name: Val, node: Val, snapshot: Val, initial: u64) -> Val needs { Rt } fails { JsThrow } {
+    let value = get_object_property(iso, holder, name)?
+    let mode = initial
+    if mode == REVIVE_WITH_SOURCE && !same_value(value, snapshot) { mode = REVIVE_WITHOUT_SOURCE }
+    let inner = if mode == REVIVE_WITH_SOURCE { REVIVE_WITHOUT_SOURCE } else { mode }
+    if is_js_receiver(value) {
+        if is_array(iso, value)? {
+            let n = length_of_array_like(iso, value)?
+            let known = if mode == REVIVE_WITH_SOURCE { fa_len(node) / 2 } else { 0 }
+            for i in 0..n {
+                let index = number_to_string(iso, number_from_u64(iso, i))
+                if i < known {
+                    revive_json_property(iso, reviver, value, index, fa_get(node, i * 2), fa_get(node, i * 2 + 1), mode)?
+                } else {
+                    revive_json_property(iso, reviver, value, index, iso.undefined(), iso.undefined(), inner)?
+                }
+            }
+        } else {
+            let keys = own_keys(iso, value, ENUMERABLE_STRINGS, true)?
+            for i in 0..fa_len(keys) {
+                let key = unique_name(iso, fa_get(keys, i))
+                let e = if mode == REVIVE_WITH_SOURCE { nd_find(iso, node, key) } else { NOT_FOUND }
+                if e != NOT_FOUND {
+                    let both = nd_value(node, e)
+                    revive_json_property(iso, reviver, value, key, fa_get(both, 0), fa_get(both, 1), mode)?
+                } else {
+                    revive_json_property(iso, reviver, value, key, iso.undefined(), iso.undefined(), inner)?
+                }
+            }
+        }
+    }
+    if mode == REVIVE_WITHOUT_CONTEXT { return call(iso, reviver, holder, [name, value])? }
+    let context = new_js_object(iso, nc(iso, NC_OBJECT_FUNCTION))
+    if mode == REVIVE_WITH_SOURCE && is_string(node) { let _ = create_data_property(iso, context, key_of_name(iso, iso.root(R_SOURCE_STRING)), node, .Throw)? }
+    call(iso, reviver, holder, [name, value, context])?
+}
+/// RecurseAndApply
+fn revive_json_property(iso: Iso, reviver: Val, holder: Val, name: Val, node: Val, snapshot: Val, mode: u64) needs { Rt } fails { JsThrow } {
+    stack_check(iso)?
+    let result = internalize_json_property(iso, reviver, holder, name, node, snapshot, mode)?
+    let key = key_from(iso, name)?
+    let _ = if result == iso.undefined() { delete_property(iso, holder, key, .ReturnFalse)? } else { define_own_property(iso, holder, key, PropertyDescriptor.of_data(result, NONE), .ReturnFalse)? }
+}

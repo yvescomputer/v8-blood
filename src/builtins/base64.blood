@@ -1,0 +1,161 @@
+/// Decoding base64 to memory. V8 does it with the library simdutf (third_party/simdutf, which its build fetches).
+/// Port of the portable code of simdutf 9.3.3, include/simdutf/base64_implementation.h and include/simdutf/scalar/base64.h, and of
+/// DecodeBase64Chunk of V8 src/builtins/builtins-typed-array.cc. What it reports when the output is too small and what comes after is not
+/// valid differs from the text of ECMA-262, and is what V8 does.
+namespace v8
+
+@derive(Copy)
+enum Base64Error { None, Character, Remainder, ExtraBits, OutputTooSmall }
+/// last_chunk_handling_options
+@derive(Copy)
+enum LastChunk { Loose, Strict, StopBeforePartial, OnlyFullChunks }
+@derive(Copy)
+struct Base64Options { url: bool, last: LastChunk }
+/// full_result: how much of the input is used, how much output there is, and whether the error is in the padding
+@derive(Copy)
+struct Base64Result { error: Base64Error, read: u64, written: u64, padding_error: bool = false }
+fn base64_ok(r: Base64Result) -> bool { r.error is .None }
+/// is_partial
+fn LastChunk.is_partial(l: LastChunk) -> bool { l is .StopBeforePartial || l is .OnlyFullChunks }
+
+const BASE64_WHITE_SPACE: u32 = 64
+const NOT_BASE64: u32 = 255
+/// The table to_base64: the value of a character, BASE64_WHITE_SPACE, or NOT_BASE64
+fn base64_value(c: u32, url: bool) -> u32 {
+    if c >= 0x41 && c <= 0x5a { return c - 0x41 }
+    if c >= 0x61 && c <= 0x7a { return c - 0x61 + 26 }
+    if c >= 0x30 && c <= 0x39 { return c - 0x30 + 52 }
+    if c == (if url { 0x2du32 } else { 0x2bu32 }) { return 62 }
+    if c == (if url { 0x5fu32 } else { 0x2fu32 }) { return 63 }
+    if c == 0x20 || c == 0x9 || c == 0xa || c == 0xd || c == 0xc { BASE64_WHITE_SPACE } else { NOT_BASE64 }
+}
+fn base64_ignorable(s: Chars, i: u64) -> bool needs { std.Unsafe } { base64_value(s.at(i).to_u32(), false) == BASE64_WHITE_SPACE }
+
+/// reduced_input: where the characters before the padding end, and the padding
+@derive(Copy)
+struct Base64End { signs: u64, location: u64, len: u64 }
+/// find_end
+fn base64_end(s: Chars) -> Base64End needs { std.Unsafe } {
+    let n = s.len
+    while n > 0 && base64_ignorable(s, n - 1) { n -= 1 }
+    let signs: u64 = 0
+    let location = n
+    if n > 0 && s.at(n - 1) == 0x3d {
+        location = n - 1
+        n -= 1
+        signs = 1
+        while n > 0 && base64_ignorable(s, n - 1) { n -= 1 }
+        if n > 0 && s.at(n - 1) == 0x3d {
+            location = n - 1
+            n -= 1
+            signs = 2
+        }
+    }
+    Base64End { signs: signs, location: location, len: n }
+}
+/// base64_tail_decode_impl. `room` is the size of the output.
+fn base64_tail_decode(s: Chars, len: u64, signs: u64, o: Base64Options, to: u64, room: u64) -> Base64Result needs { std.Unsafe } {
+    let i: u64 = 0
+    let n: u64 = 0
+    loop {
+        let start = i
+        let x: u32 = 0
+        let count: u64 = 0
+        while count < 4 && i < len {
+            let v = base64_value(s.at(i).to_u32(), o.url)
+            if v < 64 {
+                x = (x << 6) | v
+                count += 1
+            } else if v == NOT_BASE64 { return Base64Result { error: .Character, read: i, written: n } }
+            i += 1
+        }
+        if count == 4 {
+            if room - n < 3 { return Base64Result { error: .OutputTooSmall, read: start, written: n } }
+            st8(to + n, ((x >> 16) & 0xff).to_u8())
+            st8(to + n + 1, ((x >> 8) & 0xff).to_u8())
+            st8(to + n + 2, (x & 0xff).to_u8())
+            n += 3
+            continue
+        }
+        // We never should have that the number of base64 characters + the number of padding characters is more than 4.
+        if count + signs > 4 { return Base64Result { error: .Character, read: i, written: n, padding_error: true } }
+        // The idea here is that in loose mode, if there is padding at all, it must be used to form 4-wise chunk.
+        if o.last is .Loose && count >= 2 && signs > 0 && (count + signs) & 3 != 0 { return Base64Result { error: .Character, read: i, written: n, padding_error: true } }
+        // The idea here is that in strict mode, we do not want to accept incomplete base64 chunks.
+        if o.last is .Strict && count >= 2 && (count + signs) & 3 != 0 { return Base64Result { error: .Remainder, read: i, written: n, padding_error: true } }
+        if (o.last is .StopBeforePartial && signs + count < 4 && count != 0 && (count >= 2 || signs == 0)) || (o.last is .OnlyFullChunks && (count >= 2 || signs == 0)) {
+            // Rewind to where the chunk starts.
+            return Base64Result { error: .None, read: start, written: n }
+        }
+        if count == 2 {
+            if o.last is .Strict && x & 0xf != 0 { return Base64Result { error: .ExtraBits, read: i, written: n } }
+            if room == n { return Base64Result { error: .OutputTooSmall, read: start, written: n } }
+            st8(to + n, ((x >> 4) & 0xff).to_u8())
+            n += 1
+        } else if count == 3 {
+            if o.last is .Strict && x & 0x3 != 0 { return Base64Result { error: .ExtraBits, read: i, written: n } }
+            if room - n < 2 { return Base64Result { error: .OutputTooSmall, read: start, written: n } }
+            st8(to + n, ((x >> 10) & 0xff).to_u8())
+            st8(to + n + 1, ((x >> 2) & 0xff).to_u8())
+            n += 2
+        } else if count == 1 && (!o.last.is_partial() || signs > 0) {
+            return Base64Result { error: .Remainder, read: i, written: n }
+        } else if count == 0 && signs > 0 { return Base64Result { error: .Character, read: i, written: n, padding_error: true } }
+        return Base64Result { error: .None, read: i, written: n }
+    }
+}
+/// base64_tail_decode_safe, patch_tail_result, and the check of the padding after them
+fn base64_decode_and_patch(s: Chars, end: Base64End, o: Base64Options, to: u64, room: u64) -> Base64Result needs { std.Unsafe } {
+    let r = base64_tail_decode(s, end.len, end.signs, o, to, room)
+    if r.padding_error { r.read = end.location }
+    if base64_ok(r) {
+        if !o.last.is_partial() || r.written % 3 != 0 { r.read = s.len }
+        if !o.last.is_partial() && end.signs > 0 && (r.written % 3 == 0 || r.written % 3 + 1 + end.signs != 4) { r.error = .Character }
+    }
+    r
+}
+/// base64_to_binary_details_impl and base64_to_binary_details_safe_impl
+fn base64_details(s: Chars, o: Base64Options, to: u64, room: u64) -> Base64Result needs { std.Unsafe } {
+    let end = base64_end(s)
+    if end.len == 0 { return if end.signs > 0 { Base64Result { error: .Character, read: end.location, written: 0 } } else { Base64Result { error: .None, read: s.len, written: 0 } } }
+    let r = base64_decode_and_patch(s, end, o, to, room)
+    if o.last.is_partial() && base64_ok(r) && r.read < s.len {
+        // First skip over ignorable characters.
+        while r.read < s.len && base64_ignorable(s, r.read) { r.read += 1 }
+        // Then rewind them if not everything is used.
+        if r.read < s.len { while r.read > 0 && base64_ignorable(s, r.read - 1) { r.read -= 1 } }
+    }
+    r
+}
+/// slow_base64_to_binary_safe_impl
+fn slow_base64_to_binary_safe(s: Chars, o: Base64Options, to: u64, room: u64) -> Base64Result needs { std.Unsafe } {
+    let end = base64_end(s)
+    if end.len == 0 { return if end.signs > 0 { Base64Result { error: .Character, read: end.location, written: 0 } } else { Base64Result { error: .None, read: 0, written: 0 } } }
+    base64_decode_and_patch(s, end, o, to, room)
+}
+/// base64_to_binary_safe_impl, which decodes up to a bad character
+fn base64_to_binary_safe(s: Chars, o: Base64Options, to: u64, room: u64) -> Base64Result needs { std.Unsafe } {
+    // As much as surely fits is decoded first.
+    let safe = std.num.min(s.len, room / 3 * 4)
+    let whole = safe == s.len
+    let r = base64_details(s.sub(0, safe), Base64Options { url: o.url, last: if whole { o.last } else { .OnlyFullChunks } }, to, room)
+    if r.error is .Character { return slow_base64_to_binary_safe(s, o, to, room) }
+    if whole || !base64_ok(r) { return r }
+    let more = base64_details(s.sub(r.read, s.len - r.read), o, to + r.written, room - r.written)
+    if more.error is .Character { return slow_base64_to_binary_safe(s, o, to, room) }
+    more.read += r.read
+    more.written += r.written
+    if base64_ok(more) && more.read < s.len { while more.read > 0 && base64_ignorable(s, more.read - 1) { more.read -= 1 } }
+    more
+}
+/// DecodeBase64Chunk
+fn decode_base64_chunk(s: Chars, o: Base64Options, to: u64, room: u64) -> Base64Result needs { std.Unsafe } {
+    let r = base64_to_binary_safe(s, o, to, room)
+    if base64_ok(r) && r.read < s.len && r.written < room {
+        // ECMA-262 counts trailing white space at the end as read while there is room for output.
+        let end = r.read
+        while end < s.len && base64_ignorable(s, end) { end += 1 }
+        if end == s.len { r.read = end }
+    }
+    r
+}
