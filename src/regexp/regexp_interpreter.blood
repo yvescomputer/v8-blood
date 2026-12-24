@@ -1,0 +1,605 @@
+/// Port of V8 src/regexp/regexp-interpreter.h, src/regexp/regexp-interpreter.cc
+///
+/// Runs regexp bytecode over a Latin-1 or UTF-16 subject. V8's byte layout is kept in `Bytecode.code`; the interpreter
+/// reads `Bytecode.words`, the same code as 32-bit words with jump targets as word indices.
+namespace v8.regexp
+
+/// `IrregexpInterpreter::Result`
+@derive(Copy, Eq)
+pub enum MatchResult { Failure, Success, Exception, Retry, FallbackToExperimental }
+
+/// Executable bytecode.
+pub struct Bytecode { code: Vec<u8> = [], words: Vec<u32> = [] }
+
+pub fn Bytecode.is_empty(b: Bytecode) -> bool { b.code.len() == 0 }
+
+/// Prepares finished code for the interpreter. Traps if the code is malformed: a bytecode that doesn't exist, or a jump
+/// to something other than the start of a bytecode.
+pub fn Bytecode.from_writer(move w: BytecodeWriter) -> Bytecode {
+    let words: Vec<u32> = Vec.with_capacity(w.code.len() / 4)
+    let starts: Vec<bool> = Vec.filled(w.code.len() / 4, false)
+    let pc: u64 = 0
+    while pc < w.code.len() {
+        assert w.code[pc].to_u64() < BYTECODE_COUNT && w.code[pc] != BC_BREAK
+        starts[pc / 4] = true
+        pc += bytecode_size(w.code[pc]).to_u64()
+    }
+    for i in 0..w.jumps.len() {
+        let target = w.jumps[i]
+        if target == NO_JUMP {
+            words.push(std.bytes.load_u32_le(w.code, i * 4))
+        } else {
+            assert target % 4 == 0 && starts[(target / 4).to_u64()]
+            words.push(target / 4)
+        }
+    }
+    Bytecode { code: w.code, words }
+}
+
+/// A subject character: `u8` for Latin-1, `u16` for UTF-16.
+pub trait CodeUnit {
+    fn unit(c: Self) -> u32;
+    fn one_byte(c: Self) -> bool;
+    /// The first occurrence at or after `from` of a literal, or the subject's length. `narrow` is the literal in
+    /// Latin-1, empty if it doesn't fit.
+    fn search(subject: [Self], from: u64, wide: [u16], narrow: [u8]) -> u64;
+}
+impl CodeUnit for u8 {
+    @inline(always)
+    fn unit(c: u8) -> u32 { c.to_u32() }
+    @inline(always)
+    fn one_byte(_c: u8) -> bool { true }
+    fn search(subject: [u8], from: u64, _wide: [u16], narrow: [u8]) -> u64 {
+        if narrow.len() == 0 || from > subject.len() { return subject.len() }
+        std.bytes.find(subject, from, subject.len(), narrow)
+    }
+}
+impl CodeUnit for u16 {
+    @inline(always)
+    fn unit(c: u16) -> u32 { c.to_u32() }
+    @inline(always)
+    fn one_byte(_c: u16) -> bool { false }
+    fn search(subject: [u16], from: u64, wide: [u16], _narrow: [u8]) -> u64 {
+        let n = wide.len()
+        let first = wide[0]
+        let i = from
+        while i + n <= subject.len() {
+            if subject[i] == first {
+                let k: u64 = 1
+                while k < n && subject[i + k] == wide[k] { k += 1 }
+                if k == n { return i }
+            }
+            i += 1
+        }
+        subject.len()
+    }
+}
+
+/// `BacktrackStack::kMaxSize`: `Stack::kMaximumStackSize` in 4-byte entries.
+const K_MAX_BACKTRACK_STACK: u64 = 16777216
+
+/// Buffers that matches reuse: registers and the backtrack stack.
+pub struct MatchScratch { registers: Vec<i32> = [], stack: Vec<i32> = [] }
+
+@cold
+priv fn grow_stack(mut stack: Vec<i32>) -> bool {
+    if stack.len() >= K_MAX_BACKTRACK_STACK { return false }
+    let n = std.num.min(std.num.max(stack.len() * 2, 64), K_MAX_BACKTRACK_STACK)
+    stack.reserve(n - stack.len())
+    while stack.len() < n { stack.push(0) }
+    true
+}
+
+@inline(always)
+priv fn unit_at<C: CodeUnit + Copy>(subject: [C], at: i32) -> u32 { subject[at.to_u64()].unit() }
+
+@inline(always)
+priv fn load2<C: CodeUnit + Copy>(subject: [C], at: i32) -> u32 {
+    let i = at.to_u64()
+    let shift: u32 = if subject[i].one_byte() { 8 } else { 16 }
+    subject[i].unit() | (subject[i + 1].unit() << shift)
+}
+
+/// Only for one-byte subjects.
+@inline(always)
+priv fn load4<C: CodeUnit + Copy>(subject: [C], at: i32) -> u32 {
+    let s = subject[at.to_u64()..at.to_u64() + 4]
+    (s[0].unit() & 0xff) | ((s[1].unit() & 0xff) << 8) | ((s[2].unit() & 0xff) << 16) | ((s[3].unit() & 0xff) << 24)
+}
+
+/// `CheckBitInTable`: the table is 4 words of the code.
+@inline(always)
+priv fn bit_in_table(c: u32, code: [u32], table: u64) -> bool {
+    (code[table + ((c & K_TABLE_MASK) >> 5).to_u64()] >> (c & 31)) & 1 != 0
+}
+
+/// `IndexIsInBounds`
+@inline(always)
+priv fn in_bounds(index: i32, length: i32) -> bool { index.to_u32() < length.to_u32() }
+
+/// Signed and unsigned 16-bit operands in the halves of a word.
+@inline(always)
+priv fn hi_i(w: u32) -> i32 { w.to_i32() >> 16 }
+@inline(always)
+priv fn lo_i(w: u32) -> i32 { w.to_i16().to_i32() }
+@inline(always)
+priv fn hi_u(w: u32) -> u32 { w >> 16 }
+@inline(always)
+priv fn lo_u(w: u32) -> u32 { w & 0xffff }
+
+priv fn units_equal<C: CodeUnit + Copy>(subject: [C], a: i32, b: i32, len: i32) -> bool {
+    for i in 0..len {
+        if unit_at(subject, a + i) != unit_at(subject, b + i) { return false }
+    }
+    true
+}
+
+/// `BackRefMatchesNoCase`
+priv fn back_ref_matches_no_case<C: CodeUnit + Copy>(
+    subject: [C], from: i32, current: i32, len: i32, unicode: bool
+) -> bool {
+    if subject[from.to_u64()].one_byte() {
+        // For Latin1 characters the unicode flag makes no difference.
+        for i in 0..len {
+            let old = unit_at(subject, from + i)
+            let new = unit_at(subject, current + i)
+            if old == new { continue }
+            // Convert both characters to lower case.
+            old = old | 0x20
+            new = new | 0x20
+            if old != new { return false }
+            // Not letters in the ASCII range and Latin-1 range.
+            if !(old >= 'a' && old <= 'z') && !(old >= 224 && old <= 254 && old != 247) { return false }
+        }
+        return true
+    }
+    let a: Vec<u16> = Vec.with_capacity(len.to_u64())
+    let b: Vec<u16> = Vec.with_capacity(len.to_u64())
+    for i in 0..len {
+        a.push(unit_at(subject, from + i).to_u16())
+        b.push(unit_at(subject, current + i).to_u16())
+    }
+    if unicode { case_insensitive_equal_unicode(a, b) } else { case_insensitive_equal_non_unicode(a, b) }
+}
+
+/// `CheckSpecialClassRanges`
+@inline
+priv fn in_special_class(c: u32, set: u32) -> bool {
+    match set {
+        // Only used for one-byte subjects.
+        's' => c == ' ' || (c >= '\t' && c <= '\r') || c == 0xa0
+        'w' => is_word_character(c)
+        'W' => !is_word_character(c)
+        'd' => c >= '0' && c <= '9'
+        'D' => !(c >= '0' && c <= '9')
+        'n' => c == '\n' || c == '\r' || c == 0x2028 || c == 0x2029
+        '.' => !(c == '\n' || c == '\r' || c == 0x2028 || c == 0x2029)
+        '*' => true
+        _ => trap<bool>("unreachable: special class")
+    }
+}
+
+/// `RawMatch`: one match attempt from `start`, with the first `output_count` registers as the result on success.
+/// `backtrack_limit` 0 means no limit.
+pub fn raw_match<C: CodeUnit + Copy>(
+    code: [u32], subject: [C], mut scratch: MatchScratch, register_count: i32, start: i32, previous_char: u32
+    backtrack_limit: u32
+) -> MatchResult {
+    let registers = std.mem.take(mut scratch.registers)
+    let stack = std.mem.take(mut scratch.stack)
+    registers.clear()
+    for _ in 0..register_count { registers.push(-1) }
+    if stack.len() == 0 { let _ = grow_stack(mut stack) }
+    let result = run(code, subject, mut registers, mut stack, start, previous_char, backtrack_limit)
+    scratch.registers = registers
+    scratch.stack = stack
+    result
+}
+
+priv fn run<C: CodeUnit + Copy>(
+    code: [u32], subject: [C], mut registers: [i32], mut stack: Vec<i32>, start: i32, previous_char: u32
+    backtrack_limit: u32
+) -> MatchResult {
+    let length = subject.len().to_i32()
+    let pc: u64 = 0
+    let sp: u64 = 0
+    let current = start
+    let current_char = previous_char
+    let backtrack_count: u32 = 0
+    loop {
+        let insn = code[pc]
+        match insn.to_u8() {
+            BC_PUSH_CURRENT_POSITION => {
+                if sp >= stack.len() && !grow_stack(mut stack) { return .Exception }
+                stack[sp] = current
+                sp += 1
+                pc += 1
+            }
+            BC_PUSH_BACKTRACK => {
+                if sp >= stack.len() && !grow_stack(mut stack) { return .Exception }
+                stack[sp] = code[pc + 1].to_i32()
+                sp += 1
+                pc += 2
+            }
+            BC_PUSH_REGISTER => {
+                if sp >= stack.len() && !grow_stack(mut stack) { return .Exception }
+                stack[sp] = registers[hi_u(insn).to_u64()]
+                sp += 1
+                pc += 2
+            }
+            BC_SET_REGISTER => {
+                registers[hi_u(insn).to_u64()] = code[pc + 1].to_i32()
+                pc += 2
+            }
+            BC_CLEAR_REGISTERS => {
+                let from = hi_u(insn)
+                let to = lo_u(code[pc + 1])
+                assert from <= to
+                for i in from..=to { registers[i.to_u64()] = -1 }
+                pc += 2
+            }
+            BC_ADVANCE_REGISTER => {
+                registers[hi_u(insn).to_u64()] += lo_i(code[pc + 1])
+                pc += 2
+            }
+            BC_WRITE_CURRENT_POSITION_TO_REGISTER => {
+                registers[hi_u(insn).to_u64()] = current + lo_i(code[pc + 1])
+                pc += 2
+            }
+            BC_READ_CURRENT_POSITION_FROM_REGISTER => {
+                current = registers[hi_u(insn).to_u64()]
+                pc += 1
+            }
+            BC_WRITE_STACK_POINTER_TO_REGISTER => {
+                registers[hi_u(insn).to_u64()] = sp.to_i32()
+                pc += 1
+            }
+            BC_READ_STACK_POINTER_FROM_REGISTER => {
+                let new_sp = registers[hi_u(insn).to_u64()].to_u64()
+                assert new_sp <= sp
+                sp = new_sp
+                pc += 1
+            }
+            BC_POP_CURRENT_POSITION => {
+                sp -= 1
+                current = stack[sp]
+                pc += 1
+            }
+            BC_BACKTRACK => {
+                // Counts up to 2^32 and then starts over, as V8's uint32_t does.
+                backtrack_count = backtrack_count.wrapping_add(1)
+                if backtrack_count == backtrack_limit {
+                    return if hi_i(insn) == RE_FALLBACK_TO_EXPERIMENTAL { .FallbackToExperimental } else { .Failure }
+                }
+                sp -= 1
+                pc = stack[sp].to_u64()
+            }
+            BC_POP_REGISTER => {
+                sp -= 1
+                registers[hi_u(insn).to_u64()] = stack[sp]
+                pc += 1
+            }
+            BC_FAIL => return .Failure
+            BC_SUCCEED => return .Success
+            BC_ADVANCE_CURRENT_POSITION => {
+                current += hi_i(insn)
+                pc += 1
+            }
+            BC_GO_TO => pc = code[pc + 1].to_u64()
+            BC_ADVANCE_CP_AND_GOTO => {
+                current += hi_i(insn)
+                pc = code[pc + 1].to_u64()
+            }
+            BC_CHECK_FIXED_LENGTH_LOOP => {
+                if current == stack[sp - 1] {
+                    pc = code[pc + 1].to_u64()
+                    sp -= 1
+                } else {
+                    pc += 2
+                }
+            }
+            BC_LOAD_CURRENT_CHARACTER => {
+                if !in_bounds(current + code[pc + 1].to_i32(), length) {
+                    pc = code[pc + 2].to_u64()
+                } else {
+                    current_char = unit_at(subject, current + hi_i(insn))
+                    pc += 3
+                }
+            }
+            BC_LOAD_CURRENT_CHARACTER_UNCHECKED => {
+                current_char = unit_at(subject, current + hi_i(insn))
+                pc += 1
+            }
+            BC_LOAD_2_CURRENT_CHARS => {
+                if !in_bounds(current + code[pc + 1].to_i32(), length) {
+                    pc = code[pc + 2].to_u64()
+                } else {
+                    current_char = load2(subject, current + hi_i(insn))
+                    pc += 3
+                }
+            }
+            BC_LOAD_2_CURRENT_CHARS_UNCHECKED => {
+                current_char = load2(subject, current + hi_i(insn))
+                pc += 1
+            }
+            BC_LOAD_4_CURRENT_CHARS => {
+                if !in_bounds(current + code[pc + 1].to_i32(), length) {
+                    pc = code[pc + 2].to_u64()
+                } else {
+                    current_char = load4(subject, current + hi_i(insn))
+                    pc += 3
+                }
+            }
+            BC_LOAD_4_CURRENT_CHARS_UNCHECKED => {
+                current_char = load4(subject, current + hi_i(insn))
+                pc += 1
+            }
+            BC_CHECK_4_CHARS => pc = if code[pc + 1] == current_char { code[pc + 2].to_u64() } else { pc + 3 }
+            BC_CHECK_CHARACTER => pc = if hi_u(insn) == current_char { code[pc + 1].to_u64() } else { pc + 2 }
+            BC_CHECK_NOT_4_CHARS => pc = if code[pc + 1] != current_char { code[pc + 2].to_u64() } else { pc + 3 }
+            BC_CHECK_NOT_CHARACTER => pc = if hi_u(insn) != current_char { code[pc + 1].to_u64() } else { pc + 2 }
+            BC_AND_CHECK_4_CHARS => {
+                pc = if code[pc + 1] == (current_char & code[pc + 2]) { code[pc + 3].to_u64() } else { pc + 4 }
+            }
+            BC_CHECK_CHARACTER_AFTER_AND => {
+                pc = if hi_u(insn) == (current_char & code[pc + 1]) { code[pc + 2].to_u64() } else { pc + 3 }
+            }
+            BC_AND_CHECK_NOT_4_CHARS => {
+                pc = if code[pc + 1] != (current_char & code[pc + 2]) { code[pc + 3].to_u64() } else { pc + 4 }
+            }
+            BC_CHECK_NOT_CHARACTER_AFTER_AND => {
+                pc = if hi_u(insn) != (current_char & code[pc + 1]) { code[pc + 2].to_u64() } else { pc + 3 }
+            }
+            BC_CHECK_NOT_CHARACTER_AFTER_MINUS_AND => {
+                let w = code[pc + 1]
+                let masked = current_char.wrapping_sub(lo_u(w)) & hi_u(w)
+                pc = if hi_u(insn) != masked { code[pc + 2].to_u64() } else { pc + 3 }
+            }
+            BC_CHECK_CHARACTER_IN_RANGE => {
+                let inside = hi_u(insn) <= current_char && current_char <= lo_u(code[pc + 1])
+                pc = if inside { code[pc + 2].to_u64() } else { pc + 3 }
+            }
+            BC_CHECK_CHARACTER_NOT_IN_RANGE => {
+                let inside = hi_u(insn) <= current_char && current_char <= lo_u(code[pc + 1])
+                pc = if inside { pc + 3 } else { code[pc + 2].to_u64() }
+            }
+            BC_CHECK_BIT_IN_TABLE => {
+                pc = if bit_in_table(current_char, code, pc + 2) { code[pc + 1].to_u64() } else { pc + 6 }
+            }
+            BC_CHECK_CHARACTER_LT => pc = if current_char < hi_u(insn) { code[pc + 1].to_u64() } else { pc + 2 }
+            BC_CHECK_CHARACTER_GT => pc = if current_char > hi_u(insn) { code[pc + 1].to_u64() } else { pc + 2 }
+            BC_IF_REGISTER_LT => {
+                let less = registers[hi_u(insn).to_u64()] < code[pc + 1].to_i32()
+                pc = if less { code[pc + 2].to_u64() } else { pc + 3 }
+            }
+            BC_IF_REGISTER_GE => {
+                let less = registers[hi_u(insn).to_u64()] < code[pc + 1].to_i32()
+                pc = if less { pc + 3 } else { code[pc + 2].to_u64() }
+            }
+            BC_IF_REGISTER_EQ_POS => {
+                pc = if registers[hi_u(insn).to_u64()] == current { code[pc + 1].to_u64() } else { pc + 2 }
+            }
+            BC_CHECK_NOT_BACK_REF
+            | BC_CHECK_NOT_BACK_REF_NO_CASE
+            | BC_CHECK_NOT_BACK_REF_NO_CASE_UNICODE
+            | BC_CHECK_NOT_BACK_REF_BACKWARD
+            | BC_CHECK_NOT_BACK_REF_NO_CASE_BACKWARD
+            | BC_CHECK_NOT_BACK_REF_NO_CASE_UNICODE_BACKWARD => {
+                let start_reg = hi_u(insn).to_u64()
+                let from = registers[start_reg]
+                let len = registers[start_reg + 1] - from
+                current = check_back_ref(insn.to_u8(), subject, from, len, current)
+                if current < 0 {
+                    current = -current - 1
+                    pc = code[pc + 1].to_u64()
+                } else {
+                    pc += 2
+                }
+            }
+            BC_CHECK_AT_START => pc = if current + hi_i(insn) == 0 { code[pc + 1].to_u64() } else { pc + 2 }
+            BC_CHECK_NOT_AT_START => pc = if current + hi_i(insn) == 0 { pc + 2 } else { code[pc + 1].to_u64() }
+            BC_SET_CURRENT_POSITION_FROM_END => {
+                let by = hi_i(insn)
+                if length - current > by {
+                    current = length - by
+                    current_char = unit_at(subject, current - 1)
+                }
+                pc += 1
+            }
+            BC_CHECK_POSITION => {
+                pc = if in_bounds(current + hi_i(insn), length) { pc + 2 } else { code[pc + 1].to_u64() }
+            }
+            BC_CHECK_SPECIAL_CLASS_RANGES => {
+                pc = if in_special_class(current_char, (insn >> 8) & 0xff) { pc + 2 } else { code[pc + 1].to_u64() }
+            }
+            BC_SKIP_UNTIL_CHAR => {
+                let w = code[pc + 1]
+                let bound = code[pc + 2].to_i32()
+                let next = code[pc + 4].to_u64()
+                while in_bounds(current + bound, length) {
+                    current_char = unit_at(subject, current + hi_i(insn))
+                    if hi_u(w) == current_char {
+                        next = code[pc + 3].to_u64()
+                        break
+                    }
+                    current += lo_i(w)
+                }
+                pc = next
+            }
+            BC_SKIP_UNTIL_CHAR_AND => {
+                let w = code[pc + 1]
+                let mask = code[pc + 2]
+                let bound = code[pc + 3].to_i32()
+                let next = code[pc + 5].to_u64()
+                while in_bounds(current + bound, length) {
+                    current_char = unit_at(subject, current + hi_i(insn))
+                    if hi_u(w) == (current_char & mask) {
+                        next = code[pc + 4].to_u64()
+                        break
+                    }
+                    current += lo_i(w)
+                }
+                pc = next
+            }
+            BC_SKIP_UNTIL_BIT_IN_TABLE => {
+                let advance_by = lo_i(code[pc + 1])
+                let bound = code[pc + 6].to_i32()
+                let next = code[pc + 8].to_u64()
+                while in_bounds(current + bound, length) {
+                    current_char = unit_at(subject, current + hi_i(insn))
+                    if bit_in_table(current_char, code, pc + 2) {
+                        next = code[pc + 7].to_u64()
+                        break
+                    }
+                    current += advance_by
+                }
+                pc = next
+            }
+            BC_SKIP_UNTIL_GT_OR_NOT_BIT_IN_TABLE => {
+                let w = code[pc + 1]
+                let bound = code[pc + 6].to_i32()
+                let next = code[pc + 8].to_u64()
+                while in_bounds(current + bound, length) {
+                    current_char = unit_at(subject, current + hi_i(insn))
+                    if current_char > hi_u(w) || !bit_in_table(current_char, code, pc + 2) {
+                        next = code[pc + 7].to_u64()
+                        break
+                    }
+                    current += lo_i(w)
+                }
+                pc = next
+            }
+            BC_SKIP_UNTIL_CHAR_OR_CHAR => {
+                let w = code[pc + 1]
+                let char2 = lo_u(code[pc + 2])
+                let bound = code[pc + 3].to_i32()
+                let next = code[pc + 5].to_u64()
+                while in_bounds(current + bound, length) {
+                    current_char = unit_at(subject, current + hi_i(insn))
+                    if hi_u(w) == current_char || char2 == current_char {
+                        next = code[pc + 4].to_u64()
+                        break
+                    }
+                    current += lo_i(w)
+                }
+                pc = next
+            }
+            BC_SKIP_UNTIL_ONE_OF_MASKED => {
+                let advance_by = lo_i(code[pc + 1])
+                let next = code[pc + 11].to_u64()
+                while in_bounds(current + code[pc + 4].to_i32(), length) {
+                    current_char = load4(subject, current + hi_i(insn))
+                    if code[pc + 2] == (current_char & code[pc + 3]) {
+                        if code[pc + 5] == (current_char & code[pc + 6]) {
+                            next = code[pc + 9].to_u64()
+                            break
+                        }
+                        if code[pc + 7] == (current_char & code[pc + 8]) {
+                            next = code[pc + 10].to_u64()
+                            break
+                        }
+                    }
+                    current += advance_by
+                }
+                pc = next
+            }
+            BC_SKIP_UNTIL_ONE_OF_MASKED_3 => {
+                pc = skip_until_one_of_masked3(code[pc..pc + 23], subject, mut current, mut current_char)
+            }
+            _ => trap<()>("unreachable: regexp bytecode")
+        }
+    }
+}
+
+/// The back reference checks. Returns the new position, or `-current - 1` if the reference doesn't match.
+priv fn check_back_ref<C: CodeUnit + Copy>(bc: u8, subject: [C], from: i32, len: i32, current: i32) -> i32 {
+    if from < 0 || len <= 0 { return current }
+    let backward = bc >= BC_CHECK_NOT_BACK_REF_BACKWARD
+    let at = if backward { current - len } else { current }
+    if at < 0 || at + len > subject.len().to_i32() { return -current - 1 }
+    let equal = match bc {
+        BC_CHECK_NOT_BACK_REF | BC_CHECK_NOT_BACK_REF_BACKWARD => units_equal(subject, from, at, len)
+        _ => {
+            let unicode = bc == BC_CHECK_NOT_BACK_REF_NO_CASE_UNICODE || bc == BC_CHECK_NOT_BACK_REF_NO_CASE_UNICODE_BACKWARD
+            back_ref_matches_no_case(subject, from, at, len, unicode)
+        }
+    }
+    if !equal { return -current - 1 }
+    if backward { at } else { current + len }
+}
+
+/// The handler of `BC_SKIP_UNTIL_ONE_OF_MASKED_3`; `bc` is that bytecode. Returns the next pc. The step names are those
+/// of the bytecodes this one replaces.
+priv fn skip_until_one_of_masked3<C: CodeUnit + Copy>(
+    bc: [u32], subject: [C], mut current: i32, mut current_char: u32
+) -> u64 {
+    let length = subject.len().to_i32()
+    let bc0_cp_offset = hi_i(bc[0])
+    let bc0_advance_by = lo_i(bc[1])
+    let bc3_by = lo_i(bc[11])
+    loop {
+        // bc0: SkipUntilBitInTable
+        while in_bounds(current + bc0_cp_offset, length) {
+            current_char = unit_at(subject, current + bc0_cp_offset)
+            if bit_in_table(current_char, bc, 2) { break }
+            current += bc0_advance_by
+        }
+        // bc1: Load4CurrentChars
+        if !in_bounds(current + bc[6].to_i32(), length) { return bc[7].to_u64() }
+        current_char = load4(subject, current + lo_i(bc[8]))
+        // bc2: AndCheck4Chars jumps to bc4, or falls through to bc3.
+        if bc[9] == (current_char & bc[10]) {
+            // bc4: Load4CurrentChars
+            if in_bounds(current + bc[12].to_i32(), length) {
+                current_char = load4(subject, current + lo_i(bc[13]))
+                // bc5, bc6: AndCheck4Chars, bc7: AndCheckNot4Chars
+                if bc[14] == (current_char & bc[15]) { return bc[16].to_u64() }
+                if bc[17] == (current_char & bc[18]) { return bc[19].to_u64() }
+                if bc[20] == (current_char & bc[21]) { return bc[22].to_u64() }
+            }
+        }
+        // bc3: AdvanceCpAndGoto back to bc0
+        current += bc3_by
+    }
+}
+
+/// `Utils::AdvanceStringIndex`: the position after the character at `index`, or after the code point in unicode mode.
+pub fn advance_string_index<C: CodeUnit + Copy>(subject: [C], index: i32, unicode: bool) -> i32 {
+    let i = index.to_u64()
+    if unicode && i + 1 < subject.len() {
+        if is_lead_surrogate(subject[i].unit()) && is_trail_surrogate(subject[i + 1].unit()) { return index + 2 }
+    }
+    index + 1
+}
+
+/// `IrregexpInterpreter::Match`: fills `output` with as many matches as fit, each taking `registers_per_match`
+/// registers. Returns their number, or the result that stopped the search.
+pub fn interpreter_match<C: CodeUnit + Copy>(
+    code: Bytecode, subject: [C], mut scratch: MatchScratch, mut output: [i32], registers_per_match: i32
+    register_count: i32, start: i32, unicode: bool, backtrack_limit: u32
+) -> (MatchResult, i32) {
+    assert registers_per_match >= 2 && register_count >= registers_per_match
+    let matches = output.len().to_i32() / registers_per_match
+    let position = start
+    let num_matches: i32 = 0
+    while num_matches < matches {
+        let previous_char: u32 = if position != 0 { unit_at(subject, position - 1) } else { '\n' }
+        let result = raw_match(code.words, subject, mut scratch, register_count, position, previous_char, backtrack_limit)
+        match result {
+            .Success => {}
+            .Failure => break
+            _ => return (result, num_matches)
+        }
+        let base = (num_matches * registers_per_match).to_u64()
+        for i in 0..registers_per_match.to_u64() { output[base + i] = scratch.registers[i] }
+        num_matches += 1
+        let next = output[base + 1]
+        if next == output[base] {
+            // Zero-length matches.
+            next = advance_string_index(subject, next, unicode)
+            if next > subject.len().to_i32() { break }
+        }
+        position = next
+    }
+    (if num_matches > 0 { .Success } else { .Failure }, num_matches)
+}

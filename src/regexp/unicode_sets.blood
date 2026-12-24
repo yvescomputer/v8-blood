@@ -1,0 +1,181 @@
+/// Port of V8 src/regexp/special-case.h (CaseFolding), with the parts of ICU's `UnicodeSet` and property lookup that
+/// V8's regexp code calls, over the generated tables in unicode_data.blood.
+namespace v8.regexp
+
+/// Reports a broken invariant or an unported path, then traps.
+@cold
+pub fn trap<T>(what: str) -> T { dbg(what.clone()); assert false; trap<T>(what) }
+
+/// Decodes the generator's varints: groups of 5 bits, low first; bit 5 of a digit says that more follow.
+priv fn decode_varint(s: str, mut at: u64) -> u32 {
+    let v: u32 = 0
+    let shift: u32 = 0
+    loop {
+        let c = s.byte(at).to_u32()
+        at += 1
+        let d = if c == 112 { 44 } else { c - 48 }
+        v |= (d & 31) << shift
+        if d < 32 { break }
+        shift += 5
+    }
+    v
+}
+
+/// Appends the encoded ranges to `out`.
+pub fn decode_ranges(s: str, mut out: Vec<CharacterRange>) {
+    let at: u64 = 0
+    let c: u32 = 0
+    while at < s.len() {
+        let from = c + decode_varint(s, mut at)
+        let to = from + decode_varint(s, mut at)
+        out.push(CharacterRange { from, to })
+        c = to + 1
+    }
+}
+
+/// The strings of a property of strings, as code points.
+pub fn decode_strings(s: str) -> Vec<Vec<u32>> {
+    let out: Vec<Vec<u32>> = []
+    let at: u64 = 0
+    while at < s.len() {
+        let n = decode_varint(s, mut at)
+        let string: Vec<u32> = []
+        for _ in 0..n { string.push(decode_varint(s, mut at)) }
+        out.push(move string)
+    }
+    out
+}
+
+/// The canonical ranges of the general categories in `mask`.
+pub fn general_category_ranges(mask: u64) -> Vec<CharacterRange> {
+    let out: Vec<CharacterRange> = []
+    for i in 0u32..64 {
+        if (mask >> i) & 1 != 0 { decode_ranges(general_category_table(i), mut out) }
+    }
+    sort_and_merge(mut out)
+    out
+}
+
+/// Sorts by start and merges; for lists made of several sorted runs, where V8's insertion sort would be quadratic.
+pub fn sort_and_merge(mut list: Vec<CharacterRange>) {
+    if ranges_is_canonical(list) { return }
+    list.sort_by({ (a: CharacterRange, b: CharacterRange) -> Ordering => a.from.cmp(b.from) })
+    let w: u64 = 0
+    for i in 1..list.len() {
+        let r = list[i]
+        if r.from <= list[w].to + 1 {
+            if r.to > list[w].to { list[w].to = r.to }
+        } else {
+            w += 1
+            list[w] = r
+        }
+    }
+    list.truncate(w + 1)
+}
+
+/// Whether canonical `ranges` hold `c`.
+pub fn ranges_contain(ranges: [CharacterRange], c: u32) -> bool {
+    let lo: u64 = 0
+    let hi = ranges.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if c > ranges[mid].to { lo = mid + 1 } else if c < ranges[mid].from { hi = mid } else { return true }
+    }
+    false
+}
+
+/// Index of `x` in ascending `xs`, or `xs.len()`.
+priv fn index_in(xs: [u32], x: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = xs.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if xs[mid] < x { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < xs.len() && xs[lo] == x { lo } else { xs.len() }
+}
+
+/// Whether `c` is in a flat table of ascending inclusive `from, to` pairs.
+priv fn in_pairs(pairs: [u32], c: u32) -> bool {
+    let lo: u64 = 0
+    let hi = pairs.len() / 2
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if c > pairs[mid * 2 + 1] { lo = mid + 1 } else if c < pairs[mid * 2] { hi = mid } else { return true }
+    }
+    false
+}
+
+/// `u_foldCase(c, U_FOLD_CASE_DEFAULT)`: simple case folding.
+pub fn fold_case(c: u32) -> u32 {
+    if c < 0x80 { return if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+    let i = index_in(FOLD_FROM, c)
+    if i == FOLD_FROM.len() { c } else { FOLD_TO[i] }
+}
+
+/// Whether `c` must match only itself without /u and /v.
+pub fn in_ignore_set(c: u32) -> bool { c >= 0x80 && in_pairs(IGNORE_SET, c) }
+
+/// `CaseFolding::EquivalenceKey`
+pub fn equivalence_key(c: u32, unicode: bool) -> u32 {
+    if !unicode && in_ignore_set(c) { return c }
+    fold_case(c)
+}
+
+/// `CaseFolding::HasSupplementaryEquivalents`
+pub fn has_supplementary_equivalents(c: u32) -> bool { in_pairs(SUPPLEMENTARY_EQUIVALENTS_SET, c) }
+
+/// The simple case closure of one character: the members of its class ascending, or only `c`.
+pub fn case_closure(c: u32) -> Vec<u32> {
+    let k = index_in(CASE_CLASS_KEYS, fold_case(c))
+    if k == CASE_CLASS_KEYS.len() { return [c] }
+    let out: Vec<u32> = []
+    for i in CASE_CLASS_STARTS[k]..CASE_CLASS_STARTS[k + 1] { out.push(CASE_CLASS_MEMBERS[i.to_u64()]) }
+    out
+}
+
+/// `UnicodeSet::closeOver(USET_SIMPLE_CASE_INSENSITIVE)`; `set` must be canonical and stays so.
+pub fn close_over_simple(mut set: Vec<CharacterRange>) {
+    if set.len() == 0 { return }
+    if set.len() == 1 && set[0].is_everything(MAX_CODE_POINT) { return }
+    let added: Vec<CharacterRange> = []
+    if set.len() == 1 && set[0].is_singleton() {
+        for m in case_closure(set[0].from) { added.push(CharacterRange.singleton(m)) }
+    } else {
+        for k in 0..CASE_CLASS_KEYS.len() {
+            let start = CASE_CLASS_STARTS[k].to_u64()
+            let end = CASE_CLASS_STARTS[k + 1].to_u64()
+            let inside: u64 = 0
+            for i in start..end { if ranges_contain(set, CASE_CLASS_MEMBERS[i]) { inside += 1 } }
+            if inside == 0 || inside == end - start { continue }
+            for i in start..end { added.push(CharacterRange.singleton(CASE_CLASS_MEMBERS[i])) }
+        }
+    }
+    if added.len() == 0 { return }
+    for r in added { set.push(r) }
+    sort_and_merge(mut set)
+}
+
+/// `CaseFolding::CloseOver`; `set` must be canonical and stays so. Non-unicode sets hold UTF-16 code units only.
+pub fn case_folding_close_over(mut set: Vec<CharacterRange>, unicode: bool) {
+    if unicode {
+        close_over_simple(mut set)
+        return
+    }
+    let ignore: Vec<CharacterRange> = []
+    let i: u64 = 0
+    while i < IGNORE_SET.len() {
+        ignore.push(CharacterRange { from: IGNORE_SET[i], to: IGNORE_SET[i + 1] })
+        i += 2
+    }
+    // Ignored characters neither contribute nor acquire equivalents, but stay if they were present.
+    let ignored = ranges_intersect(set, ignore)
+    let rest = ranges_subtract(set, ignore)
+    close_over_simple(mut rest)
+    let closed = ranges_subtract(rest, ignore)
+    set.clear()
+    for r in closed { if r.from < 0x10000 { set.push(CharacterRange { from: r.from, to: std.num.min(r.to, 0xffff) }) } }
+    if ignored.len() == 0 { return }
+    for r in ignored { set.push(r) }
+    sort_and_merge(mut set)
+}

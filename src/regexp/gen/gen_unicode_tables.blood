@@ -1,0 +1,468 @@
+/// Port of V8 src/regexp/gen-regexp-special-case.cc, plus the Unicode property data V8 takes from ICU.
+///
+/// Reads ICU's preparsed UCD (`ppucd.txt`, `emoji-sequences.txt`, `emoji-zwj-sequences.txt`) from the directory given
+/// as the first argument and writes `src/regexp/unicode_data.blood` to standard output:
+///
+///     blood run v8.regexp.gen.main -- .../icu/source/data/unidata > src/regexp/unicode_data.blood
+namespace v8.regexp.gen
+
+const N: u64 = 0x110000
+
+/// The binary properties ECMA-262 allows (`IsSupportedBinaryProperty` in regexp-parser.cc), by short UCD name.
+fn is_supported_binary(name: str) -> bool {
+    match name {
+        "Alpha" | "AHex" | "Bidi_C" | "Bidi_M" | "CI" | "Cased" | "CWCF" | "CWCM" | "CWL" | "CWKCF" | "CWT" | "CWU" => true
+        "Dash" | "DI" | "Dep" | "Dia" | "Emoji" | "EComp" | "EBase" | "EMod" | "EPres" | "ExtPict" | "Ext" => true
+        "Gr_Base" | "Gr_Ext" | "Hex" | "IDC" | "IDS" | "Ideo" | "IDSB" | "IDST" | "Join_C" | "LOE" | "Lower" => true
+        "Math" | "NChar" | "Pat_Syn" | "Pat_WS" | "QMark" | "Radical" | "RI" | "STerm" | "SD" | "Term" => true
+        "UIdeo" | "Upper" | "VS" | "WSpace" | "XIDC" | "XIDS" => true
+        _ => false
+    }
+}
+
+struct Named { short: str, names: Vec<str> }
+
+struct Props { gc: u8, sc: u8, scx: u32, bin: u64 }
+
+struct Ucd {
+    gc_names: Vec<Named>
+    sc_names: Vec<Named>
+    bin_names: Vec<Named>
+    gc: Vec<u8>
+    sc: Vec<u8>
+    /// 0: the script itself; otherwise 1 + index in `scx_sets`
+    scx: Vec<u32>
+    scx_sets: Vec<Vec<u8>>
+    bin: Vec<u64>
+    /// Simple case folding; the identity where the UCD has none
+    scf: Vec<u32>
+    /// Full uppercase if it is one code point, `N` if it is several
+    upper: Vec<u32>
+}
+
+fn index_of(xs: Vec<Named>, short: str) -> u64 {
+    for i in 0..xs.len() { if xs[i].short == short { return i } }
+    0xffff
+}
+
+fn hex(s: str) -> u64 {
+    let v: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i).to_u64()
+        v = v * 16 + if c <= '9' { c - '0' } else { c - 'A' + 10 }
+    }
+    v
+}
+
+fn range_of(s: str) -> (u64, u64) {
+    let parts = s.trim().split("..")
+    if parts.len() == 1 { let v = hex(parts[0]); return (v, v) }
+    (hex(parts[0]), hex(parts[1]))
+}
+
+/// Applies one `name=value`, `Name` or `-Name` field to `p`. Case mappings go to `u` directly, for `lo` only.
+fn apply(mut u: Ucd, mut p: Props, field: str, lo: u64, is_cp: bool) {
+    if field.contains("=") {
+        let kv = field.split("=")
+        let k = kv[0]
+        let v = kv[1]
+        if k == "gc" { p.gc = index_of(u.gc_names, v).to_u8() }
+        if k == "sc" { p.sc = index_of(u.sc_names, v).to_u8() }
+        if k == "scx" {
+            if v == "<script>" { p.scx = 0 } else {
+                let set: Vec<u8> = []
+                for s in v.split(" ") { set.push(index_of(u.sc_names, s).to_u8()) }
+                u.scx_sets.push(move set)
+                p.scx = u.scx_sets.len().to_u32()
+            }
+        }
+        if is_cp && !v.starts_with("<") {
+            if k == "scf" { u.scf[lo] = hex(v).to_u32() }
+            if k == "suc" && u.upper[lo] != N.to_u32() { u.upper[lo] = hex(v).to_u32() }
+            if k == "uc" { u.upper[lo] = if v.contains(" ") { N.to_u32() } else { hex(v).to_u32() } }
+        }
+        return
+    }
+    let off = field.starts_with("-")
+    let i = index_of(u.bin_names, if off { field[1..field.len()].clone() } else { field.clone() })
+    if i == 0xffff { return }
+    if off { p.bin &= ~(1u64 << i) } else { p.bin |= 1u64 << i }
+}
+
+fn store(mut u: Ucd, p: Props, lo: u64, hi: u64) {
+    for c in lo..=hi {
+        u.gc[c] = p.gc
+        u.sc[c] = p.sc
+        u.scx[c] = p.scx
+        u.bin[c] = p.bin
+    }
+}
+
+fn parse_ppucd(text: str) -> Ucd {
+    let u = Ucd {
+        gc_names: [], sc_names: [], bin_names: [], scx_sets: []
+        gc: Vec.filled(N, 0u8), sc: Vec.filled(N, 0u8), scx: Vec.filled(N, 0u32), bin: Vec.filled(N, 0u64)
+        scf: Vec.with_capacity(N), upper: Vec.with_capacity(N)
+    }
+    for i in 0..N { u.scf.push(i.to_u32()); u.upper.push(i.to_u32()) }
+    let defaults = Props { gc: 0, sc: 0, scx: 0, bin: 0 }
+    let block = Props { gc: 0, sc: 0, scx: 0, bin: 0 }
+    let block_lo: u64 = 1
+    let block_hi: u64 = 0
+    for line in text.lines() {
+        if line.is_empty() || line.starts_with("#") { continue }
+        let f = line.split(";")
+        let kind = f[0]
+        if kind == "property" && f[1] == "Binary" && is_supported_binary(f[2]) {
+            let names: Vec<str> = []
+            for i in 2..f.len() { names.push(f[i].clone()) }
+            u.bin_names.push(Named { short: f[2].clone(), names: move names })
+        }
+        if kind == "value" && (f[1] == "gc" || f[1] == "sc") {
+            let names: Vec<str> = []
+            for i in 2..f.len() { names.push(f[i].clone()) }
+            let n = Named { short: f[2].clone(), names: move names }
+            if f[1] == "gc" { u.gc_names.push(move n) } else { u.sc_names.push(move n) }
+        }
+        if !(kind == "defaults" || kind == "block" || kind == "cp" || kind == "unassigned") { continue }
+        let r = range_of(f[1])
+        let in_block = block_lo <= r.0 && r.1 <= block_hi
+        let from_block = kind == "cp" && in_block
+        let base = if from_block { block } else { defaults }
+        let p = Props { gc: base.gc, sc: base.sc, scx: base.scx, bin: base.bin }
+        for i in 2..f.len() { apply(mut u, mut p, f[i], r.0, kind == "cp") }
+        store(mut u, p, r.0, r.1)
+        if kind == "defaults" { defaults = Props { gc: p.gc, sc: p.sc, scx: p.scx, bin: p.bin } }
+        if kind == "block" {
+            block = Props { gc: p.gc, sc: p.sc, scx: p.scx, bin: p.bin }
+            block_lo = r.0
+            block_hi = r.1
+        }
+    }
+    u
+}
+
+fn push_digit(mut out: str, d: u64) {
+    let c = if d + 48 == 92 { 112 } else { d + 48 }
+    out.push(std.text.from_utf8([c.to_u8()]) ?? "?")
+}
+
+/// Little-endian groups of 5 bits; bit 5 of a digit says that more follow. See `decode_varint` in unicode_sets.blood.
+fn push_varint(mut out: str, v: u64) {
+    let x = v
+    while x >= 32 {
+        push_digit(mut out, (x & 31) | 32)
+        x >>= 5
+    }
+    push_digit(mut out, x)
+}
+
+fn encode_ranges(member: Vec<bool>) -> str {
+    let out = ""
+    let prev: u64 = 0
+    let c: u64 = 0
+    while c < N {
+        if !member[c] { c += 1; continue }
+        let start = c
+        while c < N && member[c] { c += 1 }
+        push_varint(mut out, start - prev)
+        push_varint(mut out, c - start - 1)
+        prev = c
+    }
+    out
+}
+
+fn u32_table(name: str, xs: Vec<u32>) -> str {
+    let out = "pub const $name: [u32; ${xs.len()}] = ["
+    for i in 0..xs.len() {
+        if i % 16 == 0 { out.push("\n    ") }
+        let x = xs[i]
+        out.push(if i % 16 == 15 || i + 1 == xs.len() { "$x," } else { "$x, " })
+    }
+    out.push("\n]\n\n")
+    out
+}
+
+fn ranges_table(name: str, member: Vec<bool>) -> str {
+    let xs: Vec<u32> = []
+    let c: u64 = 0
+    while c < N {
+        if !member[c] { c += 1; continue }
+        xs.push(c.to_u32())
+        while c < N && member[c] { c += 1 }
+        xs.push((c - 1).to_u32())
+    }
+    u32_table(name, xs)
+}
+
+/// `match name { "short" | "long" => value, .. }`, leaving out entries whose set is empty (ICU finds them, and V8 then
+/// fails on the empty set).
+fn names_match(fn_name: str, doc: str, names: Vec<Named>, values: Vec<str>, keep: Vec<bool>, none: str, ty: str) -> str {
+    let out = "$doc\npub fn $fn_name(name: str) -> $ty {\n    match name {\n"
+    for i in 0..names.len() {
+        if !keep[i] { continue }
+        let pats: Vec<str> = []
+        for n in names[i].names {
+            if n.is_empty() { continue }
+            let q = "\"$n\""
+            let seen = false
+            for p in pats { if p == q { seen = true } }
+            if !seen { pats.push(move q) }
+        }
+        out.push("        ${std.text.join(pats, " | ")} => ${values[i]}\n")
+    }
+    out.push("        _ => $none\n    }\n}\n\n")
+    out
+}
+
+fn table_fn(fn_name: str, doc: str, tables: Vec<str>, keep: Vec<bool>) -> str {
+    let out = "$doc\npub fn $fn_name(id: u32) -> str {\n    match id {\n"
+    for i in 0..tables.len() {
+        if keep[i] { out.push("        $i => \"${tables[i]}\"\n") }
+    }
+    out.push("        _ => \"\"\n    }\n}\n\n")
+    out
+}
+
+/// `Canonicalize` of gen-regexp-special-case.cc.
+fn canonicalize(u: Ucd, ch: u64) -> u64 {
+    let cu = u.upper[ch].to_u64()
+    if cu > 0xffff { return ch }
+    if ch >= 128 && cu < 128 { return ch }
+    cu
+}
+
+/// The simple case closure classes: `(fold target, members)` for every class with more than one member.
+fn case_classes(u: Ucd) -> Vec<Vec<u32>> {
+    let by_target: Vec<Vec<u32>> = []
+    let slot: Vec<u32> = Vec.filled(N, 0u32)
+    for c in 0..N {
+        let t = u.scf[c].to_u64()
+        if t == c { continue }
+        if slot[t] == 0 {
+            by_target.push([t.to_u32()])
+            slot[t] = by_target.len().to_u32()
+        }
+        by_target[slot[t].to_u64() - 1].push(c.to_u32())
+    }
+    for cls in mut by_target { cls.sort() }
+    by_target.sort_by({ (a: Vec<u32>, b: Vec<u32>) -> Ordering => u.scf[a[0].to_u64()].cmp(u.scf[b[0].to_u64()]) })
+    by_target
+}
+
+/// `PrintSpecial`: IgnoreSet and SupplementaryEquivalentsSet, with V8's check that no Unicode class holds two
+/// non-trivial JS classes.
+fn special_sets(u: Ucd, classes: Vec<Vec<u32>>) -> str {
+    let ignore = Vec.filled(N, false)
+    let special_add = Vec.filled(N, false)
+    let supplementary = Vec.filled(N, false)
+    for cls in classes {
+        for x in cls {
+            let i = x.to_u64()
+            if i >= 0x10000 { continue }
+            let canonical = canonicalize(u, i)
+            let matching = false
+            let non_matching = false
+            for y in cls {
+                if y >= 0x10000 { supplementary[i] = true; continue }
+                if y == x { continue }
+                if canonicalize(u, y.to_u64()) == canonical { matching = true } else { non_matching = true }
+            }
+            if non_matching {
+                if matching { special_add[i] = true } else { ignore[i] = true }
+            }
+        }
+    }
+    for cls in classes {
+        for x in cls {
+            if x >= 0x10000 || !special_add[x.to_u64()] { continue }
+            for y in cls {
+                if y >= 0x10000 || ignore[y.to_u64()] { continue }
+                if canonicalize(u, x.to_u64()) != canonicalize(u, y.to_u64()) { v8.regexp.trap<()>("two JS classes in one Unicode class") }
+            }
+        }
+    }
+    let out = "/// `CaseFolding::IgnoreSet`, as inclusive ranges.\n"
+    out.push(ranges_table("IGNORE_SET", ignore))
+    out.push("/// `CaseFolding::SupplementaryEquivalentsSet`, as inclusive ranges.\n")
+    out.push(ranges_table("SUPPLEMENTARY_EQUIVALENTS_SET", supplementary))
+    out
+}
+
+struct Emoji { name: str, singles: Vec<bool>, strings: Vec<Vec<u32>> }
+
+fn parse_emoji(mut props: Vec<Emoji>, text: str) {
+    for line in text.lines() {
+        if line.is_empty() || line.starts_with("#") { continue }
+        let f = line.split("#")[0].split(";")
+        let name = f[1].trim().clone()
+        let at: u64 = props.len()
+        for i in 0..props.len() { if props[i].name == name { at = i } }
+        if at == props.len() { props.push(Emoji { name: move name, singles: Vec.filled(N, false), strings: [] }) }
+        let cps = f[0].trim().split(" ")
+        if cps.len() == 1 {
+            let r = range_of(cps[0])
+            for c in r.0..=r.1 { props[at].singles[c] = true }
+        } else {
+            props[at].strings.push([hex(c).to_u32() for c in cps])
+        }
+    }
+}
+
+fn generate(ppucd: str, sequences: str, zwj: str) -> str {
+    let u = parse_ppucd(ppucd)
+    let out = "/// Generated by src/regexp/gen/gen_unicode_tables.blood from ICU's preparsed UCD 17.0 (ppucd.txt,\n"
+    out.push("/// emoji-sequences.txt, emoji-zwj-sequences.txt). Do not edit.\n///\n")
+    out.push("/// Data derived from the Unicode Character Database, Copyright (C) 1991 and later: Unicode, Inc. and others.\n")
+    out.push("/// License & terms of use: http://www.unicode.org/copyright.html\nnamespace v8.regexp\n\n")
+    out.push("pub const UNICODE_VERSION: str = \"17.0.0\"\n\n")
+
+    // General categories: one table for each leaf, and a mask for each name.
+    let tables: Vec<str> = []
+    let keep: Vec<bool> = []
+    let masks: Vec<str> = []
+    for i in 0..u.gc_names.len() {
+        let m = Vec.filled(N, false)
+        let any = false
+        for c in 0..N { if u.gc[c].to_u64() == i { m[c] = true; any = true } }
+        tables.push(encode_ranges(m))
+        keep.push(any)
+    }
+    for i in 0..u.gc_names.len() {
+        let mask: u64 = 0
+        let s = u.gc_names[i].short.clone()
+        for j in 0..u.gc_names.len() {
+            let leaf = u.gc_names[j].short.clone()
+            if !keep[j] { continue }
+            let hit = leaf == s || (s.len() == 1 && leaf.starts_with(s)) || (s == "LC" && (leaf == "Lu" || leaf == "Ll" || leaf == "Lt"))
+            if hit { mask |= 1u64 << j }
+        }
+        masks.push("$mask")
+    }
+    let all = Vec.filled(u.gc_names.len(), true)
+    out.push(names_match("general_category_mask", "/// The set of general category ids (bits) a value name stands for, or 0.", u.gc_names, masks, all, "0", "u64"))
+    out.push(table_fn("general_category_table", "/// Encoded ranges of a general category.", tables, keep))
+
+    // Scripts and script extensions. A code point with a Script_Extensions list belongs to exactly the listed scripts.
+    let sc_tables: Vec<str> = []
+    let scx_tables: Vec<str> = []
+    let sc_keep: Vec<bool> = []
+    let scx_keep: Vec<bool> = []
+    let ids: Vec<str> = []
+    let in_set: Vec<Vec<bool>> = []
+    for s in u.scx_sets {
+        let row = Vec.filled(256, false)
+        for x in s { row[x.to_u64()] = true }
+        in_set.push(move row)
+    }
+    for i in 0..u.sc_names.len() {
+        let m = Vec.filled(N, false)
+        let x = Vec.filled(N, false)
+        let any = false
+        let anyx = false
+        for c in 0..N {
+            let own = u.sc[c].to_u64() == i
+            if own { m[c] = true; any = true }
+            let e = u.scx[c].to_u64()
+            if if e == 0 { own } else { in_set[e - 1][i] } { x[c] = true; anyx = true }
+        }
+        sc_tables.push(encode_ranges(m))
+        scx_tables.push(encode_ranges(x))
+        sc_keep.push(any)
+        scx_keep.push(anyx)
+        ids.push("$i")
+    }
+    let named = Vec.filled(u.sc_names.len(), true)
+    out.push(names_match("script_id", "/// The id of a script value name, or 0xffffffff.", u.sc_names, ids, named, "0xffffffff", "u32"))
+    out.push(table_fn("script_table", "/// Encoded ranges of a script; empty if it has no characters.", sc_tables, sc_keep))
+    out.push(table_fn("script_extensions_table", "/// Encoded ranges of a script by Script_Extensions; empty if it has no characters.", scx_tables, scx_keep))
+
+    // Binary properties.
+    let bin_tables: Vec<str> = []
+    let bin_ids: Vec<str> = []
+    for i in 0..u.bin_names.len() {
+        let m = Vec.filled(N, false)
+        for c in 0..N { if (u.bin[c] >> i) & 1 != 0 { m[c] = true } }
+        bin_tables.push(encode_ranges(m))
+        bin_ids.push("$i")
+    }
+    let every = Vec.filled(u.bin_names.len(), true)
+    out.push(names_match("binary_property_id", "/// The id of a binary property ECMA-262 supports, or 0xffffffff.", u.bin_names, bin_ids, every, "0xffffffff", "u32"))
+    out.push(table_fn("binary_property_table", "/// Encoded ranges of a binary property.", bin_tables, every))
+    for i in 0..u.bin_names.len() {
+        if u.bin_names[i].short == "IDS" { out.push("pub const PROPERTY_ID_START: u32 = $i\n") }
+        if u.bin_names[i].short == "IDC" { out.push("pub const PROPERTY_ID_CONTINUE: u32 = $i\n\n") }
+    }
+
+    // Properties of strings. RGI_Emoji is the union of the others.
+    let props: Vec<Emoji> = []
+    parse_emoji(mut props, sequences)
+    parse_emoji(mut props, zwj)
+    let union = Emoji { name: "RGI_Emoji", singles: Vec.filled(N, false), strings: [] }
+    for p in props {
+        for c in 0..N { if p.singles[c] { union.singles[c] = true } }
+        for x in p.strings { union.strings.push(x.clone()) }
+    }
+    props.push(move union)
+    let str_ids = "/// The id of a property of strings (allowed with /v only), or 0xffffffff.\npub fn string_property_id(name: str) -> u32 {\n    match name {\n"
+    let str_singles: Vec<str> = []
+    let str_strings: Vec<str> = []
+    let str_keep: Vec<bool> = []
+    for i in 0..props.len() {
+        str_ids.push("        \"${props[i].name}\" => $i\n")
+        str_singles.push(encode_ranges(props[i].singles))
+        // In the order of `CharacterClassStringLess`, so that the parser only has to append.
+        props[i].strings.sort_by({ (a: Vec<u32>, b: Vec<u32>) -> std.Ordering =>
+            if v8.regexp.class_string_less(a, b) { .Less } else if v8.regexp.class_string_less(b, a) { .Greater } else { .Equal }
+        })
+        let encoded = ""
+        for x in props[i].strings {
+            push_varint(mut encoded, x.len())
+            for c in x { push_varint(mut encoded, c.to_u64()) }
+        }
+        str_strings.push(move encoded)
+        str_keep.push(true)
+    }
+    str_ids.push("        _ => 0xffffffff\n    }\n}\n\n")
+    out.push(str_ids)
+    out.push(table_fn("string_property_table", "/// Encoded ranges of the single code points of a property of strings.", str_singles, str_keep))
+    out.push(table_fn("string_property_strings", "/// The strings of a property of strings: a length and that many code points, each as a varint.", str_strings, str_keep))
+
+    // Case folding.
+    let from: Vec<u32> = []
+    let to: Vec<u32> = []
+    for c in 0..N {
+        if u.scf[c].to_u64() != c { from.push(c.to_u32()); to.push(u.scf[c]) }
+    }
+    out.push("/// Simple case folding: `FOLD_TO[i]` is the folding of `FOLD_FROM[i]`; ascending.\n")
+    out.push(u32_table("FOLD_FROM", from))
+    out.push(u32_table("FOLD_TO", to))
+    let classes = case_classes(u)
+    let keys: Vec<u32> = []
+    let starts: Vec<u32> = []
+    let members: Vec<u32> = []
+    for cls in classes {
+        keys.push(u.scf[cls[0].to_u64()])
+        starts.push(members.len().to_u32())
+        for m in cls { members.push(m) }
+    }
+    starts.push(members.len().to_u32())
+    out.push("/// Simple case closure: class `i` has fold target `CASE_CLASS_KEYS[i]` (ascending) and the members\n")
+    out.push("/// `CASE_CLASS_MEMBERS[CASE_CLASS_STARTS[i]..CASE_CLASS_STARTS[i + 1]]`.\n")
+    out.push(u32_table("CASE_CLASS_KEYS", keys))
+    out.push(u32_table("CASE_CLASS_STARTS", starts))
+    out.push(u32_table("CASE_CLASS_MEMBERS", members))
+    out.push(special_sets(u, classes))
+    out
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let dir = std.os.args()[0].clone()
+        let ppucd = std.sys.Fs.read_text("$dir/ppucd.txt")?
+        let sequences = std.sys.Fs.read_text("$dir/emoji-sequences.txt")?
+        let zwj = std.sys.Fs.read_text("$dir/emoji-zwj-sequences.txt")?
+        std.sys.Stdio.write_out(generate(ppucd, sequences, zwj))?
+    }
+    0
+}

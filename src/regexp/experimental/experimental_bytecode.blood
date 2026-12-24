@@ -1,0 +1,141 @@
+/// Port of V8 src/regexp/experimental/experimental-bytecode.h, src/regexp/experimental/experimental-bytecode.cc
+///
+/// The bytecode of the linear engine describes a nondeterministic automaton. Threads run it in lockstep over the
+/// subject; each has a program counter, registers and a priority. `Fork` starts a thread at the payload's pc with a
+/// lower priority than the forking thread, which goes on with the next instruction. Matches of threads with a higher
+/// priority win, which makes the result the one a backtracking engine finds.
+namespace v8.regexp
+
+@derive(Copy, Eq)
+pub enum NfaOp {
+    /// Ends the thread and reports a match at the current position.
+    Accept
+    /// Payload: `AssertionType` as a number
+    Assertion
+    ClearRegister
+    /// Payload: `min | max << 16`, both inclusive. An empty range fails.
+    ConsumeRange
+    /// The next `payload` instructions are ranges; one of them has to contain the character.
+    RangeCount
+    Fork
+    Jmp
+    SetRegisterToCp
+    SetQuantifierToClock
+    FilterQuantifier
+    FilterGroup
+    FilterLookaround
+    FilterChild
+    BeginLoop
+    EndLoop
+    /// Payload: see `nfa_lookaround`
+    StartLookaround
+    EndLookaround
+    WriteLookaroundTable
+    /// Payload: see `nfa_lookaround`
+    ReadLookaroundTable
+}
+
+@derive(Copy, Eq)
+pub struct NfaInstruction { op: NfaOp, payload: u32 = 0 }
+
+pub fn NfaInstruction.range_min(i: NfaInstruction) -> u32 { i.payload & 0xffff }
+pub fn NfaInstruction.range_max(i: NfaInstruction) -> u32 { i.payload >> 16 }
+
+/// `LookaroundPayload`: bit 0 is set if positive, bit 1 if a lookbehind; the rest is the index.
+pub fn nfa_lookaround(index: u32, is_positive: bool, t: LookaroundType) -> u32 {
+    index << 2 | (if t is .Lookbehind { 2u32 } else { 0 }) | (if is_positive { 1u32 } else { 0 })
+}
+pub fn NfaInstruction.lookaround_index(i: NfaInstruction) -> u32 { i.payload >> 2 }
+pub fn NfaInstruction.lookaround_is_positive(i: NfaInstruction) -> bool { i.payload & 1 != 0 }
+pub fn NfaInstruction.lookaround_type(i: NfaInstruction) -> LookaroundType {
+    if i.payload & 2 != 0 { .Lookbehind } else { .Lookahead }
+}
+
+/// `IsFilter`
+pub fn NfaOp.is_filter(op: NfaOp) -> bool { op is .FilterGroup | .FilterQuantifier | .FilterChild }
+
+pub fn assertion_code(t: AssertionType) -> u32 {
+    match t {
+        .StartOfLine => 0
+        .StartOfInput => 1
+        .EndOfLine => 2
+        .EndOfInput => 3
+        .EndOfBuffer => trap<u32>("unreachable: \\Z needs a unicode flag")
+        .Boundary => 4
+        .NonBoundary => 5
+    }
+}
+const ASSERTION_NAMES: [str; 6] = [
+    "START_OF_LINE", "START_OF_INPUT", "END_OF_LINE", "END_OF_INPUT", "BOUNDARY", "NON_BOUNDARY"
+]
+
+/// Prints a character as itself if it is printable ASCII and in hexadecimal otherwise.
+priv fn push_ascii_or_hex(mut out: str, c: u32) {
+    if c >= 0x20 && c < 0x7f { out.push_char(std.text.Char(c)) } else { out.push("0x${hex_digits(c)}") }
+}
+
+pub fn hex_digits(c: u32) -> str {
+    let out = ""
+    let shift: u32 = 28
+    loop {
+        let d = (c >> shift) & 15
+        if d != 0 || shift == 0 || out.len() > 0 { out.push_char(std.text.Char(if d < 10 { d + 48 } else { d + 87 })) }
+        if shift == 0 { return out }
+        shift -= 4
+    }
+}
+
+/// `operator<<(std::ostream&, const Instruction&)`
+pub fn NfaInstruction.show(i: NfaInstruction, mut out: str) {
+    match i.op {
+        .Accept => out.push("ACCEPT")
+        .Assertion => out.push("ASSERTION ${ASSERTION_NAMES[i.payload.to_u64()]}")
+        .ClearRegister => out.push("CLEAR_REGISTER ${i.payload}")
+        .ConsumeRange => {
+            out.push("CONSUME_RANGE [")
+            push_ascii_or_hex(mut out, i.range_min())
+            out.push(", ")
+            push_ascii_or_hex(mut out, i.range_max())
+            out.push("]")
+        }
+        .RangeCount => out.push("RANGE_COUNT ${i.payload}")
+        .Fork => out.push("FORK ${i.payload}")
+        .Jmp => out.push("JMP ${i.payload}")
+        .SetRegisterToCp => out.push("SET_REGISTER_TO_CP ${i.payload}")
+        .SetQuantifierToClock => out.push("SET_QUANTIFIER_TO_CLOCK ${i.payload}")
+        .FilterQuantifier => out.push("FILTER_QUANTIFIER ${i.payload}")
+        .FilterGroup => out.push("FILTER_GROUP ${i.payload}")
+        .FilterLookaround => out.push("FILTER_LOOKAROUND ${i.payload}")
+        .FilterChild => out.push("FILTER_CHILD ${i.payload}")
+        .BeginLoop => out.push("BEGIN_LOOP")
+        .EndLoop => out.push("END_LOOP")
+        .StartLookaround | .ReadLookaroundTable => {
+            out.push(if i.op is .StartLookaround { "START_LOOKAROUND " } else { "READ_LOOKAROUND_TABLE " })
+            let direction = if i.lookaround_type() is .Lookahead { "ahead" } else { "behind" }
+            let sign = if i.lookaround_is_positive() { "positive" } else { "negative" }
+            out.push("${i.lookaround_index()} ($direction, $sign)")
+        }
+        .EndLookaround => out.push("END_LOOKAROUND")
+        .WriteLookaroundTable => out.push("WRITE_LOOKAROUND_TABLE ${i.payload}")
+    }
+}
+
+/// `operator<<(std::ostream&, base::Vector<const Instruction>)`: one numbered line per instruction.
+pub fn show_nfa_code(code: [NfaInstruction]) -> str {
+    let width: u64 = 1
+    let limit: u64 = 10
+    while limit < code.len() {
+        width += 1
+        limit *= 10
+    }
+    let out = ""
+    for i in 0..code.len() {
+        let n = "$i"
+        for _ in n.len()..width { out.push("0") }
+        out.push(n)
+        out.push(": ")
+        code[i].show(mut out)
+        out.push("\n")
+    }
+    out
+}

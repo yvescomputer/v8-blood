@@ -1,0 +1,601 @@
+/// Port of V8 src/regexp/regexp-compiler.cc (ChoiceNode, LoopChoiceNode, ActionNode, BackReferenceNode and
+/// UnanchoredAdvanceNode emission)
+///
+/// V8's regexp-compiler.cc draws the flow graph of a choice: quick checks jump to a continuation that does the slow
+/// check, and fall through to the next alternative when they fail, which is the common case.
+namespace v8.regexp
+
+/// `AlternativeGeneration`: how an alternative is being code generated.
+@derive(Copy)
+priv struct AlternativeGeneration {
+    possible_success: u32
+    expects_preload: bool = false
+    after: u32
+    quick_check_details: QuickCheckDetails = QuickCheckDetails {}
+}
+
+@derive(Copy)
+priv struct PreloadState {
+    preload_is_current: bool = false
+    preload_has_checked_bounds: bool = false
+    preload_characters: i32 = 0
+    /// -1: not yet initialized
+    eats_at_least: i32 = -1
+}
+
+/// `ChoiceNode::CalculatePreloadCharacters`
+priv fn preload_characters_for<M: Masm>(c: Compiler, m: M, eats_at_least: i32) -> i32 {
+    let preload = std.num.min(4, eats_at_least)
+    if !m.base().can_read_unaligned { return std.num.min(preload, 1) }
+    // There is no instruction to load 3 characters, and loading 4 could read beyond the end of the string.
+    if c.one_byte { if preload == 3 { 2 } else { preload } } else { std.num.min(preload, 2) }
+}
+
+/// `ChoiceNode::SetUpPreLoad`
+priv fn set_up_preload<M: Masm>(c: Compiler, m: M, n: u32, t: Trace, mut state: PreloadState) {
+    if state.eats_at_least == -1 { state.eats_at_least = c.eats_at_least(n, t.at_start is .False) }
+    state.preload_characters = preload_characters_for(c, m, state.eats_at_least)
+    state.preload_is_current = t.characters_preloaded == state.preload_characters
+    state.preload_has_checked_bounds = state.preload_is_current
+}
+
+/// `ChoiceNode::GenerateGuard`
+priv fn generate_guard<M: Masm>(mut m: M, alt: GuardedAlternative, t: Trace) {
+    if !alt.has_guard { return }
+    match alt.guard.op {
+        .Lt => m.if_register_ge(alt.guard.reg, alt.guard.value, t.backtrack)
+        .Geq => m.if_register_lt(alt.guard.reg, alt.guard.value, t.backtrack)
+    }
+}
+
+/// `LoopChoiceNode::Emit`
+pub fn emit_loop_choice<M: Masm>(mut c: Compiler, mut m: M, n: u32, t: Trace) fails { TooLarge } {
+    if t.special_loop_state != NONE && c.special_loops[t.special_loop_state.to_u64()].loop_choice_node == n {
+        // Back edge of a fixed length optimized loop. Update the counter-based backtracking info on the stack.
+        m.advance_current_position(c.fixed_length_body_iteration_length(n))
+        m.go_to(c.special_loops[t.special_loop_state.to_u64()].loop_top_label)
+        return
+    }
+    if !t.is_trivial() {
+        flush(mut c, mut m, t, n, false)?
+        return
+    }
+    emit_choice(mut c, mut m, n, t)?
+}
+
+/// `ChooseFixedLengthLoopDrainMode`: how much of the drain epilogue a fixed-length loop needs. Omitting it leaves the
+/// position parked at the greedy extent, which is only sound for a single-code-unit body.
+priv fn Compiler.drain_mode(mut c: Compiler, choice: u32, t: Trace) -> DrainMode {
+    if !(c.node(choice).kind is .LoopChoice) { return .Full }
+    let kind = c.atomic_loop_kind(choice)
+    let parkable = !(kind is .None) && c.fixed_length_body_iteration_length(choice) == 1
+    let has_target = t.backtrack != NO_LABEL
+    let granted = !(t.parked_grant is .None)
+    match kind {
+        .None => .Full
+        // Tail position: the frames on the backtrack stack all restore or ignore the position, so parking is safe
+        // without an exit target, and under any grant with one.
+        .AtEnd | .Total => if parkable && (!has_target || granted) { .Omit } else { .RestoreOnly }
+        // A nonempty uniform prefix proves a word character before the loop entry, so the entry retry is futile too.
+        .Boundary => {
+            if parkable && has_target && t.parked_grant is .ParkedNonEmptyUniformPrefix { .Omit } else { .RetryAtEntry }
+        }
+        // Not necessarily in tail position, so parking needs a grant.
+        .Disjoint => if parkable && has_target && granted { .Omit } else { .RestoreOnly }
+    }
+}
+
+/// `ChoiceNode::Emit`
+pub fn emit_choice<M: Masm>(mut c: Compiler, mut m: M, n: u32, outer: Trace) fails { TooLarge } {
+    let count = c.alternative_count(n)
+    if count == 1 && !c.alternative(n, 0).has_guard {
+        emit(mut c, mut m, c.alternative(n, 0).node, outer)?
+        return
+    }
+    if limit_versions(mut c, mut m, n, outer)? is .Done { return }
+    // Loop nodes are flushed already; other choice nodes only flush if they are out of code size budget.
+    if outer.flush_budget == 0 && outer.actions != NONE {
+        flush(mut c, mut m, outer, n, false)?
+        return
+    }
+    c.recursion_depth += 1
+    emit_choice_body(mut c, mut m, n, outer, count)?
+    c.recursion_depth -= 1
+}
+
+priv fn emit_choice_body<M: Masm>(mut c: Compiler, mut m: M, n: u32, outer: Trace, count: u64) fails { TooLarge } {
+    let node = c.node(n)
+    let is_loop = node.kind is .LoopChoice
+    let preload = PreloadState {}
+    let text_length = c.fixed_length_loop_length(n, c.alternative(n, 0))
+    let alt_gens: Vec<AlternativeGeneration> = []
+    for _ in 0..count { alt_gens.push(AlternativeGeneration { possible_success: m.new_label(), after: m.new_label() }) }
+    let body_grant: ParkedGrant = if is_loop { c.search_body_parked_grant(n) } else { .None }
+    let t = outer
+    if count > 1 && text_length != K_TOO_COMPLEX_FOR_FIXED_LENGTH_LOOPS {
+        let drain = c.drain_mode(n, t)
+        t = emit_fixed_length_loop(mut c, mut m, n, t, mut alt_gens, mut preload, text_length, drain, body_grant)?
+    } else {
+        let search = emit_optimized_unanchored_search(mut c, mut m, n)
+        preload.eats_at_least = search.0
+        if c.config.simd_in_rc && !search.1 && is_loop && t.is_trivial() {
+            let found = c.lazy_star_loop_body(n)
+            if found.0 != NONE {
+                if emit_skip_until_one_of_masked_search(mut c, mut m, found.0, found.1)? { return }
+                emit_skip_until_search_prelude(mut c, mut m, found.0)
+            }
+        }
+        emit_choices(mut c, mut m, n, mut alt_gens, 0, t, mut preload, body_grant)?
+    }
+    // Generate slow checks for the alternatives where the quick check was inlined.
+    let new_flush_budget = t.flush_budget / count.to_i32()
+    for i in 0..count {
+        let new_trace = t
+        // Distribute the flush budget of the parent trace fairly amongst the children.
+        if new_trace.actions != NONE { new_trace.flush_budget = new_flush_budget }
+        let next_expects_preload = i != count - 1 && alt_gens[i + 1].expects_preload
+        emit_out_of_line_continuation(
+            mut c, mut m, n, new_trace, c.alternative(n, i), alt_gens[i], preload.preload_characters
+            next_expects_preload, if i == 0 { body_grant } else { .None }
+        )?
+    }
+}
+
+/// `ChoiceNode::EmitFixedLengthLoop`: greedy loops that contain only text nodes push the current position and advance
+/// it each time around. On backtrack the position is decremented and checked against the pushed value, which avoids
+/// pushing backtrack information for each iteration.
+priv fn emit_fixed_length_loop<M: Masm>(
+    mut c: Compiler, mut m: M, n: u32, t: Trace, mut alt_gens: Vec<AlternativeGeneration>, mut preload: PreloadState
+    text_length: i32, drain: DrainMode, body_grant: ParkedGrant
+) -> Trace fails { TooLarge } {
+    let not_at_start = c.node(n).not_at_start
+    let step_label = m.new_label()
+    let loop_top_label = m.new_label()
+    let new_trace = Trace {}
+    new_trace.set_backtrack(step_label)
+    if not_at_start { new_trace.at_start = .False }
+    c.special_loops.push(SpecialLoopState { step_label, loop_top_label, loop_choice_node: n, backtrack_trace: new_trace })
+    let state = (c.special_loops.len() - 1).to_u32()
+
+    if !(drain is .Omit) { m.push_current_position() }
+    // The label for trying to match what comes after the greedy quantifier, either because the body failed, or because
+    // we have stepped back to try again with one iteration fewer.
+    let after_body = m.new_label()
+    let body_trace = Trace {}
+    if not_at_start { body_trace.at_start = .False }
+    body_trace.set_backtrack(after_body)
+    m.bind(loop_top_label)
+    body_trace.special_loop_state = state
+    if !maybe_emit_fixed_length_consume_scan(mut c, mut m, n, after_body, text_length) {
+        emit(mut c, mut m, c.alternative(n, 0).node, body_trace)?
+    }
+    m.bind(after_body)
+    // Without a drain, continuation failure goes straight to the outer backtrack handler.
+    if drain is .Omit { new_trace.set_backtrack(t.backtrack) }
+    // There is only one other choice, which is what comes after the greedy quantifier. Try to match that now.
+    emit_choices(mut c, mut m, n, mut alt_gens, 1, new_trace, mut preload, body_grant)?
+    if drain is .Omit { return new_trace }
+    m.bind(step_label)
+    match drain {
+        .Full => {
+            // If we have unwound to the bottom then backtrack; otherwise try the second priority at an earlier position.
+            m.check_fixed_length_loop(t.backtrack)
+            m.advance_current_position(-text_length)
+            m.go_to(after_body)
+        }
+        .RetryAtEntry => {
+            // If the failed attempt was at the entry marker, pop it and backtrack; otherwise retry there once.
+            m.check_fixed_length_loop(t.backtrack)
+            m.pop_current_position()
+            m.push_current_position()
+            m.go_to(after_body)
+        }
+        .RestoreOnly | .Omit => {
+            m.pop_current_position()
+            m.go_to(t.backtrack)
+        }
+    }
+    new_trace
+}
+
+/// `AlternativeMatchesOnlyAtStart`
+priv fn Compiler.matches_only_at_start(c: Compiler, first: u32) -> bool {
+    let n = first
+    for _ in 0..K_MAX_RECURSION + 1 {
+        let node = c.node(n)
+        if !(node.kind is .Action) { return node.kind is .Assertion && node.assertion is .AtStart }
+        if !node.is_register_only_action() { return false }
+        n = node.on_success
+    }
+    false
+}
+
+/// A parked loop can skip positions when it fails. If another alternative could match there, clear the grant:
+/// /:|\w*\s/ on "c:" must still match ":" at index 1. Alternatives requiring input start cannot match there.
+@derive(Copy)
+priv struct FloatingAlternatives { count: i32 = 0, last: u64 = 0 }
+
+priv fn Compiler.floating_alternatives(c: Compiler, n: u32, grant: ParkedGrant) -> FloatingAlternatives {
+    let f = FloatingAlternatives {}
+    if grant is .None { return f }
+    for i in 0..c.alternative_count(n) {
+        if c.matches_only_at_start(c.alternative(n, i).node) { continue }
+        f.count += 1
+        f.last = i
+    }
+    f
+}
+
+priv fn FloatingAlternatives.has_sibling(f: FloatingAlternatives, i: u64) -> bool { f.count > 1 || (f.count == 1 && f.last != i) }
+
+/// `ChoiceNode::TryEmitMaskedValueDispatch`: if every alternative's quick check has the same mask, the masked input
+/// selects the only group of alternatives that can match. False if the choice is not eligible.
+priv fn try_emit_masked_value_dispatch<M: Masm>(
+    mut c: Compiler, mut m: M, n: u32, mut alt_gens: Vec<AlternativeGeneration>, t: Trace, mut preload: PreloadState
+) -> bool fails { TooLarge } {
+    let count = c.alternative_count(n)
+    let characters = preload.preload_characters
+    if !c.config.masked_dispatch || c.node(n).kind is .LoopChoice || count < 4 || characters == 0 { return false }
+    if characters != 1 && !m.base().can_read_unaligned { return false }
+    let not_at_start = t.at_start is .False
+    let eats_at_least = c.eats_at_least(n, not_at_start)
+    if eats_at_least < characters { return false }
+    // One group per distinct masked value, in first-occurrence order.
+    let common_mask: u32 = 0
+    let group_values: Vec<u32> = []
+    let group_of_alt: Vec<u64> = []
+    for i in 0..count {
+        let alt = c.alternative(n, i)
+        if alt.has_guard { return false }
+        alt_gens[i].quick_check_details.characters = characters
+        c.quick_check_details(alt.node, mut alt_gens[i].quick_check_details, 0, not_at_start, RECURSION_BUDGET)
+        if alt_gens[i].quick_check_details.cannot_match() { return false }
+        if !alt_gens[i].quick_check_details.rationalize(c.one_byte) { return false }
+        let mask = alt_gens[i].quick_check_details.mask
+        if i == 0 { common_mask = mask } else if mask != common_mask { return false }
+        let value = alt_gens[i].quick_check_details.value
+        let group: u64 = 0
+        while group < group_values.len() && group_values[group] != value { group += 1 }
+        if group == group_values.len() { group_values.push(value) }
+        group_of_alt.push(group)
+    }
+    let group_count = group_values.len()
+    if common_mask == 0 || group_count < 3 { return false }
+
+    let floating = c.floating_alternatives(n, t.parked_grant)
+    if t.characters_preloaded != characters {
+        m.load_current_character(
+            t.cp_offset, t.backtrack, !preload.preload_has_checked_bounds, characters
+            bounds_check_offset_for(t.cp_offset, eats_at_least)
+        )
+    }
+    let group_labels: Vec<u32> = []
+    for _ in 0..group_count { group_labels.push(m.new_label()) }
+    // The bits on which the group values differ select the group. With enough groups in a small window, dispatch
+    // through a jump table on that window instead of the compare chain.
+    let value_diff: u32 = 0
+    for g in 1..group_count { value_diff |= group_values[g] ^ group_values[0] }
+    let table_shift: u32 = 0
+    let table_bits: u32 = 0
+    if m.can_table_switch_on_bits() && group_count >= 6 && value_diff != 0 {
+        table_shift = value_diff.trailing_zeros()
+        table_bits = 32 - value_diff.leading_zeros() - table_shift
+        if table_bits > 6 { table_bits = 0 }
+    }
+    let table_label = NO_LABEL
+    let table: Vec<u32> = []
+    if table_bits > 0 {
+        table_label = m.new_label()
+        let no_group = m.new_label()
+        let table_size = 1u32 << table_bits
+        let index_mask = table_size - 1
+        // The bits, and their values, that a prior quick check on this path already proved.
+        let known_mask: u32 = 0
+        let known_value: u32 = 0
+        let cm = char_mask(c.one_byte)
+        let bits_per_char: u32 = if c.one_byte { 8 } else { 16 }
+        let prior = t.quick_check_performed
+        for i in 0..std.num.min(prior.characters, characters).to_u32() {
+            let pos = prior.positions[i.to_u64()]
+            known_mask |= (pos.mask & cm) << (i * bits_per_char)
+            known_value |= (pos.value & cm) << (i * bits_per_char)
+        }
+        // Constrained bits outside the index window need a separate check, except for those already proven.
+        let pre_mask = common_mask & ~(index_mask << table_shift)
+        pre_mask &= ~(known_mask & ~(known_value ^ group_values[0]))
+        if pre_mask != 0 { m.check_not_character_after_and(group_values[0] & pre_mask, pre_mask, no_group) }
+        // A group occupies every index formed by its masked bits and any combination of the free bits.
+        let masked_index_bits = (common_mask >> table_shift) & index_mask
+        table = Vec.filled(table_size.to_u64(), no_group)
+        for idx in 0..table_size {
+            for g in 0..group_count {
+                if (idx & masked_index_bits) == ((group_values[g] >> table_shift) & masked_index_bits) {
+                    table[idx.to_u64()] = group_labels[g]
+                }
+            }
+        }
+        m.table_switch_on_bits(table_shift, table_size, table_label)
+        m.bind_jump_target(no_group)
+    } else {
+        // Bits the preload can produce. If the mask covers every one, a plain character compare suffices.
+        let load_mask = if characters == 1 { char_mask(c.one_byte) } else if characters == 2 && c.one_byte { 0xffff } else { 0xffffffff }
+        let need_mask = (common_mask & load_mask) != load_mask
+        for g in 0..group_count {
+            if need_mask {
+                m.check_character_after_and(group_values[g], common_mask, group_labels[g])
+            } else {
+                m.check_character(group_values[g], group_labels[g])
+            }
+        }
+    }
+    m.go_to(t.backtrack)
+    // Group bodies: full checks in original alternative order, chained within the group. The last alternative of a
+    // group backtracks like the last alternative of the linear chain.
+    let new_flush_budget = t.flush_budget / count.to_i32()
+    for g in 0..group_count {
+        if table_bits > 0 { m.bind_jump_target(group_labels[g]) } else { m.bind(group_labels[g]) }
+        let last_in_group: u64 = 0
+        for i in 0..count { if group_of_alt[i] == g { last_in_group = i } }
+        for i in 0..count {
+            if group_of_alt[i] != g { continue }
+            let new_trace = t
+            if floating.has_sibling(i) { new_trace.parked_grant = .None }
+            new_trace.characters_preloaded = characters
+            new_trace.bound_checked_up_to = characters
+            // The dispatch compare already established this alternative's rationalized quick check.
+            new_trace.quick_check_performed = alt_gens[i].quick_check_details
+            if c.node(n).not_at_start { new_trace.at_start = .False }
+            let chain = NO_LABEL
+            if i != last_in_group {
+                chain = m.new_label()
+                new_trace.set_backtrack(chain)
+            }
+            if new_trace.actions != NONE { new_trace.flush_budget = new_flush_budget }
+            emit(mut c, mut m, c.alternative(n, i).node, new_trace)?
+            if i != last_in_group {
+                m.bind(chain)
+                // Nested emission may have invalidated the preloaded word.
+                m.load_current_character(t.cp_offset, NO_LABEL, false, characters, K_DEFAULT_BOUNDS_CHECK_OFFSET)
+            }
+        }
+    }
+    if table_bits > 0 { m.emit_table_switch_table(table_label, table) }
+    preload.preload_is_current = false
+    true
+}
+
+/// Parked loop-exit backtracks arrive with the position moved. Re-establishes the preload register and bounds guarantee
+/// with a checked reload and goes on to the next alternative. Running out of input ends the search, since the reload
+/// width is bounded by the choice's eats_at_least.
+priv fn emit_parked_landing<M: Masm>(mut m: M, t: Trace, characters: i32, after: u32) {
+    if characters == 0 {
+        m.go_to(after)
+        return
+    }
+    let out_of_input = m.new_label()
+    m.load_current_character(t.cp_offset, out_of_input, true, characters, K_DEFAULT_BOUNDS_CHECK_OFFSET)
+    m.go_to(after)
+    m.bind(out_of_input)
+    m.go_to(t.backtrack)
+}
+
+/// `ChoiceNode::EmitChoices`
+priv fn emit_choices<M: Masm>(
+    mut c: Compiler, mut m: M, n: u32, mut alt_gens: Vec<AlternativeGeneration>, first_choice: u64, t: Trace
+    mut preload: PreloadState, body_grant: ParkedGrant
+) fails { TooLarge } {
+    set_up_preload(c, m, n, t, mut preload)
+    if first_choice == 0 && try_emit_masked_value_dispatch(mut c, mut m, n, mut alt_gens, t, mut preload)? { return }
+    let node = c.node(n)
+    let count = c.alternative_count(n)
+    let new_flush_budget = t.flush_budget / count.to_i32()
+    let quick_check_flags = c.config.optimization && c.config.quick_check
+    let parked_reentry = m.new_label()
+    let floating = c.floating_alternatives(n, t.parked_grant)
+    for i in first_choice..count {
+        let is_last = i == count - 1
+        let alt = c.alternative(n, i)
+        alt_gens[i].quick_check_details.characters = preload.preload_characters
+        let new_trace = t
+        if floating.has_sibling(i) { new_trace.parked_grant = .None }
+        new_trace.characters_preloaded = if preload.preload_is_current { preload.preload_characters } else { 0 }
+        if preload.preload_has_checked_bounds { new_trace.bound_checked_up_to = preload.preload_characters }
+        new_trace.quick_check_performed = QuickCheckDetails {}
+        if node.not_at_start { new_trace.at_start = .False }
+        if !is_last {
+            if !(body_grant is .None) {
+                // The grant is only ever set on the two-alternative search loop, so this is the body.
+                assert i == 0
+                new_trace.set_backtrack(parked_reentry)
+                new_trace.set_parked_grant(body_grant)
+            } else {
+                new_trace.set_backtrack(alt_gens[i].after)
+            }
+        }
+        alt_gens[i].expects_preload = preload.preload_is_current
+        let generate_full_check_inline = false
+        // The lookaround part of a negative lookaround is not considered by eats_at_least.
+        let try_quick_check = quick_check_flags && (!(node.kind is .NegativeLookaroundChoice) || i != 0)
+        if try_quick_check && emit_quick_check(
+            mut c, mut m, alt.node, t, new_trace, preload.preload_has_checked_bounds, alt_gens[i].possible_success
+            mut alt_gens[i].quick_check_details, !is_last, n
+        ) {
+            preload.preload_is_current = true
+            preload.preload_has_checked_bounds = true
+            // If the quick check falls through on possible success, the full check has to be inline.
+            if is_last {
+                m.bind(alt_gens[i].possible_success)
+                new_trace.quick_check_performed = alt_gens[i].quick_check_details
+                new_trace.characters_preloaded = preload.preload_characters
+                new_trace.bound_checked_up_to = preload.preload_characters
+                generate_full_check_inline = true
+            }
+        } else if alt_gens[i].quick_check_details.cannot_match() {
+            if is_last { m.go_to(t.backtrack) }
+            continue
+        } else {
+            // No quick check was generated. Slow checks from previous cases go here when they fail; there's no reason
+            // to insist that they preload characters since the slow check here probably can't use it.
+            if i != first_choice {
+                alt_gens[i].expects_preload = false
+                new_trace.invalidate_current_character()
+            }
+            generate_full_check_inline = true
+        }
+        if generate_full_check_inline {
+            if new_trace.actions != NONE { new_trace.flush_budget = new_flush_budget }
+            generate_guard(mut m, alt, new_trace)
+            emit(mut c, mut m, alt.node, new_trace)?
+            preload.preload_is_current = false
+        }
+        m.bind(alt_gens[i].after)
+    }
+    if m.is_linked(parked_reentry) {
+        m.bind(parked_reentry)
+        emit_parked_landing(mut m, t, preload.preload_characters, alt_gens[0].after)
+    }
+}
+
+/// `ChoiceNode::EmitOutOfLineContinuation`
+priv fn emit_out_of_line_continuation<M: Masm>(
+    mut c: Compiler, mut m: M, n: u32, t: Trace, alt: GuardedAlternative, alt_gen: AlternativeGeneration
+    preload_characters: i32, next_expects_preload: bool, grant: ParkedGrant
+) fails { TooLarge } {
+    if !m.is_linked(alt_gen.possible_success) { return }
+    m.bind(alt_gen.possible_success)
+    let out_of_line = t
+    out_of_line.characters_preloaded = preload_characters
+    out_of_line.quick_check_performed = alt_gen.quick_check_details
+    if c.node(n).not_at_start { out_of_line.at_start = .False }
+    let landing = m.new_label()
+    if !(grant is .None) {
+        out_of_line.set_backtrack(landing)
+        out_of_line.set_parked_grant(grant)
+    } else {
+        out_of_line.set_backtrack(if next_expects_preload { landing } else { alt_gen.after })
+    }
+    generate_guard(mut m, alt, out_of_line)
+    emit(mut c, mut m, alt.node, out_of_line)?
+    if !(grant is .None) {
+        m.bind(landing)
+        emit_parked_landing(mut m, t, preload_characters, alt_gen.after)
+    } else if next_expects_preload {
+        m.bind(landing)
+        // The bounds were checked by the quick check that got us here.
+        m.load_current_character(t.cp_offset, NO_LABEL, false, preload_characters, K_DEFAULT_BOUNDS_CHECK_OFFSET)
+        m.go_to(alt_gen.after)
+    }
+}
+
+/// `ActionNode::Emit`
+pub fn emit_action<M: Masm>(mut c: Compiler, mut m: M, n: u32, t: Trace) fails { TooLarge } {
+    if limit_versions(mut c, mut m, n, t)? is .Done { return }
+    c.recursion_depth += 1
+    emit_action_body(mut c, mut m, n, t)?
+    c.recursion_depth -= 1
+}
+
+priv fn emit_action_body<M: Masm>(mut c: Compiler, mut m: M, n: u32, t: Trace) fails { TooLarge } {
+    let node = c.node(n)
+    match node.action {
+        // Actions we know how to defer are just recorded in the new trace. If we backtrack then we don't have to
+        // perform and undo them.
+        .StorePosition | .RestorePosition | .IncrementRegister | .SetRegisterForLoop | .ClearCaptures => {
+            let new_trace = t
+            c.add_action(mut new_trace, n)
+            emit(mut c, mut m, node.on_success, new_trace)?
+        }
+        .EatsAtLeast => emit(mut c, mut m, node.on_success, t)?
+        .BeginPositiveSubmatch | .BeginNegativeSubmatch => {
+            if !t.is_trivial() {
+                flush(mut c, mut m, t, n, false)?
+                return
+            }
+            m.write_current_position_to_register(node.current_position_register, 0)
+            m.write_stack_pointer_to_register(node.stack_pointer_register)
+            emit(mut c, mut m, node.on_success, t)?
+        }
+        .EmptyMatchCheck => {
+            let has_minimum = node.repetition_register != K_NO_REGISTER
+            let known = false
+            let stored_pos: i32 = 0
+            if c.stored_position(t, node.start_register) is .Some(p) {
+                known = true
+                stored_pos = p
+            }
+            if known && !has_minimum && stored_pos == t.cp_offset {
+                // We know we haven't advanced and there is no minimum.
+                m.go_to(t.backtrack)
+            } else if known && stored_pos < t.cp_offset {
+                // We know we've advanced.
+                emit(mut c, mut m, node.on_success, t)?
+            } else if !t.is_trivial() {
+                flush(mut c, mut m, t, n, false)?
+            } else {
+                let skip_empty_check = m.new_label()
+                // With a minimum number of repetitions, skip the empty check if there are not enough yet.
+                if has_minimum { m.if_register_lt(node.repetition_register, node.repetition_limit, skip_empty_check) }
+                m.if_register_eq_pos(node.start_register, t.backtrack)
+                m.bind(skip_empty_check)
+                emit(mut c, mut m, node.on_success, t)?
+            }
+        }
+        .PositiveSubmatchSuccess => {
+            if !t.is_trivial() {
+                flush(mut c, mut m, t, n, true)?
+                return
+            }
+            m.read_current_position_from_register(node.current_position_register)
+            m.read_stack_pointer_from_register(node.stack_pointer_register)
+            if node.clear_register_count == 0 {
+                emit(mut c, mut m, node.on_success, t)?
+                return
+            }
+            let clear_registers_backtrack = m.new_label()
+            let new_trace = t
+            new_trace.set_backtrack(clear_registers_backtrack)
+            emit(mut c, mut m, node.on_success, new_trace)?
+            m.bind(clear_registers_backtrack)
+            m.clear_registers(node.clear_register_from, node.clear_register_from + node.clear_register_count - 1)
+            m.backtrack()
+        }
+    }
+}
+
+/// `UnanchoredAdvanceNode::Emit`
+pub fn emit_unanchored_advance<M: Masm>(mut c: Compiler, mut m: M, n: u32, t: Trace) fails { TooLarge } {
+    if !t.is_trivial() {
+        flush(mut c, mut m, t, n, false)?
+        return
+    }
+    let node = c.node(n)
+    unanchored_advance(mut m, node.flags.is_either_unicode(), t.backtrack)
+    let successor = t
+    successor.invalidate_current_character()
+    successor.at_start = .False
+    emit(mut c, mut m, node.on_success, successor)?
+}
+
+/// `BackReferenceNode::Emit`
+pub fn emit_back_reference<M: Masm>(mut c: Compiler, mut m: M, n: u32, outer: Trace) fails { TooLarge } {
+    let t = outer
+    if !t.is_trivial() {
+        flush(mut c, mut m, t, n, false)?
+        return
+    }
+    if limit_versions(mut c, mut m, n, t)? is .Done { return }
+    c.recursion_depth += 1
+    let node = c.node(n)
+    let unicode = node.flags.is_either_unicode()
+    if node.flags.is_ignore_case() {
+        m.check_not_back_reference_ignore_case(node.start_reg, node.read_backward, unicode, t.backtrack)
+    } else {
+        m.check_not_back_reference(node.start_reg, node.read_backward, t.backtrack)
+    }
+    // We are going to advance backward, so we may end up at the start.
+    if node.read_backward { t.at_start = .Unknown }
+    // Check that the back reference does not end inside a surrogate pair.
+    if unicode && !c.one_byte { check_not_in_surrogate_pair(mut m, t.cp_offset, t.backtrack) }
+    emit(mut c, mut m, node.on_success, t)?
+    c.recursion_depth -= 1
+}

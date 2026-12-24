@@ -1,0 +1,107 @@
+/// Port of V8 src/regexp/regexp-compiler.h (compiler_constants) and src/regexp/regexp-compiler-tonode.cc
+/// (CharacterRange::AddClassEscape, AddUnicodeCaseEquivalents, AddCaseEquivalents)
+namespace v8.regexp
+
+/// Pairs of an inclusive start and an exclusive end. `\s` is WhiteSpace and LineTerminator of ECMA-262.
+pub const SPACE_RANGES: [u32; 20] = [
+    0x9, 0xe, 0x20, 0x21, 0xa0, 0xa1, 0x1680, 0x1681, 0x2000, 0x200b
+    0x2028, 0x202a, 0x202f, 0x2030, 0x205f, 0x2060, 0x3000, 0x3001, 0xfeff, 0xff00
+]
+pub const WORD_RANGES: [u32; 8] = [0x30, 0x3a, 0x41, 0x5b, 0x5f, 0x60, 0x61, 0x7b]
+pub const DIGIT_RANGES: [u32; 2] = [0x30, 0x3a]
+pub const LINE_TERMINATOR_RANGES: [u32; 6] = [0xa, 0xb, 0xd, 0xe, 0x2028, 0x202a]
+
+pub const LEAD_SURROGATE_START: u32 = 0xd800
+pub const LEAD_SURROGATE_END: u32 = 0xdbff
+pub const TRAIL_SURROGATE_START: u32 = 0xdc00
+pub const TRAIL_SURROGATE_END: u32 = 0xdfff
+pub const NON_BMP_START: u32 = 0x10000
+pub const NON_BMP_END: u32 = 0x10ffff
+
+pub fn is_lead_surrogate(c: u32) -> bool { (c & 0xfffffc00) == 0xd800 }
+pub fn is_trail_surrogate(c: u32) -> bool { (c & 0xfffffc00) == 0xdc00 }
+pub fn combine_surrogate_pair(lead: u32, trail: u32) -> u32 { 0x10000 + ((lead & 0x3ff) << 10) + (trail & 0x3ff) }
+pub fn lead_surrogate(c: u32) -> u16 { (0xd7c0 + (c >> 10)).to_u16() }
+pub fn trail_surrogate(c: u32) -> u16 { (0xdc00 + (c & 0x3ff)).to_u16() }
+
+priv fn add_class(elements: [u32], mut ranges: Vec<CharacterRange>) {
+    let i: u64 = 0
+    while i < elements.len() {
+        ranges.push(CharacterRange.range(elements[i], elements[i + 1] - 1))
+        i += 2
+    }
+}
+
+priv fn add_class_negated(elements: [u32], mut ranges: Vec<CharacterRange>) {
+    let last: u32 = 0
+    let i: u64 = 0
+    while i < elements.len() {
+        ranges.push(CharacterRange.range(last, elements[i] - 1))
+        last = elements[i + 1]
+        i += 2
+    }
+    ranges.push(CharacterRange.range(last, MAX_CODE_POINT))
+}
+
+/// `CharacterRange::AddClassEscape`
+pub fn add_class_escape(
+    set: StandardCharacterSet, mut ranges: Vec<CharacterRange>, add_unicode_case_equivalents: bool
+) {
+    if add_unicode_case_equivalents && set is .Word | .NotWord {
+        // With /iu and /iv, the closure over case equivalents comes before the negation.
+        let new_ranges: Vec<CharacterRange> = []
+        add_class(WORD_RANGES, mut new_ranges)
+        add_unicode_case_equivalents_to(mut new_ranges)
+        if set is .NotWord { new_ranges = ranges_negate(new_ranges) }
+        for r in new_ranges { ranges.push(r) }
+        return
+    }
+    match set {
+        .Whitespace => add_class(SPACE_RANGES, mut ranges)
+        .NotWhitespace => add_class_negated(SPACE_RANGES, mut ranges)
+        .Word => add_class(WORD_RANGES, mut ranges)
+        .NotWord => add_class_negated(WORD_RANGES, mut ranges)
+        .Digit => add_class(DIGIT_RANGES, mut ranges)
+        .NotDigit => add_class_negated(DIGIT_RANGES, mut ranges)
+        .LineTerminator => add_class(LINE_TERMINATOR_RANGES, mut ranges)
+        .NotLineTerminator => add_class_negated(LINE_TERMINATOR_RANGES, mut ranges)
+        .Everything => ranges.push(CharacterRange.everything())
+        .Unset => trap("unreachable: class escape without a set")
+    }
+}
+
+/// `CharacterRange::AddUnicodeCaseEquivalents`: closes the ranges over simple case folding, for /iu and /iv.
+pub fn add_unicode_case_equivalents_to(mut ranges: Vec<CharacterRange>) {
+    if ranges.len() == 1 && ranges[0].is_everything(NON_BMP_END) { return }
+    sort_and_merge(mut ranges)
+    case_folding_close_over(mut ranges, true)
+}
+
+/// Whether the range holds a character above Latin-1 whose case equivalents include a Latin-1 character.
+pub fn range_contains_latin1_equivalents(range: CharacterRange) -> bool {
+    // TODO in V8: "this could be a lot more efficient" -- these are the only three.
+    range.contains(0x39c) || range.contains(0x3bc) || range.contains(0x178)
+}
+
+/// `CharacterRange::AddCaseEquivalents`: only for /i, not for /ui or /vi.
+pub fn add_case_equivalents(mut ranges: Vec<CharacterRange>, is_one_byte: bool) {
+    ranges_canonicalize(mut ranges)
+    let others: Vec<CharacterRange> = []
+    for i in 0..ranges.len() {
+        let range = ranges[i]
+        let from = range.from
+        if from > 0xffff { continue }
+        let to = std.num.min(range.to, 0xffff)
+        // Nothing to be done for surrogates.
+        if from >= LEAD_SURROGATE_START && to <= TRAIL_SURROGATE_END { continue }
+        if is_one_byte && !range_contains_latin1_equivalents(range) {
+            if from > 0xff { continue }
+            if to > 0xff { to = 0xff }
+        }
+        others.push(CharacterRange { from, to })
+    }
+    sort_and_merge(mut others)
+    let already_added = others.clone()
+    case_folding_close_over(mut others, false)
+    for r in ranges_subtract(others, already_added) { ranges.push(r) }
+}

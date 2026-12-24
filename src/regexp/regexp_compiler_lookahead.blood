@@ -1,0 +1,803 @@
+/// Port of V8 src/regexp/regexp-compiler.cc (QuickCheckDetails, EmitQuickCheck, BoyerMooreLookahead, FillInBMInfo,
+/// the quick check filters)
+namespace v8.regexp
+
+/// What a masked compare can tell about one character.
+@derive(Copy, Eq)
+pub struct QuickCheckPosition {
+    mask: u32 = 0
+    value: u32 = 0
+    determines_perfectly: bool = false
+    cannot_match: bool = false
+}
+
+/// Details of a quick mask-compare check that can look ahead up to four characters in the input stream.
+@derive(Copy)
+pub struct QuickCheckDetails {
+    characters: i32 = 0
+    positions: [QuickCheckPosition; 4] = [
+        QuickCheckPosition {}, QuickCheckPosition {}, QuickCheckPosition {}, QuickCheckPosition {}
+    ]
+    /// The condensate of the positions after `rationalize`
+    mask: u32 = 0
+    value: u32 = 0
+}
+
+pub fn QuickCheckDetails.of(characters: i32) -> QuickCheckDetails { QuickCheckDetails { characters } }
+
+pub fn QuickCheckDetails.cannot_match(d: QuickCheckDetails) -> bool {
+    for i in 0..d.characters.to_u64() { if d.positions[i].cannot_match { return true } }
+    false
+}
+
+pub fn QuickCheckDetails.set_cannot_match_from(mut d: QuickCheckDetails, index: i32) {
+    for i in index.to_u64()..d.characters.to_u64() { d.positions[i].cannot_match = true }
+}
+
+/// Condenses the positions into one mask and value. False if there is no useful check.
+pub fn QuickCheckDetails.rationalize(mut d: QuickCheckDetails, one_byte: bool) -> bool {
+    let found_useful_op = false
+    let m = char_mask(one_byte)
+    d.mask = 0
+    d.value = 0
+    let char_shift: u32 = 0
+    for i in 0..d.characters.to_u64() {
+        let pos = d.positions[i]
+        if (pos.mask & 0xff) != 0 { found_useful_op = true }
+        d.mask |= (pos.mask & m) << char_shift
+        d.value |= (pos.value & m) << char_shift
+        char_shift += if one_byte { 8 } else { 16 }
+    }
+    found_useful_op
+}
+
+priv fn QuickCheckDetails.clear(mut d: QuickCheckDetails) {
+    for i in 0..d.characters.to_u64() { d.positions[i] = QuickCheckPosition {} }
+    d.characters = 0
+}
+
+/// Advances the current position by some amount.
+pub fn QuickCheckDetails.advance(mut d: QuickCheckDetails, by: i32) {
+    if by >= d.characters || by < 0 {
+        d.clear()
+        return
+    }
+    let n = d.characters.to_u64()
+    let k = by.to_u64()
+    for i in 0..n - k { d.positions[i] = d.positions[k + i] }
+    for i in n - k..n { d.positions[i] = QuickCheckPosition {} }
+    d.characters -= by
+}
+
+/// Merges in the information from another branch of an alternation.
+pub fn QuickCheckDetails.merge(mut d: QuickCheckDetails, other: QuickCheckDetails, from_index: i32) {
+    for i in from_index.to_u64()..d.characters.to_u64() {
+        let pos = d.positions[i]
+        let o = other.positions[i]
+        if pos.cannot_match {
+            pos = o
+        } else if !o.cannot_match {
+            // The check is approximate unless we have the exact same operation on both sides of the alternation.
+            if pos.mask != o.mask || pos.value != o.value || !o.determines_perfectly { pos.determines_perfectly = false }
+            pos.mask &= o.mask
+            pos.value &= pos.mask
+            pos.mask &= ~(pos.value ^ (o.value & pos.mask))
+            pos.value &= pos.mask
+        }
+        d.positions[i] = pos
+    }
+}
+
+/// `DeterminedAlready`
+pub fn QuickCheckDetails.determined_already(d: QuickCheckDetails, offset: i32) -> bool {
+    offset < d.characters && d.positions[offset.to_u64()].determines_perfectly
+}
+
+/// What is known about a character, or nothing (an empty mask).
+pub fn QuickCheckDetails.known(d: QuickCheckDetails, offset: i32) -> QuickCheckPosition {
+    if offset < d.characters { d.positions[offset.to_u64()] } else { QuickCheckPosition {} }
+}
+
+/// Smears the left-most 1-bit out, setting all bits to its right.
+priv fn smear_bits_right(x: u32) -> u32 {
+    let v = x
+    v |= v >> 1
+    v |= v >> 2
+    v |= v >> 4
+    v |= v >> 8
+    v | (v >> 16)
+}
+
+/// `Node::GetQuickCheckDetails`: for the next characters, a mask and a value. A comparison failure means that the node
+/// cannot match.
+pub fn Compiler.quick_check_details(
+    mut c: Compiler, n: u32, mut details: QuickCheckDetails, filled_in: i32, at_start_excluded: bool, budget: i32
+) {
+    let node = c.node(n)
+    let not_at_start = at_start_excluded
+    match node.kind {
+        .End | .NegativeSubmatchSuccess => details.set_cannot_match_from(filled_in)
+        .Action => match node.action {
+            // The node after the lookaround fills in eats_at_least, so it has to fill in the quick check too.
+            .BeginPositiveSubmatch => {
+                let next = c.node(node.success_node).on_success
+                c.quick_check_details(next, mut details, filled_in, not_at_start, budget - 1)
+            }
+            // The node after a positive submatch success rewinds the position; its eats_at_least value is 0.
+            .PositiveSubmatchSuccess => {}
+            _ => c.quick_check_details(node.on_success, mut details, filled_in, not_at_start, budget - 1)
+        }
+        .Assertion => {
+            if (node.assertion is .AtStart && not_at_start) || node.assertion is .AtEnd {
+                details.set_cannot_match_from(filled_in)
+                return
+            }
+            c.quick_check_details(node.on_success, mut details, filled_in, not_at_start, budget - 1)
+        }
+        .Text => c.text_quick_check_details(n, mut details, filled_in, budget)
+        .NegativeLookaroundChoice => {
+            c.quick_check_details(c.alternative(n, 1).node, mut details, filled_in, not_at_start, budget - 1)
+        }
+        .LoopChoice | .Choice => {
+            if node.kind is .LoopChoice && (node.body_can_be_zero_length || budget <= 0) { return }
+            not_at_start = not_at_start || node.not_at_start
+            let count = c.alternative_count(n)
+            let each = budget / count.to_i32()
+            c.quick_check_details(c.alternative(n, 0).node, mut details, filled_in, not_at_start, each)
+            for i in 1..count {
+                let new_details = QuickCheckDetails.of(details.characters)
+                c.quick_check_details(c.alternative(n, i).node, mut new_details, filled_in, not_at_start, each)
+                details.merge(new_details, filled_in)
+            }
+        }
+        // A back reference is unknown, and an unanchored advance shifts the position.
+        .BackReference | .UnanchoredAdvance => {}
+    }
+}
+
+/// The quick check of an ignore-case letter with case variants.
+priv fn letters_position(l: Letters, mask: u32) -> QuickCheckPosition {
+    let common_bits = mask
+    let bits = l.c[0]
+    for j in 1..l.len {
+        let differing_bits = (l.c[j] & common_bits) ^ bits
+        common_bits ^= differing_bits
+        bits &= common_bits
+    }
+    // If there are 2 letters and common bits has only one zero in it, the check is exact.
+    let zeros = ~(common_bits | ~mask)
+    let determines_perfectly = l.len == 2 && (zeros == 0 || (zeros & (zeros - 1)) == 0)
+    QuickCheckPosition { mask: common_bits, value: bits, determines_perfectly }
+}
+
+/// The quick check of a non-negated class; `None` if nothing in it fits the subject encoding.
+priv fn class_position(ranges: [CharacterRange], mask: u32) -> Option<QuickCheckPosition> {
+    let first_range: u64 = 0
+    while ranges[first_range].from > mask {
+        first_range += 1
+        if first_range == ranges.len() { return .None }
+    }
+    let first_from = ranges[first_range].from
+    let first_to = std.num.min(ranges[first_range].to, mask)
+    let total_characters = first_to - first_from + 1
+    let common_bits = ~smear_bits_right(first_from ^ first_to)
+    let bits = first_from & common_bits
+    for i in first_range + 1..ranges.len() {
+        let from = ranges[i].from
+        if from > mask { continue }
+        let to = std.num.min(ranges[i].to, mask)
+        total_characters += to - from + 1
+        let new_common_bits = ~smear_bits_right(from ^ to)
+        common_bits &= new_common_bits
+        bits &= new_common_bits
+        common_bits ^= (from & common_bits) ^ bits
+        bits &= common_bits
+    }
+    // The check is exact if the class has as many characters as the ignored bits allow.
+    let zero_bits = (~common_bits & mask).popcount()
+    .Some(QuickCheckPosition { mask: common_bits, value: bits, determines_perfectly: total_characters == 1u32 << zero_bits })
+}
+
+/// `TextNode::GetQuickCheckDetails`: builds up a mask and value for each character of the text.
+priv fn Compiler.text_quick_check_details(
+    mut c: Compiler, n: u32, mut details: QuickCheckDetails, filled_in_before: i32, budget: i32
+) {
+    let node = c.node(n)
+    // A backward text reads in the opposite direction than quick checks.
+    if node.read_backward { return }
+    let filled_in = filled_in_before
+    let characters = details.characters
+    let mask = char_mask(c.one_byte)
+    let e = node.elements.to_u64()
+    for k in 0..c.zone.elements[e].len() {
+        let elm = c.zone.elements[e][k]
+        if elm.is_atom {
+            let atom = c.zone.tree(elm.tree)
+            for i in 0..std.num.min(characters.to_u64(), atom.data_len.to_u64()) {
+                let ch = c.zone.atom_char(atom, i).to_u32()
+                let pos = QuickCheckPosition { mask, value: ch, determines_perfectly: true }
+                let never = ch > mask
+                if node.flags.is_ignore_case() {
+                    // All case variants can be non-Latin1 while the input is Latin1.
+                    let l = case_independent_letters(c.one_byte, node.flags, ch)
+                    never = l.len == 0
+                    if !never { pos = letters_position(l, mask) }
+                }
+                if never {
+                    details.set_cannot_match_from(filled_in)
+                    details.positions[filled_in.to_u64()].determines_perfectly = false
+                    return
+                }
+                details.positions[filled_in.to_u64()].mask = pos.mask
+                details.positions[filled_in.to_u64()].value = pos.value
+                if pos.determines_perfectly { details.positions[filled_in.to_u64()].determines_perfectly = true }
+                filled_in += 1
+                if filled_in == characters { return }
+            }
+            continue
+        }
+        let r = c.zone.class_ranges_ranges(elm.tree).to_u64()
+        ranges_canonicalize(mut c.zone.ranges[r])
+        let at = filled_in.to_u64()
+        if (c.zone.tree(elm.tree).class_flags & CR_NEGATED) != 0 || c.zone.ranges[r].len() == 0 {
+            // There is no useful way to incorporate a negative or an empty class into this scheme, so create a mask
+            // and value that will always succeed.
+            details.positions[at].mask = 0
+            details.positions[at].value = 0
+        } else {
+            let .Some(pos) = class_position(c.zone.ranges[r], mask) else {
+                details.set_cannot_match_from(filled_in)
+                details.positions[at].determines_perfectly = false
+                return
+            }
+            details.positions[at].mask = pos.mask
+            details.positions[at].value = pos.value
+            details.positions[at].determines_perfectly = pos.determines_perfectly
+        }
+        filled_in += 1
+        if filled_in == characters { return }
+    }
+    if !details.cannot_match() {
+        c.quick_check_details(node.on_success, mut details, filled_in, true, budget - 1)
+    }
+}
+
+/// `TryBuildFirstCharacterTable`: a membership table of the node's first character if that is more selective than the
+/// mask; empty otherwise.
+priv fn Compiler.first_character_table(mut c: Compiler, n: u32, mask: u32, not_at_start: bool) -> Vec<u8> {
+    if c.eats_at_least(n, not_at_start) < 1 { return [] }
+    let bm = c.new_lookahead(1)
+    c.lookaheads[bm.to_u64()].caches_node_info = false
+    c.fill_in_bm_info(n, 0, RECURSION_BUDGET, bm, not_at_start)
+    let count = c.lookaheads[bm.to_u64()].positions[0].count()
+    // The first-character set is unknown; keep the mask.
+    if count == 0 { return [] }
+    // Each table bit stands for several code units, so scale the count into code units before comparing.
+    let m = char_mask(c.one_byte)
+    let alias_factor = (m + 1) / K_TABLE_SIZE
+    if count * alias_factor >= 1u32 << (~mask & m).popcount() { return [] }
+    c.lookaheads[bm.to_u64()].skip_table(0, 0)
+}
+
+/// `Node::EmitQuickCheck`: checks whether the preloaded characters can match. With `fall_through_on_failure` it falls
+/// through on certain failure and jumps to `on_possible_success` otherwise. False if nothing was emitted.
+pub fn emit_quick_check<M: Masm>(
+    mut c: Compiler, mut m: M, n: u32, bounds_check_trace: Trace, t: Trace, preload_has_checked_bounds: bool
+    on_possible_success: u32, mut details: QuickCheckDetails, fall_through_on_failure: bool, predecessor: u32
+) -> bool {
+    if details.characters == 0 { return false }
+    let not_at_start = t.at_start is .False
+    c.quick_check_details(n, mut details, 0, not_at_start, RECURSION_BUDGET)
+    if details.cannot_match() { return false }
+    if !details.rationalize(c.one_byte) { return false }
+    let mask = details.mask
+    let value = details.value
+    if t.characters_preloaded != details.characters {
+        // The bounds check uses the minimum number of characters any choice would eat, so if it fails, none of the
+        // choices can succeed, and we can immediately backtrack rather than go to the next choice.
+        let eats_at_least = c.eats_at_least(predecessor, bounds_check_trace.at_start is .False)
+        m.load_current_character(
+            t.cp_offset, bounds_check_trace.backtrack, !preload_has_checked_bounds, details.characters
+            bounds_check_offset_for(t.cp_offset, eats_at_least)
+        )
+    }
+    // An approximate single-character check: prefer an exact membership table.
+    if details.characters == 1 && !details.positions[0].determines_perfectly {
+        let table = c.first_character_table(n, mask, not_at_start)
+        if table.len() != 0 {
+            // The table did not prove the mask equation, so signal to downstream code that nothing is proven here.
+            details.positions[0].mask = 0
+            details.positions[0].value = 0
+            details.mask = 0
+            details.value = 0
+            if fall_through_on_failure {
+                m.check_bit_in_table(table, on_possible_success)
+            } else {
+                let matched = m.new_label()
+                m.check_bit_in_table(table, matched)
+                m.go_to(t.backtrack)
+                m.bind(matched)
+            }
+            return true
+        }
+    }
+    let need_mask = true
+    if details.characters == 1 {
+        // A byte or 16 bit load, so the value is already masked down.
+        let cm = char_mask(c.one_byte)
+        if (mask & cm) == cm { need_mask = false }
+        mask &= cm
+    } else if details.characters == 2 && c.one_byte {
+        // A 16 bit load with zero extend.
+        if (mask & 0xffff) == 0xffff { need_mask = false }
+    } else if mask == 0xffffffff {
+        need_mask = false
+    }
+    if fall_through_on_failure {
+        if need_mask {
+            m.check_character_after_and(value, mask, on_possible_success)
+        } else {
+            m.check_character(value, on_possible_success)
+        }
+    } else if need_mask {
+        m.check_not_character_after_and(value, mask, t.backtrack)
+    } else {
+        m.check_not_character(value, t.backtrack)
+    }
+    true
+}
+
+/// Whether characters are in a set. `Unknown` can also mean both in and out.
+@derive(Copy, Eq)
+pub enum ContainedInLattice { NotYet, In, Out, Unknown }
+
+priv fn combine(a: ContainedInLattice, b: ContainedInLattice) -> ContainedInLattice {
+    if a is .NotYet { b } else if b is .NotYet || a == b { a } else { .Unknown }
+}
+
+/// `BoyerMoorePositionInfo`: the characters, modulo 128, that can occur at one position.
+@derive(Copy)
+pub struct PositionInfo {
+    lo: u64 = 0
+    hi: u64 = 0
+    /// Whether they are word characters
+    w: ContainedInLattice = .NotYet
+}
+
+pub fn PositionInfo.count(p: PositionInfo) -> u32 { p.lo.popcount().to_u32() + p.hi.popcount().to_u32() }
+
+pub fn PositionInfo.at(p: PositionInfo, i: u32) -> bool {
+    ((if i < 64 { p.lo >> i } else { p.hi >> (i - 64) }) & 1) != 0
+}
+
+priv fn PositionInfo.set_bit(mut p: PositionInfo, i: u32) {
+    if i < 64 { p.lo |= 1u64 << i } else { p.hi |= 1u64 << (i - 64) }
+}
+
+/// `BitsetFirstSetBit`, and removes that bit; 128 if there is none.
+pub fn PositionInfo.take_first(mut p: PositionInfo) -> u32 {
+    if p.lo != 0 {
+        let i = p.lo.trailing_zeros().to_u32()
+        p.lo &= p.lo - 1
+        return i
+    }
+    if p.hi == 0 { return 128 }
+    let i = p.hi.trailing_zeros().to_u32()
+    p.hi &= p.hi - 1
+    64 + i
+}
+
+/// `AddRange`: how an interval relates to the word characters.
+priv fn word_containment(containment: ContainedInLattice, from: u32, to: u32) -> ContainedInLattice {
+    if containment is .Unknown { return containment }
+    let inside = false
+    let last: u32 = 0
+    for i in 0..WORD_RANGES.len() + 1 {
+        let bound = if i < WORD_RANGES.len() { WORD_RANGES[i] } else { MAX_CODE_POINT + 1 }
+        if bound > from {
+            if last <= from && to < bound { return combine(containment, if inside { .In } else { .Out }) }
+            return .Unknown
+        }
+        inside = !inside
+        last = bound
+    }
+    containment
+}
+
+pub fn PositionInfo.set_interval(mut p: PositionInfo, from: u32, to: u32) {
+    p.w = word_containment(p.w, from, to)
+    if to - from + 1 >= 128 {
+        p.lo = ~0u64
+        p.hi = ~0u64
+        return
+    }
+    for i in from..to + 1 { p.set_bit(i & 127) }
+}
+
+pub fn PositionInfo.set_all(mut p: PositionInfo) {
+    p.w = .Unknown
+    p.lo = ~0u64
+    p.hi = ~0u64
+}
+
+/// `BoyerMooreLookahead`: which characters can come at each of the next positions. V8's regexp-compiler.h describes the
+/// skip-scan that is built from this.
+pub struct BoyerMooreLookahead {
+    /// As many positions as `eats_at_least`, so it is OK to read a character this far ahead
+    positions: Vec<PositionInfo>
+    /// 0xff for Latin1, 0xffff for UTF-16
+    max_char: u32
+    /// Transient probes don't store themselves on the nodes
+    caches_node_info: bool
+}
+
+pub fn Compiler.new_lookahead(mut c: Compiler, length: i32) -> u32 {
+    c.lookaheads.push(BoyerMooreLookahead {
+        positions: Vec.filled(length.to_u64(), PositionInfo {}), max_char: char_mask(c.one_byte), caches_node_info: true
+    })
+    (c.lookaheads.len() - 1).to_u32()
+}
+
+priv fn BoyerMooreLookahead.set_interval(mut b: BoyerMooreLookahead, i: u64, from: u32, to: u32) {
+    if from > b.max_char { return }
+    b.positions[i].set_interval(from, std.num.min(to, b.max_char))
+}
+
+priv fn BoyerMooreLookahead.set_rest(mut b: BoyerMooreLookahead, from: i32) {
+    for i in from.to_u64()..b.positions.len() { b.positions[i].set_all() }
+}
+
+pub fn Compiler.bm_info(c: Compiler, n: u32, not_at_start: bool) -> u32 {
+    if not_at_start { c.nodes[n.to_u64()].bm_info_not_start } else { c.nodes[n.to_u64()].bm_info_start }
+}
+
+/// `SaveBMInfo`: info is only stored for this very node, that is with offset 0.
+priv fn Compiler.save_bm_info(mut c: Compiler, n: u32, bm: u32, not_at_start: bool, offset: i32) {
+    if offset != 0 || !c.lookaheads[bm.to_u64()].caches_node_info { return }
+    if not_at_start { c.nodes[n.to_u64()].bm_info_not_start = bm } else { c.nodes[n.to_u64()].bm_info_start = bm }
+}
+
+/// `Node::FillInBMInfo`: collects the possible code units (mod 128) if we look forward from the node.
+pub fn Compiler.fill_in_bm_info(mut c: Compiler, n: u32, offset: i32, budget: i32, bm: u32, not_at_start: bool) {
+    let node = c.node(n)
+    let b = bm.to_u64()
+    match node.kind {
+        .End | .NegativeSubmatchSuccess | .UnanchoredAdvance => {}
+        .Action => {
+            match node.action {
+                // As for the quick check: the node after the lookaround has filled in eats_at_least.
+                .BeginPositiveSubmatch => {
+                    c.fill_in_bm_info(c.node(node.success_node).on_success, offset, budget - 1, bm, not_at_start)
+                }
+                .PositiveSubmatchSuccess => {}
+                _ => c.fill_in_bm_info(node.on_success, offset, budget - 1, bm, not_at_start)
+            }
+            c.save_bm_info(n, bm, not_at_start, offset)
+        }
+        .Assertion => {
+            // Match the behaviour of eats_at_least on this node.
+            if node.assertion is .AtStart && not_at_start { return }
+            c.fill_in_bm_info(node.on_success, offset, budget - 1, bm, not_at_start)
+            c.save_bm_info(n, bm, not_at_start, offset)
+        }
+        .BackReference => {
+            c.lookaheads[b].set_rest(offset)
+            c.save_bm_info(n, bm, not_at_start, offset)
+        }
+        .NegativeLookaroundChoice => {
+            c.fill_in_bm_info(c.alternative(n, 1).node, offset, budget - 1, bm, not_at_start)
+            c.save_bm_info(n, bm, not_at_start, offset)
+        }
+        .LoopChoice => {
+            if node.body_can_be_zero_length || budget <= 0 {
+                c.lookaheads[b].set_rest(offset)
+            } else {
+                c.fill_in_choice_bm_info(n, offset, budget - 1, bm, not_at_start)
+            }
+            c.save_bm_info(n, bm, not_at_start, offset)
+        }
+        .Choice => c.fill_in_choice_bm_info(n, offset, budget, bm, not_at_start)
+        .Text => c.fill_in_text_bm_info(n, offset, budget, bm, not_at_start)
+    }
+}
+
+priv fn Compiler.fill_in_choice_bm_info(
+    mut c: Compiler, n: u32, offset: i32, budget: i32, bm: u32, not_at_start: bool
+) {
+    let count = c.alternative_count(n)
+    let each = (budget - 1) / count.to_i32()
+    for i in 0..count {
+        let alt = c.alternative(n, i)
+        if alt.has_guard {
+            // Give up trying to fill in info.
+            c.lookaheads[bm.to_u64()].set_rest(offset)
+            break
+        }
+        c.fill_in_bm_info(alt.node, offset, each, bm, not_at_start)
+    }
+    c.save_bm_info(n, bm, not_at_start, offset)
+}
+
+priv fn Compiler.fill_in_text_bm_info(
+    mut c: Compiler, n: u32, initial_offset: i32, budget: i32, bm: u32, not_at_start: bool
+) {
+    let node = c.node(n)
+    let b = bm.to_u64()
+    let length = c.lookaheads[b].positions.len()
+    let offset = initial_offset.to_u64()
+    if offset >= length || node.read_backward { return }
+    let max_char = c.lookaheads[b].max_char
+    let e = node.elements.to_u64()
+    for i in 0..c.zone.elements[e].len() {
+        if offset >= length { break }
+        let elm = c.zone.elements[e][i]
+        if elm.is_atom {
+            let atom = c.zone.tree(elm.tree)
+            for j in 0..atom.data_len.to_u64() {
+                if offset >= length { break }
+                let ch = c.zone.atom_char(atom, j).to_u32()
+                if node.flags.is_ignore_case() {
+                    let l = case_independent_letters(c.one_byte, node.flags, ch)
+                    for k in 0..l.len { c.lookaheads[b].set_interval(offset, l.c[k], l.c[k]) }
+                } else {
+                    c.lookaheads[b].set_interval(offset, ch, ch)
+                }
+                offset += 1
+            }
+        } else {
+            let r = c.zone.class_ranges_ranges(elm.tree).to_u64()
+            if (c.zone.tree(elm.tree).class_flags & CR_NEGATED) != 0 {
+                c.lookaheads[b].positions[offset].set_all()
+            } else {
+                for k in 0..c.zone.ranges[r].len() {
+                    let range = c.zone.ranges[r][k]
+                    c.lookaheads[b].set_interval(offset, range.from, std.num.min(max_char, range.to))
+                }
+            }
+            offset += 1
+        }
+    }
+    // Not at start after a text node.
+    if offset < length { c.fill_in_bm_info(node.on_success, offset.to_i32(), budget - 1, bm, true) }
+    c.save_bm_info(n, bm, not_at_start, initial_offset)
+}
+
+/// `FindBestInterval`: the highest-points range where the character information is not too vague, that is where at most
+/// `max_number_of_chars` can occur. The points are width times the probability of skipping, which uses the character
+/// frequencies of the sample subject.
+priv fn Compiler.find_best_interval(
+    c: Compiler, bm: u32, max_number_of_chars: u32, mut from: i32, mut to: i32, old_biggest_points: i32
+) -> i32 {
+    let biggest_points = old_biggest_points
+    let b = bm.to_u64()
+    let length = c.lookaheads[b].positions.len()
+    let i: u64 = 0
+    while i < length {
+        while i < length && c.lookaheads[b].positions[i].count() > max_number_of_chars { i += 1 }
+        if i == length { break }
+        let remembered_from = i.to_i32()
+        let union = PositionInfo {}
+        while i < length && c.lookaheads[b].positions[i].count() <= max_number_of_chars {
+            union.lo |= c.lookaheads[b].positions[i].lo
+            union.hi |= c.lookaheads[b].positions[i].hi
+            i += 1
+        }
+        let frequency: i32 = 0
+        loop {
+            let j = union.take_first()
+            if j == 128 { break }
+            // Add 1 to give a small per-character boost for the cases where our sampling is not good enough.
+            frequency += c.frequency_collator.frequency(j) + 1
+        }
+        // The multibyte mask-and-compare of the quick check is likely to do well on short ranges near the start, so
+        // there the skipping is switched off if its probability is less than 50%.
+        let width = i.to_i32() - remembered_from
+        let in_quickcheck_range = width < 4 || (if c.one_byte { remembered_from <= 4 } else { remembered_from <= 2 })
+        let probability = (if in_quickcheck_range { 64 } else { 128i32 }) - frequency
+        let points = width * probability
+        if points > biggest_points {
+            from = remembered_from
+            to = i.to_i32() - 1
+            biggest_points = points
+        }
+    }
+    biggest_points
+}
+
+/// `FindWorthwhileInterval`: the longest range of lookahead that has the fewest number of different characters that can
+/// occur at a given position. As (from, to), both inclusive.
+pub fn Compiler.find_worthwhile_interval(c: Compiler, bm: u32) -> Option<(i32, i32)> {
+    let from: i32 = 0
+    let to: i32 = 0
+    let biggest_points: i32 = 0
+    // If more than 32 characters out of 128 can occur it is unlikely that we can step forwards much of the time.
+    let max_number_of_chars: u32 = 4
+    while max_number_of_chars < 32 {
+        biggest_points = c.find_best_interval(bm, max_number_of_chars, mut from, mut to, biggest_points)
+        max_number_of_chars *= 2
+    }
+    if biggest_points == 0 { .None } else { .Some((from, to)) }
+}
+
+/// `GetSkipTable`: 1 for every character in the maps of the lookahead range, 0 elsewhere.
+pub fn BoyerMooreLookahead.skip_table(b: BoyerMooreLookahead, min_lookahead: i32, max_lookahead: i32) -> Vec<u8> {
+    let table: Vec<u8> = Vec.filled(128, 0u8)
+    for i in min_lookahead.to_u64()..max_lookahead.to_u64() + 1 {
+        let bits = b.positions[i]
+        loop {
+            let j = bits.take_first()
+            if j == 128 { break }
+            table[j.to_u64()] = 1
+        }
+    }
+    table
+}
+
+/// The same information as a boolean table in 128 bits, for SIMD: the byte at a character's low nibble has the bit of
+/// its high nibble set.
+pub fn nibble_table_of(table: [u8]) -> Vec<u8> {
+    let nibbles: Vec<u8> = Vec.filled(16, 0u8)
+    for j in 0..128u64 { if table[j] != 0 { nibbles[j & 15] |= 1u8 << (j >> 4).to_u8() } }
+    nibbles
+}
+
+/// `BoyerMooreLookahead::EmitSkipInstructions`: emits a skip-scan prelude for the unanchored search if profitable.
+/// True if code that owns the search was emitted.
+pub fn emit_skip_instructions<M: Masm>(c: Compiler, mut m: M, bm: u32) -> bool {
+    let .Some(interval) = c.find_worthwhile_interval(bm) else { return false }
+    let min_lookahead = interval.0
+    let max_lookahead = interval.1
+    let length = c.lookaheads[bm.to_u64()].positions.len().to_i32()
+    // Check if we only have a single non-empty position info, and that info contains only one or two characters.
+    let found_single_position = false
+    let char_one: u32 = 0
+    let char_two: u32 = 0
+    for i in min_lookahead..max_lookahead + 1 {
+        let map = c.lookaheads[bm.to_u64()].positions[i.to_u64()]
+        let count = map.count()
+        if count == 0 {
+            // No character can match at this position, but another alternative or search position may still match.
+            m.backtrack()
+            return true
+        }
+        if found_single_position || count > 2 {
+            found_single_position = false
+            break
+        }
+        char_one = map.take_first()
+        char_two = if count == 2 { map.take_first() } else { char_one }
+        // For case independent matches we often find two characters that differ only at one bit position.
+        if (char_one ^ char_two).popcount() > 1 { break }
+        found_single_position = true
+    }
+    // The mask-compare can probably handle this better.
+    if found_single_position && max_lookahead < 3 { return false }
+    let cont = m.new_label()
+    if found_single_position && (m.skip_until_char_and_use_simd(1) || !m.skip_until_bit_in_table_use_simd(1)) {
+        // Mask out the bit where they differ.
+        let mask = K_TABLE_MASK & ~(char_one ^ char_two)
+        m.skip_until_char_and(max_lookahead, 1, char_one & mask, mask, length - 1, cont, cont)
+        m.bind(cont)
+        return true
+    }
+    let skip_distance = max_lookahead + 1 - min_lookahead
+    let table = c.lookaheads[bm.to_u64()].skip_table(min_lookahead, max_lookahead)
+    let nibbles: Vec<u8> = if m.skip_until_bit_in_table_use_simd(skip_distance) { nibble_table_of(table) } else { [] }
+    m.skip_until_bit_in_table(max_lookahead, table, nibbles, skip_distance, length - 1, cont, cont)
+    m.bind(cont)
+    true
+}
+
+/// `AppendClassRangesMatchSet`: the characters a class matches, as positive ranges.
+pub fn Compiler.append_class_match_set(mut c: Compiler, class: u32, mut out: Vec<CharacterRange>) {
+    let r = c.zone.class_ranges_ranges(class).to_u64()
+    if (c.zone.tree(class).class_flags & CR_NEGATED) == 0 {
+        for x in c.zone.ranges[r] { out.push(x) }
+        return
+    }
+    let positive = c.zone.ranges[r].clone()
+    ranges_canonicalize(mut positive)
+    for x in ranges_negate(positive) { out.push(x) }
+}
+
+/// `FirstCharacterSetBuilder`: collects a superset of the characters that can begin a match; false if it is not known.
+priv fn Compiler.add_first_characters(
+    mut c: Compiler, n: u32, depth: i32, mut budget: i32, mut out: Vec<CharacterRange>
+) -> bool {
+    if n == NONE || depth > K_MAX_RECURSION { return false }
+    budget -= 1
+    if budget < 0 { return false }
+    let node = c.node(n)
+    match node.kind {
+        // Zero-width, so it cannot change which character is consumed first.
+        .Assertion => c.add_first_characters(node.on_success, depth + 1, mut budget, mut out)
+        .Action => match node.action {
+            // Both fail or move the position depending on runtime state.
+            .EmptyMatchCheck | .RestorePosition => false
+            .BeginPositiveSubmatch => {
+                // A lookahead body has to match at the position, so its set is the tighter answer; otherwise the
+                // continuation answers. Entries of a failed walk only widen the set.
+                if c.add_first_characters(node.on_success, depth + 1, mut budget, mut out) { return true }
+                c.add_first_characters(c.node(node.success_node).on_success, depth + 1, mut budget, mut out)
+            }
+            _ => c.add_first_characters(node.on_success, depth + 1, mut budget, mut out)
+        }
+        // The first alternative of a negative lookaround must fail, so it says nothing.
+        .NegativeLookaroundChoice => c.add_first_characters(c.alternative(n, 1).node, depth + 1, mut budget, mut out)
+        .Choice | .LoopChoice => {
+            for i in 0..c.alternative_count(n) {
+                if !c.add_first_characters(c.alternative(n, i).node, depth + 1, mut budget, mut out) { return false }
+            }
+            true
+        }
+        // A backtrack always fails, so contributing nothing is exact. Any other end matches without consuming.
+        .End | .NegativeSubmatchSuccess => node.is_backtrack()
+        .Text => {
+            if node.read_backward || c.zone.elements[node.elements.to_u64()].len() == 0 { return false }
+            // Only the first element can supply the first character. Classes have their case equivalents already.
+            let elm = c.zone.elements[node.elements.to_u64()][0]
+            if !elm.is_atom {
+                c.append_class_match_set(elm.tree, mut out)
+                return true
+            }
+            let ch = c.zone.atom_char(c.zone.tree(elm.tree), 0).to_u32()
+            if !node.flags.is_ignore_case() {
+                out.push(CharacterRange.singleton(ch))
+                return true
+            }
+            // Zero variants means that none fits the subject encoding; give up.
+            let l = case_independent_letters(c.one_byte, node.flags, ch)
+            for i in 0..l.len { out.push(CharacterRange.singleton(l.c[i])) }
+            l.len != 0
+        }
+        .BackReference | .UnanchoredAdvance => false
+    }
+}
+
+/// `Compiler::ComputeQuickCheckFilters`: the filters that let the exec path reject a match attempt without entering the
+/// engine.
+pub fn Compiler.compute_quick_check_filters(mut c: Compiler, start: u32) -> QuickCheckFilters {
+    let out = QuickCheckFilters {}
+    // Both filters describe the character at the match position, so they need a match that has to start there.
+    if c.has_search_prefix { return out }
+    let eats_at_least = c.eats_at_least(start, false)
+    if !c.one_byte || eats_at_least < 1 || c.flags.is_multiline() { return out }
+    let quick_check = QuickCheckDetails.of(std.num.min(eats_at_least, 4))
+    c.quick_check_details(start, mut quick_check, 0, false, RECURSION_BUDGET)
+    if !quick_check.cannot_match() {
+        quick_check.rationalize(c.one_byte)
+        if quick_check.mask != 0 {
+            out.mask = quick_check.mask
+            out.value = quick_check.value
+            out.has_quick_check = true
+        }
+    }
+    let first_set: Vec<CharacterRange> = []
+    let budget: i32 = 500
+    if c.add_first_characters(start, 0, mut budget, mut first_set) {
+        ranges_canonicalize(mut first_set)
+        let accept: [u64; 4] = [0, 0, 0, 0]
+        for range in first_set {
+            if range.from > 255 { continue }
+            for x in range.from..std.num.min(range.to, 255) + 1 { accept[(x >> 6).to_u64()] |= 1u64 << (x & 63) }
+        }
+        out.reject0 = ~accept[0]
+        out.reject1 = ~accept[1]
+        out.reject2 = ~accept[2]
+        out.reject3 = ~accept[3]
+        if (out.reject0 | out.reject1 | out.reject2 | out.reject3) != 0 { out.has_quick_check = true }
+    }
+    out
+}
+
+/// Whether a match attempt at a Latin-1 character can be rejected by the bitset.
+@inline
+pub fn QuickCheckFilters.rejects(q: QuickCheckFilters, ch: u8) -> bool {
+    let word = match ch >> 6 {
+        0 => q.reject0
+        1 => q.reject1
+        2 => q.reject2
+        _ => q.reject3
+    }
+    ((word >> (ch & 63)) & 1) != 0
+}

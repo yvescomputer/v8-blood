@@ -1,0 +1,98 @@
+/// Port of V8 src/regexp/regexp.cc (`GlobalExecRunner`), src/regexp/regexp-utils.cc (`Utils::AdvanceStringIndex`)
+namespace v8.regexp
+
+/// `Isolate::kJSRegexpStaticOffsetsVectorSize`
+const K_STATIC_OFFSETS_VECTOR_SIZE: u64 = 128
+
+/// Iterates over the successive matches of a global regexp, fetched in batches where the engine can return several at
+/// once. The caller passes the same regexp and subject every time.
+pub struct GlobalExecRunner {
+    /// -1 once an execution failed
+    matches: i32
+    current: u64
+    registers_per_match: u64
+    /// Room for `max_matches` matches
+    registers: Vec<i32>
+}
+
+pub fn GlobalExecRunner.new(re: RegExp) -> GlobalExecRunner requires re.flags.is_global() {
+    let registers_per_match = registers_for_capture_count(re.capture_count).to_u64()
+    // The interpreter returns one match at a time.
+    let size = match re.engine {
+        .Atom | .Experimental => std.num.max(registers_per_match, K_STATIC_OFFSETS_VECTOR_SIZE)
+        .Irregexp => registers_per_match
+    }
+    let max_matches = size / registers_per_match
+    let registers: Vec<i32> = Vec.filled(size, 0i32)
+    // This makes the first fetch run the regexp from the start.
+    registers[(max_matches - 1) * registers_per_match] = -1
+    GlobalExecRunner { matches: max_matches.to_i32(), current: max_matches - 1, registers_per_match, registers }
+}
+
+fn GlobalExecRunner.max_matches(r: GlobalExecRunner) -> u64 { r.registers.len() / r.registers_per_match }
+
+/// `FetchNext` for a Latin-1 subject: the capture registers of the next match, or `None` after the last one. The match
+/// before stays available through `last_successful_match`.
+pub fn GlobalExecRunner.next_latin1(
+    mut r: GlobalExecRunner, mut re: RegExp, subject: [u8]
+) -> Option<Vec<i32>> fails { ExecError } {
+    if !r.advance() { return r.current_match() }
+    let from = r.next_start(re, subject)
+    if from < 0 { return .None }
+    let n = re.exec_latin1(subject, from, mut r.registers)?
+    r.accept(n)
+}
+
+/// `FetchNext` for a UTF-16 subject.
+pub fn GlobalExecRunner.next_utf16(
+    mut r: GlobalExecRunner, mut re: RegExp, subject: [u16]
+) -> Option<Vec<i32>> fails { ExecError } {
+    if !r.advance() { return r.current_match() }
+    let from = r.next_start(re, subject)
+    if from < 0 { return .None }
+    let n = re.exec_utf16(subject, from, mut r.registers)?
+    r.accept(n)
+}
+
+/// Goes to the next match; true if the batch is exhausted.
+fn GlobalExecRunner.advance(mut r: GlobalExecRunner) -> bool {
+    r.current += 1
+    r.current.to_i32() >= r.matches
+}
+
+fn GlobalExecRunner.current_match(r: GlobalExecRunner) -> Option<Vec<i32>> {
+    let from = r.current * r.registers_per_match
+    .Some(r.registers[from..from + r.registers_per_match].to_vec())
+}
+
+/// Where to search for the next batch, or -1 if there are no more matches.
+fn GlobalExecRunner.next_start<C: CodeUnit + Copy>(mut r: GlobalExecRunner, re: RegExp, subject: [C]) -> i32 {
+    // The last batch was not full.
+    if r.matches < r.max_matches().to_i32() {
+        r.matches = 0
+        return -1
+    }
+    let last = (r.current - 1) * r.registers_per_match
+    let end = r.registers[last + 1]
+    // After a zero-length match, go on behind the next character. V8 only does this for Irregexp.
+    if r.registers[last] == end { end = advance_string_index(subject, end, re.flags.is_either_unicode()) }
+    if end.to_u64() > subject.len() {
+        r.matches = 0
+        return -1
+    }
+    end
+}
+
+fn GlobalExecRunner.accept(mut r: GlobalExecRunner, n: i32) -> Option<Vec<i32>> {
+    r.matches = n
+    if n == 0 { return .None }
+    r.current = 0
+    r.current_match()
+}
+
+/// `LastSuccessfulMatch`, after the iteration ended.
+pub fn GlobalExecRunner.last_successful_match(r: GlobalExecRunner) -> [i32] {
+    // After a failed fetch the results shift back by one.
+    let index = if r.matches == 0 { r.current - 1 } else { r.current }
+    r.registers[index * r.registers_per_match..(index + 1) * r.registers_per_match]
+}

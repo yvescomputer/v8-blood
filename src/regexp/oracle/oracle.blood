@@ -1,0 +1,387 @@
+/// Differential test driver for the regexp port; tools/regexp/diff.mjs compares its output with Node's.
+///
+/// A case file has one case per line: `flags TAB lastIndex TAB pattern TAB subject`, where `flags` is `-` if empty and
+/// pattern and subject are UTF-16 code units of four hex digits each. A fifth column may hold a backtrack limit.
+namespace v8.regexp.oracle
+
+struct Case { flags: str, last_index: u32, pattern: Vec<u16>, subject: Vec<u16>, backtrack_limit: u32 }
+
+fn nibble(b: u8) -> u32 { if b >= 'a' { (b - 'a').to_u32() + 10 } else { (b - '0').to_u32() } }
+
+fn number(s: str) -> u32 {
+    let n: u32 = 0
+    for b in std.bytes.of_str(s) { n = n * 10 + (b - '0').to_u32() }
+    n
+}
+
+fn units(hex: str) -> Vec<u16> {
+    let bytes = std.bytes.of_str(hex)
+    let out: Vec<u16> = []
+    let i: u64 = 0
+    while i + 4 <= bytes.len() {
+        let c = nibble(bytes[i]) << 12 | nibble(bytes[i + 1]) << 8 | nibble(bytes[i + 2]) << 4 | nibble(bytes[i + 3])
+        out.push(c.to_u16())
+        i += 4
+    }
+    out
+}
+
+fn parse_case(line: str) -> Case {
+    let f = [x.clone() for x in line.split("\t")]
+    Case {
+        flags: if f[0] == "-" { "" } else { f[0].clone() }
+        last_index: number(f[1])
+        pattern: units(f[2])
+        subject: units(f[3])
+        backtrack_limit: if f.len() > 4 { number(f[4]) } else { 0 }
+    }
+}
+
+/// `ok captures name=index ...` or `E message`.
+fn run_parse(c: Case, mut out: str) {
+    let flags = v8.regexp.flags_from_str(c.flags, true) ?? v8.regexp.trap<v8.regexp.Flags>("bad flags")
+    match (try v8.regexp.parse(c.pattern, flags, v8.regexp.Config {})) {
+        .Ok(r) => {
+            out.push("ok ${r.capture_count}")
+            for n in r.named_captures {
+                out.push(" ")
+                for u in r.zone.names[n.name.to_u64()] { out.push("$u.") }
+                out.push("=${n.index}")
+            }
+        }
+        .Err(e) => {
+            out.push("E ")
+            out.push(e.message())
+        }
+    }
+    out.push("\n")
+}
+
+/// Sends the bytecode through `generate_code` into a second bytecode generator.
+fn recode_bytecode(mut re: v8.regexp.RegExp, one_byte: bool) fails { v8.regexp.Error } {
+    re.compile_for(one_byte, [])?
+    let m = v8.regexp.BytecodeGenerator.new(one_byte, true)
+    v8.regexp.generate_code(if one_byte { re.latin1_code.code } else { re.uc16_code.code }, mut m)
+    m.finish()
+    let code = v8.regexp.Bytecode.from_writer(m.into_writer())
+    if one_byte { re.latin1_code = move code } else { re.uc16_code = move code }
+}
+
+/// How an execution mode compiles and runs: with `one_byte`, subjects that fit are run as Latin-1.
+@derive(Copy)
+struct ExecMode { config: v8.regexp.Config = v8.regexp.Config {}, one_byte: bool = true, recode: bool = false }
+
+fn exec_mode(mode: str) -> Option<ExecMode> {
+    match mode {
+        "exec" => .Some(ExecMode {})
+        "exec16" => .Some(ExecMode { one_byte: false })
+        "nopeep" => .Some(ExecMode { config: v8.regexp.Config { peephole_optimization: false } })
+        "noopt" => .Some(ExecMode { config: v8.regexp.Config { optimization: false } })
+        "recode" => .Some(ExecMode { recode: true })
+        // The linear engine wherever it can handle the pattern
+        "linear" => {
+            .Some(ExecMode { config: v8.regexp.Config { experimental_engine: true, default_to_experimental: true } })
+        }
+        "linearopt" => .Some(ExecMode {
+            config: v8.regexp.Config {
+                experimental_engine: true, default_to_experimental: true, experimental_capture_group_opt: true
+            }
+        })
+        // Falls back to the linear engine on the first backtrack
+        "fallback" => .Some(ExecMode {
+            config: v8.regexp.Config { experimental_on_excessive_backtracks: true, backtracks_before_fallback: 1 }
+        })
+        _ => .None
+    }
+}
+
+fn compile_case(c: Case, m: ExecMode) -> v8.regexp.RegExp fails { v8.regexp.Error } {
+    let linear = m.config.experimental_engine
+    let flags = v8.regexp.flags_from_str(c.flags, linear) ?? v8.regexp.trap<v8.regexp.Flags>("bad flags")
+    v8.regexp.RegExp.compile(c.pattern, flags, m.config, c.backtrack_limit)?
+}
+
+/// The linear engine leaves the old end in place when it clears a capture.
+fn push_capture(from: i32, to: i32, mut out: str) { out.push(if from == -1 { "-1 -1" } else { "$from $to" }) }
+
+/// `null`, the capture offsets, or `E message`.
+fn exec_case(mut re: v8.regexp.RegExp, subject: [u16], last_index: u32, m: ExecMode, mut out: str) {
+    // `RegExpBuiltinExec` fails without running the engine.
+    if last_index.to_u64() > subject.len() {
+        out.push("null\n")
+        return
+    }
+    let output: Vec<i32> = Vec.filled(v8.regexp.registers_for_capture_count(re.capture_count).to_u64(), 0i32)
+    let latin1 = m.one_byte
+    for u in subject { if u > 0xff { latin1 = false } }
+    if m.recode && re.engine is .Irregexp {
+        if (try recode_bytecode(mut re, latin1)) is .Err(e) {
+            out.push("E ${e.message()}\n")
+            return
+        }
+    }
+    let result = if latin1 {
+        let bytes: Vec<u8> = [u.to_u8() for u in subject]
+        try re.exec_latin1(bytes, last_index.to_i32(), mut output)
+    } else {
+        try re.exec_utf16(subject, last_index.to_i32(), mut output)
+    }
+    match result {
+        .Ok(n) => {
+            if n == 0 { out.push("null") } else {
+                for i in 0..output.len() / 2 {
+                    if i > 0 { out.push(" ") }
+                    push_capture(output[2 * i], output[2 * i + 1], mut out)
+                }
+            }
+        }
+        .Err(e) => match e {
+            .Compile { error } => out.push("E ${error.message()}")
+            .StackOverflow => out.push("E stack")
+        }
+    }
+    out.push("\n")
+}
+
+fn run_exec(c: Case, m: ExecMode, mut out: str) {
+    match (try compile_case(c, m)) {
+        .Ok(re) => exec_case(mut re, c.subject, c.last_index, m, mut out)
+        .Err(e) => out.push("E ${e.message()}\n")
+    }
+}
+
+fn text_of(units: [u16]) -> str {
+    let s = ""
+    for u in units { s.push(v8.regexp.show_uc32(u.to_u32())) }
+    s
+}
+
+/// The bytecode for one-byte subjects.
+fn run_disassemble(c: Case, mut out: str) {
+    let flags = v8.regexp.flags_from_str(c.flags, false) ?? v8.regexp.trap<v8.regexp.Flags>("bad flags")
+    match (try v8.regexp.RegExp.compile(c.pattern, flags, v8.regexp.Config {}, 0)) {
+        .Ok(re) => match (try re.compile_for(true, [])) {
+            .Ok(_) => out.push(v8.regexp.disassemble(re.latin1_code.code, text_of(c.pattern)))
+            .Err(e) => out.push("E ${e.message()}\n")
+        }
+        .Err(e) => out.push("E ${e.message()}\n")
+    }
+}
+
+/// The macro assembler calls for one-byte subjects.
+fn run_trace(c: Case, mut out: str) {
+    let flags = v8.regexp.flags_from_str(c.flags, false) ?? v8.regexp.trap<v8.regexp.Flags>("bad flags")
+    match (try v8.regexp.RegExp.compile(c.pattern, flags, v8.regexp.Config {}, 0)) {
+        .Ok(re) => {
+            let m = v8.regexp.TracerMasm { inner: v8.regexp.BytecodeGenerator.new(true, true) }
+            let r = try re.assemble_into(true, [], mut m)
+            out.push(m.out)
+            if r is .Err(e) { out.push("E ${e.message()}\n") }
+        }
+        .Err(e) => out.push("E ${e.message()}\n")
+    }
+}
+
+/// The node graph, with arrows or for Graphviz.
+fn run_graph(c: Case, dot: bool, mut out: str) {
+    let flags = v8.regexp.flags_from_str(c.flags, false) ?? v8.regexp.trap<v8.regexp.Flags>("bad flags")
+    match (try v8.regexp.RegExp.compile(c.pattern, flags, v8.regexp.Config {}, 0)) {
+        .Err(e) => out.push("E ${e.message()}\n")
+        .Ok(re) => match (try re.node_graph(true)) {
+            .Err(e) => out.push("E ${e.message()}\n")
+            .Ok((graph, start)) => out.push(if dot { graph.show_dot("Start", start) } else { graph.show_graph(start, false) })
+        }
+    }
+}
+
+/// Every match of a global regexp, separated by semicolons.
+fn run_global(c: Case, m: ExecMode, mut out: str) {
+    let re = match (try compile_case(c, m)) {
+        .Ok(re) => re
+        .Err(e) => {
+            out.push("E ${e.message()}\n")
+            return
+        }
+    }
+    let runner = v8.regexp.GlobalExecRunner.new(re)
+    let latin1 = true
+    for u in c.subject { if u > 0xff { latin1 = false } }
+    let bytes: Vec<u8> = if latin1 { [u.to_u8() for u in c.subject] } else { [] }
+    loop {
+        let r = if latin1 { try runner.next_latin1(mut re, bytes) } else { try runner.next_utf16(mut re, c.subject) }
+        match r {
+            .Ok(.Some(registers)) => {
+                for i in 0..registers.len() / 2 {
+                    push_capture(registers[2 * i], registers[2 * i + 1], mut out)
+                    out.push(" ")
+                }
+                out.push(";")
+            }
+            .Ok(.None) => break
+            .Err(_) => {
+                out.push("E")
+                break
+            }
+        }
+    }
+    out.push("\n")
+}
+
+/// Runs one case in a mode; false if there is no such mode.
+fn run_case(mode: str, line: str, mut out: str) -> bool {
+    let c = parse_case(line)
+    match mode {
+        "parse" => run_parse(c, mut out)
+        "dis" => run_disassemble(c, mut out)
+        "trace" => run_trace(c, mut out)
+        "graph" => run_graph(c, false, mut out)
+        "dot" => run_graph(c, true, mut out)
+        "source" => {
+            for u in v8.regexp.escape_source(c.pattern) { out.push("$u ") }
+            out.push("\n")
+        }
+        _ => {
+            if mode.starts_with("global-") {
+                let .Some(m) = exec_mode(mode[7..]) else { return false }
+                run_global(c, m, mut out)
+                return true
+            }
+            let .Some(m) = exec_mode(mode) else { return false }
+            run_exec(c, m, mut out)
+        }
+    }
+    true
+}
+
+/// What `serve` keeps between requests.
+struct Server { key: str = "", re: Option<v8.regexp.RegExp> = .None, subject: Vec<u16> = [] }
+
+/// `mode TAB case`. The regexp and the subject are reused if they are those of the request before; a subject `=` is the
+/// one before.
+fn Server.answer(mut s: Server, line: str, mut out: str) {
+    let f = [x.clone() for x in line.split("\t")]
+    let .Some(m) = exec_mode(f[0]) else {
+        if !run_case(f[0], line[f[0].len() + 1..], mut out) { out.push("E no such mode\n") }
+        return
+    }
+    if f[4] != "=" { s.subject = units(f[4]) }
+    let limit = if f.len() > 5 { f[5].clone() } else { "0" }
+    let key = "${f[0]} ${f[1]} ${f[3]} $limit"
+    if key != s.key {
+        s.key = move key
+        s.re = .None
+        let c = Case {
+            flags: if f[1] == "-" { "" } else { f[1].clone() }, last_index: 0, pattern: units(f[3]), subject: []
+            backtrack_limit: number(limit)
+        }
+        match (try compile_case(c, m)) {
+            .Ok(re) => s.re = .Some(move re)
+            .Err(e) => {
+                s.key = ""
+                out.push("E ${e.message()}\n")
+                return
+            }
+        }
+    }
+    let .Some(re) = std.mem.take(mut s.re) else { return }
+    exec_case(mut re, s.subject, number(f[2]), m, mut out)
+    s.re = .Some(move re)
+}
+
+/// Answers each line of stdin with one line.
+fn serve() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let server = Server {}
+    let buffer = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut buffer)? > 0 {
+        if !buffer.view_of().ends_with("\n") { continue }
+        let out = ""
+        for line in buffer.to_str()?.lines() { if !line.is_empty() { server.answer(line, mut out) } }
+        std.sys.Stdio.write_out(out)?
+        buffer.clear()
+    }
+}
+
+/// Runs each case `rounds` times on one compiled regexp, all matches if it is global, and prints the time per run in
+/// nanoseconds and the number of matches.
+fn bench(mode: str, c: Case, rounds: u64, mut out: str) needs { std.sys.Clock } {
+    let .Some(m) = exec_mode(mode) else { return }
+    let re = match (try compile_case(c, m)) {
+        .Ok(re) => re
+        .Err(e) => {
+            out.push("E ${e.message()}\n")
+            return
+        }
+    }
+    let latin1 = m.one_byte
+    for u in c.subject { if u > 0xff { latin1 = false } }
+    let bytes: Vec<u8> = if latin1 { [u.to_u8() for u in c.subject] } else { [] }
+    let output: Vec<i32> = Vec.filled(v8.regexp.registers_for_capture_count(re.capture_count).to_u64(), 0i32)
+    let matches: u64 = 0
+    let start = std.time.Timer.start()
+    for _ in 0..rounds {
+        let index: i32 = 0
+        loop {
+            let r = if latin1 { try re.exec_latin1(bytes, index, mut output) } else { try re.exec_utf16(c.subject, index, mut output) }
+            let .Ok(n) = r else { break }
+            if n == 0 { break }
+            matches += 1
+            if !re.flags.is_global() { break }
+            index = if output[1] == output[0] { output[1] + 1 } else { output[1] }
+            if index.to_u64() > c.subject.len() { break }
+        }
+    }
+    out.push("${start.elapsed_ns() / rounds} ${matches / rounds}\n")
+}
+
+/// The start and end of every match in a UTF-16 subject. A subject `=` is the one of the line before.
+fn sweep(text: str, mut out: str) {
+    let subject: Vec<u16> = []
+    for line in text.lines() {
+        let f = [x.clone() for x in line.split("\t")]
+        if f[3] != "=" { subject = units(f[3]) }
+        let c = Case { flags: f[0].clone(), last_index: 0, pattern: units(f[2]), subject: [], backtrack_limit: 0 }
+        let re = match (try compile_case(c, ExecMode { one_byte: false })) {
+            .Ok(re) => re
+            .Err(e) => {
+                out.push("E ${e.message()}\n")
+                continue
+            }
+        }
+        let runner = v8.regexp.GlobalExecRunner.new(re)
+        while (try runner.next_utf16(mut re, subject)) is .Ok(.Some(m)) { out.push("${m[0]} ${m[1]} ;") }
+        out.push("\n")
+    }
+}
+
+/// `oracle MODE FILE`, `oracle sweep FILE`, `oracle bench MODE FILE ROUNDS`, or `oracle serve`.
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let mode = std.os.args()[0]
+        if mode == "serve" {
+            serve()?
+            return 0
+        }
+        if mode == "bench" {
+            let out = ""
+            for line in std.sys.Fs.read_text(std.os.args()[2])?.lines() {
+                bench(std.os.args()[1], parse_case(line), number(std.os.args()[3]).to_u64(), mut out)
+            }
+            std.sys.Stdio.write_out(out)?
+            return 0
+        }
+        let text = std.sys.Fs.read_text(std.os.args()[1])?
+        if mode == "sweep" {
+            let out = ""
+            sweep(text, mut out)
+            std.sys.Stdio.write_out(out)?
+            return 0
+        }
+        let out = ""
+        for line in text.lines() {
+            if line.is_empty() { continue }
+            if !run_case(mode, line, mut out) { return 2 }
+        }
+        std.sys.Stdio.write_out(out)?
+        0
+    }
+}

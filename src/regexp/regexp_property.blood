@@ -1,0 +1,94 @@
+/// Port of V8 src/regexp/regexp-parser.cc (Unicode property lookup: `LookupPropertyValueName`,
+/// `LookupSpecialPropertyValueName`, `ExtractStringsFromUnicodeSet`, `AddUnicodeSetRanges`)
+namespace v8.regexp
+
+/// What a property name stood for.
+@derive(Copy, Eq)
+pub enum PropertyResult { Failure, Ranges, MayContainStrings }
+
+/// Appends `set` (canonical) to `out`. In /vi mode the set is closed over simple case folding first; this must precede
+/// the complement.
+priv fn add_unicode_set_ranges(mut set: Vec<CharacterRange>, negate: bool, flags: Flags, mut out: Vec<CharacterRange>) {
+    if flags.is_unicode_sets() && flags.is_ignore_case() { close_over_simple(mut set) }
+    if negate { set = ranges_negate(set) }
+    for r in set { out.push(r) }
+}
+
+priv fn add_encoded(table: str, negate: bool, flags: Flags, mut out: Vec<CharacterRange>) -> PropertyResult {
+    // V8 fails on a value that no character has, such as Script=Katakana_Or_Hiragana.
+    if table.is_empty() { return .Failure }
+    let set: Vec<CharacterRange> = []
+    decode_ranges(table, mut set)
+    add_unicode_set_ranges(mut set, negate, flags, mut out)
+    .Ranges
+}
+
+priv fn add_general_category(name: str, negate: bool, flags: Flags, mut out: Vec<CharacterRange>) -> PropertyResult {
+    let mask = general_category_mask(name)
+    if mask == 0 { return .Failure }
+    let set = general_category_ranges(mask)
+    add_unicode_set_ranges(mut set, negate, flags, mut out)
+    .Ranges
+}
+
+/// The strings of a property of strings, as trees keyed by their (folded) code points.
+priv fn Zone.extract_strings(mut z: Zone, table: str, flags: Flags, strings: u32) {
+    let builder = TextBuilder.new(flags)
+    for s in decode_strings(table) {
+        let key: Vec<u32> = []
+        for c in s {
+            builder.add_unicode_character(mut z, c)
+            key.push(if flags.is_ignore_case() { fold_case(c) } else { c })
+        }
+        let tree = builder.to_regexp(mut z)
+        class_strings_insert(mut z.strings[strings.to_u64()], move key, tree)
+    }
+}
+
+/// `ParserImpl::AddPropertyClassRange`. `ranges` and `strings` are ids; `strings` may be `NONE` without /v. `value` is
+/// empty for `\p{name}`.
+pub fn Zone.add_property_class_range(
+    mut z: Zone, ranges: u32, strings: u32, negate: bool, name: str, value: str, has_value: bool, flags: Flags
+) -> PropertyResult {
+    let r = ranges.to_u64()
+    if has_value {
+        // Only General_Category, Script and Script_Extensions are allowed; names match exactly.
+        return match name {
+            "gc" | "General_Category" => add_general_category(value, negate, flags, mut z.ranges[r])
+            "sc" | "Script" => add_encoded(script_table(script_id(value)), negate, flags, mut z.ranges[r])
+            "scx" | "Script_Extensions" => {
+                add_encoded(script_extensions_table(script_id(value)), negate, flags, mut z.ranges[r])
+            }
+            _ => .Failure
+        }
+    }
+    // First attempt to interpret as general category property value name.
+    if add_general_category(name, negate, flags, mut z.ranges[r]) is .Ranges { return .Ranges }
+    match name {
+        "Any" => {
+            // The negation of 'Any' is the empty set.
+            if !negate { z.ranges[r].push(CharacterRange.everything()) }
+            return .Ranges
+        }
+        "ASCII" => {
+            let set = [CharacterRange.range(0, 0x7f)].to_vec()
+            add_unicode_set_ranges(mut set, negate, flags, mut z.ranges[r])
+            return .Ranges
+        }
+        "Assigned" => return add_general_category("Unassigned", !negate, flags, mut z.ranges[r])
+        _ => {}
+    }
+    // Then attempt to interpret as binary property name with value name 'Y'.
+    let id = binary_property_id(name)
+    if id != 0xffffffff { return add_encoded(binary_property_table(id), negate, flags, mut z.ranges[r]) }
+    if !flags.is_unicode_sets() { return .Failure }
+    let string_id = string_property_id(name)
+    // Negation of properties with strings is not allowed.
+    if string_id == 0xffffffff || negate { return .Failure }
+    let table = string_property_table(string_id)
+    if !table.is_empty() { add_encoded(table, false, flags, mut z.ranges[r]) }
+    let encoded = string_property_strings(string_id)
+    if encoded.is_empty() { return .Ranges }
+    z.extract_strings(encoded, flags, strings)
+    .MayContainStrings
+}

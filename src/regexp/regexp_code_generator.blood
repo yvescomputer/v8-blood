@@ -1,0 +1,195 @@
+/// Port of V8 src/regexp/regexp-code-generator.h, src/regexp/regexp-code-generator.cc
+///
+/// Translates bytecode into calls of a macro assembler. This is how a native backend gets the optimized bytecode: the
+/// peephole optimizer's scan loops arrive as the `skip_until_*` calls. The caller sets the backend's `MasmBase` before
+/// and finishes the code after (V8's `GetCode`).
+namespace v8.regexp
+
+/// `CreateBitTableByteArray`: 16 bytes of bits become 128 booleans.
+fn expand_bit_table(bits: [u8]) -> Vec<u8> {
+    [if (bits[i / 8] >> (i % 8).to_u8()) & 1 != 0 { 1u8 } else { 0 } for i in 0..K_TABLE_SIZE.to_u64()]
+}
+
+fn nibble_table_if(needed: bool, table: [u8]) -> Vec<u8> { if needed { nibble_table_of(table) } else { [] } }
+
+/// `GetArgumentValuesAsTuple`: the operands of the bytecode at `pc`. Jump targets become labels; bit tables are left to
+/// `table_operand` and have the value 0 here.
+fn read_operands(code: [u8], pc: u32, labels: [u32], mut out: Vec<u32>) {
+    let bc = code[pc.to_u64()]
+    out.clear()
+    for i in 0..operand_count(bc) {
+        let t = operand_type(bc, i)
+        let at = (pc + operand_offset(bc, i)).to_u64()
+        out.push(match t {
+            't' => 0
+            'j' => labels[(std.bytes.load_u32_le(code, at) / 4).to_u64()]
+            'c' | 'r' => operand_value(code, at, 2).to_u32() & 0xffff
+            _ => operand_value(code, at, operand_type_size(t)).to_u32()
+        })
+    }
+}
+
+fn table_operand(code: [u8], pc: u32) -> Vec<u8> {
+    let bc = code[pc.to_u64()]
+    for i in 0..operand_count(bc) {
+        if operand_type(bc, i) == 't' {
+            let at = (pc + operand_offset(bc, i)).to_u64()
+            return expand_bit_table(code[at..at + 16])
+        }
+    }
+    trap<Vec<u8>>("unreachable: bytecode without a table")
+}
+
+/// `CodeGenerator::Assemble`
+pub fn generate_code<M: Masm>(code: [u8], mut m: M) {
+    // `PreVisitBytecodes`: a label for each jump target. Those that are pushed are targets of indirect jumps.
+    let words = code.len() / 4
+    let labels: Vec<u32> = Vec.filled(words, NO_LABEL)
+    let indirect: Vec<bool> = Vec.filled(words, false)
+    let pc: u32 = 0
+    while pc.to_u64() < code.len() {
+        let bc = code[pc.to_u64()]
+        for i in 0..operand_count(bc) {
+            if operand_type(bc, i) != 'j' { continue }
+            let target = (std.bytes.load_u32_le(code, (pc + operand_offset(bc, i)).to_u64()) / 4).to_u64()
+            if labels[target] == NO_LABEL { labels[target] = m.new_label() }
+            if bc == BC_PUSH_BACKTRACK { indirect[target] = true }
+        }
+        pc += bytecode_size(bc)
+    }
+    // `VisitBytecodes`
+    let operands: Vec<u32> = []
+    pc = 0
+    while pc.to_u64() < code.len() {
+        let bc = code[pc.to_u64()]
+        let label = labels[(pc / 4).to_u64()]
+        if label != NO_LABEL {
+            if indirect[(pc / 4).to_u64()] { m.bind_jump_target(label) } else { m.bind(label) }
+        }
+        read_operands(code, pc, labels, mut operands)
+        visit_bytecode(code, pc, operands, mut m)
+        pc += bytecode_size(bc)
+    }
+}
+
+/// `CodeGenerator::Visit`
+fn visit_bytecode<M: Masm>(code: [u8], pc: u32, a: [u32], mut m: M) {
+    let bc = code[pc.to_u64()]
+    match bc {
+        BC_PUSH_CURRENT_POSITION => m.push_current_position()
+        BC_PUSH_BACKTRACK => m.push_backtrack(a[0])
+        BC_WRITE_CURRENT_POSITION_TO_REGISTER => m.write_current_position_to_register(a[0].to_i32(), a[1].to_i32())
+        BC_READ_CURRENT_POSITION_FROM_REGISTER => m.read_current_position_from_register(a[0].to_i32())
+        BC_WRITE_STACK_POINTER_TO_REGISTER => m.write_stack_pointer_to_register(a[0].to_i32())
+        BC_READ_STACK_POINTER_FROM_REGISTER => m.read_stack_pointer_from_register(a[0].to_i32())
+        BC_SET_REGISTER => m.set_register(a[0].to_i32(), a[1].to_i32())
+        BC_CLEAR_REGISTERS => m.clear_registers(a[0].to_i32(), a[1].to_i32())
+        BC_ADVANCE_REGISTER => m.advance_register(a[0].to_i32(), a[1].to_i32())
+        BC_POP_CURRENT_POSITION => m.pop_current_position()
+        BC_PUSH_REGISTER => m.push_register(a[0].to_i32(), a[1] != 0)
+        BC_POP_REGISTER => m.pop_register(a[0].to_i32())
+        BC_FAIL => m.fail_match()
+        BC_SUCCEED => { let _ = m.succeed() }
+        BC_ADVANCE_CURRENT_POSITION => m.advance_current_position(a[0].to_i32())
+        BC_GO_TO => m.go_to(a[0])
+        BC_LOAD_CURRENT_CHARACTER => m.load_current_character(a[0].to_i32(), a[2], true, 1, a[1].to_i32())
+        BC_CHECK_POSITION => m.check_position(a[0].to_i32(), a[1])
+        BC_CHECK_SPECIAL_CLASS_RANGES => m.check_special_class_ranges(standard_set_of(a[0]), a[1])
+        BC_CHECK_CHARACTER | BC_CHECK_4_CHARS => m.check_character(a[0], a[1])
+        BC_CHECK_NOT_CHARACTER | BC_CHECK_NOT_4_CHARS => m.check_not_character(a[0], a[1])
+        BC_CHECK_CHARACTER_AFTER_AND | BC_AND_CHECK_4_CHARS => m.check_character_after_and(a[0], a[1], a[2])
+        BC_CHECK_NOT_CHARACTER_AFTER_AND | BC_AND_CHECK_NOT_4_CHARS => {
+            m.check_not_character_after_and(a[0], a[1], a[2])
+        }
+        BC_CHECK_NOT_CHARACTER_AFTER_MINUS_AND => m.check_not_character_after_minus_and(a[0], a[1], a[2], a[3])
+        BC_CHECK_CHARACTER_IN_RANGE => m.check_character_in_range(a[0], a[1], a[2])
+        BC_CHECK_CHARACTER_NOT_IN_RANGE => m.check_character_not_in_range(a[0], a[1], a[2])
+        BC_CHECK_CHARACTER_LT => m.check_character_lt(a[0], a[1])
+        BC_CHECK_CHARACTER_GT => m.check_character_gt(a[0], a[1])
+        BC_IF_REGISTER_LT => m.if_register_lt(a[0].to_i32(), a[1].to_i32(), a[2])
+        BC_IF_REGISTER_GE => m.if_register_ge(a[0].to_i32(), a[1].to_i32(), a[2])
+        BC_IF_REGISTER_EQ_POS => m.if_register_eq_pos(a[0].to_i32(), a[1])
+        BC_CHECK_AT_START => m.check_at_start(a[0].to_i32(), a[1])
+        BC_CHECK_NOT_AT_START => m.check_not_at_start(a[0].to_i32(), a[1])
+        BC_CHECK_FIXED_LENGTH_LOOP => m.check_fixed_length_loop(a[0])
+        BC_SET_CURRENT_POSITION_FROM_END => m.set_current_position_from_end(a[0].to_i32())
+        // The return code is only for the interpreter.
+        BC_BACKTRACK => m.backtrack()
+        BC_CHECK_BIT_IN_TABLE => m.check_bit_in_table(table_operand(code, pc), a[0])
+        BC_LOAD_CURRENT_CHARACTER_UNCHECKED => m.load_current_character_impl(a[0].to_i32(), NO_LABEL, false, 1, 1)
+        BC_LOAD_2_CURRENT_CHARS => m.load_current_character_impl(a[0].to_i32(), a[2], true, 2, a[1].to_i32())
+        BC_LOAD_2_CURRENT_CHARS_UNCHECKED => m.load_current_character_impl(a[0].to_i32(), NO_LABEL, false, 2, 2)
+        BC_LOAD_4_CURRENT_CHARS => m.load_current_character_impl(a[0].to_i32(), a[2], true, 4, a[1].to_i32())
+        BC_LOAD_4_CURRENT_CHARS_UNCHECKED => m.load_current_character_impl(a[0].to_i32(), NO_LABEL, false, 4, 4)
+        BC_ADVANCE_CP_AND_GOTO => {
+            m.advance_current_position(a[0].to_i32())
+            m.go_to(a[1])
+        }
+        BC_CHECK_NOT_BACK_REF => m.check_not_back_reference(a[0].to_i32(), false, a[1])
+        BC_CHECK_NOT_BACK_REF_BACKWARD => m.check_not_back_reference(a[0].to_i32(), true, a[1])
+        BC_CHECK_NOT_BACK_REF_NO_CASE => m.check_not_back_reference_ignore_case(a[0].to_i32(), false, false, a[1])
+        BC_CHECK_NOT_BACK_REF_NO_CASE_UNICODE => {
+            m.check_not_back_reference_ignore_case(a[0].to_i32(), false, true, a[1])
+        }
+        BC_CHECK_NOT_BACK_REF_NO_CASE_BACKWARD => {
+            m.check_not_back_reference_ignore_case(a[0].to_i32(), true, false, a[1])
+        }
+        BC_CHECK_NOT_BACK_REF_NO_CASE_UNICODE_BACKWARD => {
+            m.check_not_back_reference_ignore_case(a[0].to_i32(), true, true, a[1])
+        }
+        _ => visit_skip_bytecode(code, pc, a, mut m)
+    }
+}
+
+/// The bytecodes that only the peephole optimizer makes.
+fn visit_skip_bytecode<M: Masm>(code: [u8], pc: u32, a: [u32], mut m: M) {
+    let bc = code[pc.to_u64()]
+    let cp_offset = a[0].to_i32()
+    let by = a[1].to_i32()
+    match bc {
+        BC_SKIP_UNTIL_BIT_IN_TABLE => {
+            let table = table_operand(code, pc)
+            let nibbles = nibble_table_if(m.skip_until_bit_in_table_use_simd(by), table)
+            m.skip_until_bit_in_table(cp_offset, table, nibbles, by, a[3].to_i32(), a[4], a[5])
+        }
+        BC_SKIP_UNTIL_CHAR_AND => m.skip_until_char_and(cp_offset, by, a[2], a[3], a[4].to_i32(), a[5], a[6])
+        BC_SKIP_UNTIL_CHAR => m.skip_until_char(cp_offset, by, a[2], a[3].to_i32(), a[4], a[5])
+        BC_SKIP_UNTIL_CHAR_OR_CHAR => m.skip_until_char_or_char(cp_offset, by, a[2], a[3], a[4].to_i32(), a[5], a[6])
+        BC_SKIP_UNTIL_GT_OR_NOT_BIT_IN_TABLE => {
+            let table = table_operand(code, pc)
+            m.skip_until_gt_or_not_bit_in_table(cp_offset, by, a[2], table, a[4].to_i32(), a[5], a[6])
+        }
+        BC_SKIP_UNTIL_ONE_OF_MASKED => {
+            let max_offset = a[4].to_i32()
+            m.skip_until_one_of_masked(
+                cp_offset, by, a[2], a[3], max_offset, a[5], a[6], a[7], a[8], a[9], a[10], a[11]
+            )
+        }
+        BC_SKIP_UNTIL_ONE_OF_MASKED_3 => {
+            let args = SkipUntilOneOfMasked3Args {
+                bc0_cp_offset: cp_offset, bc0_advance_by: by, bc0_table: table_operand(code, pc), bc0_nibble_table: []
+                bc1_bounds_check_offset: a[3].to_i32(), bc1_on_failure: a[4], bc1_cp_offset: a[5].to_i32()
+                bc2_characters: a[6], bc2_mask: a[7], bc3_by: a[8].to_i32(), bc4_bounds_check_offset: a[9].to_i32()
+                bc4_cp_offset: a[10].to_i32(), bc5_characters: a[11], bc5_mask: a[12], bc5_on_equal: a[13]
+                bc6_characters: a[14], bc6_mask: a[15], bc6_on_equal: a[16], bc7_characters: a[17], bc7_mask: a[18]
+                fallthrough_jump_target: a[19]
+            }
+            // The default version without SIMD emits `skip_until_bit_in_table`, which may want the nibble table too.
+            let simd = m.skip_until_one_of_masked3_use_simd(args) || m.skip_until_bit_in_table_use_simd(by)
+            args.bc0_nibble_table = nibble_table_if(simd, args.bc0_table)
+            m.skip_until_one_of_masked3(args)
+        }
+        _ => trap<()>("unreachable: no such bytecode")
+    }
+}
+
+/// The inverse of `StandardCharacterSet.char`.
+pub fn standard_set_of(c: u32) -> StandardCharacterSet {
+    for s in [
+        StandardCharacterSet.Whitespace, .NotWhitespace, .Digit, .NotDigit, .LineTerminator, .NotLineTerminator, .Word
+        .NotWord, .Everything
+    ] {
+        if s.char().to_u32() == c { return s }
+    }
+    .Unset
+}

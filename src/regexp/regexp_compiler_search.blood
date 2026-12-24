@@ -1,0 +1,353 @@
+/// Port of V8 src/regexp/regexp-compiler.cc (the implicit unanchored search loop: parked grants, Boyer-Moore and
+/// SkipUntil* preludes, and the fixed-length consume scan)
+namespace v8.regexp
+
+/// `LoopChoiceNode::IsImplicitSearchLoop`: the `.*?` loop prepended to every unanchored, non-sticky pattern. A loop the
+/// user wrote in that exact shape matches too, which is harmless.
+pub fn Compiler.is_implicit_search_loop(mut c: Compiler, n: u32) -> bool {
+    if !(c.node(n).kind is .LoopChoice) || c.alternative_count(n) != 2 { return false }
+    let alt1 = c.alternative(n, 1)
+    if alt1.has_guard { return false }
+    c.successor_of_omnivorous_text(alt1.node) == n
+}
+
+/// `UniformTextSource`: tracks that a run of text all draws from one class node or one literal code unit.
+priv struct UniformTextSource {
+    class: u32 = 0xffffffff
+    atom_char: u16 = 0
+    ignore_case: bool = false
+    is_atom: bool = false
+    is_empty: bool = true
+}
+
+/// False if the text introduces a second source.
+priv fn Compiler.accumulate(c: Compiler, mut s: UniformTextSource, text: Node) -> bool {
+    if text.read_backward { return false }
+    // The set an atom accepts also depends on case folding, which a modifier group can change.
+    let ignore_case = text.flags.is_ignore_case()
+    if s.is_empty { s.ignore_case = ignore_case } else if ignore_case != s.ignore_case { return false }
+    for elm in c.zone.elements[text.elements.to_u64()] {
+        if !elm.is_atom {
+            if !s.is_empty && (s.is_atom || s.class != elm.tree) { return false }
+            s.class = elm.tree
+            s.is_empty = false
+            continue
+        }
+        let atom = c.zone.tree(elm.tree)
+        for j in 0..atom.data_len.to_u64() {
+            let ch = c.zone.atom_char(atom, j)
+            if !s.is_empty && (!s.is_atom || s.atom_char != ch) { return false }
+            s.is_atom = true
+            s.atom_char = ch
+            s.is_empty = false
+        }
+    }
+    true
+}
+
+/// `LoopChoiceNode::ComputeSearchBodyParkedGrant`. The search loop's body backtracks to the advance-and-retry
+/// alternative, which rescans forward, so `Parked` always holds. This looks for the stronger `ParkedUniformPrefix`: the
+/// body reaches a trailing atomic loop after consuming only that loop's own character source, as in /\s+$/.
+pub fn Compiler.search_body_parked_grant(mut c: Compiler, n: u32) -> ParkedGrant {
+    if !c.is_implicit_search_loop(n) { return .None }
+    let source = UniformTextSource {}
+    let current = c.alternative(n, 0).node
+    for _ in 0..K_MAX_RECURSION + 1 {
+        let node = c.node(current)
+        match node.kind {
+            .Assertion => current = node.on_success
+            .Action => {
+                if !node.is_register_only_action() { return .Parked }
+                current = node.on_success
+            }
+            .Text => {
+                if !c.accumulate(mut source, node) { return .Parked }
+                current = node.on_success
+            }
+            .LoopChoice => {
+                if c.atomic_loop_kind(current) is .None { return .Parked }
+                let body = c.alternative(current, 0).node
+                for _ in 0..K_MAX_RECURSION + 1 {
+                    if body == current { return .ParkedUniformPrefix }
+                    let text = c.node(body)
+                    if !(text.kind is .Text) || !c.accumulate(mut source, text) { break }
+                    body = text.on_success
+                }
+                return .Parked
+            }
+            _ => return .Parked
+        }
+    }
+    .Parked
+}
+
+/// `ChoiceNode::EmitOptimizedUnanchoredSearch`: looks for a pattern of the form ...abc... where we can look several
+/// characters ahead and step forwards if the character is not one of abc. Returns the eats_at_least value (-1 if not
+/// computed) and whether Boyer-Moore owns the search now.
+pub fn emit_optimized_unanchored_search<M: Masm>(mut c: Compiler, mut m: M, n: u32) -> (i32, bool) {
+    if !c.is_implicit_search_loop(n) { return (-1, false) }
+    let eats_at_least: i32 = -1
+    let bm = c.bm_info(n, false)
+    if bm == NONE && c.config.quick_check {
+        eats_at_least = std.num.min(K_MAX_LOOKAHEAD_FOR_BOYER_MOORE, c.eats_at_least(n, false))
+        if eats_at_least >= 1 {
+            bm = c.new_lookahead(eats_at_least)
+            c.fill_in_bm_info(c.alternative(n, 0).node, 0, RECURSION_BUDGET, bm, false)
+        }
+    }
+    if bm == NONE { return (eats_at_least, false) }
+    // Prefer the fused scan for a shared-prefix 3-way alternation: it keeps the dispatch inside the scan loop.
+    (eats_at_least, emit_one_of_masked3_search(mut c, mut m, n, bm) || emit_skip_instructions(c, mut m, bm))
+}
+
+/// `SkipEatsAtLeastTags`
+priv fn Compiler.skip_eats_at_least_tags(c: Compiler, first: u32) -> u32 {
+    let n = first
+    while c.node(n).kind is .Action && c.node(n).action is .EatsAtLeast { n = c.node(n).on_success }
+    n
+}
+
+/// `FindBodyNodeUnderOneWrapper`: walks past EatsAtLeast tags and at most one deferrable action. Returns the body and
+/// that action; the body is `NONE` if there is an action that cannot be deferred.
+priv fn Compiler.body_under_one_wrapper(c: Compiler, body: u32) -> (u32, u32) {
+    let n = c.skip_eats_at_least_tags(body)
+    let node = c.node(n)
+    if !(node.kind is .Action) { return (n, NONE) }
+    if !node.is_simple_action() { return (NONE, NONE) }
+    (c.skip_eats_at_least_tags(node.on_success), n)
+}
+
+/// `ChoiceNode::MatchLazyStarLoopBody`
+pub fn Compiler.lazy_star_loop_body(mut c: Compiler, n: u32) -> (u32, u32) {
+    if !c.is_implicit_search_loop(n) { return (NONE, NONE) }
+    c.body_under_one_wrapper(c.alternative(n, 0).node)
+}
+
+/// `ChoiceNode::EmitSkipUntilOneOfMaskedSearch`: the body of the search is a plain choice of two texts. Emits a scan
+/// that dispatches straight to the two bodies:
+///
+///     loop:       SkipUntilOneOfMasked(...) -> alt0_body / alt1_body / fail
+///     advance:    cp += 1; goto loop
+///     retry_alt1: reload, re-check the quick check of alternative 1; miss -> advance
+///     alt1_body:  <alt 1>   backtrack -> advance
+///     alt0_body:  <alt 0>   backtrack -> retry_alt1
+///     fail:       Backtrack
+///
+/// False if nothing was emitted.
+pub fn emit_skip_until_one_of_masked_search<M: Masm>(
+    mut c: Compiler, mut m: M, inner: u32, wrapper: u32
+) -> bool fails { TooLarge } {
+    if !c.config.quick_check || !c.one_byte || !m.base().can_read_unaligned { return false }
+    if !(c.node(inner).kind is .Choice) || c.alternative_count(inner) != 2 { return false }
+    for i in 0..2u64 {
+        let alt = c.alternative(inner, i)
+        if alt.has_guard || !(c.node(alt.node).kind is .Text) { return false }
+    }
+    // Each alternative must supply the 4-character-wide load.
+    let eats_at_least = c.eats_at_least(inner, false)
+    if eats_at_least < 4 { return false }
+    let max_offset = eats_at_least - 1
+    let alt0 = QuickCheckDetails.of(4)
+    c.quick_check_details(c.alternative(inner, 0).node, mut alt0, 0, false, 1)
+    if alt0.cannot_match() { return false }
+    let alt1 = QuickCheckDetails.of(4)
+    c.quick_check_details(c.alternative(inner, 1).node, mut alt1, 0, false, 1)
+    if alt1.cannot_match() { return false }
+    let both = alt0
+    both.merge(alt1, 0)
+    if !alt0.rationalize(true) || !alt1.rationalize(true) || !both.rationalize(true) { return false }
+    if alt0.mask == 0 || alt1.mask == 0 || both.mask == 0 { return false }
+
+    let l = m.new_label()
+    let advance = m.new_label()
+    let retry_alt1 = m.new_label()
+    let alt0_body = m.new_label()
+    let alt1_body = m.new_label()
+    let fail_label = m.new_label()
+    m.bind(l)
+    m.skip_until_one_of_masked(
+        0, 1, both.value, both.mask, max_offset, alt0.value, alt0.mask, alt1.value, alt1.mask, alt0_body, alt1_body
+        fail_label
+    )
+    m.bind(advance)
+    m.advance_current_position(1)
+    m.go_to(l)
+    m.bind(retry_alt1)
+    m.load_current_character(0, NO_LABEL, false, 4, K_DEFAULT_BOUNDS_CHECK_OFFSET)
+    m.check_not_character_after_and(alt1.value, alt1.mask, advance)
+    for i in [1u64, 0] {
+        m.bind(if i == 1 { alt1_body } else { alt0_body })
+        let t = Trace {}
+        t.characters_preloaded = 4
+        t.bound_checked_up_to = max_offset
+        t.quick_check_performed = if i == 1 { alt1 } else { alt0 }
+        t.at_start = .False
+        t.set_backtrack(if i == 1 { advance } else { retry_alt1 })
+        if wrapper != NONE { c.add_action(mut t, wrapper) }
+        emit(mut c, mut m, c.alternative(inner, i).node, t)?
+    }
+    // The input is exhausted: pop the fail label from the bottom of the stack.
+    m.bind(fail_label)
+    m.backtrack()
+    true
+}
+
+/// `CollectSmallCharSet`: up to two code units of canonical ranges. (3, ..) if there are more.
+priv fn collect_small_char_set(ranges: [CharacterRange], max_char: u32) -> (u32, u32, u32) {
+    let count: u32 = 0
+    let c0: u32 = 0
+    let c1: u32 = 0
+    for r in ranges {
+        if r.from > max_char { break }
+        let ch = r.from
+        while ch <= std.num.min(r.to, max_char) {
+            if count == 2 { return (3, 0, 0) }
+            if count == 0 { c0 = ch } else { c1 = ch }
+            count += 1
+            ch += 1
+        }
+    }
+    (count, c0, c1)
+}
+
+/// `EmitSkipUntilSmallCharSet`: the cheapest scan that stops at one of 1 or 2 characters.
+priv fn emit_skip_until_small_char_set<M: Masm>(
+    mut m: M, one_byte: bool, set: (u32, u32, u32), on_match: u32, on_no_match: u32
+) {
+    if set.0 == 1 {
+        m.skip_until_char(0, 1, set.1, 0, on_match, on_no_match)
+        return
+    }
+    let exor = set.1 ^ set.2
+    if (exor & (exor - 1)) == 0 {
+        m.skip_until_char_and(0, 1, set.1, char_mask(one_byte) ^ exor, 0, on_match, on_no_match)
+    } else {
+        m.skip_until_char_or_char(0, 1, set.1, set.2, 0, on_match, on_no_match)
+    }
+}
+
+/// `ChoiceNode::EmitSkipUntilSearchPrelude`: accelerates the scan to the first position where the body can match. The
+/// body is checked again there, so an over-approximate stop set is fine.
+pub fn emit_skip_until_search_prelude<M: Masm>(mut c: Compiler, mut m: M, body: u32) {
+    if !c.config.quick_check { return }
+    let max_char = char_mask(c.one_byte)
+    let node = c.node(body)
+    let class = NONE
+    if node.kind is .Text && !node.read_backward {
+        let e = node.elements.to_u64()
+        if c.zone.elements[e].len() != 0 && !c.zone.elements[e][0].is_atom { class = c.zone.elements[e][0].tree }
+    }
+    let ranges: Vec<CharacterRange> = []
+    let negated = class != NONE && (c.zone.tree(class).class_flags & CR_NEGATED) != 0
+    // (1) An exact small positive leading class.
+    if class != NONE && !negated {
+        let r = c.zone.class_ranges_ranges(class).to_u64()
+        ranges = c.zone.ranges[r].clone()
+        ranges_canonicalize(mut ranges)
+        let set = collect_small_char_set(ranges, max_char)
+        if set.0 == 1 || set.0 == 2 {
+            let cont = m.new_label()
+            emit_skip_until_small_char_set(mut m, c.one_byte, set, cont, cont)
+            m.bind(cont)
+            return
+        }
+    }
+    // (2) The body's 1-character quick check. It is only a necessary condition if the body has to consume a character.
+    if c.eats_at_least(body, false) >= 1 {
+        let qc = QuickCheckDetails.of(1)
+        c.quick_check_details(body, mut qc, 0, false, RECURSION_BUDGET)
+        if !qc.cannot_match() && qc.rationalize(c.one_byte) && (qc.mask & max_char) != 0 {
+            let mask = qc.mask & max_char
+            let value = qc.value & max_char
+            let cont = m.new_label()
+            if mask == max_char {
+                m.skip_until_char(0, 1, value, 0, cont, cont)
+            } else {
+                m.skip_until_char_and(0, 1, value, mask, 0, cont, cont)
+            }
+            m.bind(cont)
+            return
+        }
+    }
+    // (3) A bit table of the leading class, for one-byte subjects only.
+    if !c.one_byte || class == NONE || negated || ranges.len() == 0 || ranges[0].from > 0xff { return }
+    let table: Vec<u8> = Vec.filled(128, 0u8)
+    for range in ranges {
+        if range.from > 0xff { break }
+        // Characters from 128 on fold into the table; the body filters the false positives.
+        for ch in range.from..std.num.min(range.to, 0xff) + 1 { table[(ch & K_TABLE_MASK).to_u64()] = 1 }
+    }
+    let nibbles: Vec<u8> = if m.skip_until_bit_in_table_use_simd(1) { nibble_table_of(table) } else { [] }
+    let cont = m.new_label()
+    m.skip_until_bit_in_table(0, table, nibbles, 1, 0, cont, cont)
+    m.bind(cont)
+}
+
+/// `ChoiceNode::EmitOneOfMasked3Search`: for prefix text followed by a choice of three texts, as /<script|<style|<link/.
+/// It is a prefilter only: every exit lands on `cont`, where the real match happens. False if nothing was emitted.
+priv fn emit_one_of_masked3_search<M: Masm>(mut c: Compiler, mut m: M, n: u32, bm: u32) -> bool {
+    if !c.config.simd_in_rc || !c.one_byte || !m.base().can_read_unaligned { return false }
+    let prefix = c.body_under_one_wrapper(c.alternative(n, 0).node).0
+    if prefix == NONE || !(c.node(prefix).kind is .Text) || c.node(prefix).read_backward { return false }
+    let choice = c.skip_eats_at_least_tags(c.node(prefix).on_success)
+    if !(c.node(choice).kind is .Choice) || c.alternative_count(choice) != 3 { return false }
+    for i in 0..3u64 {
+        let alt = c.alternative(choice, i)
+        if alt.has_guard || !(c.node(alt.node).kind is .Text) || c.node(alt.node).read_backward { return false }
+    }
+    let prefix_len = c.text_length(prefix)
+    // Both 4-character windows must be in bounds.
+    let bm_length = c.lookaheads[bm.to_u64()].positions.len().to_i32()
+    if bm_length < prefix_len + 4 { return false }
+    let .Some(interval) = c.find_worthwhile_interval(bm) else { return false }
+    let table = c.lookaheads[bm.to_u64()].skip_table(interval.0, interval.1)
+    let combined = QuickCheckDetails.of(4)
+    c.quick_check_details(prefix, mut combined, 0, false, 4)
+    if combined.cannot_match() || !combined.rationalize(true) || combined.mask == 0 { return false }
+    let qc: [QuickCheckDetails; 3] = [QuickCheckDetails.of(4), QuickCheckDetails.of(4), QuickCheckDetails.of(4)]
+    for i in 0..3u64 {
+        c.quick_check_details(c.alternative(choice, i).node, mut qc[i], 0, false, 1)
+        if qc[i].cannot_match() || !qc[i].rationalize(true) || qc[i].mask == 0 { return false }
+    }
+    let cont = m.new_label()
+    // V8 always builds the nibble table here, because the SIMD lowering embeds it unconditionally.
+    let nibbles = nibble_table_of(table)
+    m.skip_until_one_of_masked3(SkipUntilOneOfMasked3Args {
+        bc0_cp_offset: interval.1, bc0_advance_by: interval.1 + 1 - interval.0, bc0_table: move table
+        bc0_nibble_table: move nibbles, bc1_bounds_check_offset: bm_length - 1, bc1_on_failure: cont, bc1_cp_offset: 0
+        bc2_characters: combined.value, bc2_mask: combined.mask, bc3_by: 1, bc4_bounds_check_offset: bm_length - 1
+        bc4_cp_offset: prefix_len, bc5_characters: qc[0].value, bc5_mask: qc[0].mask, bc5_on_equal: cont
+        bc6_characters: qc[1].value, bc6_mask: qc[1].mask, bc6_on_equal: cont, bc7_characters: qc[2].value
+        bc7_mask: qc[2].mask, fallthrough_jump_target: cont
+    })
+    m.bind(cont)
+    true
+}
+
+/// `ChoiceNode::MaybeEmitFixedLengthConsumeScan`: replaces a greedy loop over a single class with a forward scan for the
+/// characters that end the loop, if there are at most two.
+pub fn maybe_emit_fixed_length_consume_scan<M: Masm>(
+    mut c: Compiler, mut m: M, n: u32, exit: u32, text_length: i32
+) -> bool {
+    if !c.config.simd_in_rc { return false }
+    let node = c.node(n)
+    // In two-byte unicode mode a class can match a surrogate pair, so stepping back could land mid-pair.
+    if !c.one_byte && node.flags.is_either_unicode() { return false }
+    if !(node.kind is .LoopChoice) || node.read_backward || text_length != 1 { return false }
+    let alt = c.alternative(n, 0)
+    if alt.has_guard { return false }
+    let body = c.node(alt.node)
+    if !(body.kind is .Text) || body.read_backward { return false }
+    let e = body.elements.to_u64()
+    if c.zone.elements[e].len() != 1 || c.zone.elements[e][0].is_atom { return false }
+    let class = c.zone.elements[e][0].tree
+    let r = c.zone.class_ranges_ranges(class).to_u64()
+    let exit_set = c.zone.ranges[r].clone()
+    ranges_canonicalize(mut exit_set)
+    // The loop ends on the complement of the class's match set.
+    if (c.zone.tree(class).class_flags & CR_NEGATED) == 0 { exit_set = ranges_negate(exit_set) }
+    let set = collect_small_char_set(exit_set, char_mask(c.one_byte))
+    if set.0 == 0 || set.0 == 3 { return false }
+    emit_skip_until_small_char_set(mut m, c.one_byte, set, exit, exit)
+    true
+}

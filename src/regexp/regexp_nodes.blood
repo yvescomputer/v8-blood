@@ -1,0 +1,409 @@
+/// Port of V8 src/regexp/regexp-nodes.h
+///
+/// The node graph lives in `Compiler.nodes`; a node is a u32 id, `NONE` for V8's null. One flat record serves every
+/// kind; the comment on a field names the kinds that use it.
+namespace v8.regexp
+
+@derive(Copy, Eq)
+pub enum NodeKind {
+    End
+    NegativeSubmatchSuccess
+    Action
+    Choice
+    LoopChoice
+    NegativeLookaroundChoice
+    BackReference
+    Assertion
+    Text
+    UnanchoredAdvance
+}
+
+pub fn NodeKind.is_choice(k: NodeKind) -> bool { k is .Choice | .LoopChoice | .NegativeLookaroundChoice }
+pub fn NodeKind.is_end(k: NodeKind) -> bool { k is .End | .NegativeSubmatchSuccess }
+/// `AsSeqNode() != nullptr`
+pub fn NodeKind.is_seq(k: NodeKind) -> bool { k is .Action | .BackReference | .Assertion | .Text | .UnanchoredAdvance }
+
+@derive(Copy, Eq)
+pub enum ActionType {
+    SetRegisterForLoop
+    IncrementRegister
+    StorePosition
+    RestorePosition
+    BeginPositiveSubmatch
+    BeginNegativeSubmatch
+    PositiveSubmatchSuccess
+    EmptyMatchCheck
+    ClearCaptures
+    EatsAtLeast
+}
+
+@derive(Copy, Eq)
+pub enum NodeAssertion { AtEnd, AtStart, AtBoundary, AtNonBoundary, AfterNewline }
+
+@derive(Copy, Eq)
+pub enum EndAction { Accept, Backtrack, NegativeSubmatchSuccess }
+
+/// How much of the drain epilogue of a fixed-length greedy loop is emitted. The drain retries the continuation at each
+/// earlier iteration boundary and restores the input position once unwound. (V8's regexp-nodes.h explains the
+/// terminology at length.)
+@derive(Copy, Eq)
+pub enum DrainMode {
+    /// The standard char-by-char drain.
+    Full
+    /// Interior retries are futile but the entry retry is not: restore to the entry marker for a single retry.
+    RetryAtEntry
+    /// Every retry is futile: restore to the entry marker and take the loop-exit backtrack.
+    RestoreOnly
+    /// Every retry is futile and the loop-exit target tolerates the parked position: no marker and no epilogue.
+    Omit
+}
+
+/// Classification of `<fixed-length-loop><retreat-insensitive-continuation>` shapes.
+@derive(Copy, Eq)
+pub enum AtomicLoopKind {
+    None
+    /// The continuation is AT_END + ACCEPT.
+    AtEnd
+    /// The continuation always succeeds at the greedy extent.
+    Total
+    /// The continuation starts with \b over a word-character body.
+    Boundary
+    /// The continuation's first character set is disjoint from the body's.
+    Disjoint
+}
+
+/// What a drain-omitted atomic loop's exit target tolerates, from weakest to strongest.
+@derive(Copy, Eq, Ord)
+pub enum ParkedGrant {
+    /// The exit target treats the current position as the failed attempt's start.
+    None
+    /// The exit target tolerates any position; valid only with no pending prefix advance.
+    Parked
+    /// Also valid with a mandatory prefix that draws from the loop's own character source.
+    ParkedUniformPrefix
+    /// And the prefix's last character has been consumed just before the loop entry.
+    ParkedNonEmptyUniformPrefix
+}
+
+/// `Node::kNodeIsTooComplexForFixedLengthLoops`
+pub const K_TOO_COMPLEX_FOR_FIXED_LENGTH_LOOPS: i32 = -0x80000000
+
+/// `Node::kMaxCopiesCodeGenerated`
+pub const K_MAX_COPIES_CODE_GENERATED: i32 = 10
+
+/// Minimum number of characters a match from a node consumes: in general, and if start-of-input assertions cannot
+/// match.
+@derive(Copy, Eq)
+pub struct EatsAtLeastInfo { from_possibly_start: i32 = 0, from_not_start: i32 = 0 }
+
+pub fn EatsAtLeastInfo.set_min(mut a: EatsAtLeastInfo, b: EatsAtLeastInfo) {
+    a.from_possibly_start = std.num.min(a.from_possibly_start, b.from_possibly_start)
+    a.from_not_start = std.num.min(a.from_not_start, b.from_not_start)
+}
+
+pub fn EatsAtLeastInfo.set_max(mut a: EatsAtLeastInfo, other: i32) {
+    let max = std.num.max(0, std.num.min(other, K_MAX_EATS_AT_LEAST))
+    a.from_possibly_start = std.num.max(a.from_possibly_start, max)
+    a.from_not_start = std.num.max(a.from_not_start, max)
+}
+
+pub fn EatsAtLeastInfo.is_zero(a: EatsAtLeastInfo) -> bool { a.from_possibly_start == 0 && a.from_not_start == 0 }
+
+/// `Guard`: continue only if a loop counter compares.
+@derive(Copy, Eq)
+pub enum GuardRelation { Lt, Geq }
+
+@derive(Copy)
+pub struct Guard { reg: i32, op: GuardRelation, value: i32 }
+
+/// V8 allows a list of guards but never uses more than one.
+@derive(Copy)
+pub struct GuardedAlternative { node: u32, has_guard: bool = false, guard: Guard = Guard { reg: 0, op: .Lt, value: 0 } }
+
+pub fn GuardedAlternative.of(node: u32) -> GuardedAlternative { GuardedAlternative { node } }
+
+pub fn GuardedAlternative.add_guard(mut a: GuardedAlternative, guard: Guard) {
+    assert !a.has_guard
+    a.has_guard = true
+    a.guard = guard
+}
+
+@derive(Copy)
+pub struct Node {
+    kind: NodeKind
+    flags: Flags
+    /// Seq nodes
+    on_success: u32 = 0xffffffff
+    /// Label of the generic version of the node's code, allocated on first use
+    label: u32 = 0xffffffff
+    on_work_list: bool = false
+
+    // NodeInfo
+    being_analyzed: bool = false
+    been_analyzed: bool = false
+    follows_word_interest: bool = false
+    follows_newline_interest: bool = false
+    follows_start_interest: bool = false
+    visited: bool = false
+
+    eats_at_least: EatsAtLeastInfo = EatsAtLeastInfo {}
+    /// How many times code has been generated for this node in different traces
+    trace_count: i32 = 0
+    /// Cached Boyer-Moore lookahead when possibly at the start, and when not: ids in `Compiler.lookaheads`
+    bm_info_start: u32 = 0xffffffff
+    bm_info_not_start: u32 = 0xffffffff
+
+    /// Action
+    action: ActionType = .StorePosition
+    /// Simple actions: the registers changed, and the value of `SetRegisterForLoop`
+    register_from: i32 = 0
+    register_to: i32 = 0
+    value: i32 = 0
+    /// StorePosition: the capture tree, `NONE` for the implicit capture 0
+    capture: u32 = 0xffffffff
+    /// Submatch actions and NegativeSubmatchSuccess
+    stack_pointer_register: i32 = 0
+    current_position_register: i32 = 0
+    clear_register_count: i32 = 0
+    clear_register_from: i32 = 0
+    /// BeginPositiveSubmatch
+    success_node: u32 = 0xffffffff
+    /// EmptyMatchCheck
+    start_register: i32 = 0
+    repetition_register: i32 = 0
+    repetition_limit: i32 = 0
+    /// EatsAtLeast
+    characters: i32 = 0
+
+    /// Text: id in `Zone.elements`
+    elements: u32 = 0xffffffff
+    /// Text, BackReference, LoopChoice
+    read_backward: bool = false
+    /// Assertion
+    assertion: NodeAssertion = .AtEnd
+    /// BackReference
+    start_reg: i32 = 0
+    end_reg: i32 = 0
+    /// End
+    end_action: EndAction = .Accept
+
+    /// Choices: id in `Compiler.alternatives`
+    alternatives: u32 = 0xffffffff
+    /// Never checked at the start of the input, so a new trace may start with at_start false
+    not_at_start: bool = false
+    being_calculated: bool = false
+    /// LoopChoice
+    loop_node: u32 = 0xffffffff
+    continue_node: u32 = 0xffffffff
+    body_can_be_zero_length: bool = false
+    atomic_loop_kind_valid: bool = false
+    atomic_loop_kind: AtomicLoopKind = .None
+}
+
+/// `ActionNode::Mentions`
+pub fn Node.mentions(n: Node, reg: i32) -> bool { reg >= n.register_from && reg <= n.register_to }
+
+/// `ActionNode::IsSimpleAction`
+pub fn Node.is_simple_action(n: Node) -> bool {
+    n.action is .StorePosition | .RestorePosition | .IncrementRegister | .SetRegisterForLoop | .ClearCaptures
+}
+
+/// `ActionNode::IsRegisterOnlyAction`: no input consumed and no repositioning.
+pub fn Node.is_register_only_action(n: Node) -> bool {
+    n.action is .EatsAtLeast | .StorePosition | .IncrementRegister | .SetRegisterForLoop | .ClearCaptures
+}
+
+/// `Node::IsBacktrack`
+pub fn Node.is_backtrack(n: Node) -> bool { n.kind is .End && n.end_action is .Backtrack }
+
+pub fn Node.eats(n: Node, not_at_start: bool) -> i32 {
+    if not_at_start { n.eats_at_least.from_not_start } else { n.eats_at_least.from_possibly_start }
+}
+
+@inline
+pub fn Compiler.node(c: Compiler, n: u32) -> Node { c.nodes[n.to_u64()] }
+
+pub fn Compiler.add_node(mut c: Compiler, n: Node) -> u32 {
+    c.nodes.push(n)
+    (c.nodes.len() - 1).to_u32()
+}
+
+pub fn Compiler.eats_at_least(c: Compiler, n: u32, not_at_start: bool) -> i32 {
+    c.nodes[n.to_u64()].eats(not_at_start)
+}
+
+pub fn Compiler.new_end(mut c: Compiler, action: EndAction, flags: Flags) -> u32 {
+    let eats = if action is .Backtrack { K_MAX_EATS_AT_LEAST } else { 0 }
+    c.add_node(Node {
+        kind: .End, flags, end_action: action
+        eats_at_least: EatsAtLeastInfo { from_possibly_start: eats, from_not_start: eats }
+    })
+}
+
+pub fn Compiler.new_negative_submatch_success(
+    mut c: Compiler, stack_pointer_register: i32, current_position_register: i32, clear_register_count: i32
+    clear_register_from: i32, flags: Flags
+) -> u32 {
+    c.add_node(Node {
+        kind: .NegativeSubmatchSuccess, flags, end_action: .NegativeSubmatchSuccess, stack_pointer_register
+        current_position_register, clear_register_count, clear_register_from
+    })
+}
+
+pub fn Compiler.new_set_register_for_loop(mut c: Compiler, reg: i32, value: i32, on_success: u32, flags: Flags) -> u32 {
+    c.add_node(Node {
+        kind: .Action, action: .SetRegisterForLoop, flags, on_success, register_from: reg, register_to: reg, value
+    })
+}
+
+pub fn Compiler.new_increment_register(mut c: Compiler, reg: i32, on_success: u32, flags: Flags) -> u32 {
+    c.add_node(Node {
+        kind: .Action, action: .IncrementRegister, flags, on_success, register_from: reg, register_to: reg
+    })
+}
+
+pub fn Compiler.new_store_position(mut c: Compiler, reg: i32, on_success: u32, flags: Flags, capture: u32) -> u32 {
+    c.add_node(Node {
+        kind: .Action, action: .StorePosition, flags, on_success, register_from: reg, register_to: reg, capture
+    })
+}
+
+pub fn Compiler.new_restore_position(mut c: Compiler, reg: i32, on_success: u32, flags: Flags) -> u32 {
+    c.add_node(Node {
+        kind: .Action, action: .RestorePosition, flags, on_success, register_from: reg, register_to: reg
+    })
+}
+
+pub fn Compiler.new_clear_captures(mut c: Compiler, range: Interval, on_success: u32, flags: Flags) -> u32 {
+    c.add_node(Node {
+        kind: .Action, action: .ClearCaptures, flags, on_success, register_from: range.from, register_to: range.to
+    })
+}
+
+pub fn Compiler.new_begin_positive_submatch(
+    mut c: Compiler, stack_pointer_register: i32, current_position_register: i32, body: u32, success_node: u32
+    flags: Flags
+) -> u32 {
+    c.add_node(Node {
+        kind: .Action, action: .BeginPositiveSubmatch, flags, on_success: body, stack_pointer_register
+        current_position_register, success_node
+    })
+}
+
+pub fn Compiler.new_begin_negative_submatch(
+    mut c: Compiler, stack_pointer_register: i32, current_position_register: i32, on_success: u32, flags: Flags
+) -> u32 {
+    c.add_node(Node {
+        kind: .Action, action: .BeginNegativeSubmatch, flags, on_success, stack_pointer_register
+        current_position_register
+    })
+}
+
+pub fn Compiler.new_positive_submatch_success(
+    mut c: Compiler, stack_pointer_register: i32, current_position_register: i32, clear_register_count: i32
+    clear_register_from: i32, on_success: u32, flags: Flags
+) -> u32 {
+    c.add_node(Node {
+        kind: .Action, action: .PositiveSubmatchSuccess, flags, on_success, stack_pointer_register
+        current_position_register, clear_register_count, clear_register_from
+    })
+}
+
+pub fn Compiler.new_empty_match_check(
+    mut c: Compiler, start_register: i32, repetition_register: i32, repetition_limit: i32, on_success: u32, flags: Flags
+) -> u32 {
+    c.add_node(Node {
+        kind: .Action, action: .EmptyMatchCheck, flags, on_success, start_register, repetition_register
+        repetition_limit
+    })
+}
+
+pub fn Compiler.new_eats_at_least(mut c: Compiler, characters: i32, on_success: u32, flags: Flags) -> u32 {
+    c.add_node(Node { kind: .Action, action: .EatsAtLeast, flags, on_success, characters })
+}
+
+pub fn Compiler.new_assertion_node(mut c: Compiler, assertion: NodeAssertion, on_success: u32, flags: Flags) -> u32 {
+    c.add_node(Node { kind: .Assertion, assertion, flags, on_success })
+}
+
+/// `elements` is an id in `Zone.elements`.
+pub fn Compiler.new_text_node(
+    mut c: Compiler, elements: u32, read_backward: bool, on_success: u32, flags: Flags
+) -> u32 {
+    c.add_node(Node { kind: .Text, elements, read_backward, flags, on_success })
+}
+
+/// A text node of one class tree.
+pub fn Compiler.new_class_text_node(
+    mut c: Compiler, class: u32, read_backward: bool, on_success: u32, flags: Flags
+) -> u32 {
+    c.zone.elements.push([TextElement { cp_offset: -1, is_atom: false, tree: class }])
+    c.new_text_node((c.zone.elements.len() - 1).to_u32(), read_backward, on_success, flags)
+}
+
+pub fn Compiler.new_back_reference_node(
+    mut c: Compiler, start_reg: i32, end_reg: i32, read_backward: bool, on_success: u32, flags: Flags
+) -> u32 {
+    c.add_node(Node { kind: .BackReference, start_reg, end_reg, read_backward, flags, on_success })
+}
+
+pub fn Compiler.new_unanchored_advance(mut c: Compiler, on_success: u32, flags: Flags) -> u32 {
+    c.add_node(Node { kind: .UnanchoredAdvance, flags, on_success })
+}
+
+priv fn Compiler.add_alternatives(mut c: Compiler, move list: Vec<GuardedAlternative>) -> u32 {
+    c.alternatives.push(move list)
+    (c.alternatives.len() - 1).to_u32()
+}
+
+pub fn Compiler.new_choice(mut c: Compiler, flags: Flags) -> u32 {
+    let alternatives = c.add_alternatives([])
+    c.add_node(Node { kind: .Choice, alternatives, flags })
+}
+
+pub fn Compiler.new_loop_choice(
+    mut c: Compiler, body_can_be_zero_length: bool, read_backward: bool, flags: Flags
+) -> u32 {
+    let alternatives = c.add_alternatives([])
+    c.add_node(Node { kind: .LoopChoice, alternatives, body_can_be_zero_length, read_backward, flags })
+}
+
+pub fn Compiler.new_negative_lookaround_choice(
+    mut c: Compiler, this_must_fail: GuardedAlternative, then_do_this: GuardedAlternative, flags: Flags
+) -> u32 {
+    let alternatives = c.add_alternatives([this_must_fail, then_do_this])
+    c.add_node(Node { kind: .NegativeLookaroundChoice, alternatives, flags })
+}
+
+/// Id of the alternatives list of a choice node, as a `Vec` index.
+@inline
+pub fn Compiler.alts(c: Compiler, n: u32) -> u64 { c.nodes[n.to_u64()].alternatives.to_u64() }
+
+pub fn Compiler.alternative_count(c: Compiler, n: u32) -> u64 { c.alternatives[c.alts(n)].len() }
+
+@inline
+pub fn Compiler.alternative(c: Compiler, n: u32, i: u64) -> GuardedAlternative { c.alternatives[c.alts(n)][i] }
+
+pub fn Compiler.add_alternative(mut c: Compiler, choice: u32, a: GuardedAlternative) {
+    let id = c.alts(choice)
+    c.alternatives[id].push(a)
+}
+
+pub fn Compiler.add_loop_alternative(mut c: Compiler, choice: u32, a: GuardedAlternative) {
+    c.add_alternative(choice, a)
+    c.nodes[choice.to_u64()].loop_node = a.node
+}
+
+pub fn Compiler.add_continue_alternative(mut c: Compiler, choice: u32, a: GuardedAlternative) {
+    c.add_alternative(choice, a)
+    c.nodes[choice.to_u64()].continue_node = a.node
+}
+
+/// `Node::SetDoNotInline`: pretend the maximum number of copies was generated, to avoid exponential code growth for the
+/// very large choice nodes of unicode property escapes.
+pub fn Compiler.set_do_not_inline(mut c: Compiler, n: u32) { c.nodes[n.to_u64()].trace_count = K_MAX_COPIES_CODE_GENERATED }
+
+/// `ActionNode::stores_backreferenced_capture`
+pub fn Compiler.stores_backreferenced_capture(c: Compiler, n: Node) -> bool {
+    n.action is .StorePosition && n.capture != NONE && c.zone.tree(n.capture).is_backreferenced
+}

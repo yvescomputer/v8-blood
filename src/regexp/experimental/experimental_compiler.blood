@@ -1,0 +1,425 @@
+/// Port of V8 src/regexp/experimental/experimental-compiler.h, src/regexp/experimental/experimental-compiler.cc
+///
+/// Compiles parse trees to the bytecode of the linear engine. There is no support for unicode modes, ignoring case and
+/// back references; see `can_be_handled`.
+namespace v8.regexp
+
+const K_MAX_SUPPORTED_CODE_POINT: u32 = 0xffff
+
+/// Finite repetitions replicate the code of their body; nested ones multiply.
+const K_MAX_REPLICATION_FACTOR: i32 = 16
+
+/// `CanBeHandledVisitor::AreSuitableFlags`
+fn nfa_suitable_flags(flags: Flags) -> bool {
+    (flags.bits & ~(FLAG_GLOBAL | FLAG_STICKY | FLAG_MULTILINE | FLAG_DOT_ALL | FLAG_LINEAR)) == 0
+}
+
+/// `ExperimentalCompiler::CanBeHandled`
+pub fn nfa_can_be_handled(z: Zone, tree: u32, flags: Flags, config: Config) -> bool {
+    nfa_suitable_flags(flags) && can_handle(z, tree, flags, config, 1, 0)
+}
+
+/// Nesting of trees that is left to Irregexp, which reports it as too large. V8's visitors have no stack check.
+const K_MAX_NFA_NESTING: u32 = 15000
+
+/// `replication` says how often the code of this tree will be emitted.
+fn can_handle(z: Zone, tree: u32, flags: Flags, config: Config, replication: i32, depth: u32) -> bool {
+    if depth > K_MAX_NFA_NESTING { return false }
+    let t = z.tree(tree)
+    match t.kind {
+        .Disjunction | .Alternative => {
+            for c in z.lists[t.list.to_u64()] { if !can_handle(z, c, flags, config, replication, depth + 1) { return false } }
+            true
+        }
+        .ClassRanges | .Assertion | .Atom | .Empty => true
+        .ClassSetOperand => !z.has_strings(t)
+        .ClassSetExpression | .BackReference => false
+        .Text => {
+            for e in z.elements[t.list.to_u64()] {
+                if !can_handle(z, e.tree, flags, config, replication, depth + 1) { return false }
+            }
+            true
+        }
+        .Quantifier => {
+            // Rule out large bounds first, which also prevents overflows below.
+            if t.min > K_MAX_REPLICATION_FACTOR { return false }
+            if t.max != K_INFINITY && t.max > K_MAX_REPLICATION_FACTOR { return false }
+            let local = if t.max == K_INFINITY {
+                // A body that can't be empty is compiled as a plus that repeats the last mandatory copy.
+                if t.min > 0 && t.min_match > 0 { std.num.max(t.min, 1) } else { t.min + 1 }
+            } else {
+                t.max
+            }
+            let inner = replication * local
+            inner <= K_MAX_REPLICATION_FACTOR && !(t.quantifier is .Possessive) && can_handle(z, t.body, flags, config, inner, depth + 1)
+        }
+        .Capture => can_handle(z, t.body, flags, config, replication, depth + 1)
+        .Group => {
+            // Flags that aren't supported at all aren't supported as modifiers either.
+            nfa_suitable_flags(Flags { bits: t.flags }) && can_handle(z, t.body, flags, config, replication, depth + 1)
+        }
+        .Lookaround => {
+            if flags.is_global() || flags.is_sticky() { return false }
+            let captures_or_ahead = t.lookaround is .Lookahead || t.capture_count > 0
+            if !config.experimental_capture_group_opt && captures_or_ahead { return false }
+            can_handle(z, t.body, flags, config, replication, depth + 1)
+        }
+    }
+}
+
+/// `Label`: unbound ones chain the instructions to patch through their payload.
+@derive(Copy)
+struct NfaLabel { bound: bool = false, pos: u32 = 0xffffffff }
+
+/// The code fragments that V8 passes around as closures.
+@derive(Copy)
+enum NfaBody { AnyChar, Quantifier { tree: u32 } }
+
+/// `BytecodeAssembler`, `CompileVisitor` and `FilterGroupsCompileVisitor`
+struct NfaCompiler {
+    zone: Zone
+    capture_group_opt: bool
+    code: Vec<NfaInstruction> = []
+    labels: Vec<NfaLabel> = []
+    /// Lookarounds still to be compiled after the main expression, breadth first
+    lookarounds: Vec<u32> = []
+    /// Tree indices of quantifiers and lookarounds; the position is the dense id
+    quantifier_ids: Vec<i32> = []
+    lookaround_ids: Vec<i32> = []
+    /// Emit the code for matching backwards
+    reverse: bool = false
+    ignore_captures: bool = false
+    ignore_lookarounds: bool = false
+}
+
+/// `ExperimentalCompiler::Compile`
+pub fn nfa_compile(move zone: Zone, tree: u32, flags: Flags, config: Config) -> Vec<NfaInstruction> {
+    let c = NfaCompiler { zone: move zone, capture_group_opt: config.experimental_capture_group_opt }
+    if !flags.is_sticky() && !c.zone.is_certainly_anchored_at_start(tree, RECURSION_BUDGET) {
+        // The match may start anywhere: skip a prefix with /.*?/.
+        c.non_greedy_star(.AnyChar)
+    }
+    c.emit(.SetRegisterToCp, 0)
+    c.visit(tree)
+    c.emit(.SetRegisterToCp, 1)
+    c.emit(.Accept, 0)
+
+    // Each lookaround has two sections, separated by WriteLookaroundTable: an automaton without captures that finds
+    // where it matches, reversed for lookaheads, and one that captures, reversed for lookbehinds. The second is empty
+    // if there is nothing to capture. Lookarounds only depend on ones with a higher index.
+    let next: u64 = 0
+    while next < c.lookarounds.len() {
+        c.compile_lookaround(c.lookarounds[next])
+        next += 1
+    }
+    if c.capture_group_opt { c.compile_filter(tree) }
+    c.code
+}
+
+fn NfaCompiler.emit(mut c: NfaCompiler, op: NfaOp, payload: u32) { c.code.push(NfaInstruction { op, payload }) }
+
+fn NfaCompiler.consume(mut c: NfaCompiler, from: u32, to: u32) { c.emit(.ConsumeRange, from | to << 16) }
+
+/// The empty range
+fn NfaCompiler.fail_match(mut c: NfaCompiler) { c.emit(.ConsumeRange, 0xffff) }
+
+fn NfaCompiler.new_label(mut c: NfaCompiler) -> u64 {
+    c.labels.push(NfaLabel {})
+    c.labels.len() - 1
+}
+
+/// `LabelledInstrImpl`
+fn NfaCompiler.emit_to(mut c: NfaCompiler, op: NfaOp, label: u64) {
+    let l = c.labels[label]
+    if !l.bound { c.labels[label].pos = c.code.len().to_u32() }
+    c.emit(op, l.pos)
+}
+
+fn NfaCompiler.bind(mut c: NfaCompiler, label: u64) {
+    assert !c.labels[label].bound
+    let index = c.code.len().to_u32()
+    let at = c.labels[label].pos
+    while at != NONE {
+        let next = c.code[at.to_u64()].payload
+        c.code[at.to_u64()].payload = index
+        at = next
+    }
+    c.labels[label] = NfaLabel { bound: true, pos: index }
+}
+
+/// `RemapQuantifier` and `RemapLookaround`: dense ids in the order of first use.
+fn remap(mut ids: Vec<i32>, id: i32) -> u32 {
+    for i in 0..ids.len() { if ids[i] == id { return i.to_u32() } }
+    ids.push(id)
+    (ids.len() - 1).to_u32()
+}
+
+fn NfaCompiler.compile_lookaround(mut c: NfaCompiler, tree: u32) {
+    let t = c.zone.tree(tree)
+    let id = remap(mut c.lookaround_ids, t.index)
+    c.emit(.StartLookaround, nfa_lookaround(id, t.is_positive, t.lookaround))
+    // Unless the lookaround is anchored, /.*?/ in front makes the automaton run over the whole input.
+    let anchored = if t.lookaround is .Lookahead {
+        c.zone.is_certainly_anchored_at_end(t.body, RECURSION_BUDGET)
+    } else {
+        c.zone.is_certainly_anchored_at_start(t.body, RECURSION_BUDGET)
+    }
+    if !anchored { c.non_greedy_star(.AnyChar) }
+
+    c.reverse = t.lookaround is .Lookahead
+    c.ignore_captures = true
+    c.visit(t.body)
+    c.ignore_captures = false
+    c.emit(.WriteLookaroundTable, id)
+
+    if t.capture_count > 0 && t.is_positive {
+        c.reverse = t.lookaround is .Lookbehind
+        c.ignore_lookarounds = true
+        c.visit(t.body)
+        c.ignore_lookarounds = false
+    }
+    c.emit(.EndLookaround, 0)
+}
+
+fn NfaCompiler.emit_body(mut c: NfaCompiler, body: NfaBody) {
+    match body {
+        .AnyChar => c.consume(0, 0xffff)
+        .Quantifier { tree } => {
+            let t = c.zone.tree(tree)
+            if c.capture_group_opt {
+                let id = remap(mut c.quantifier_ids, t.index)
+                c.emit(.SetQuantifierToClock, id)
+            } else {
+                // An iteration starts with its captures undefined. Clearing the start register is enough for that.
+                let registers = c.zone.capture_registers(t.body)
+                if !registers.is_empty() {
+                    let r = registers.from
+                    while r <= registers.to {
+                        c.emit(.ClearRegister, r.to_u32())
+                        r += 2
+                    }
+                }
+            }
+            c.visit(t.body)
+        }
+    }
+}
+
+/// One iteration of an optional body, which must not match the empty string.
+fn NfaCompiler.emit_loop_body(mut c: NfaCompiler, body: NfaBody) {
+    c.emit(.BeginLoop, 0)
+    c.emit_body(body)
+    c.emit(.EndLoop, 0)
+}
+
+/// `CompileGreedyStar`: begin: FORK end; body; JMP begin; end:
+fn NfaCompiler.greedy_star(mut c: NfaCompiler, body: NfaBody) {
+    let begin = c.new_label()
+    let end = c.new_label()
+    c.bind(begin)
+    c.emit_to(.Fork, end)
+    c.emit_loop_body(body)
+    c.emit_to(.Jmp, begin)
+    c.bind(end)
+}
+
+/// `CompileNonGreedyStar`: FORK body; JMP end; body: ...; FORK body; end:
+fn NfaCompiler.non_greedy_star(mut c: NfaCompiler, body: NfaBody) {
+    let start = c.new_label()
+    let end = c.new_label()
+    c.emit_to(.Fork, start)
+    c.emit_to(.Jmp, end)
+    c.bind(start)
+    c.emit_loop_body(body)
+    c.emit_to(.Fork, start)
+    c.bind(end)
+}
+
+/// `CompileGreedyRepetition` and `CompileNonGreedyRepetition`: up to `count` iterations.
+fn NfaCompiler.repetition(mut c: NfaCompiler, body: NfaBody, count: i32, greedy: bool) {
+    let end = c.new_label()
+    for _ in 0..count {
+        if greedy {
+            c.emit_to(.Fork, end)
+        } else {
+            let start = c.new_label()
+            c.emit_to(.Fork, start)
+            c.emit_to(.Jmp, end)
+            c.bind(start)
+        }
+        c.emit_loop_body(body)
+    }
+    c.bind(end)
+}
+
+fn NfaCompiler.quantifier(mut c: NfaCompiler, tree: u32) {
+    let t = c.zone.tree(tree)
+    if c.capture_group_opt && t.max == 0 { return }
+    let greedy = t.quantifier is .Greedy
+    let body: NfaBody = .Quantifier { tree }
+    if t.min > 0 && t.max == K_INFINITY && t.min_match > 0 {
+        // <body>{n,} is <body>{n-1}<body>+, and since the body can't be empty, the plus needs only one copy.
+        for _ in 0..(t.min - 1) { c.emit_body(body) }
+        let begin = c.new_label()
+        c.bind(begin)
+        c.emit_body(body)
+        if greedy {
+            let end = c.new_label()
+            c.emit_to(.Fork, end)
+            c.emit_to(.Jmp, begin)
+            c.bind(end)
+        } else {
+            c.emit_to(.Fork, begin)
+        }
+        return
+    }
+    for _ in 0..t.min { c.emit_body(body) }
+    if t.max != K_INFINITY {
+        c.repetition(body, t.max - t.min, greedy)
+    } else if greedy {
+        c.greedy_star(body)
+    } else {
+        c.non_greedy_star(body)
+    }
+}
+
+/// `CompileCharacterRanges`: a RangeCount and disjoint ranges, or a single range.
+fn NfaCompiler.character_ranges(mut c: NfaCompiler, list: u32, negated: bool) {
+    ranges_canonicalize(mut c.zone.ranges[list.to_u64()])
+    let ranges = if negated { ranges_negate(c.zone.ranges[list.to_u64()]) } else { c.zone.ranges[list.to_u64()].clone() }
+    if ranges.len() == 0 {
+        c.fail_match()
+        return
+    }
+    if ranges.len() > 1 { c.emit(.RangeCount, ranges.len().to_u32()) }
+    for r in ranges {
+        if r.from > K_MAX_SUPPORTED_CODE_POINT {
+            // [^\x00-\uffff] can't match in non-unicode mode.
+            c.fail_match()
+            return
+        }
+        c.consume(r.from, std.num.min(r.to, K_MAX_SUPPORTED_CODE_POINT))
+    }
+}
+
+/// `CompileVisitor`
+fn NfaCompiler.visit(mut c: NfaCompiler, tree: u32) {
+    let t = c.zone.tree(tree)
+    match t.kind {
+        .Disjunction => {
+            // FORK tail1; <a1>; JMP end; tail1: FORK tail2; <a2>; JMP end; ... <an>; end:
+            let n = c.zone.lists[t.list.to_u64()].len()
+            if n == 0 {
+                c.fail_match()
+                return
+            }
+            let end = c.new_label()
+            for i in 0..n - 1 {
+                let tail = c.new_label()
+                c.emit_to(.Fork, tail)
+                c.visit(c.zone.lists[t.list.to_u64()][i])
+                c.emit_to(.Jmp, end)
+                c.bind(tail)
+            }
+            c.visit(c.zone.lists[t.list.to_u64()][n - 1])
+            c.bind(end)
+        }
+        .Alternative => {
+            let n = c.zone.lists[t.list.to_u64()].len()
+            for i in 0..n { c.visit(c.zone.lists[t.list.to_u64()][if c.reverse { n - 1 - i } else { i }]) }
+        }
+        .Assertion => c.emit(.Assertion, assertion_code(t.assertion))
+        .ClassRanges => {
+            let ranges = c.zone.class_ranges_ranges(tree)
+            c.character_ranges(ranges, (t.class_flags & CR_NEGATED) != 0)
+        }
+        .ClassSetOperand => c.character_ranges(t.ranges, false)
+        .ClassSetExpression | .BackReference => trap<()>("unreachable: not handled by the linear engine")
+        .Atom => {
+            let n = t.data_len.to_u64()
+            for i in 0..n {
+                let ch = c.zone.atom_char(t, if c.reverse { n - 1 - i } else { i }).to_u32()
+                c.consume(ch, ch)
+            }
+        }
+        .Quantifier => c.quantifier(tree)
+        .Capture => {
+            if c.ignore_captures {
+                c.visit(t.body)
+                return
+            }
+            let start = t.index.to_u32() * 2
+            c.emit(.SetRegisterToCp, if c.reverse { start + 1 } else { start })
+            c.visit(t.body)
+            c.emit(.SetRegisterToCp, if c.reverse { start } else { start + 1 })
+        }
+        .Group => c.visit(t.body)
+        .Lookaround => {
+            let id = remap(mut c.lookaround_ids, t.index)
+            c.emit(.ReadLookaroundTable, nfa_lookaround(id, t.is_positive, t.lookaround))
+            if !c.ignore_lookarounds { c.lookarounds.push(tree) }
+        }
+        .Empty => {}
+        .Text => {
+            let n = c.zone.elements[t.list.to_u64()].len()
+            for i in 0..n { c.visit(c.zone.elements[t.list.to_u64()][if c.reverse { n - 1 - i } else { i }].tree) }
+        }
+    }
+}
+
+/// A node of the filter program that is still to be compiled.
+@derive(Copy)
+struct FilterEntry { label: u64, tree: u32 }
+
+/// `FilterGroupsCompileVisitor`: the groups, quantifiers and lookarounds of the pattern as a tree of `Filter*`
+/// instructions, each followed by a `FilterChild` per child. The interpreter drops captures with it that were not made
+/// in the last iteration of the quantifiers around them.
+fn NfaCompiler.compile_filter(mut c: NfaCompiler, tree: u32) {
+    let queue: Vec<FilterEntry> = []
+    let _ = c.filter(tree, false, mut queue)
+    let next: u64 = 0
+    while next < queue.len() {
+        let e = queue[next]
+        next += 1
+        c.bind(e.label)
+        let _ = c.filter(e.tree, true, mut queue)
+    }
+}
+
+/// Compiles the first node found if `can_compile`, and queues the others. Returns whether a node may still be compiled.
+fn NfaCompiler.filter(mut c: NfaCompiler, tree: u32, can_compile: bool, mut queue: Vec<FilterEntry>) -> bool {
+    let t = c.zone.tree(tree)
+    let pending = can_compile
+    match t.kind {
+        .Disjunction | .Alternative => {
+            for i in 0..c.zone.lists[t.list.to_u64()].len() {
+                pending = c.filter(c.zone.lists[t.list.to_u64()][i], pending, mut queue)
+            }
+            pending
+        }
+        .Group => c.filter(t.body, pending, mut queue)
+        .Quantifier | .Capture | .Lookaround => {
+            if t.kind is .Quantifier && t.max == 0 { return pending }
+            if pending {
+                match t.kind {
+                    .Quantifier => {
+                        let id = remap(mut c.quantifier_ids, t.index)
+                        c.emit(.FilterQuantifier, id)
+                    }
+                    .Capture => c.emit(.FilterGroup, t.index.to_u32())
+                    _ => {
+                        let id = remap(mut c.lookaround_ids, t.index)
+                        c.emit(.FilterLookaround, id)
+                    }
+                }
+                return c.filter(t.body, false, mut queue)
+            }
+            if !(t.kind is .Capture) && c.zone.capture_registers(tree).is_empty() { return false }
+            let label = c.new_label()
+            queue.push(FilterEntry { label, tree })
+            c.emit_to(.FilterChild, label)
+            false
+        }
+        _ => pending
+    }
+}

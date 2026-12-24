@@ -1,0 +1,242 @@
+/// Port of V8 src/regexp/regexp-parser.cc (TextBuilder, Builder, ParserState)
+namespace v8.regexp
+
+/// Collects characters, atoms and classes into texts, and texts and other trees into terms.
+pub struct TextBuilder {
+    flags: Flags
+    terms: Vec<u32>
+    characters: Vec<u16>
+    text: Vec<u32>
+}
+
+pub fn TextBuilder.new(flags: Flags) -> TextBuilder { TextBuilder { flags, terms: [], characters: [], text: [] } }
+
+priv fn TextBuilder.flush_characters(mut b: TextBuilder, mut z: Zone) {
+    if b.characters.len() != 0 {
+        b.text.push(z.new_atom(b.characters))
+        b.characters.clear()
+    }
+}
+
+pub fn TextBuilder.flush_text(mut b: TextBuilder, mut z: Zone) {
+    b.flush_characters(mut z)
+    let n = b.text.len()
+    if n == 0 { return }
+    if n == 1 {
+        b.terms.push(b.text[0])
+    } else {
+        let text = z.new_text()
+        for t in b.text { z.append_to_text(t, text) }
+        b.terms.push(text)
+    }
+    b.text.clear()
+}
+
+pub fn TextBuilder.add_character(mut b: TextBuilder, mut z: Zone, c: u32) {
+    if b.needs_desugaring_for_ignore_case(c) {
+        b.add_class_ranges_for_desugaring(mut z, c)
+        return
+    }
+    b.characters.push(c.to_u16())
+}
+
+pub fn TextBuilder.add_unicode_character(mut b: TextBuilder, mut z: Zone, c: u32) {
+    if c > 0xffff {
+        if b.needs_desugaring_for_ignore_case(c) {
+            b.add_class_ranges_for_desugaring(mut z, c)
+        } else {
+            let atom = z.new_atom([lead_surrogate(c), trail_surrogate(c)])
+            b.add_atom(mut z, atom)
+        }
+    } else if b.flags.is_either_unicode() && c >= LEAD_SURROGATE_START && c <= TRAIL_SURROGATE_END {
+        b.add_class_ranges_for_desugaring(mut z, c)
+    } else {
+        b.add_character(mut z, c)
+    }
+}
+
+pub fn TextBuilder.add_class_ranges(mut b: TextBuilder, mut z: Zone, class: u32) {
+    if b.needs_desugaring_for_unicode(mut z, class) {
+        // With /u or /v, a desugared class must be a standalone term instead of being part of a Text.
+        b.add_term(mut z, class)
+    } else {
+        b.add_atom(mut z, class)
+    }
+}
+
+priv fn TextBuilder.add_class_ranges_for_desugaring(mut b: TextBuilder, mut z: Zone, c: u32) {
+    let ranges = z.add_ranges([CharacterRange.singleton(c)])
+    let class = z.new_class_ranges(ranges, 0)
+    b.add_term(mut z, class)
+}
+
+pub fn TextBuilder.add_atom(mut b: TextBuilder, mut z: Zone, atom: u32) {
+    b.flush_characters(mut z)
+    b.text.push(atom)
+}
+
+pub fn TextBuilder.add_term(mut b: TextBuilder, mut z: Zone, term: u32) {
+    b.flush_text(mut z)
+    b.terms.push(term)
+}
+
+priv fn TextBuilder.needs_desugaring_for_unicode(b: TextBuilder, mut z: Zone, class: u32) -> bool {
+    if !b.flags.is_either_unicode() { return false }
+    // V8: case-insensitivity does not necessarily mean that we need to desugar.
+    if b.flags.is_ignore_case() { return true }
+    let id = z.class_ranges_ranges(class).to_u64()
+    ranges_canonicalize(mut z.ranges[id])
+    let ranges = if (z.tree(class).class_flags & CR_NEGATED) != 0 { ranges_negate(z.ranges[id]) } else { z.ranges[id].clone() }
+    for r in ranges {
+        // Non-BMP characters or lone surrogates.
+        if r.to >= NON_BMP_START { return true }
+        if r.from <= TRAIL_SURROGATE_END && r.to >= LEAD_SURROGATE_START { return true }
+    }
+    false
+}
+
+/// Desugar supplementary characters with case equivalents and BMP characters with supplementary equivalents. Other
+/// atoms are folded during code generation.
+priv fn TextBuilder.needs_desugaring_for_ignore_case(b: TextBuilder, c: u32) -> bool {
+    if b.flags.is_either_unicode() && b.flags.is_ignore_case() {
+        if c <= 0xffff { return has_supplementary_equivalents(c) }
+        return case_closure(c).len() > 1
+    }
+    false
+}
+
+/// The last character or atom as a tree of its own, or `NONE`.
+pub fn TextBuilder.pop_last_atom(mut b: TextBuilder, mut z: Zone) -> u32 {
+    let n = b.characters.len()
+    if n != 0 {
+        if n > 1 { b.text.push(z.new_atom(b.characters[0..n - 1])) }
+        let atom = z.new_atom([b.characters[n - 1]])
+        b.characters.clear()
+        return atom
+    }
+    b.text.pop() ?? NONE
+}
+
+/// Finishes the terms as one tree and empties the builder.
+pub fn TextBuilder.to_regexp(mut b: TextBuilder, mut z: Zone) -> u32 {
+    b.flush_text(mut z)
+    let terms = std.mem.take(mut b.terms)
+    if terms.len() == 0 { return z.new_empty() }
+    if terms.len() == 1 { return terms[0] }
+    z.new_alternative(move terms)
+}
+
+/// Accumulates atoms and assertions into lists of terms and alternatives.
+pub struct Builder {
+    text: TextBuilder
+    alternatives: Vec<u32>
+    pending_empty: bool
+}
+
+pub fn Builder.new(flags: Flags) -> Builder {
+    Builder { text: TextBuilder.new(flags), alternatives: [], pending_empty: false }
+}
+
+pub fn Builder.flags(b: Builder) -> Flags { b.text.flags }
+
+pub fn Builder.add_character(mut b: Builder, mut z: Zone, c: u32) {
+    b.pending_empty = false
+    b.text.add_character(mut z, c)
+}
+
+pub fn Builder.add_unicode_character(mut b: Builder, mut z: Zone, c: u32) {
+    b.pending_empty = false
+    b.text.add_unicode_character(mut z, c)
+}
+
+/// "Adds" an empty expression: does nothing except consume a following quantifier.
+pub fn Builder.add_empty(mut b: Builder) { b.pending_empty = true }
+
+pub fn Builder.add_class_ranges(mut b: Builder, mut z: Zone, class: u32) {
+    b.pending_empty = false
+    b.text.add_class_ranges(mut z, class)
+}
+
+pub fn Builder.add_atom(mut b: Builder, mut z: Zone, term: u32) {
+    let kind = z.tree(term).kind
+    if kind is .Empty {
+        b.add_empty()
+        return
+    }
+    b.pending_empty = false
+    if kind.is_text_element() { b.text.add_atom(mut z, term) } else { b.text.add_term(mut z, term) }
+}
+
+pub fn Builder.add_term(mut b: Builder, mut z: Zone, term: u32) {
+    b.pending_empty = false
+    b.text.add_term(mut z, term)
+}
+
+pub fn Builder.add_assertion(mut b: Builder, mut z: Zone, term: u32) { b.add_term(mut z, term) }
+
+pub fn Builder.new_alternative(mut b: Builder, mut z: Zone) { b.alternatives.push(b.text.to_regexp(mut z)) }
+
+pub fn Builder.to_regexp(mut b: Builder, mut z: Zone) -> u32 {
+    b.new_alternative(mut z)
+    let alternatives = std.mem.take(mut b.alternatives)
+    if alternatives.len() == 1 { return alternatives[0] }
+    z.new_disjunction(move alternatives)
+}
+
+/// False if the last term cannot be quantified.
+pub fn Builder.add_quantifier_to_atom(
+    mut b: Builder, mut z: Zone, min: i32, max: i32, index: i32, quantifier: QuantifierType
+) -> bool {
+    if b.pending_empty {
+        b.pending_empty = false
+        return true
+    }
+    let atom = b.text.pop_last_atom(mut z)
+    if atom != NONE {
+        b.text.flush_text(mut z)
+    } else {
+        atom = b.text.terms.pop() ?? trap<u32>("unreachable: quantifier without an atom")
+        let t = z.tree(atom)
+        if t.kind is .Lookaround {
+            // With /u or /v, lookarounds are not quantifiable. Lookbehinds never are.
+            if b.flags().is_either_unicode() || t.lookaround is .Lookbehind { return false }
+        }
+        if t.max_match == 0 {
+            // Guaranteed to only match an empty string.
+            if min != 0 { b.text.terms.push(atom) }
+            return true
+        }
+    }
+    b.text.terms.push(z.new_quantifier(min, max, quantifier, index, atom))
+    true
+}
+
+@derive(Copy, Eq)
+pub enum SubexpressionType { Initial, Capture, PositiveLookaround, NegativeLookaround, Grouping }
+
+/// One open parenthesis (or the whole pattern). V8's linked list of states is the parser's `states` stack.
+pub struct ParserState {
+    builder: Builder
+    group_type: SubexpressionType
+    lookaround_type: LookaroundType
+    /// Index of the first capture in this sub-expression; the capture itself if `group_type` is `Capture`.
+    capture_index: i32
+    /// Id in `Zone.names`, or `NONE`
+    capture_name: u32
+    /// Closed intervals of capture indices created in a different alternative; they cannot match here.
+    non_participating: Vec<Interval>
+}
+
+pub fn ParserState.new_alternative(mut s: ParserState, captures_started: i32) {
+    // Nothing to do if there were no new captures started before the alternative.
+    if s.capture_index == captures_started { return }
+    let from = s.capture_index + 1
+    let to = captures_started
+    let n = s.non_participating.len()
+    // Extend the last interval if we increase its range by exactly 1.
+    if n != 0 && s.non_participating[n - 1].to + 1 == to {
+        s.non_participating[n - 1] = s.non_participating[n - 1].union(Interval { from, to })
+    } else {
+        s.non_participating.push(Interval { from, to })
+    }
+}
