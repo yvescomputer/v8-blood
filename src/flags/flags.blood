@@ -1,0 +1,317 @@
+/// The flags of an isolate: values, the command line, implications. flag_list.blood has their numbers (FLAG_*) and defaults.
+/// Port of V8 src/flags/flags.h, src/flags/flags-impl.h and src/flags/flags.cc (without --help, the hash, freezing, and
+/// ResolveContradictionsWhenFuzzing)
+///
+/// V8 has one set of flags per process. Here every isolate has its own, in its block at ISO_FLAGS: a word per flag, then a byte per flag
+/// that says who set it.
+namespace v8
+
+const FLAG_SET_BY: u64 = ISO_FLAGS + FLAG_COUNT * 8
+/// Flag::SetBy
+const SET_BY_DEFAULT: u8 = 0
+const SET_BY_WEAK_IMPLICATION: u8 = 1
+const SET_BY_IMPLICATION: u8 = 2
+const SET_BY_COMMAND_LINE: u8 = 3
+/// The value of a string flag is an index of FLAG_STRINGS below this, or the address of a length and the bytes.
+const FLAG_TEXT_ADDRESSES: u64 = 4096
+
+/// Whether a flag is on.
+@inline(always)
+pub fn flag(iso: Iso, id: u64) -> bool needs { std.Unsafe } { iso.g(ISO_FLAGS + id * 8) == 1 }
+/// A flag of one of the integer types.
+@inline(always)
+@overflow(wrap)
+pub fn flag_int(iso: Iso, id: u64) -> i64 needs { std.Unsafe } { iso.g(ISO_FLAGS + id * 8).to_i64() }
+pub fn flag_float(iso: Iso, id: u64) -> f64 needs { std.Unsafe } { std.f64.from_bits(iso.g(ISO_FLAGS + id * 8)) }
+/// A MAYBE_BOOL flag; `.None` if nothing set it.
+pub fn flag_maybe(iso: Iso, id: u64) -> Option<bool> needs { std.Unsafe } {
+    let v = iso.g(ISO_FLAGS + id * 8)
+    if v == 2 { .None } else { .Some(v == 1) }
+}
+/// A string flag; `.None` is V8's null pointer.
+pub fn flag_text(iso: Iso, id: u64) -> Option<str> needs { Rt } { flag_word_text(iso.g(ISO_FLAGS + id * 8)) }
+fn flag_word_text(v: u64) -> Option<str> needs { Rt } {
+    if v == 0 { return .None }
+    if v < FLAG_TEXT_ADDRESSES { return .Some(FLAG_STRINGS[v]) }
+    let bytes: Vec<u8> = []
+    for i in 0..ld(v) { bytes.push(ld8(v + 8 + i)) }
+    .Some(std.text.from_utf8_lossy(bytes))
+}
+fn new_flag_text(s: str) -> u64 needs { Rt } {
+    let b = std.bytes.of_str(s)
+    let p = Sys.calloc(b.len() + 8, 1)
+    st(p, b.len())
+    for i in 0..b.len() { st8(p + 8 + i, b[i]) }
+    p
+}
+fn free_flag_text(iso: Iso, id: u64) needs { Rt } {
+    let v = iso.g(ISO_FLAGS + id * 8)
+    if FLAG_TYPES[id] == FLAG_TYPE_STRING && v >= FLAG_TEXT_ADDRESSES { Sys.free(v) }
+}
+/// Sets every flag to its default, in a new isolate.
+pub fn init_flags(iso: Iso) needs { Rt } {
+    check(FLAG_SET_BY + FLAG_COUNT <= ISO_SIZE, "room for the flags in the isolate")
+    for i in 0..FLAG_COUNT { iso.s(ISO_FLAGS + i * 8, FLAG_DEFAULTS[i]) }
+}
+/// FlagList::ReleaseDynamicAllocations
+pub fn free_flags(iso: Iso) needs { Rt } { for i in 0..FLAG_COUNT { free_flag_text(iso, i) } }
+
+pub fn flag_is_read_only(id: u64) -> bool {
+    for r in FLAG_READ_ONLY { if r == id { return true } }
+    false
+}
+/// Flag::IsDefault
+pub fn flag_is_default(iso: Iso, id: u64) -> bool needs { Rt } { same_flag_value(id, iso.g(ISO_FLAGS + id * 8), FLAG_DEFAULTS[id]) }
+fn same_flag_value(id: u64, a: u64, b: u64) -> bool needs { Rt } { if FLAG_TYPES[id] == FLAG_TYPE_STRING { flag_word_text(a) == flag_word_text(b) } else { a == b } }
+
+/// FindFlagByName: NOT_FOUND if there is none. `_` and `-` are the same.
+pub fn find_flag(name: str) -> u64 {
+    let n = name.replace("_", "-")
+    for i in 0..FLAG_COUNT { if FLAG_NAMES[i] == n { return i } }
+    for (alias, id) in FLAG_ALIASES { if alias == n { return id } }
+    NOT_FOUND
+}
+/// FlagName: how messages show a flag, or a premise that begins with "!".
+fn flag_shown(name: str) -> str {
+    let n = name.replace("_", "-")
+    if n.starts_with("!") { "--no-${n[1..]}" } else { "--$n" }
+}
+/// Flag::ShouldCheckFlagContradictions
+fn checks_contradictions(iso: Iso) -> Result<bool, str> needs { Rt } {
+    match flag_text(iso, FLAG_FLAG_PROCESSING_MODE) {
+        .None => .Ok(false),
+        .Some(mode) => match mode {
+            "exit-on-error" => .Ok(true),
+            // --fuzzing turns the check off, which is what V8 did before it had the mode.
+            "abort-on-error" => .Ok(!flag(iso, FLAG_FUZZING)),
+            "ignore-contradictions" => .Ok(false),
+            _ => .Err("Invalid value for --flag-processing-mode: $mode"),
+        },
+    }
+}
+/// Flag::CheckFlagChange: whether the flag gets its new value. `.Err` is V8's fatal FlagError.
+fn check_flag_change(iso: Iso, id: u64, by: u8, change: bool, implied_by: str, implied_before: str) -> Result<bool, str> needs { Rt } {
+    let at = iso.addr + FLAG_SET_BY + id
+    let before = ld8(at)
+    if by == SET_BY_WEAK_IMPLICATION && before > SET_BY_WEAK_IMPLICATION { return .Ok(false) }
+    let read_only = change && flag_is_read_only(id)
+    let checked = match checks_contradictions(iso) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if checked && change {
+        let name = "--${FLAG_NAMES[id]}"
+        if read_only { return .Err(if implied_by == "" { "Contradictory value for readonly flag $name" } else { "Contradictory value for readonly flag $name implied by $implied_by" }) }
+        let is_bool = FLAG_TYPES[id] <= FLAG_TYPE_MAYBE_BOOL
+        if before == SET_BY_WEAK_IMPLICATION && by == SET_BY_WEAK_IMPLICATION { return .Err("Contradictory weak flag implications from ${flag_shown(implied_before)} and ${flag_shown(implied_by)} for flag $name") }
+        if before == SET_BY_IMPLICATION && by == SET_BY_IMPLICATION { return .Err("Contradictory flag implications from ${flag_shown(implied_before)} and ${flag_shown(implied_by)} for flag $name") }
+        if before == SET_BY_COMMAND_LINE && by == SET_BY_IMPLICATION {
+            if is_bool { return .Err("Flag $name: value implied by ${flag_shown(implied_by)} conflicts with explicit specification") }
+            // A flag that implies itself has a minimum or a maximum.
+            let own = "${FLAG_NAMES[id]} "
+            let premise = implied_by.replace("_", "-")
+            if premise.starts_with(own) { return .Err("Invalid value for flag: $name${implied_by[std.bytes.of_str(own).len() - 1..]}") }
+            return .Err("Flag $name is implied by ${flag_shown(implied_by)} but also specified explicitly")
+        }
+        if before == SET_BY_COMMAND_LINE && by == SET_BY_COMMAND_LINE { return .Err("Command-line provided flag $name specified ${if is_bool { "as both true and false" } else { "multiple times" }}") }
+    }
+    if read_only { return .Ok(false) }
+    st8(at, by)
+    .Ok(change)
+}
+/// Sets a flag as the command line would. `value` is the word that is stored.
+fn set_flag_word(iso: Iso, id: u64, value: u64) -> Result<(), str> needs { Rt } {
+    let change = !same_flag_value(id, iso.g(ISO_FLAGS + id * 8), value)
+    match check_flag_change(iso, id, SET_BY_COMMAND_LINE, change, "", "") {
+        .Ok(true) => {
+            free_flag_text(iso, id)
+            iso.s(ISO_FLAGS + id * 8, value)
+            .Ok(())
+        }
+        .Ok(false) => {
+            if FLAG_TYPES[id] == FLAG_TYPE_STRING && value >= FLAG_TEXT_ADDRESSES { Sys.free(value) }
+            .Ok(())
+        }
+        .Err(e) => .Err("Flag processing error: $e."),
+    }
+}
+/// Sets a flag from native code: `v8_flags.x = true`.
+pub fn set_flag(iso: Iso, id: u64, value: bool) -> Result<(), str> needs { Rt } {
+    check(FLAG_TYPES[id] <= FLAG_TYPE_MAYBE_BOOL, "type of a flag")
+    set_flag_word(iso, id, if value { 1 } else { 0 })
+}
+@overflow(wrap)
+pub fn set_flag_int(iso: Iso, id: u64, value: i64) -> Result<(), str> needs { Rt } {
+    check(FLAG_TYPES[id] >= FLAG_TYPE_INT && FLAG_TYPES[id] != FLAG_TYPE_FLOAT && FLAG_TYPES[id] != FLAG_TYPE_STRING, "type of a flag")
+    set_flag_word(iso, id, value.to_u64())
+}
+
+/// strtoll in base 10: the value, whether all of the text was used, and whether it fits.
+fn parse_flag_integer(s: str) -> (i64, bool, bool) {
+    let b = std.bytes.of_str(s)
+    let i: u64 = 0
+    while i < b.len() && (b[i] == 32 || b[i] >= 9 && b[i] <= 13) { i += 1 }
+    let negative = i < b.len() && b[i] == 45
+    if i < b.len() && (b[i] == 45 || b[i] == 43) { i += 1 }
+    let start = i
+    let v: i64 = 0
+    let fits = true
+    while i < b.len() && b[i] >= 48 && b[i] <= 57 {
+        let d = (b[i] - 48).to_i64()
+        match try { if negative { v.checked_mul(10)?.checked_sub(d)? } else { v.checked_mul(10)?.checked_add(d)? } } {
+            .Ok(x) => v = x,
+            .Err(_) => fits = false,
+        }
+        i += 1
+    }
+    if !fits { v = if negative { std.i64.MIN } else { std.i64.MAX } }
+    if i == start { return (0, b.len() == 0, true) }
+    (v, i == b.len(), fits)
+}
+const FLAG_TYPE_NAMES: [str; 8] = ["bool", "maybe_bool", "int", "uint", "uint64", "float", "size_t", "string"]
+
+/// FlagList::SetFlagsFromCommandLine without the program's name. Returns the arguments that are left: with `remove` the ones that are not
+/// flags of V8, and all after "--". Without it an unknown flag is an error, and nothing is left. The error is what V8 writes to stderr.
+@overflow(wrap)
+pub fn set_flags_from_command_line(iso: Iso, args: [str], remove: bool) -> Result<Vec<str>, str> needs { Rt } {
+    let rest: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if arg == "--" {
+            i -= 1
+            break
+        }
+        // SplitArgument
+        if !arg.starts_with("-") {
+            rest.push(arg.clone())
+            continue
+        }
+        let name = arg[if arg.starts_with("--") { 2 } else { 1 }..]
+        let negated = name.starts_with("no")
+        let skipped: u64 = if name.starts_with("no-") || name.starts_with("no_") { 3 } else { 2 }
+        if negated { name = name[skipped..] }
+        let value: Option<str> = .None
+        match try std.text.find(name, "=") {
+            .Ok(at) => {
+                value = .Some(name[at + 1..].clone())
+                name = name[..at]
+            }
+            .Err(_) => (),
+        }
+        let id = find_flag(name)
+        if id == NOT_FOUND {
+            if !remove { return .Err("Error: unrecognized flag $arg\nTry --help for options") }
+            rest.push(arg.clone())
+            continue
+        }
+        let t = FLAG_TYPES[id]
+        let illegal = "Error: illegal value for flag $arg of type ${FLAG_TYPE_NAMES[t.to_u64()]}\n"
+        if t <= FLAG_TYPE_MAYBE_BOOL {
+            set_flag_word(iso, id, if negated { 0 } else { 1 })?
+            if value is .Some(_) { return .Err("${illegal}To set or unset a boolean flag, use --flag or --no-flag.\nTry --help for options") }
+            continue
+        }
+        let text = match value {
+            .Some(v) => v,
+            .None => {
+                if i >= args.len() { return .Err("Error: missing value for flag $arg of type ${FLAG_TYPE_NAMES[t.to_u64()]}\nTry --help for options") }
+                i += 1
+                args[i - 1]
+            }
+        }
+        let legal = true
+        if t == FLAG_TYPE_STRING { set_flag_word(iso, id, new_flag_text(text))? } else if t == FLAG_TYPE_FLOAT {
+            let x = v8.numbers.string_to_double(std.bytes.of_str(text), .NoConversionFlag, 0.0)
+            legal = !x.is_nan()
+            set_flag_word(iso, id, x.to_bits())?
+        } else {
+            let (v, all, fits) = parse_flag_integer(text)
+            legal = all
+            // An int is cut to 32 bits, as in C. The other types have a range.
+            if t == FLAG_TYPE_INT { set_flag_word(iso, id, v.to_i32().to_i64().to_u64())? } else {
+                let max = if t == FLAG_TYPE_UINT { 0xffff_ffff } else { std.u64.MAX }
+                if v < 0 || v.to_u64() > max || !fits { return .Err("Error: Value for flag $arg of type ${FLAG_TYPE_NAMES[t.to_u64()]} is out of bounds [0-$max]\nTry --help for options") }
+                set_flag_word(iso, id, v.to_u64())?
+            }
+        }
+        if !legal || negated { return .Err("${illegal}Try --help for options") }
+    }
+    for a in args[i..] { rest.push(a.clone()) }
+    .Ok(rest)
+}
+/// FlagList::SetFlagsFromString
+pub fn set_flags_from_string(iso: Iso, flags: str) -> Result<(), str> needs { Rt } {
+    let args: Vec<str> = []
+    for a in std.text.split_whitespace(flags) { args.push(a.clone()) }
+    match set_flags_from_command_line(iso, args, false) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(e),
+    }
+}
+
+// ---- implications
+
+/// ImplicationProcessor
+struct FlagImplications {
+    iso: Iso,
+    changed: bool,
+    failure: Option<str>,
+    /// The flags that a premise changed, in this run: ResetFlagsImpliedBy undoes them.
+    implied: Vec<(str, u64)>,
+    /// The premise that set a flag.
+    by: Map<u64, str>,
+}
+fn FlagImplications.on(f: FlagImplications, id: u64) -> bool needs { std.Unsafe } { f.iso.g(ISO_FLAGS + id * 8) != 0 }
+fn FlagImplications.int(f: FlagImplications, id: u64) -> i64 needs { std.Unsafe } { flag_int(f.iso, id) }
+fn FlagImplications.is_default(f: FlagImplications, id: u64) -> bool needs { Rt } { flag_is_default(f.iso, id) }
+/// TriggerImplication
+fn FlagImplications.imply(mut f: FlagImplications, premise: bool, name: str, id: u64, value: u64, strong: bool) needs { Rt } {
+    if !premise || f.failure is .Some(_) { return }
+    let change = !same_flag_value(id, f.iso.g(ISO_FLAGS + id * 8), value)
+    let before = (f.by.get(id) ?? "").clone()
+    match check_flag_change(f.iso, id, if strong { SET_BY_IMPLICATION } else { SET_BY_WEAK_IMPLICATION }, change, name, before) {
+        .Err(e) => f.failure = .Some("Flag processing error: $e."),
+        .Ok(false) => if !change { f.by.insert(id, name.clone()) },
+        .Ok(true) => {
+            f.by.insert(id, name.clone())
+            free_flag_text(f.iso, id)
+            f.iso.s(ISO_FLAGS + id * 8, value)
+            // What this flag implied before is not valid any more. If something else implies it too, the next round sets it again.
+            f.reset_implied_by(FLAG_NAMES[id])
+            let plain = name.replace("_", "-").clone()
+            f.implied.push((if plain.starts_with("!") { plain[1..].clone() } else { plain }, id))
+            f.changed = true
+        }
+    }
+}
+/// ResetFlagsImpliedBy
+fn FlagImplications.reset_implied_by(mut f: FlagImplications, name: str) needs { Rt } {
+    let mine: Vec<u64> = []
+    let others: Vec<(str, u64)> = []
+    for i in 0..f.implied.len() { if f.implied[i].0 == name { mine.push(f.implied[i].1) } else { others.push((f.implied[i].0.clone(), f.implied[i].1)) } }
+    if mine.is_empty() { return }
+    f.implied = others
+    for id in mine {
+        if flag_is_default(f.iso, id) { continue }
+        free_flag_text(f.iso, id)
+        f.iso.s(ISO_FLAGS + id * 8, FLAG_DEFAULTS[id])
+        st8(f.iso.addr + FLAG_SET_BY + id, SET_BY_DEFAULT)
+        f.reset_implied_by(FLAG_NAMES[id])
+    }
+}
+/// FlagList::EnforceFlagImplications. Call it once, after the flags are set.
+pub fn enforce_flag_implications(iso: Iso) -> Result<(), str> needs { Rt } {
+    let f = FlagImplications { iso: iso, changed: true, failure: .None, implied: [], by: Map.new() }
+    for _ in 0..FLAG_COUNT {
+        f.changed = false
+        f.run_all()
+        match f.failure {
+            .Some(e) => return .Err(e.clone()),
+            .None => (),
+        }
+        if !f.changed { return .Ok(()) }
+    }
+    .Err("Cycle in flag implications")
+}

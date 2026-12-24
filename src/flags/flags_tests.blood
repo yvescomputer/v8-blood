@@ -1,0 +1,101 @@
+/// Tests of the flags. Cases follow V8 test/unittests/flags/flag-definitions-unittest.cc
+namespace v8
+
+/// Runs the body with a block that has flags and nothing else of an isolate.
+fn with_flags(body: (Iso) -> ()) -> bool needs { Rt } {
+    let iso = allocate_isolate_block()
+    init_flags(iso)
+    body(iso)
+    free_flags(iso)
+    free_isolate_block(iso)
+    true
+}
+fn failure_of<T>(r: Result<T, str>) -> str {
+    match r {
+        .Ok(_) => "",
+        .Err(e) => e.clone(),
+    }
+}
+
+test "flags: the table" { provide { std.Unsafe } { provide { Sys } {
+    assert FLAG_NAMES[FLAG_ALLOW_NATIVES_SYNTAX] == "allow-natives-syntax" && find_flag("allow_natives-syntax") == FLAG_ALLOW_NATIVES_SYNTAX && find_flag("opt") == FLAG_TURBOFAN && find_flag("nope") == NOT_FOUND
+    assert with_flags { iso =>
+        for i in 0..FLAG_COUNT { assert flag_is_default(iso, i) }
+        assert flag(iso, FLAG_USE_IC) && !flag(iso, FLAG_EXPOSE_GC) && flag_int(iso, FLAG_STACK_SIZE) == 984 && flag_int(iso, FLAG_GC_INTERVAL) == -1
+        assert flag_float(iso, FLAG_OSR_FROM_MAGLEV_INTERRUPT_SCALE_FACTOR) == 0.8 && flag_text(iso, FLAG_TURBO_FILTER) == .Some("*") && flag_text(iso, FLAG_EXPOSE_GC_AS) is .None && flag_maybe(iso, FLAG_EFFICIENCY_MODE) is .None
+    }
+} } }
+test "flags: the command line" { provide { std.Unsafe } { provide { Sys } {
+    assert with_flags { iso =>
+        let rest = set_flags_from_command_line(iso, ["--expose_gc", "a.js", "-stack-size=200", "--no-use-ic", "--noflush-bytecode", "--turbo_filter", "abc", "--random-seed=-5", "--efficiency-mode", "--shell", "--", "--jitless"], true)
+        match rest {
+            .Ok(r) => assert r == ["a.js", "--shell", "--", "--jitless"],
+            .Err(e) => assert false,
+        }
+        assert flag(iso, FLAG_EXPOSE_GC) && flag_int(iso, FLAG_STACK_SIZE) == 200 && !flag(iso, FLAG_USE_IC) && !flag(iso, FLAG_FLUSH_BYTECODE) && flag_text(iso, FLAG_TURBO_FILTER) == .Some("abc")
+        assert flag_int(iso, FLAG_RANDOM_SEED) == -5 && flag_maybe(iso, FLAG_EFFICIENCY_MODE) == .Some(true) && !flag(iso, FLAG_JITLESS)
+        assert set_flags_from_string(iso, "  --turbo-filter=x  --osr-from-maglev-interrupt-scale-factor=2.5 --random-seed=4294967295") is .Ok(_)
+        assert flag_text(iso, FLAG_TURBO_FILTER) == .Some("x") && flag_float(iso, FLAG_OSR_FROM_MAGLEV_INTERRUPT_SCALE_FACTOR) == 2.5 && flag_int(iso, FLAG_RANDOM_SEED) == -1
+    }
+} } }
+test "flags: errors" { provide { std.Unsafe } { provide { Sys } {
+    let help = "\nTry --help for options"
+    for (args, expected) in [
+        ("--nope", "Error: unrecognized flag --nope"),
+        ("--stack-size", "Error: missing value for flag --stack-size of type int"),
+        ("--stack-size=12x", "Error: illegal value for flag --stack-size=12x of type int"),
+        ("--no-stack-size=12", "Error: illegal value for flag --no-stack-size=12 of type int"),
+        ("--expose-gc=1", "Error: illegal value for flag --expose-gc=1 of type bool\nTo set or unset a boolean flag, use --flag or --no-flag."),
+        ("--max-opt=-1", "Error: Value for flag --max-opt=-1 of type uint is out of bounds [0-4294967295]"),
+        ("--max-opt=4294967296", "Error: Value for flag --max-opt=4294967296 of type uint is out of bounds [0-4294967295]"),
+    ] {
+        assert with_flags { iso => std.test.assert_eq(args, failure_of(set_flags_from_string(iso, args)), "$expected$help") }
+    }
+} } }
+test "flags: implications" { provide { std.Unsafe } { provide { Sys } {
+    assert with_flags { iso =>
+        assert enforce_flag_implications(iso) is .Ok(_)
+        assert flag(iso, FLAG_TURBOFAN) && flag(iso, FLAG_SPARKPLUG) == (FLAG_DEFAULTS[FLAG_SPARKPLUG] == 1)
+    }
+    // --jitless turns the compilers off; --predictable gives a seed.
+    assert with_flags { iso =>
+        assert set_flags_from_string(iso, "--jitless --predictable") is .Ok(_) && enforce_flag_implications(iso) is .Ok(_)
+        assert !flag(iso, FLAG_TURBOFAN) && !flag(iso, FLAG_MAGLEV) && !flag(iso, FLAG_SPARKPLUG) && flag(iso, FLAG_REGEXP_INTERPRET_ALL) && flag_int(iso, FLAG_RANDOM_SEED) == 12347
+    }
+    // A flag on the command line wins over a weak implication.
+    assert with_flags { iso =>
+        assert set_flags_from_string(iso, "--max-opt=0 --maglev") is .Ok(_) && enforce_flag_implications(iso) is .Ok(_)
+        assert flag(iso, FLAG_MAGLEV) && !flag(iso, FLAG_TURBOFAN) && !flag(iso, FLAG_SPARKPLUG)
+    }
+} } }
+test "flags: contradictions" { provide { std.Unsafe } { provide { Sys } {
+    let mode = "--flag-processing-mode=abort-on-error"
+    for (args, set, implied) in [
+        ("--expose-gc --no-expose-gc", "", ""),
+        ("$mode --expose-gc --expose-gc", "", ""),
+        ("$mode --expose-gc --no-expose-gc", "Flag processing error: Command-line provided flag --expose-gc specified as both true and false.", ""),
+        ("$mode --stack-size=100 --stack-size=200", "Flag processing error: Command-line provided flag --stack-size specified multiple times.", ""),
+        ("$mode --jitless --turbofan --max-opt=999", "", ""),
+        ("$mode --jitless --no-turbofan --turbofan", "Flag processing error: Command-line provided flag --turbofan specified as both true and false.", ""),
+        ("$mode --semi-space-growth-factor=1", "", "Flag processing error: Invalid value for flag: --semi-space-growth-factor < 2."),
+        ("$mode --shared-heap", "Flag processing error: Contradictory value for readonly flag --shared-heap.", ""),
+        ("--flag-processing-mode=x --expose-gc", "Invalid value for --flag-processing-mode: x", ""),
+    ] {
+        assert with_flags { iso =>
+            let r = failure_of(set_flags_from_string(iso, args))
+            assert r.contains(set) && (r == "") == (set == "")
+            if set == "" && args.starts_with(mode) && !args.contains("jitless") { std.test.assert_eq(args, failure_of(enforce_flag_implications(iso)), implied) }
+        }
+    }
+} } }
+test "flags: an isolate with flags" { provide { std.Unsafe } { provide { Sys } {
+    match new_isolate_with_flags(["--verify-heap", "--gc-interval=5", "--hash-seed=77", "--random-seed=3", "x.js"]) {
+        .Err(e) => assert false,
+        .Ok((iso, rest)) => {
+            assert rest == ["x.js"] && iso.g(ISO_HASH_SEED) == 77 && iso.g(ISO_STRESS_INTERVAL) == 5 && iso.g(ISO_VERIFY_HEAP) == 1
+            let _ = create_environment(iso)
+            iso.dispose()
+        }
+    }
+    assert failure_of(new_isolate_with_flags(["--stack-size"])) != ""
+} } }
