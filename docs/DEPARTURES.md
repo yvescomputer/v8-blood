@@ -29,8 +29,8 @@
 - Optimized code: dependent code marks a flag in the Code object. There is no JS dispatch table (the slot is 0), no
   bytecode flushing and no bytecode wrapper object. LoadHandler has a fixed size.
 - Accessors of the runtime (`length` of arrays and so on) are AccessorInfo objects that name a function by a Smi id.
-- Lookups know no interceptors and no Wasm objects. Access checks compare security tokens; a denied access or an access
-  check callback traps as unimplemented, and so do ShadowRealm's wrapped functions and module namespaces.
+- Lookups know no interceptors and no Wasm objects. Access checks compare security tokens; the only access
+  check callback is the one of d8's tests.
 - `Object.assign` and spread use the general path (`copy_data_properties`), not FastAssign.
 - A failed store to a private member always throws. Context lookup traps where debug-evaluate's block lists would be used.
 - Error objects do not capture stack traces before there are frames.
