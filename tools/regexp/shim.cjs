@@ -18,6 +18,10 @@ exports.install = function (oracle, dir, mode, dollar) {
   const cc = String.prototype.charCodeAt, call = Function.prototype.call, apply = Reflect.apply;
   const hex = s => { let o = ''; for (let i = 0; i < s.length; i++) { const c = apply(cc, s, [i]); o += HEX[c >> 8] + HEX[c & 255]; } return o; };
   const count = { n: 0 };
+  // Tests replace builtins, so nothing is looked up on a prototype later.
+  const cutFn = String.prototype.slice, splitFn = String.prototype.split, mapFn = Array.prototype.map, sortFn = Array.prototype.sort;
+  const cut = (s, a, b) => apply(cutFn, s, [a, b]), split = (s, x) => apply(splitFn, s, [x]), map = (l, f) => apply(mapFn, l, [f]);
+  const includes = (s, c) => { for (let i = 0; i < s.length; i++) if (s[i] === c) return true; return false; };
   function ask(line) {
     count.n++;
     const b = Buffer.from(line + '\n', 'latin1');
@@ -28,7 +32,7 @@ exports.install = function (oracle, dir, mode, dollar) {
       const n = fs.readSync(from, chunk);
       if (n === 0) throw new Error('BLOOD ORACLE DIED');
       s += chunk.latin1Slice(0, n);
-      if (chunk[n - 1] === 10) return s.slice(0, -1);
+      if (chunk[n - 1] === 10) return cut(s, 0, -1);
     }
   }
   const P = RegExp.prototype;
@@ -37,19 +41,29 @@ exports.install = function (oracle, dir, mode, dollar) {
   const source = get('source'), bits = [['d', get('hasIndices')], ['g', get('global')], ['i', get('ignoreCase')], ['m', get('multiline')], ['s', get('dotAll')], ['u', get('unicode')], ['v', get('unicodeSets')], ['y', get('sticky')]];
   if (Object.getOwnPropertyDescriptor(P, 'linear')) bits.push(['l', get('linear')]);
   const known = new Map();
-  const split = String.prototype.split, slice = String.prototype.slice, map = Array.prototype.map;
+  let before;
+  const limits = new WeakMap();
+  count.limit = (re, n) => { limits.set(re, n); return re; };
   function names(src, flags, line) {
     const k = flags + '/' + src;
     let v = known.get(k);
     if (v === undefined) {
       const a = ask(`parse\t${line}\t`);
       if (a[0] === 'E') throw new Error('BLOOD REJECTS ' + a);
-      v = a.split(' ').slice(2).map(x => { const [n, i] = x.split('='); return [String.fromCharCode(...n.split('.').slice(0, -1).map(Number)), +i]; });
+      v = [];
+      const parts = split(a, ' ');
+      for (let k = 2; k < parts.length; k++) {
+        const x = split(parts[k], '=');
+        const units = split(x[0], '.');
+        units.length--;
+        v[v.length] = [String.fromCharCode(...map(units, Number)), +x[1]];
+      }
+      // The groups object has the names in the order of the capture indices.
+      apply(sortFn, v, [(x, y) => x[1] - y[1]]);
       known.set(k, v);
     }
     return v;
   }
-  // The original engine still runs for RegExp.$1 and its relatives in files that read them.
   const define = Object.defineProperty, create = Object.create, isRegExp = require('node:util/types').isRegExp;
   const exec = {
     exec(string) {
@@ -59,21 +73,26 @@ exports.install = function (oracle, dir, mode, dollar) {
       last = last > 0 ? Math.min(Math.floor(last), Number.MAX_SAFE_INTEGER) : 0;
       let flags = '';
       for (const [c, g] of bits) if (apply(g, this, [])) flags += c;
-      const advance = flags.includes('g') || flags.includes('y');
+      const advance = includes(flags, 'g') || includes(flags, 'y');
       if (!advance) last = 0;
       const src = apply(source, this, []);
       const pattern = src === '(?:)' ? '' : src;
       let a = 'null';
-      if (last <= s.length) a = ask(`${mode}\t${flags || '-'}\t${last}\t${hex(pattern)}\t${hex(s)}`);
+      if (last <= s.length) {
+        const limit = limits.get(this) ?? 0;
+        a = ask(`${mode}\t${flags || '-'}\t${last}\t${hex(pattern)}\t${s === before ? '=' : hex(s)}\t${limit}`);
+        before = s;
+      }
       if (a === 'E stack') throw new RangeError('Maximum call stack size exceeded');
-      if (a[0] === 'E') throw new SyntaxError(`Invalid regular expression: /${src}/${flags}: ${a.slice(2)}`);
+      if (a[0] === 'E') throw new SyntaxError(`Invalid regular expression: /${src}/${flags}: ${cut(a, 2)}`);
       if (a === 'null') { if (advance) this.lastIndex = 0; return null; }
-      const o = a.split(' ').map(Number);
+      const o = map(split(a, ' '), Number);
+      // The original engine still runs for RegExp.$1 and its relatives in files that read them.
+      if (dollar) { if (advance) this.lastIndex = last; apply(real, this, [s]); }
       if (advance) this.lastIndex = o[1];
-      if (dollar && !advance) apply(real, this, [s]);
       const result = [];
       const n = o.length / 2;
-      for (let i = 0; i < n; i++) define(result, i, { value: o[2 * i] < 0 ? undefined : apply(slice, s, [o[2 * i], o[2 * i + 1]]), writable: true, enumerable: true, configurable: true });
+      for (let i = 0; i < n; i++) define(result, i, { value: o[2 * i] < 0 ? undefined : cut(s, o[2 * i], o[2 * i + 1]), writable: true, enumerable: true, configurable: true });
       const groupsOf = f => {
         const list = names(src, flags, `${flags || '-'}\t0\t${hex(pattern)}`);
         if (!list.length) return undefined;
@@ -85,7 +104,7 @@ exports.install = function (oracle, dir, mode, dollar) {
       put(result, 'index', o[0]);
       put(result, 'input', s);
       put(result, 'groups', groupsOf(i => result[i]));
-      if (flags.includes('d')) {
+      if (includes(flags, 'd')) {
         const pair = i => o[2 * i] < 0 ? undefined : [o[2 * i], o[2 * i + 1]];
         const ix = [];
         for (let i = 0; i < n; i++) define(ix, i, { value: pair(i), writable: true, enumerable: true, configurable: true });
