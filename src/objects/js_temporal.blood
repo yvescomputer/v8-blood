@@ -1,8 +1,7 @@
 /// The objects of Temporal: what they hold, and how they are made.
 /// Port of V8 src/objects/js-temporal-objects.h and the general part of js-temporal-objects.cc
 ///
-/// Where V8 has a pointer to an object of the Rust library temporal_rs, these have a ByteArray with the words of the value. The only calendar
-/// that is ported is that of ISO 8601, so there is no field for it.
+/// Where V8 has a pointer to an object of the Rust library temporal_rs, these have a ByteArray with the words of the value.
 namespace v8
 
 /// A box with the [[TemporalZones]], 0 until they are needed
@@ -21,7 +20,6 @@ pub fn temporal_result<T>(iso: Iso, move r: Result<T, v8.temporal.TemporalError>
     match r {
         .Ok(v) => v,
         .Err(e) => {
-            if e.kind is .Unported { let _ = fatal<u64>("unimplemented: ${e.message}") }
             if e.kind is .Type { temporal_type_error<T>(iso, e.message)? } else { temporal_range_error<T>(iso, e.message)? }
         }
     }
@@ -47,7 +45,10 @@ pub fn duration_of(o: Val) -> v8.temporal.Duration needs { Rt } {
     for i in 0..10u64 { d.values[i] = std.f64.from_bits(temporal_word(o, i)) }
     d
 }
-pub fn date_of(o: Val) -> v8.temporal.IsoDate needs { Rt } { v8.temporal.IsoDate { year: temporal_int(o, 0), month: temporal_int(o, 1), day: temporal_int(o, 2) } }
+pub fn date_of(o: Val) -> v8.temporal.IsoDate needs { Rt } {
+    let month = temporal_word(o, 1)
+    v8.temporal.IsoDate { year: temporal_int(o, 0), month: (month & 255).to_i64(), day: temporal_int(o, 2), calendar: v8.temporal.calendar_at(month >> 8) }
+}
 pub fn time_of(o: Val) -> v8.temporal.IsoTime needs { Rt } { v8.temporal.time_of_nanoseconds(temporal_int(o, 0)) }
 pub fn date_time_of(o: Val) -> v8.temporal.IsoDateTime needs { Rt } { v8.temporal.IsoDateTime { date: date_of(o), time: v8.temporal.time_of_nanoseconds(temporal_int(o, 3)) } }
 /// Of an Instant or a ZonedDateTime
@@ -60,6 +61,13 @@ pub fn zone_of(iso: Iso, o: Val) -> v8.temporal.Zone needs { Rt } {
     }
 }
 
+/// An instant with its time zone, which has the calendar
+pub struct Zoned { instant: v8.temporal.Wide, zone: v8.temporal.Zone }
+pub fn Zoned.date_time(z: Zoned) -> v8.temporal.IsoDateTime { z.zone.date_time_at(z.instant) }
+pub fn zoned_of(iso: Iso, o: Val) -> Zoned needs { Rt } { Zoned { instant: instant_of(o), zone: zone_of(iso, o).with_calendar(v8.temporal.calendar_at(temporal_word(o, 2))) } }
+/// The local time of a ZonedDateTime
+pub fn zoned_date_time_of(iso: Iso, o: Val) -> v8.temporal.IsoDateTime needs { Rt } { zoned_of(iso, o).date_time() }
+
 /// What makes an object: a constructor that was called with a new.target, or the one of the current realm
 @derive(Copy)
 pub struct Maker { constructor: Val, new_target: Val }
@@ -67,7 +75,7 @@ fn maker(iso: Iso, slot: u64) -> Maker needs { Rt } {
     let f = nc(iso, slot)
     Maker { constructor: f, new_target: f }
 }
-fn date_words(d: v8.temporal.IsoDate, time: i64) -> [u64; 4] { [d.year.to_u64(), d.month.to_u64(), d.day.to_u64(), time.to_u64()] }
+fn date_words(d: v8.temporal.IsoDate, time: i64) -> [u64; 4] { [d.year.to_u64(), d.month.to_u64() | d.calendar.index() << 8, d.day.to_u64(), time.to_u64()] }
 
 pub fn make_duration(iso: Iso, m: Maker, d: v8.temporal.Duration) -> Val needs { Rt } fails { JsThrow } {
     let words: [u64; 10] = [0; 10]
@@ -75,9 +83,10 @@ pub fn make_duration(iso: Iso, m: Maker, d: v8.temporal.Duration) -> Val needs {
     new_temporal(iso, m.constructor, m.new_target, words)?
 }
 pub fn new_duration(iso: Iso, d: v8.temporal.Duration) -> Val needs { Rt } fails { JsThrow } { make_duration(iso, maker(iso, NC_JS_TEMPORAL_DURATION_FUNCTION), d)? }
-pub fn make_instant(iso: Iso, m: Maker, ns: v8.temporal.Wide) -> Val needs { Rt } fails { JsThrow } {
+pub fn make_instant(iso: Iso, m: Maker, ns: v8.temporal.Wide) -> Val needs { Rt } fails { JsThrow } { make_instant_in(iso, m, ns, .Iso)? }
+fn make_instant_in(iso: Iso, m: Maker, ns: v8.temporal.Wide, calendar: v8.temporal.Calendar) -> Val needs { Rt } fails { JsThrow } {
     let valid = temporal_result<v8.temporal.Wide>(iso, try v8.temporal.check_instant(ns))?
-    new_temporal(iso, m.constructor, m.new_target, [valid.hi.to_u64(), valid.lo])?
+    new_temporal(iso, m.constructor, m.new_target, [valid.hi.to_u64(), valid.lo, calendar.index()])?
 }
 /// CreateTemporalInstant
 pub fn new_instant(iso: Iso, ns: v8.temporal.Wide) -> Val needs { Rt } fails { JsThrow } { make_instant(iso, maker(iso, NC_JS_TEMPORAL_INSTANT_FUNCTION), ns)? }
@@ -109,7 +118,7 @@ pub fn make_date_time(iso: Iso, m: Maker, d: v8.temporal.IsoDateTime) -> Val nee
 /// CreateTemporalDateTime
 pub fn new_plain_date_time(iso: Iso, d: v8.temporal.IsoDateTime) -> Val needs { Rt } fails { JsThrow } { make_date_time(iso, maker(iso, NC_JS_TEMPORAL_PLAIN_DATE_TIME_FUNCTION), d)? }
 pub fn make_zoned(iso: Iso, m: Maker, ns: v8.temporal.Wide, zone: v8.temporal.Zone) -> Val needs { Rt } fails { JsThrow } {
-    let o = make_instant(iso, m, ns)?
+    let o = make_instant_in(iso, m, ns, zone.calendar)?
     let id = new_string(iso, zone.id)
     store_field(iso, o, JS_TEMPORAL_ZONED_DATE_TIME_TIME_ZONE, id)
     o
