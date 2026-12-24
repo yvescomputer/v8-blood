@@ -206,6 +206,15 @@ pub fn own_enum_property_keys(iso: Iso, o: Val) -> Val needs { Rt } { if has_fas
 /// KeyAccumulator::CollectOwnElementIndices
 fn Keys.collect_indices(mut k: Keys, o: Val) needs { Rt } fails { JsThrow } {
     if k.filter & SKIP_STRINGS != 0 || k.skip_indices { return }
+    if is_module_namespace(o) && k.filter & ONLY_ENUMERABLE != 0 {
+        // Simulate [[GetOwnProperty]] for establishing enumerability, which throws for uninitialized array-index exports.
+        let none: Vec<u64> = []
+        let indices = element_indices(k.iso, o, k.filter & (ONLY_WRITABLE | ONLY_ENUMERABLE | ONLY_CONFIGURABLE), mut none)
+        let keys = new_fixed_array(k.iso, indices.len())
+        for i in 0..indices.len() { fa_set(k.iso, keys, i, number_from_u64(k.iso, indices[i])) }
+        check_namespace_exports(k.iso, o, keys)?
+        return k.add_all(keys, false)?
+    }
     let hidden: Vec<u64> = []
     let filter = if k.filter == PRIVATE_NAMES_ONLY { ALL_PROPERTIES } else { k.filter & (ONLY_WRITABLE | ONLY_ENUMERABLE | ONLY_CONFIGURABLE) }
     let indices = element_indices(k.iso, o, filter, mut hidden)
@@ -242,7 +251,8 @@ fn Keys.collect_dictionary(mut k: Keys, o: Val) needs { Rt } fails { JsThrow } {
 /// KeyAccumulator::CollectOwnPropertyNames and CollectPrivateNames
 fn Keys.collect_names(mut k: Keys, o: Val) needs { Rt } fails { JsThrow } {
     let iso = k.iso
-    if k.filter == ENUMERABLE_STRINGS {
+    // The exports of a module are enumerable, writable, non-configurable strings, and Symbol.toStringTag is not enumerable.
+    if k.filter == ENUMERABLE_STRINGS || (is_module_namespace(o) && k.filter & ONLY_ENUMERABLE != 0 && k.filter & (SKIP_STRINGS | ONLY_CONFIGURABLE) == 0) {
         let keys = if has_fast_properties(o) {
             let keys = fast_enum_keys(iso, o)
             let m = o.map()
@@ -258,6 +268,7 @@ fn Keys.collect_names(mut k: Keys, o: Val) needs { Rt } fails { JsThrow } {
             if !k.own { for e in iteration_order(iso, d, global) { if !is_symbol(dictionary_name(d, e, global)) && dictionary_attributes(d, e, global) & DONT_ENUM != 0 { k.shadow(dictionary_name(d, e, global)) } } }
             dictionary_enum_keys(iso, o)
         }
+        if is_module_namespace(o) { check_namespace_exports(iso, o, keys)? }
         return k.add_all(keys, false)?
     }
     if !has_fast_properties(o) { return k.collect_dictionary(o)? }
@@ -266,20 +277,23 @@ fn Keys.collect_names(mut k: Keys, o: Val) needs { Rt } fails { JsThrow } {
 }
 /// KeyAccumulator::CollectOwnKeys. False: go no further up the prototype chain.
 fn Keys.collect_own(mut k: Keys, o: Val) -> bool needs { Rt } fails { JsThrow } {
-    if is_module_namespace(o) { return unimplemented<bool>("the keys of a module namespace") }
     if map_bits1(o.map(), MAP_IS_ACCESS_CHECK_NEEDED) && !may_access(k.iso, o) { return false }
+    if k.filter != PRIVATE_NAMES_ONLY { ensure_deferred_evaluation(k.iso, o)? }
     if k.filter != PRIVATE_NAMES_ONLY && k.may_have_elements { k.collect_indices(o)? }
     k.collect_names(o)?
     true
 }
-/// Isolate::MayAccess. Access check callbacks are part of the embedder API.
-fn may_access(iso: Iso, o: Val) -> bool needs { Rt } {
+/// Isolate::MayAccess. Access check callbacks are part of the embedder API; without one (AccessCheckInfo::Get is null) the answer is no.
+pub fn may_access(iso: Iso, o: Val) -> bool needs { Rt } {
     if is_bootstrapping(iso) { return true }
     // The native context the object was made in: JSReceiver::GetCreationContext
     let native = map_native_context(o.map())
-    if is_js_global_proxy(o) && native.is_heap() && ctx_get(native, NC_SECURITY_TOKEN) == nc(iso, NC_SECURITY_TOKEN) { return true }
-    unimplemented<bool>("access check callbacks")
+    is_js_global_proxy(o) && map_prototype(o.map()) != iso.null() && native.is_heap() && is_native_context(native) && ctx_get(native, NC_SECURITY_TOKEN) == nc(iso, NC_SECURITY_TOKEN)
 }
+/// Whether an access check on the object fails.
+pub fn is_access_denied(iso: Iso, o: Val) -> bool needs { Rt } { map_bits1(o.map(), MAP_IS_ACCESS_CHECK_NEEDED) && !may_access(iso, o) }
+/// Isolate::ReportFailedAccessCheck without an embedder callback
+pub fn no_access<T>(iso: Iso) -> T needs { Rt } fails { JsThrow } { type_error<T>(iso, .NoAccess, [])? }
 /// KeyAccumulator::CollectKeys
 fn Keys.collect(mut k: Keys, o: Val) needs { Rt } fails { JsThrow } {
     if k.own && is_js_proxy(o) { return k.collect_proxy(o)? }
@@ -294,7 +308,7 @@ fn Keys.collect(mut k: Keys, o: Val) needs { Rt } fails { JsThrow } {
         if is_js_proxy(at) {
             // AdvanceFollowingProxiesIgnoringAccessChecks
             seen += 1
-            if seen > 100000 { return throw_stack_overflow(k.iso)? }
+            if seen > PROXY_ITERATION_LIMIT { return throw_stack_overflow(k.iso)? }
             next = proxy_get_prototype(k.iso, at)?
         } else { next = map_prototype(at.map()) }
         // Iterate through all proxies and stop at the last prototype with properties.

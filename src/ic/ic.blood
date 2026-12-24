@@ -134,8 +134,13 @@ fn Ic.load(mut c: Ic, o: Val, name: Val, receiver: Val) -> Val needs { Rt } fail
         if l.is_found() || c.kind != SLOT_LOAD_GLOBAL_NOT_INSIDE_TYPEOF { c.update_load_cache(mut l, name) }
     }
     let l = lookup_from(iso, receiver, key_of_name(iso, name), o, false)
-    if !l.is_found() && c.kind == SLOT_LOAD_GLOBAL_NOT_INSIDE_TYPEOF { return reference_error<Val>(iso, .NotDefined, [name])? }
-    l.get(c.is_global())?
+    let must_exist = c.kind == SLOT_LOAD_GLOBAL_NOT_INSIDE_TYPEOF
+    if l.is_found() || !must_exist {
+        // Reading can find out that a proxy does not have the property.
+        let v = l.get(c.is_global())?
+        if l.is_found() || !must_exist { return v }
+    }
+    reference_error<Val>(iso, .NotDefined, [name])?
 }
 /// LoadGlobalIC::Load
 fn Ic.load_global(mut c: Ic, name: Val) -> Val needs { Rt } fails { JsThrow } {
@@ -158,10 +163,14 @@ fn Ic.load_global(mut c: Ic, name: Val) -> Val needs { Rt } fails { JsThrow } {
 /// LoadIC::UpdateCaches
 fn Ic.update_load_cache(mut c: Ic, mut l: Lookup, name: Val) needs { Rt } {
     let iso = c.iso
+    // LookupForRead. Once a deferred module is evaluated its namespace is like others.
+    while l.state == .ModuleNamespace {
+        if triggers_deferred_evaluation(mut l) { return }
+        l.next()
+    }
     if !l.is_found() {
         return c.set_cache(name, if is_any_private_name(name) { handler_smi(LH_SLOW) } else { load_non_existent(iso, c.map) })
     }
-    if l.state == .ModuleNamespace { return }
     if c.is_global() {
         if l.state == .JsProxy { return c.set_cache(name, handler_smi(LH_SLOW)) }
         if l.state == .Data && l.holder == l.start {
@@ -194,6 +203,10 @@ fn Ic.load_handler(c: Ic, l: Lookup, name: Val) -> MaybeVal needs { Rt } {
             // Accessors::IsJSObjectFieldAccessor
             if map_type(c.map) == JS_ARRAY_TYPE && own && name == iso.root(R_LENGTH_STRING) && !map_is_dictionary(c.map) { return handler_smi(LH_FIELD | ((JS_ARRAY_LENGTH / 8).to_u32() << LH_FIELD_OFFSET_SHIFT) | LH_FIELD_IN_OBJECT) }
             if l.is_element() { return slow }
+            if is_module_namespace(l.holder) {
+                let config = LH_MODULE_EXPORT | (namespace_export_index(iso, l.holder, name).to_u32() << LH_EXPORTS_INDEX_SHIFT)
+                return if own { handler_smi(config) } else { load_from_prototype(iso, c.map, config, l.holder.weak()) }
+            }
             let a = l.value()
             if !has_type(a, ACCESSOR_PAIR_TYPE) {
                 // Native data property: AccessorInfo
@@ -201,7 +214,7 @@ fn Ic.load_handler(c: Ic, l: Lookup, name: Val) -> MaybeVal needs { Rt } {
                 return if own { handler_smi(LH_NATIVE_DATA_PROPERTY) } else { load_from_prototype(iso, c.map, LH_NATIVE_DATA_PROPERTY, l.holder.weak()) }
             }
             let getter = a.f(ACCESSOR_PAIR_GETTER)
-            if !is_callable_js_function(getter) { return slow }
+            if !is_callable_js_function(getter) || is_error_stack_getter(getter) { return slow }
             if has_fast_properties(l.holder) { return if own { a.weak() } else { load_from_prototype(iso, c.map, LH_ACCESSOR_FROM_PROTOTYPE, getter.weak()) } }
             if is_js_global_object(l.holder) { return load_from_prototype(iso, c.map, LH_GLOBAL, l.property_cell().weak()) }
             if own { handler_smi(LH_NORMAL) } else { load_from_prototype(iso, c.map, LH_NORMAL, l.holder.weak()) }

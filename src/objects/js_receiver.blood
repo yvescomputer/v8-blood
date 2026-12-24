@@ -9,7 +9,8 @@ pub fn Lookup.has(mut l: Lookup) -> bool needs { Rt } fails { JsThrow } {
     while true {
         match l.state {
             .JsProxy => return proxy_has(l.iso, l.holder, l.get_name())?,
-            .ModuleNamespace => trigger_deferred_evaluation(l),
+            .AccessDenied => return no_access<bool>(l.iso)?,
+            .ModuleNamespace => trigger_deferred_evaluation(mut l)?,
             .Accessor | .Data | .StringStart => return true,
             .TypedArrayIndexNotFound | .NotFound => return false,
             .Transition => return fatal<bool>("HasProperty"),
@@ -31,7 +32,8 @@ pub fn Lookup.attributes(mut l: Lookup) -> u32 needs { Rt } fails { JsThrow } {
                 .Some(d) => d.attributes(),
                 .None => ABSENT,
             },
-            .ModuleNamespace => return unimplemented<u32>("the attributes of module namespace properties"),
+            .AccessDenied => return no_access<u32>(l.iso)?,
+            .ModuleNamespace => check_namespace_own_property(mut l)?,
             .Accessor | .Data => return l.details.attributes(),
             .StringStart => return READ_ONLY | DONT_DELETE,
             .TypedArrayIndexNotFound | .NotFound => return ABSENT,
@@ -134,6 +136,7 @@ pub fn Lookup.define_data(mut l: Lookup, v: Val, attributes: u32, f: OnFailure, 
             true
         }
         .NotFound => l.add_data(v, attributes, f, define)?,
+        .AccessDenied => no_access<bool>(iso)?,
         _ => fatal<bool>("DefineOwnPropertyIgnoreAttributes"),
     }
 }
@@ -171,7 +174,7 @@ fn check_can_define(mut l: Lookup, f: OnFailure) -> bool needs { Rt } fails { Js
         }
         // Property does not exist, check object extensibility.
     }
-    if !js_object_is_extensible(l.receiver) { return failure(l.iso, f, .DefineDisallowed, [l.get_name()])? }
+    if !js_object_is_extensible(l.iso, l.receiver) { return failure(l.iso, f, .DefineDisallowed, [l.get_name()])? }
     true
 }
 /// JSReceiver::CreateDataProperty
@@ -189,7 +192,7 @@ pub fn define_own_property(iso: Iso, o: Val, k: Key, d: PropertyDescriptor, f: O
     if is_js_array(o) { return array_define_own_property(iso, o, k, d, f)? }
     if is_js_proxy(o) { return proxy_define_own_property(iso, o, k, d, f)? }
     if is_js_typed_array(o) { return typed_array_define_own_property(iso, o, k, d, f)? }
-    if is_module_namespace(o) { return unimplemented<bool>("JSModuleNamespace::DefineOwnProperty") }
+    if is_module_namespace(o) { return namespace_define_own_property(iso, o, k, d, f)? }
     ordinary_define_own_property(iso, o, k, d, f)?
 }
 /// JSReceiver::OrdinaryDefineOwnProperty: ES #sec-ordinarydefineownproperty
@@ -199,7 +202,7 @@ pub fn ordinary_define_own_property(iso: Iso, o: Val, k: Key, d: PropertyDescrip
     let current = own_descriptor_at(mut l)?
     l.restart()
     // 2. Let extensible be the value of the [[Extensible]] internal slot of O.
-    let extensible = js_object_is_extensible(o)
+    let extensible = js_object_is_extensible(iso, o)
     let name = l.get_name()
     if !validate_descriptor(iso, extensible, d, current, name, f)? { return false }
     apply_descriptor(mut l, d, current, f)?
@@ -313,7 +316,8 @@ pub fn Lookup.delete_property(mut l: Lookup, f: OnFailure) -> bool needs { Rt } 
     while true {
         match l.state {
             .TypedArrayIndexNotFound | .NotFound => return true,
-            .ModuleNamespace => trigger_deferred_evaluation(l),
+            .AccessDenied => return no_access<bool>(iso)?,
+            .ModuleNamespace => trigger_deferred_evaluation(mut l)?,
             .Data | .Accessor => {
                 if !l.details.is_configurable() || (is_js_typed_array(l.holder) && l.is_element_of(l.holder)) { return failure(iso, f, .StrictCannotDeleteProperty, [l.get_name(), l.receiver])? }
                 l.delete()
@@ -336,6 +340,7 @@ pub fn delete_property(iso: Iso, o: Val, k: Key, f: OnFailure) -> bool needs { R
 /// JSReceiver::GetPrototype
 pub fn get_prototype(iso: Iso, o: Val) -> Val needs { Rt } fails { JsThrow } {
     if is_js_proxy(o) { return proxy_get_prototype(iso, o)? }
+    if is_access_denied(iso, o) { return iso.null() }
     // PrototypeIterator skips the hidden prototype of a global proxy.
     let p = map_prototype(o.map())
     if is_js_global_proxy(o) && p != iso.null() { map_prototype(p.map()) } else { p }
@@ -346,6 +351,7 @@ pub fn set_prototype(iso: Iso, o: Val, v: Val, from_javascript: bool, f: OnFailu
         if !is_js_receiver(v) && v != iso.null() { return failure(iso, f, .ProtoObjectOrNull, [v])? }
         return proxy_set_prototype(iso, o, v, from_javascript, f)?
     }
+    if from_javascript && is_access_denied(iso, o) { return no_access<bool>(iso)? }
     // Silently ignore the change if value is not a JSReceiver or null. SpiderMonkey behaves this way.
     if !is_js_receiver(v) && v != iso.null() { return true }
     let all_extensible = map_is_extensible(o.map())
@@ -382,7 +388,8 @@ pub fn set_immutable_prototype(iso: Iso, o: Val) needs { Rt } { if !map_bits2(o.
 // ---- integrity levels
 
 /// JSObject::IsExtensible
-pub fn js_object_is_extensible(o: Val) -> bool needs { std.Unsafe } {
+pub fn js_object_is_extensible(iso: Iso, o: Val) -> bool needs { Rt } {
+    if is_access_denied(iso, o) { return true }
     if is_js_global_proxy(o) {
         let p = map_prototype(o.map())
         return is_js_receiver(p) && map_is_extensible(p.map())
@@ -390,12 +397,13 @@ pub fn js_object_is_extensible(o: Val) -> bool needs { std.Unsafe } {
     map_is_extensible(o.map())
 }
 /// JSReceiver::IsExtensible
-pub fn is_extensible(iso: Iso, o: Val) -> bool needs { Rt } fails { JsThrow } { if is_js_proxy(o) { proxy_is_extensible(iso, o)? } else { js_object_is_extensible(o) } }
+pub fn is_extensible(iso: Iso, o: Val) -> bool needs { Rt } fails { JsThrow } { if is_js_proxy(o) { proxy_is_extensible(iso, o)? } else { js_object_is_extensible(iso, o) } }
 
 /// JSReceiver::PreventExtensions
 pub fn prevent_extensions(iso: Iso, o: Val, f: OnFailure) -> bool needs { Rt } fails { JsThrow } {
     if is_js_proxy(o) { return proxy_prevent_extensions(iso, o, f)? }
     // JSObject::PreventExtensions
+    if is_access_denied(iso, o) { return no_access<bool>(iso)? }
     if !is_sloppy_arguments_kind(js_elements_kind(o)) { return prevent_extensions_with(iso, o, NONE, f)? }
     if !map_is_extensible(o.map()) { return true }
     // Normalize fast elements.

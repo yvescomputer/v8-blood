@@ -1,0 +1,70 @@
+/// Modules whose exports the embedder sets. Port of V8 src/objects/synthetic-module.cc
+namespace v8
+
+/// Factory::NewSyntheticModule. `steps` is a hook that gets the module, sets its exports, and gives a fulfilled promise. `data` is what the
+/// embedder keeps with the module (GetSyntheticModuleHostDefinedOptions).
+pub fn new_synthetic_module(iso: Iso, name: Val, export_names: Val, steps: u64, data: Val) -> Val needs { Rt } {
+    let exports = new_object_hash_table(iso, fa_len(export_names))
+    let steps_number = number_from_u64(iso, steps)
+    let m = new_struct(iso, R_SYNTHETIC_MODULE_MAP, SYNTHETIC_MODULE_SIZE)
+    initialize_module(iso, m, exports)
+    store_init(m, SYNTHETIC_MODULE_NAME, name)
+    store_init(m, SYNTHETIC_MODULE_EXPORT_NAMES, export_names)
+    store_init(m, SYNTHETIC_MODULE_EVALUATION_STEPS, steps_number)
+    store_init(m, SYNTHETIC_MODULE_HOST_DEFINED_OPTIONS, data)
+    m
+}
+/// The fields of Module
+fn initialize_module(iso: Iso, m: Val, exports: Val) needs { Rt } {
+    store_init(m, MODULE_EXPORTS, exports)
+    store_init(m, MODULE_HASH, smi_u(generate_identity_hash(iso, 0x7fff_ffff)))
+    store_init(m, MODULE_STATUS, smi_u(MODULE_UNLINKED))
+    store_init(m, MODULE_MODULE_NAMESPACE, iso.undefined())
+    store_init(m, MODULE_DEFERRED_MODULE_NAMESPACE, iso.undefined())
+    store_init(m, MODULE_EXCEPTION, iso.the_hole())
+    store_init(m, MODULE_TOP_LEVEL_CAPABILITY, iso.undefined())
+}
+/// SyntheticModule::SetExport
+pub fn synthetic_module_set_export(iso: Iso, m: Val, name: Val, v: Val) needs { Rt } fails { JsThrow } {
+    let cell = object_table_lookup(iso, m.f(MODULE_EXPORTS), name)
+    if !has_type(cell, CELL_TYPE) { return throw_reference_error(iso, .ModuleExportUndefined, [name])? }
+    store_field(iso, cell, CELL_MAYBE_VALUE, v)
+}
+/// Implements SyntheticModuleRecord's ResolveExport.
+fn synthetic_module_resolve_export(iso: Iso, m: Val, specifier: Val, name: Val, l: MessageLocation, must_resolve: bool) -> Val needs { Rt } fails { JsThrow } {
+    let cell = object_table_lookup(iso, m.f(MODULE_EXPORTS), name)
+    if has_type(cell, CELL_TYPE) { return cell }
+    if !must_resolve { return NO_VAL }
+    throw_module_error(iso, .UnresolvableExport, [specifier, name], l)?
+}
+/// Implements SyntheticModuleRecord's Link: the exports are cells that hold undefined.
+fn synthetic_module_prepare_instantiate(iso: Iso, m: Val) needs { Rt } {
+    let names = m.f(SYNTHETIC_MODULE_EXPORT_NAMES)
+    let exports = m.f(MODULE_EXPORTS)
+    for i in 0..fa_len(names) {
+        check(object_table_lookup(iso, exports, fa_get(names, i)) == iso.the_hole(), "a synthetic module exports a name twice")
+        exports = object_table_put(iso, exports, fa_get(names, i), new_cell(iso, iso.undefined()))
+    }
+    store_field(iso, m, MODULE_EXPORTS, exports)
+}
+/// A namespace that others import already has a cell, which must not stay empty.
+fn synthetic_module_finish_instantiate(iso: Iso, m: Val) needs { Rt } {
+    module_set_status(m, MODULE_LINKED)
+    if m.f(MODULE_MODULE_NAMESPACE) != iso.undefined() { let _ = module_namespace(iso, m, IMPORT_PHASE_EVALUATION) }
+}
+/// Implements SyntheticModuleRecord's Evaluate
+fn synthetic_module_evaluate(iso: Iso, m: Val) -> Val needs { Rt } fails { JsThrow } {
+    module_set_status(m, MODULE_EVALUATING)
+    match try call_hook(iso, number_value(m.f(SYNTHETIC_MODULE_EVALUATION_STEPS)).to_u64(), [m]) {
+        .Err(_) => {
+            module_record_error(iso, m, iso.root(R_PENDING_EXCEPTION))
+            fail JsThrow {}
+        }
+        .Ok(p) => {
+            check(has_type(p, JS_PROMISE_TYPE) && promise_status(p) == PROMISE_FULFILLED, "the evaluation steps give a fulfilled promise")
+            module_set_status(m, MODULE_EVALUATED)
+            store_field(iso, m, MODULE_TOP_LEVEL_CAPABILITY, p)
+            p
+        }
+    }
+}

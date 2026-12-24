@@ -160,3 +160,9 @@ let o = { a: 1, b: { c: 2 } }; let c = { ...o, d: 3 }; [c, c.b === o.b]
 let o = { x: 1 }; for (let i = 0; i < 40; i++) o["k" + i] = i; delete o.k3; [Object.keys(o).length, Object.keys(o)[4], Object.values(o)[4], Object.entries(o)[5]]
 let o = {}; o[5] = 1; o[1] = 2; o[4294967295] = 3; o[4294967294] = 4; o["-1"] = 5; o["01"] = 6; Object.keys(o)
 let o = {}; o[1000000] = 1; o[3] = 2; o.a = 1; [Object.keys(o), Object.entries(o)]
+let f = () => /a\/b/gi; for (let i = 0; i < 50; i++) f(); let r = f(), q = f(); [r !== q, r.lastIndex, r.source, String(r), r.exec("xA/B").index, r.lastIndex, q.lastIndex, Object.keys(r)]
+let f = (o) => { try { return o.x } catch (e) { return e.message } }; for (let i = 0; i < 50; i++) f({ x: 1 }) + f(null) + f(undefined); [f(null), f(undefined), f({ x: 5 }), f(1)]
+let f = (o) => { try { return o.x() } catch (e) { return e.message } }; for (let i = 0; i < 50; i++) f(null); [f(null), f(undefined), f({ x: 5 }), f({ x: () => 3 })]
+let f = (o, v) => { try { o.x = v; return o.x } catch (e) { return e.message } }; for (let i = 0; i < 50; i++) f(null) + f({}, 1); [f(null), f(undefined), f({}, 5), f(1, 2)]
+let f = (o, k) => { try { return o[k] } catch (e) { return e.message } }; for (let i = 0; i < 50; i++) f(null, "a") + f([1], 0) + f(undefined, 1); [f(null, "a"), f(undefined, 1), f([7], 0), f({ a: 6 }, "a")]
+class X { #x = 1; set(o, v) { o.#x = v } get(o) { return o.#x } } let x = new X, objs = []; for (let i = 0; i < 6; i++) objs.push(new (class extends X { #y = i; ["p" + i] = 1 })); for (let k = 0; k < 60; k++) for (let o of objs) { x.set(o, k); x.get(o) } let y = new class { }, r = []; for (let i = 0; i < 3; i++) { try { r.push(x.get(y)) } catch (e) { r.push(e.message) } } for (let i = 0; i < 3; i++) { try { x.set(y, 1); r.push("stored") } catch (e) { r.push(e.message) } } r

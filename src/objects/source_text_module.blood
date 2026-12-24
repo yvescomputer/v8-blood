@@ -1,0 +1,529 @@
+/// Source text modules: linking, evaluation with top-level await, and the resolution of exports.
+/// Port of V8 src/objects/source-text-module.cc. The tracing of status changes is left out.
+namespace v8
+
+// The parts of SourceTextModule::Flags
+const STM_HAS_TOPLEVEL_AWAIT: u64 = 1
+const STM_ORDINAL_SHIFT: u32 = 1
+// Values of the async evaluation ordinal; bigger ones come from the isolate's counter.
+const NOT_ASYNC_EVALUATED: u64 = 0
+const ASYNC_EVALUATE_DID_FINISH: u64 = 1
+const FIRST_ASYNC_EVALUATION_ORDINAL: u64 = 2
+
+/// The state of a depth-first walk over a graph (Tarjan's algorithm). `stack` has the modules whose strongly connected component is not
+/// complete yet.
+struct ModuleWalk { stack: Vec<Val>, dfs_index: i32 }
+/// The exports that are being resolved, as pairs of module and name: a pair that comes again is a cycle.
+struct ResolveSet { pairs: Set<(u64, u64)> }
+fn ResolveSet.new() -> ResolveSet { ResolveSet { pairs: Set.new() } }
+
+/// Factory::NewSourceTextModule. `shared` is the function of the module's code.
+pub fn new_source_text_module(iso: Iso, shared: Val) -> Val needs { Rt } {
+    let info = si_module_info(sfi_scope_info(iso, shared))
+    let exports = new_object_hash_table(iso, module_info_regular_export_count(info))
+    let regular_exports = new_fixed_array(iso, module_info_regular_export_count(info))
+    let regular_imports = new_fixed_array(iso, fa_len(module_info_regular_imports(info)))
+    let requested = new_fixed_array(iso, fa_len(module_info_requests(info)))
+    let m = new_struct(iso, R_SOURCE_TEXT_MODULE_MAP, SOURCE_TEXT_MODULE_SIZE)
+    initialize_module(iso, m, exports)
+    store_init(m, SOURCE_TEXT_MODULE_CODE, shared)
+    store_init(m, SOURCE_TEXT_MODULE_REGULAR_EXPORTS, regular_exports)
+    store_init(m, SOURCE_TEXT_MODULE_REGULAR_IMPORTS, regular_imports)
+    store_init(m, SOURCE_TEXT_MODULE_REQUESTED_MODULES, requested)
+    store_init(m, SOURCE_TEXT_MODULE_IMPORT_META, iso.the_hole())
+    store_init(m, SOURCE_TEXT_MODULE_CYCLE_ROOT, iso.the_hole())
+    store_init(m, SOURCE_TEXT_MODULE_ASYNC_PARENT_MODULES, iso.empty_fixed_array())
+    store_init(m, SOURCE_TEXT_MODULE_DFS_INDEX, smi(-1))
+    store_init(m, SOURCE_TEXT_MODULE_DFS_ANCESTOR_INDEX, smi(-1))
+    store_init(m, SOURCE_TEXT_MODULE_PENDING_ASYNC_DEPENDENCIES, SMI_ZERO)
+    store_init(m, SOURCE_TEXT_MODULE_FLAGS, smi_u(if v8.objects.FunctionKind.from_u32(sfi_kind(shared)).is_module_with_top_level_await() { STM_HAS_TOPLEVEL_AWAIT } else { 0 }))
+    m
+}
+/// SourceTextModule::GetSharedFunctionInfo. The code is the SharedFunctionInfo, then the function, then its generator.
+pub fn stm_shared(m: Val) -> Val needs { std.Unsafe } {
+    let code = m.f(SOURCE_TEXT_MODULE_CODE)
+    if has_type(code, SHARED_FUNCTION_INFO_TYPE) { return code }
+    function_shared(if is_js_function(code) { code } else { code.f(JS_GENERATOR_OBJECT_FUNCTION) })
+}
+pub fn stm_script(m: Val) -> Val needs { std.Unsafe } { stm_shared(m).f(SHARED_FUNCTION_INFO_SCRIPT) }
+/// SourceTextModule::info
+pub fn stm_info(iso: Iso, m: Val) -> Val needs { Rt } { si_module_info(sfi_scope_info(iso, stm_shared(m))) }
+/// Request number `i` of a module
+pub fn stm_request(iso: Iso, m: Val, i: u64) -> Val needs { Rt } { fa_get(module_info_requests(stm_info(iso, m)), i) }
+fn stm_requested(m: Val, i: u64) -> Val needs { std.Unsafe } { fa_get(m.f(SOURCE_TEXT_MODULE_REQUESTED_MODULES), i) }
+fn stm_requested_count(m: Val) -> u64 needs { std.Unsafe } { fa_len(m.f(SOURCE_TEXT_MODULE_REQUESTED_MODULES)) }
+fn stm_has_toplevel_await(m: Val) -> bool needs { std.Unsafe } { m.f(SOURCE_TEXT_MODULE_FLAGS).usmi() & STM_HAS_TOPLEVEL_AWAIT != 0 }
+fn stm_ordinal(m: Val) -> u64 needs { std.Unsafe } { m.f(SOURCE_TEXT_MODULE_FLAGS).usmi() >> STM_ORDINAL_SHIFT }
+fn stm_set_ordinal(m: Val, n: u64) needs { std.Unsafe } { store_init(m, SOURCE_TEXT_MODULE_FLAGS, smi_u((m.f(SOURCE_TEXT_MODULE_FLAGS).usmi() & STM_HAS_TOPLEVEL_AWAIT) | (n << STM_ORDINAL_SHIFT))) }
+fn stm_has_ordinal(m: Val) -> bool needs { std.Unsafe } { stm_ordinal(m) >= FIRST_ASYNC_EVALUATION_ORDINAL }
+fn stm_pending(m: Val) -> i32 needs { std.Unsafe } { m.f(SOURCE_TEXT_MODULE_PENDING_ASYNC_DEPENDENCIES).smi() }
+fn stm_add_pending(m: Val, n: i32) needs { std.Unsafe } { store_init(m, SOURCE_TEXT_MODULE_PENDING_ASYNC_DEPENDENCIES, smi(stm_pending(m) + n)) }
+fn stm_add_async_parent(iso: Iso, m: Val, parent: Val) needs { Rt } { store_field(iso, m, SOURCE_TEXT_MODULE_ASYNC_PARENT_MODULES, array_list_add(iso, m.f(SOURCE_TEXT_MODULE_ASYNC_PARENT_MODULES), parent)) }
+/// Isolate::NextModuleAsyncEvaluationOrdinal
+fn next_async_evaluation_ordinal(iso: Iso) -> u64 needs { std.Unsafe } {
+    let n = std.num.max(iso.g(ISO_ASYNC_ORDINAL), FIRST_ASYNC_EVALUATION_ORDINAL)
+    iso.s(ISO_ASYNC_ORDINAL, n + 1)
+    n
+}
+fn stm_dfs(m: Val) -> i32 needs { std.Unsafe } { m.f(SOURCE_TEXT_MODULE_DFS_INDEX).smi() }
+fn stm_ancestor(m: Val) -> i32 needs { std.Unsafe } { m.f(SOURCE_TEXT_MODULE_DFS_ANCESTOR_INDEX).smi() }
+/// Puts a module on the stack of the walk.
+fn ModuleWalk.enter(mut w: ModuleWalk, m: Val) needs { std.Unsafe } {
+    store_init(m, SOURCE_TEXT_MODULE_DFS_INDEX, smi(w.dfs_index))
+    store_init(m, SOURCE_TEXT_MODULE_DFS_ANCESTOR_INDEX, smi(w.dfs_index))
+    w.dfs_index += 1
+    w.stack.push(m)
+}
+fn ModuleWalk.leave(mut w: ModuleWalk) -> Val needs { Rt } { w.stack.try_pop() ?? fatal<Val>("the stack of a module walk is empty") }
+fn stm_update_ancestor(m: Val, child: Val) needs { std.Unsafe } { store_init(m, SOURCE_TEXT_MODULE_DFS_ANCESTOR_INDEX, smi(std.num.min(stm_ancestor(m), stm_ancestor(child)))) }
+
+fn throw_module_error(iso: Iso, t: v8.common.MessageTemplate, args: [Val], l: MessageLocation) -> Val needs { Rt } fails { JsThrow } {
+    throw_at(iso, new_error(iso, NC_SYNTAX_ERROR_FUNCTION, t, args), l)?
+    NO_VAL
+}
+fn entry_location(m: Val, entry: Val) -> MessageLocation needs { std.Unsafe } {
+    MessageLocation { script: stm_script(m), shared: NO_VAL, start: entry.f(SOURCE_TEXT_MODULE_INFO_ENTRY_BEG_POS).smi(), end: entry.f(SOURCE_TEXT_MODULE_INFO_ENTRY_END_POS).smi() }
+}
+/// Whether an entry of the special exports is `export * from`; the others are indirect exports.
+fn is_star_export(iso: Iso, entry: Val) -> bool needs { std.Unsafe } { entry.f(SOURCE_TEXT_MODULE_INFO_ENTRY_EXPORT_NAME) == iso.undefined() }
+
+// ---- resolving
+
+/// SourceTextModule::ResolveExport: ES #sec-resolveexport. `specifier` is undefined for the module's own indirect exports.
+fn stm_resolve_export(iso: Iso, m: Val, specifier: Val, name: Val, l: MessageLocation, must_resolve: bool, mut seen: ResolveSet) -> Val needs { Rt } fails { JsThrow } {
+    let found = object_table_lookup(iso, m.f(MODULE_EXPORTS), name)
+    // Already resolved (e.g. because it's a local export).
+    if has_type(found, CELL_TYPE) { return found }
+    // Check for cycle before recursing.
+    if !seen.pairs.insert((m.bits, name.bits)) { return if must_resolve { throw_module_error(iso, .CyclicModuleDependency, [name, specifier], l)? } else { NO_VAL } }
+    stack_check(iso)?
+    if found == iso.the_hole() { return stm_resolve_star_exports(iso, m, specifier, name, l, must_resolve, mut seen)? }
+    // Not yet resolved indirect export.
+    check(module_status(m) <= MODULE_LINKING, "an indirect export is resolved while linking")
+    let cell = stm_resolve_import(iso, m, found.f(SOURCE_TEXT_MODULE_INFO_ENTRY_IMPORT_NAME), found.f(SOURCE_TEXT_MODULE_INFO_ENTRY_MODULE_REQUEST).usmi(), entry_location(m, found), must_resolve, mut seen)?
+    // The export table may have changed.
+    if cell != NO_VAL { store_field(iso, m, MODULE_EXPORTS, object_table_put(iso, m.f(MODULE_EXPORTS), name, cell)) }
+    cell
+}
+/// SourceTextModule::ResolveImport. `name` is undefined for the namespace.
+fn stm_resolve_import(iso: Iso, m: Val, name: Val, request_index: u64, l: MessageLocation, must_resolve: bool, mut seen: ResolveSet) -> Val needs { Rt } fails { JsThrow } {
+    let request = stm_request(iso, m, request_index)
+    let phase = module_request_phase(request)
+    let requested = stm_requested(m, request_index)
+    // The binding of a source phase import is the object that the embedder gave.
+    if phase == IMPORT_PHASE_SOURCE { return new_cell(iso, requested) }
+    if name == iso.undefined() { return module_namespace_cell(iso, requested, phase) }
+    module_resolve_export(iso, requested, request.f(MODULE_REQUEST_SPECIFIER), name, l, must_resolve, mut seen)?
+}
+/// SourceTextModule::ResolveExportUsingStarExports
+fn stm_resolve_star_exports(iso: Iso, m: Val, specifier: Val, name: Val, l: MessageLocation, must_resolve: bool, mut seen: ResolveSet) -> Val needs { Rt } fails { JsThrow } {
+    if name != iso.root(R_DEFAULT_STRING) {
+        // Go through all star exports looking for the given name. If multiple star exports provide the name, make sure they all map it to
+        // the same cell.
+        let unique = NO_VAL
+        let special = module_info_special_exports(stm_info(iso, m))
+        for i in 0..fa_len(special) {
+            let entry = fa_get(special, i)
+            if !is_star_export(iso, entry) { continue }
+            let cell = stm_resolve_import(iso, m, name, entry.f(SOURCE_TEXT_MODULE_INFO_ENTRY_MODULE_REQUEST).usmi(), entry_location(m, entry), false, mut seen)?
+            if cell == NO_VAL { continue }
+            if unique == NO_VAL { unique = cell }
+            if unique != cell { return throw_module_error(iso, .AmbiguousExport, [specifier, name], l)? }
+        }
+        if unique != NO_VAL {
+            // Found a unique star export for this name. The table is final once the module is linked.
+            if module_status(m) <= MODULE_LINKING { store_field(iso, m, MODULE_EXPORTS, object_table_put(iso, m.f(MODULE_EXPORTS), name, unique)) }
+            return unique
+        }
+    }
+    // Unresolvable.
+    if must_resolve { throw_module_error(iso, .UnresolvableExport, [specifier, name], l)? } else { NO_VAL }
+}
+
+// ---- linking
+
+/// SourceTextModule::PrepareInstantiate: gets the requested modules, and makes the cells of the exports.
+fn stm_prepare_instantiate(iso: Iso, m: Val, resolve: u64) needs { Rt } fails { JsThrow } {
+    let info = stm_info(iso, m)
+    let requests = module_info_requests(info)
+    // Obtain requested modules.
+    for i in 0..fa_len(requests) {
+        let r = fa_get(requests, i)
+        let requested = call_hook(iso, resolve, [r.f(MODULE_REQUEST_SPECIFIER), r.f(MODULE_REQUEST_IMPORT_ATTRIBUTES), m, smi_u(module_request_phase(r))])?
+        check(module_request_phase(r) == IMPORT_PHASE_SOURCE || is_module(requested), "the resolve hook gives a module")
+        fa_set(iso, m.f(SOURCE_TEXT_MODULE_REQUESTED_MODULES), i, requested)
+    }
+    // Recurse.
+    for i in 0..fa_len(requests) {
+        if module_request_phase(fa_get(requests, i)) != IMPORT_PHASE_SOURCE { module_prepare_instantiate(iso, stm_requested(m, i), resolve)? }
+    }
+    // Set up local exports.
+    for i in 0..module_info_regular_export_count(info) {
+        let cell = new_cell(iso, iso.undefined())
+        fa_set(iso, m.f(SOURCE_TEXT_MODULE_REGULAR_EXPORTS), (module_info_export_cell_index(info, i) - 1).to_u64(), cell)
+        let names = module_info_export_names(info, i)
+        for k in 0..fa_len(names) { store_field(iso, m, MODULE_EXPORTS, object_table_put(iso, m.f(MODULE_EXPORTS), fa_get(names, k), cell)) }
+    }
+    // Partially set up indirect exports. For each indirect export, we create the appropriate slot in the export table and store its entry
+    // there. When we later find the correct Cell in the module that actually provides the value, we replace the entry by that Cell.
+    let special = module_info_special_exports(info)
+    for i in 0..fa_len(special) {
+        let entry = fa_get(special, i)
+        if !is_star_export(iso, entry) { store_field(iso, m, MODULE_EXPORTS, object_table_put(iso, m.f(MODULE_EXPORTS), entry.f(SOURCE_TEXT_MODULE_INFO_ENTRY_EXPORT_NAME), entry)) }
+    }
+}
+/// SourceTextModule::FinishInstantiate: ES #sec-innermodulelinking
+fn stm_finish_instantiate(iso: Iso, m: Val, mut w: ModuleWalk) needs { Rt } fails { JsThrow } {
+    // TransitionToLinking: instantiate the function.
+    store_field(iso, m, SOURCE_TEXT_MODULE_CODE, new_js_function(iso, m.f(SOURCE_TEXT_MODULE_CODE), native_context(iso)))
+    module_set_status(m, MODULE_LINKING)
+    w.enter(m)
+    let info = stm_info(iso, m)
+    // Recurse.
+    for i in 0..stm_requested_count(m) {
+        if module_request_phase(stm_request(iso, m, i)) == IMPORT_PHASE_SOURCE { continue }
+        let requested = stm_requested(m, i)
+        module_finish_instantiate(iso, requested, mut w)?
+        if module_status(requested) == MODULE_LINKING { stm_update_ancestor(m, requested) }
+    }
+    // Resolve imports.
+    let imports = module_info_regular_imports(info)
+    for i in 0..fa_len(imports) {
+        let entry = fa_get(imports, i)
+        let seen = ResolveSet.new()
+        let cell = stm_resolve_import(iso, m, entry.f(SOURCE_TEXT_MODULE_INFO_ENTRY_IMPORT_NAME), entry.f(SOURCE_TEXT_MODULE_INFO_ENTRY_MODULE_REQUEST).usmi(), entry_location(m, entry), true, mut seen)?
+        fa_set(iso, m.f(SOURCE_TEXT_MODULE_REGULAR_IMPORTS), (-entry.f(SOURCE_TEXT_MODULE_INFO_ENTRY_CELL_INDEX).smi() - 1).to_u64(), cell)
+    }
+    // Resolve indirect exports.
+    let special = module_info_special_exports(info)
+    for i in 0..fa_len(special) {
+        let entry = fa_get(special, i)
+        if is_star_export(iso, entry) { continue }
+        let seen = ResolveSet.new()
+        let _ = stm_resolve_export(iso, m, iso.undefined(), entry.f(SOURCE_TEXT_MODULE_INFO_ENTRY_EXPORT_NAME), entry_location(m, entry), true, mut seen)?
+    }
+    // TransitionComponentToLinked. Running the initialization code can fail, so it is done for the whole component before any of its
+    // modules becomes linked.
+    if stm_ancestor(m) != stm_dfs(m) { return }
+    let generators = iso.empty_fixed_array()
+    let at = w.stack.len()
+    let found = false
+    while !found {
+        at -= 1
+        generators = array_list_add(iso, generators, stm_run_initialization_code(iso, w.stack[at])?)
+        found = w.stack[at] == m
+    }
+    for i in 0..al_len(generators) {
+        let x = w.leave()
+        store_field(iso, x, SOURCE_TEXT_MODULE_CODE, al_get(generators, i))
+        module_set_status(x, MODULE_LINKED)
+    }
+}
+/// SourceTextModule::RunInitializationCode: the module's function runs up to its first yield, which declares its variables, and gives the
+/// generator for its body.
+fn stm_run_initialization_code(iso: Iso, m: Val) -> Val needs { Rt } fails { JsThrow } {
+    let f = m.f(SOURCE_TEXT_MODULE_CODE)
+    let context = new_module_context(iso, m, native_context(iso), sfi_scope_info(iso, function_shared(f)))
+    store_field(iso, f, JS_FUNCTION_CONTEXT, context)
+    initialize_feedback_cell(iso, f)
+    let g = call(iso, f, iso.undefined(), [])?
+    check(g.f(JS_GENERATOR_OBJECT_FUNCTION) == f, "the initialization code gives the module's generator")
+    g
+}
+/// SourceTextModule::Reset
+fn stm_reset(iso: Iso, m: Val) needs { Rt } {
+    let regular_exports = new_fixed_array(iso, fa_len(m.f(SOURCE_TEXT_MODULE_REGULAR_EXPORTS)))
+    let regular_imports = new_fixed_array(iso, fa_len(m.f(SOURCE_TEXT_MODULE_REGULAR_IMPORTS)))
+    let requested = new_fixed_array(iso, stm_requested_count(m))
+    store_field(iso, m, SOURCE_TEXT_MODULE_CODE, stm_shared(m))
+    store_field(iso, m, SOURCE_TEXT_MODULE_REGULAR_EXPORTS, regular_exports)
+    store_field(iso, m, SOURCE_TEXT_MODULE_REGULAR_IMPORTS, regular_imports)
+    store_field(iso, m, SOURCE_TEXT_MODULE_REQUESTED_MODULES, requested)
+    store_init(m, SOURCE_TEXT_MODULE_DFS_INDEX, smi(-1))
+    store_init(m, SOURCE_TEXT_MODULE_DFS_ANCESTOR_INDEX, smi(-1))
+}
+/// Module::ExportsFinalized: whether a namespace was made, after which the export table must not change.
+fn exports_are_final(iso: Iso, m: Val) -> bool needs { std.Unsafe } {
+    for field in [MODULE_MODULE_NAMESPACE, MODULE_DEFERRED_MODULE_NAMESPACE] {
+        let c = m.f(field)
+        if c != iso.undefined() && c.f(CELL_MAYBE_VALUE) != iso.undefined() { return true }
+    }
+    false
+}
+/// SourceTextModule::FetchStarExports: puts what `export *` gives into the export table.
+fn stm_fetch_star_exports(iso: Iso, m: Val, mut visited: Set<u64>) needs { Rt } {
+    if exports_are_final(iso, m) || !visited.insert(m.bits) { return }
+    let more = new_object_hash_table(iso, 2)
+    // Maybe split special_exports into indirect- and star-exports.
+    let special = module_info_special_exports(stm_info(iso, m))
+    for i in 0..fa_len(special) {
+        let entry = fa_get(special, i)
+        // Indirect export.
+        if !is_star_export(iso, entry) { continue }
+        let requested = stm_requested(m, entry.f(SOURCE_TEXT_MODULE_INFO_ENTRY_MODULE_REQUEST).usmi())
+        if is_source_text_module(requested) { stm_fetch_star_exports(iso, requested, mut visited) }
+        // Collect all of [requested]'s exports that must be added to [m]'s exports (i.e. to [exports]). We record these in [more]. Ambiguities
+        // (conflicting exports) are marked by mapping the name to undefined instead of a Cell.
+        let theirs = requested.f(MODULE_EXPORTS)
+        for e in 0..hash_table_capacity(theirs) {
+            let name = ht_key(theirs, SHAPE_PAIRS, e)
+            if !ht_is_key(iso, name) || name == iso.root(R_DEFAULT_STRING) || object_table_lookup(iso, m.f(MODULE_EXPORTS), name) != iso.the_hole() { continue }
+            let cell = fa_get(theirs, ht_index(SHAPE_PAIRS, e) + 1)
+            let before = object_table_lookup(iso, more, name)
+            if before == iso.the_hole() { more = object_table_put(iso, more, name, cell) } else if before != cell && before != iso.undefined() { more = object_table_put(iso, more, name, iso.undefined()) }
+        }
+    }
+    // Copy [more] into [exports].
+    let exports = m.f(MODULE_EXPORTS)
+    for e in 0..hash_table_capacity(more) {
+        let name = ht_key(more, SHAPE_PAIRS, e)
+        if !ht_is_key(iso, name) { continue }
+        let cell = fa_get(more, ht_index(SHAPE_PAIRS, e) + 1)
+        // Ambiguous export.
+        if cell == iso.undefined() { continue }
+        exports = object_table_put(iso, exports, name, cell)
+    }
+    store_field(iso, m, MODULE_EXPORTS, exports)
+}
+/// SourceTextModule::GetModuleNamespace: the namespace of what the module's request `index` names
+pub fn stm_module_namespace(iso: Iso, m: Val, index: u64) -> Val needs { Rt } { module_namespace(iso, stm_requested(m, index), module_request_phase(stm_request(iso, m, index))) }
+/// SourceTextModule::GetImportMeta
+pub fn stm_import_meta(iso: Iso, m: Val) -> Val needs { Rt } fails { JsThrow } {
+    if m.f(SOURCE_TEXT_MODULE_IMPORT_META) == iso.the_hole() { store_field(iso, m, SOURCE_TEXT_MODULE_IMPORT_META, run_import_meta_hook(iso, m)?) }
+    m.f(SOURCE_TEXT_MODULE_IMPORT_META)
+}
+
+// ---- evaluation
+
+/// SourceTextModule::Evaluate: ES #sec-moduleevaluation
+fn stm_evaluate(iso: Iso, m: Val) -> Val needs { Rt } fails { JsThrow } {
+    let w = ModuleWalk { stack: [], dfs_index: 0 }
+    let capability = new_promise(iso)?
+    store_field(iso, m, MODULE_TOP_LEVEL_CAPABILITY, capability)
+    if (try stm_inner_evaluation(iso, m, mut w)) is .Err(_) {
+        let error = iso.root(R_PENDING_EXCEPTION)
+        for x in w.stack { module_record_error(iso, x, error) }
+        // The promise of a module whose evaluation was terminated stays pending; nobody gets it.
+        if is_terminating_exception(iso, error) {
+            store_init(m, MODULE_TOP_LEVEL_CAPABILITY, iso.undefined())
+            fail JsThrow {}
+        }
+        error = take_exception(iso)?
+        if (try reject_promise(iso, capability, error)) is .Err(_) {
+            store_init(m, MODULE_TOP_LEVEL_CAPABILITY, iso.undefined())
+            fail JsThrow {}
+        }
+    } else {
+        check(module_status(m) == MODULE_EVALUATING_ASYNC || module_status(m) == MODULE_EVALUATED, "a module is evaluated")
+        if module_status(m) == MODULE_EVALUATED && (try resolve_promise(iso, capability, iso.undefined())) is .Err(_) {
+            store_init(m, MODULE_TOP_LEVEL_CAPABILITY, iso.undefined())
+            fail JsThrow {}
+        }
+        check(w.stack.len() == 0, "the stack of a module evaluation")
+    }
+    capability
+}
+/// SourceTextModule::InnerModuleEvaluation: ES #sec-innermoduleevaluation
+fn stm_inner_evaluation(iso: Iso, m: Val, mut w: ModuleWalk) needs { Rt } fails { JsThrow } {
+    match module_status(m) {
+        MODULE_LINKED => {}
+        MODULE_EVALUATED_ERROR => return throw_module_exception(iso, m)?,
+        _ => return,
+    }
+    module_set_status(m, MODULE_EVALUATING)
+    w.enter(m)
+    stack_check(iso)?
+    // The modules to evaluate first: those that are requested, and what a deferred one needs before it can be evaluated synchronously.
+    let list: Vec<Val> = []
+    let listed: Set<u64> = Set.new()
+    let seen: Set<u64> = Set.new()
+    for i in 0..stm_requested_count(m) {
+        let phase = module_request_phase(stm_request(iso, m, i))
+        if phase == IMPORT_PHASE_SOURCE { continue }
+        let requested = stm_requested(m, i)
+        if phase == IMPORT_PHASE_DEFER { stm_gather_asynchronous_dependencies(iso, requested, mut listed, mut list, mut seen) } else if listed.insert(requested.bits) { list.push(requested) }
+    }
+    for requested in list {
+        if !is_source_text_module(requested) {
+            module_evaluate_sync(iso, requested)?
+            continue
+        }
+        stm_inner_evaluation(iso, requested, mut w)?
+        let r = requested
+        if module_status(r) == MODULE_EVALUATING { stm_update_ancestor(m, r) } else {
+            r = r.f(SOURCE_TEXT_MODULE_CYCLE_ROOT)
+            if module_status(r) == MODULE_EVALUATED_ERROR { return throw_module_exception(iso, r)? }
+        }
+        // If the required module is still evaluating asynchronously, this one waits for it.
+        if module_status(r) != MODULE_EVALUATED && stm_has_ordinal(r) {
+            stm_add_pending(m, 1)
+            stm_add_async_parent(iso, r, m)
+        }
+    }
+    if stm_pending(m) > 0 || stm_has_toplevel_await(m) {
+        check(stm_ordinal(m) == NOT_ASYNC_EVALUATED, "a module is evaluated asynchronously once")
+        stm_set_ordinal(m, next_async_evaluation_ordinal(iso))
+        if stm_pending(m) == 0 { stm_execute_async(iso, m)? }
+    } else { stm_execute(iso, m)? }
+    // TransitionComponentAfterEvaluation
+    if stm_ancestor(m) != stm_dfs(m) { return }
+    let done = false
+    while !done {
+        let x = w.leave()
+        store_field(iso, x, SOURCE_TEXT_MODULE_CYCLE_ROOT, m)
+        module_set_status(x, if stm_has_ordinal(x) { MODULE_EVALUATING_ASYNC } else { MODULE_EVALUATED })
+        done = x == m
+    }
+}
+/// Throws the error of a module that failed before.
+fn throw_module_exception(iso: Iso, m: Val) needs { Rt } fails { JsThrow } { throw(iso, module_exception(m))? }
+/// SourceTextModule::ExecuteModule: runs the body of a module without top-level await.
+fn stm_execute(iso: Iso, m: Val) needs { Rt } fails { JsThrow } { let _ = call(iso, nc(iso, NC_GENERATOR_NEXT_INTERNAL), m.f(SOURCE_TEXT_MODULE_CODE), [])? }
+/// SourceTextModule::ExecuteAsyncModule: runs the body up to its first await. Fails only for termination.
+fn stm_execute_async(iso: Iso, m: Val) needs { Rt } fails { JsThrow } {
+    let capability = new_promise(iso)?
+    let context = new_closure_context(iso, [m])
+    let fulfilled = new_internal_closure(iso, CL_ASYNC_MODULE_FULFILLED, context)
+    let rejected = new_internal_closure(iso, CL_ASYNC_MODULE_REJECTED, context)
+    let _ = perform_promise_then(iso, capability, fulfilled, rejected, iso.undefined())?
+    // InnerExecuteAsyncModule: the body is an async function whose promise is the capability.
+    let f = m.f(SOURCE_TEXT_MODULE_CODE)
+    store_field(iso, f, JS_ASYNC_FUNCTION_OBJECT_PROMISE, capability)
+    let _ = call(iso, nc(iso, NC_ASYNC_MODULE_EVALUATE_INTERNAL), f, [])?
+}
+/// SourceTextModule::TransitionAsyncToEvaluated
+fn stm_finish_async(iso: Iso, m: Val) needs { Rt } {
+    check(stm_has_ordinal(m) && stm_pending(m) == 0, "an async module that is done")
+    stm_set_ordinal(m, ASYNC_EVALUATE_DID_FINISH)
+    module_set_status(m, MODULE_EVALUATED)
+    let capability = m.f(MODULE_TOP_LEVEL_CAPABILITY)
+    if capability != iso.undefined() && (try resolve_promise(iso, capability, iso.undefined())) is .Err(_) { store_init(m, MODULE_TOP_LEVEL_CAPABILITY, iso.undefined()) }
+}
+/// SourceTextModule::AsyncModuleExecutionFulfilled: ES #sec-async-module-execution-fulfilled
+fn stm_async_execution_fulfilled(iso: Iso, m: Val) needs { Rt } fails { JsThrow } {
+    if module_status(m) == MODULE_EVALUATED_ERROR { return }
+    check(module_status(m) == MODULE_EVALUATING_ASYNC, "AsyncModuleExecutionFulfilled")
+    stm_finish_async(iso, m)
+    // The ancestors that waited only for this module, in the order in which their evaluation started
+    let ready: Vec<Val> = []
+    stm_gather_available_ancestors(m, mut ready)
+    for x in ready {
+        if module_status(x) == MODULE_EVALUATED_ERROR { continue }
+        if stm_has_toplevel_await(x) { if (try stm_execute_async(iso, x)) is .Ok(_) { continue } } else if (try stm_execute(iso, x)) is .Ok(_) {
+            stm_finish_async(iso, x)
+            continue
+        }
+        // Termination stays pending.
+        let error = iso.root(R_PENDING_EXCEPTION)
+        if !is_terminating_exception(iso, error) { error = take_exception(iso)? }
+        stm_async_execution_rejected(iso, x, error)
+        if is_terminating_exception(iso, error) { fail JsThrow {} }
+    }
+}
+/// SourceTextModule::AsyncModuleExecutionRejected: ES #sec-async-module-execution-rejected
+fn stm_async_execution_rejected(iso: Iso, m: Val, error: Val) needs { Rt } {
+    if module_status(m) == MODULE_EVALUATED_ERROR { return }
+    check(module_status(m) == MODULE_EVALUATING_ASYNC, "AsyncModuleExecutionRejected")
+    stm_set_ordinal(m, ASYNC_EVALUATE_DID_FINISH)
+    module_record_error(iso, m, error)
+    let capability = m.f(MODULE_TOP_LEVEL_CAPABILITY)
+    if capability != iso.undefined() && (is_terminating_exception(iso, error) || (try reject_promise(iso, capability, error)) is .Err(_)) { store_init(m, MODULE_TOP_LEVEL_CAPABILITY, iso.undefined()) }
+    let parents = m.f(SOURCE_TEXT_MODULE_ASYNC_PARENT_MODULES)
+    for i in 0..al_len(parents) { stm_async_execution_rejected(iso, al_get(parents, i), error) }
+}
+/// SourceTextModule::GatherAvailableAncestors: ES #sec-gather-available-ancestors
+fn stm_gather_available_ancestors(start: Val, mut ready: Vec<Val>) needs { Rt } {
+    let work: Vec<Val> = [start]
+    while work.try_pop() is .Some(m) {
+        let parents = m.f(SOURCE_TEXT_MODULE_ASYNC_PARENT_MODULES)
+        for i in 0..al_len(parents) {
+            let x = al_get(parents, al_len(parents) - 1 - i)
+            if module_status(x) == MODULE_EVALUATED_ERROR { continue }
+            check(module_status(x) == MODULE_EVALUATING_ASYNC, "a module that waits")
+            if index_of_val(ready, x) is .Some(_) || module_status(x.f(SOURCE_TEXT_MODULE_CYCLE_ROOT)) == MODULE_EVALUATED_ERROR { continue }
+            stm_add_pending(x, -1)
+            if stm_pending(x) != 0 { continue }
+            // The list is sorted by the ordinals.
+            ready.push(x)
+            let k = ready.len() - 1
+            while k > 0 && stm_ordinal(ready[k - 1]) > stm_ordinal(x) {
+                ready[k] = ready[k - 1]
+                k -= 1
+            }
+            ready[k] = x
+            if !stm_has_toplevel_await(x) { work.push(x) }
+        }
+    }
+}
+/// SourceTextModule::IsModuleSCCEvaluated
+fn stm_is_cycle_evaluated(m: Val) -> bool needs { std.Unsafe } {
+    match module_status(m) {
+        MODULE_EVALUATING_ASYNC | MODULE_EVALUATED => module_status(m.f(SOURCE_TEXT_MODULE_CYCLE_ROOT)) >= MODULE_EVALUATED
+        MODULE_EVALUATED_ERROR => true
+        _ => false
+    }
+}
+/// SourceTextModule::GatherAsynchronousTransitiveDependencies: the modules with a top-level await that `m` needs, so that it can be
+/// evaluated synchronously afterwards
+fn stm_gather_asynchronous_dependencies(iso: Iso, m: Val, mut listed: Set<u64>, mut list: Vec<Val>, mut seen: Set<u64>) needs { Rt } {
+    if !seen.insert(m.bits) || !is_source_text_module(m) { return }
+    if stm_is_cycle_evaluated(m) && (!stm_has_toplevel_await(m) || module_status(m) != MODULE_EVALUATED_ERROR) { return }
+    if module_status(m) != MODULE_LINKED || stm_has_toplevel_await(m) {
+        if listed.insert(m.bits) { list.push(m) }
+        return
+    }
+    for i in 0..stm_requested_count(m) {
+        if module_request_phase(stm_request(iso, m, i)) != IMPORT_PHASE_SOURCE { stm_gather_asynchronous_dependencies(iso, stm_requested(m, i), mut listed, mut list, mut seen) }
+    }
+}
+/// v8::Module::EvaluateForImportDefer: evaluates what has to be evaluated before `import.defer()` gives the namespace. The promise.
+pub fn module_evaluate_for_import_defer(iso: Iso, m: Val) -> Val needs { Rt } fails { JsThrow } {
+    let list: Vec<Val> = []
+    let listed: Set<u64> = Set.new()
+    let seen: Set<u64> = Set.new()
+    stm_gather_asynchronous_dependencies(iso, m, mut listed, mut list, mut seen)
+    if list.len() == 0 {
+        let p = new_promise(iso)?
+        resolve_promise(iso, p, module_namespace(iso, m, IMPORT_PHASE_DEFER))?
+        return p
+    }
+    let promises = iso.empty_fixed_array()
+    for x in list { promises = array_list_add(iso, promises, module_evaluate(iso, x)?) }
+    promise_all_of_promises(iso, promises)?
+}
+/// SourceTextModule::GetStalledTopLevelAwaitMessages: errors for the modules that wait forever, with the place of their await
+pub fn stm_stalled_messages(iso: Iso, m: Val) -> Val needs { Rt } {
+    let visited: Set<u64> = Set.new()
+    let stalled: Vec<Val> = []
+    stm_find_stalled(iso, m, mut visited, mut stalled)
+    let r = iso.empty_fixed_array()
+    for x in stalled {
+        let g = x.f(SOURCE_TEXT_MODULE_CODE)
+        let shared = stm_shared(x)
+        // JSGeneratorObject::code_offset
+        let offset = generator_resume_offset(sfi_data(shared), g.f(JS_GENERATOR_OBJECT_CONTINUATION).usmi())
+        r = array_list_add(iso, r, message_at(iso, new_error(iso, NC_ERROR_FUNCTION, .TopLevelAwaitStalled, []), MessageLocation { script: stm_script(x), shared: shared, start: offset.to_i32(), end: -1 }))
+    }
+    r
+}
+fn stm_find_stalled(iso: Iso, m: Val, mut visited: Set<u64>, mut stalled: Vec<Val>) needs { Rt } {
+    if module_status(m) == MODULE_EVALUATING_ASYNC && stm_pending(m) == 0 {
+        if m.f(SOURCE_TEXT_MODULE_CODE).f(JS_GENERATOR_OBJECT_CONTINUATION).smi() >= 0 { stalled.push(m) }
+        return
+    }
+    for i in 0..stm_requested_count(m) {
+        let r = stm_requested(m, i)
+        if is_source_text_module(r) && visited.insert(r.bits) { stm_find_stalled(iso, r, mut visited, mut stalled) }
+    }
+}
+
+/// The closures of ExecuteAsyncModule (V8 src/builtins/builtins-async-module.cc)
+pub fn install_async_module_closures(iso: Iso) needs { Rt } {
+    let e = entry_id()
+    define_internal_closure(iso, CL_ASYNC_MODULE_FULFILLED, Sys.entry(e, |i, a| js(i, try nothing(i, try stm_async_execution_fulfilled(i, closure_slot(i, 0))))), 0)
+    define_internal_closure(iso, CL_ASYNC_MODULE_REJECTED, Sys.entry(e, |i, a| js(i, try async_module_rejected(i, a.arg(i, 0)))), 0)
+}
+fn async_module_rejected(iso: Iso, error: Val) -> Val needs { Rt } fails { JsThrow } {
+    stm_async_execution_rejected(iso, closure_slot(iso, 0), error)
+    iso.undefined()
+}

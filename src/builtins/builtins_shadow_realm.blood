@@ -1,8 +1,174 @@
-/// The builtins of ShadowRealm. Nothing of them is ported yet; V8 has them in builtins-shadow-realm.cc, shadow-realm.tq of src/builtins.
+/// ShadowRealm and the functions that work across its boundary.
+/// Port of V8 src/builtins/builtins-shadow-realm.cc and builtins-shadow-realm-gen.cc, JSWrappedFunction::Create of
+/// src/objects/js-function.cc, and ErrorUtils::ThrowShadowRealmTypeErrorCopy of src/execution/messages.cc
 namespace v8
 
 // JSShadowRealm
 pub const JS_SHADOW_REALM_NATIVE_CONTEXT: u64 = 24
 pub const JS_SHADOW_REALM_SIZE: u64 = 32
 
-pub fn install_shadow_realm_builtins(iso: Iso, native: Val, global: Val) needs { Rt } {}
+/// InitializeGlobal_harmony_shadow_realm
+pub fn install_shadow_realm_builtins(iso: Iso, native: Val, global: Val) needs { Rt } {
+    if !flag(iso, FLAG_HARMONY_SHADOW_REALM) { return }
+    let e = entry_id()
+    let f = install_constructor(iso, global, intern(iso, "ShadowRealm"), JS_SHADOW_REALM_TYPE, JS_SHADOW_REALM_SIZE, 0, iso.the_hole(), Sys.entry(e, |i, a| js(i, try shadow_realm_constructor(i, a))), 0)
+    let p = function_prototype(f)
+    install_to_string_tag(iso, p, "ShadowRealm")
+    let _ = install_function(iso, p, "evaluate", Sys.entry(e, |i, a| js(i, try shadow_realm_evaluate(i, a))), 1, true)
+    let _ = install_function(iso, p, "importValue", Sys.entry(e, |i, a| js(i, try shadow_realm_import_value(i, a))), 2, true)
+
+    let m = new_js_map(iso, JS_WRAPPED_FUNCTION_TYPE, JS_WRAPPED_FUNCTION_SIZE, TERMINAL_FAST_ELEMENTS_KIND, 0)
+    map_set_constructor(iso, m, ctx_get(native, NC_OBJECT_FUNCTION))
+    map_set_bits1(m, MAP_IS_CALLABLE, true)
+    map_set_prototype(iso, m, ctx_get(native, NC_FUNCTION_PROTOTYPE), true)
+    ensure_descriptor_slack(iso, m, 2)
+    map_append_descriptor(iso, m, accessor_descriptor(iso.root(R_LENGTH_STRING), iso.root(R_WRAPPED_FUNCTION_LENGTH_ACCESSOR), DONT_ENUM | READ_ONLY))
+    map_append_descriptor(iso, m, accessor_descriptor(iso.root(R_NAME_STRING), iso.root(R_WRAPPED_FUNCTION_NAME_ACCESSOR), DONT_ENUM | READ_ONLY))
+    ctx_set(iso, native, NC_WRAPPED_FUNCTION_MAP, m)
+
+    define_internal_closure(iso, CL_SHADOW_REALM_IMPORT_VALUE_FULFILLED, Sys.entry(e, |i, a| js(i, try import_value_fulfilled(i, a.arg(i, 0)))), 1)
+    let rejected = create_builtin_function(iso, iso.root(R_EMPTY_STRING), Sys.entry(e, |i, a| js(i, try throw_type_error_copy(i, a.arg(i, 0), .ImportShadowRealmRejected))), 1, true)
+    sfi_set_flags(function_shared(rejected), SFI_NATIVE, 0)
+    ctx_set(iso, native, NC_SHADOW_REALM_IMPORT_VALUE_REJECTED, rejected)
+}
+
+/// ShadowRealmConstructor
+fn shadow_realm_constructor(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    if !a.is_construct(iso) { return type_error<Val>(iso, .ConstructorNotFunction, [intern(iso, "ShadowRealm")])? }
+    // The host operation is hoisted for not creating a half-initialized ShadowRealm object.
+    let native = run_shadow_realm_hook(iso)?
+    let o = new_js_object_from_any_map(iso, derived_map(iso, a.target(), a.new_target())?)
+    store_field(iso, o, JS_SHADOW_REALM_NATIVE_CONTEXT, native)
+    o
+}
+/// GetWrappedValue and ShadowRealmGetWrappedValue: what a value of another realm is in the realm `creation`. An error that says that it
+/// cannot be wrapped is one of the realm `context`. The value comes from the realm `from`.
+fn wrapped_value(iso: Iso, context: Val, creation: Val, from: Val, v: Val) -> Val needs { Rt } fails { JsThrow } {
+    if !is_js_receiver(v) { return v }
+    if !is_callable(v) {
+        let r = in_context(iso, context, || try type_error<Val>(iso, .NotCallable, [v]))
+        return r?
+    }
+    let target = if has_type(v, JS_WRAPPED_FUNCTION_TYPE) { v.f(JS_WRAPPED_FUNCTION_WRAPPED_TARGET_FUNCTION) } else { v }
+    // The accessors of the name and the length find those of the target when somebody asks.
+    if has_function_accessors(iso, target, map_prototype(ctx_get(from, NC_WRAPPED_FUNCTION_MAP))) { return allocate_wrapped_function(iso, creation, target) }
+    new_wrapped_function(iso, creation, target)?
+}
+/// Factory::NewJSWrappedFunction and AllocateJSWrappedFunction
+fn allocate_wrapped_function(iso: Iso, creation: Val, target: Val) -> Val needs { Rt } {
+    let w = new_js_object_from_map(iso, ctx_get(creation, NC_WRAPPED_FUNCTION_MAP))
+    store_field(iso, w, JS_WRAPPED_FUNCTION_WRAPPED_TARGET_FUNCTION, target)
+    store_field(iso, w, JS_WRAPPED_FUNCTION_CONTEXT, creation)
+    w
+}
+/// JSWrappedFunction::Create
+pub fn new_wrapped_function(iso: Iso, creation: Val, v: Val) -> Val needs { Rt } fails { JsThrow } {
+    // The intermediate wrapped functions are not user-visible. And calling a wrapped function won't cause a side effect in the creation realm.
+    // Unwrap here to avoid nested unwrapping at the call site.
+    let target = if has_type(v, JS_WRAPPED_FUNCTION_TYPE) { v.f(JS_WRAPPED_FUNCTION_WRAPPED_TARGET_FUNCTION) } else { v }
+    let w = allocate_wrapped_function(iso, creation, target)
+    // The TypeError thrown is created with creation Realm's TypeError constructor instead of the executing Realm's.
+    if (try copy_name_and_length(iso, w, target, NO_VAL, 0)) is .Err(_) {
+        let e = take_exception(iso)?
+        let text = no_side_effects_to_string(iso, e)
+        let r = in_context(iso, creation, || try type_error<Val>(iso, .CannotWrap, [text]))
+        return r?
+    }
+    w
+}
+/// CallWrappedFunction
+pub fn call_wrapped_function(iso: Iso, f: Val, receiver: Val, args: [Val]) -> Val needs { Rt } fails { JsThrow } {
+    stack_check(iso)?
+    let target = f.f(JS_WRAPPED_FUNCTION_WRAPPED_TARGET_FUNCTION)
+    let caller = f.f(JS_WRAPPED_FUNCTION_CONTEXT)
+    let realm = target_realm(iso, target)?
+    // Wrapping allocates, so that the arguments must be where the collector sees them.
+    let top = hold_arguments(iso, args)
+    let wrapped = new_fixed_array(iso, args.len() + 1)
+    iso.s(ISO_REGISTERS_TOP, top)
+    fa_set(iso, wrapped, 0, receiver)
+    for i in 0..args.len() { fa_set(iso, wrapped, i + 1, args[i]) }
+    for i in 0..fa_len(wrapped) { fa_set(iso, wrapped, i, wrapped_value(iso, caller, realm, caller, fa_get(wrapped, i))?) }
+    let all: Vec<Val> = []
+    for i in 1..fa_len(wrapped) { all.push(fa_get(wrapped, i)) }
+    let r = in_context(iso, realm, || try call(iso, target, fa_get(wrapped, 0), all))
+    keep_alive(wrapped)
+    if r is .Err(_) { return throw_pending_type_error_copy(iso, .CallWrappedFunctionThrew)? }
+    wrapped_value(iso, caller, caller, realm, r?)?
+}
+/// CodeStubAssembler::GetFunctionRealm
+fn target_realm(iso: Iso, f: Val) -> Val needs { Rt } fails { JsThrow } {
+    let p = f
+    while has_type(p, JS_PROXY_TYPE) || has_type(p, JS_BOUND_FUNCTION_TYPE) {
+        if has_type(p, JS_BOUND_FUNCTION_TYPE) {
+            p = p.f(JS_BOUND_FUNCTION_BOUND_TARGET_FUNCTION)
+            continue
+        }
+        if proxy_is_revoked(p) { return type_error<Val>(iso, .ProxyRevoked, [intern(iso, "apply")])? }
+        p = p.f(JS_PROXY_TARGET)
+    }
+    function_realm(iso, p)?
+}
+/// ShadowRealmPrototypeEvaluate and PerformShadowRealmEval
+fn shadow_realm_evaluate(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let o = receiver_of_type(iso, a, JS_SHADOW_REALM_TYPE, "ShadowRealm.prototype.evaluate")?
+    let source = a.arg(iso, 0)
+    if !is_string(source) { return type_error<Val>(iso, .InvalidShadowRealmEvaluateSourceText, [])? }
+    let caller = native_context(iso)
+    let realm = o.f(JS_SHADOW_REALM_NATIVE_CONTEXT)
+    let compiled = in_context(iso, realm, || try get_function_from_validated_string(iso, realm, source, false, -1))
+    if compiled is .Err(_) {
+        let e = take_exception(iso)?
+        // A SyntaxError of the caller's realm
+        throw(iso, new_error(iso, NC_SYNTAX_ERROR_FUNCTION, .PlaceholderOnly, [get_data_property(iso, e, iso.root(R_MESSAGE_STRING))]))?
+    }
+    let f = compiled?
+    let r = in_context(iso, realm, || try call(iso, f, ctx_get(realm, NC_GLOBAL_PROXY), []))
+    if r is .Err(_) { return throw_pending_type_error_copy(iso, .CallShadowRealmEvaluateThrew)? }
+    wrapped_value(iso, caller, caller, realm, r?)?
+}
+/// ShadowRealmPrototypeImportValue
+fn shadow_realm_import_value(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let o = receiver_of_type(iso, a, JS_SHADOW_REALM_TYPE, "ShadowRealm.prototype.importValue")?
+    let specifier = to_string(iso, a.arg(iso, 0))?
+    let name = to_string(iso, a.arg(iso, 1))?
+    let realm = o.f(JS_SHADOW_REALM_NATIVE_CONTEXT)
+    let inner = (in_context(iso, realm, || try run_import_hook(iso, NO_VAL, specifier, IMPORT_PHASE_EVALUATION, iso.undefined())))?
+    let fulfilled = new_internal_closure(iso, CL_SHADOW_REALM_IMPORT_VALUE_FULFILLED, new_closure_context(iso, [realm, specifier, name]))
+    let p = new_promise(iso)?
+    perform_promise_then(iso, inner, fulfilled, nc(iso, NC_SHADOW_REALM_IMPORT_VALUE_REJECTED), p)?
+    p
+}
+/// ShadowRealmImportValueFulfilled
+fn import_value_fulfilled(iso: Iso, exports: Val) -> Val needs { Rt } fails { JsThrow } {
+    let realm = closure_slot(iso, 0)
+    let specifier = closure_slot(iso, 1)
+    let name = closure_slot(iso, 2)
+    if is_module_namespace(exports) {
+        let v = in_context(iso, realm, || try module_namespace_export(iso, exports, name))
+        if v is .Ok(x) { return wrapped_value(iso, native_context(iso), native_context(iso), realm, x)? }
+        let _ = take_exception(iso)?
+    }
+    type_error<Val>(iso, .UnresolvableExport, [specifier, name])?
+}
+/// Runtime_ShadowRealmThrow for the pending exception
+fn throw_pending_type_error_copy(iso: Iso, t: v8.common.MessageTemplate) -> Val needs { Rt } fails { JsThrow } { throw_type_error_copy(iso, take_exception(iso)?, t)? }
+/// ErrorUtils::ThrowShadowRealmTypeErrorCopy: a TypeError of this realm, with the stack of the original
+fn throw_type_error_copy(iso: Iso, original: Val, t: v8.common.MessageTemplate) -> Val needs { Rt } fails { JsThrow } {
+    let message = format_message(iso, t, [original])
+    let stack = NO_VAL
+    if is_js_object(original) {
+        // This can call Error.prepareStackTrace.
+        let formatted = try formatted_stack(iso, original)
+        if formatted is .Err(_) { return type_error<Val>(iso, .ShadowRealmErrorStackThrows, [take_exception(iso)?])? }
+        let s = formatted?
+        if is_js_receiver(s) { return type_error<Val>(iso, .ShadowRealmErrorStackNonString, [s])? }
+        // The error stack property is a formatted string, or what the `Error.prepareStackTrace` returned: reuse it.
+        if !is_null_or_undefined(iso, s) { stack = s }
+    }
+    let f = nc(iso, NC_TYPE_ERROR_FUNCTION)
+    let e = construct_error(iso, f, f, message, iso.undefined(), .SkipNone, iso.undefined())?
+    if stack != NO_VAL { let _ = set_property(iso, e, key_of_name(iso, iso.root(R_ERROR_STACK_SYMBOL)), stack, .Throw)? }
+    throw(iso, e)?
+    NO_VAL
+}

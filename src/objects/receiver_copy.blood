@@ -17,7 +17,7 @@ pub fn copy_data_properties(iso: Iso, target: Val, source: Val, excluded: [Val],
     }
     for i in 0..fa_len(keys) {
         let name = fa_get(keys, i)
-        if is_excluded(excluded, name) { continue }
+        if is_excluded(iso, excluded, name) { continue }
         let k = key_of_value(iso, name)
         let d = own_property_descriptor(iso, from, k)?
         if d is .Some(x) {
@@ -29,15 +29,22 @@ pub fn copy_data_properties(iso: Iso, target: Val, source: Val, excluded: [Val],
     keep_alive(keys)
 }
 /// HasExcludedProperty
-fn is_excluded(excluded: [Val], name: Val) -> bool needs { Rt } {
-    for i in 0..excluded.len() { if same_value(excluded[i], name) { return true } }
+fn is_excluded(iso: Iso, excluded: [Val], name: Val) -> bool needs { Rt } {
+    let index = if is_number(name) { number_as_array_index(name) } else { NOT_FOUND }
+    for i in 0..excluded.len() {
+        if same_value(excluded[i], name) { return true }
+        // Runtime_CopyDataPropertiesWithExcludedPropertiesOnStack: computed keys are strings, after ToName.
+        if index != NOT_FOUND && is_string(excluded[i]) && string_as_array_index(iso, excluded[i]) == index { return true }
+    }
     false
 }
 
 /// JSReceiver::CheckPrivateNameStore. `l` is an own lookup of a private name. Whether the store may go ahead. V8 asks the running
 /// function whether failures throw; only class bodies can name private members, and they are strict.
-pub fn Lookup.check_private_store(l: Lookup, define: bool) -> bool needs { Rt } fails { JsThrow } {
+pub fn Lookup.check_private_store(mut l: Lookup, define: bool) -> bool needs { Rt } fails { JsThrow } {
     let name = l.name
+    if l.state == .AccessDenied { return no_access<bool>(l.iso)? }
+    if define && !l.check_private_extensible()? { return false }
     if l.state == .Data {
         if !define { return true }
         return failure(l.iso, .Throw, if is_private_brand(name) { .InvalidPrivateBrandReinitialization } else { .InvalidPrivateFieldReinitialization }, [name])?
@@ -45,6 +52,16 @@ pub fn Lookup.check_private_store(l: Lookup, define: bool) -> bool needs { Rt } 
     check(l.state == .NotFound, "a private name can only be a data property")
     if define { return true }
     failure(l.iso, .Throw, .InvalidPrivateMemberWrite, [name.f(SYMBOL_DESCRIPTION)])?
+}
+/// CheckIsExtensibleWithPrivate
+fn Lookup.check_private_extensible(mut l: Lookup) -> bool needs { Rt } fails { JsThrow } {
+    if !flag(l.iso, FLAG_JS_NONEXTENSIBLE_APPLIES_TO_PRIVATE) { return true }
+    let o = l.store_target()
+    let extensible = if is_js_proxy(o) { proxy_is_extensible(l.iso, o)? } else { map_is_extensible(o.map()) }
+    if !extensible { return failure(l.iso, .Throw, if is_private_brand(l.name) { .DefineDisallowedPrivateMethod } else { .DefineDisallowed }, [l.name])? }
+    // The proxy's trap may have added the member.
+    if is_js_proxy(o) { l.restart() }
+    true
 }
 /// Object::SetProperty of a private name with its check: `o.#x = v`
 pub fn set_private_member(iso: Iso, o: Val, name: Val, v: Val) -> bool needs { Rt } fails { JsThrow } {

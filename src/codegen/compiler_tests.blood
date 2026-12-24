@@ -1,0 +1,154 @@
+/// The unoptimized compile pipeline on JavaScript source: lazy and eager functions, source positions, the compilation cache, eval, errors of
+/// the parser, and what the compiler leaves on the heap. The bytecode itself is tested with V8's golden files, and the behaviour with test262.
+namespace v8
+
+fn js_string(iso: Iso, s: str) -> Val needs { Rt } { new_string(iso, s) }
+fn compiled(iso: Iso, source: str, name: str) -> Val needs { Rt } {
+    let n = js_string(iso, name)
+    no_throw(iso, try compile_script(iso, js_string(iso, source), new_script_details(n), false))
+}
+fn run_js(iso: Iso, source: str) -> Val needs { Rt } {
+    let s = compiled(iso, source, "test.js")
+    no_throw(iso, try run_script(iso, s, native_context(iso)))
+}
+fn js_text(iso: Iso, source: str) -> str needs { Rt } { text_of(iso, run_js(iso, source)) }
+fn shared_at(iso: Iso, list: Val, index: str) -> Val needs { Rt } { function_shared(look(iso, list, index)) }
+fn compile_error(iso: Iso, source: str) -> str needs { Rt } { thrown(iso, try compile_script(iso, js_string(iso, source), new_script_details(NO_VAL), false)) }
+/// The bytecodes of a compiled function, by name.
+fn bytecode_names(shared: Val) -> Vec<str> needs { Rt } {
+    let out: Vec<str> = []
+    let it = BytecodeArrayIterator.new(sfi_data(shared))
+    while !it.done() {
+        out.push(bc_name(it.bytecode).clone())
+        it.advance()
+    }
+    out
+}
+
+test "compiler: functions are compiled when they are called" {
+    provide { std.Unsafe } { provide { Sys } {
+        assert with_realm(5) { iso =>
+            let f = run_js(iso, "function outer(a, b) { let c = a + b; function inner() { return c } return inner } outer")
+            let shared = function_shared(f)
+            assert !sfi_is_compiled(shared) && sfi_len(shared) == 2
+            // The preparser found which variables `inner` takes.
+            assert has_type(sfi_data(shared), UNCOMPILED_DATA_WITH_PREPARSE_DATA_TYPE)
+            assert sfi_start_position(iso, shared) == 14 && sfi_end_position(iso, shared) == 82
+            let inner = no_throw(iso, try call(iso, f, iso.undefined(), [smi(20), smi(22)]))
+            assert sfi_is_compiled(shared) && has_type(sfi_data(shared), BYTECODE_ARRAY_TYPE)
+            assert !sfi_is_compiled(function_shared(inner))
+            assert no_throw(iso, try call(iso, inner, iso.undefined(), [])) == smi(42)
+            let info = sfi_scope_info(iso, shared)
+            assert si_context_local_count(info) == 1 && si_local_index(iso, info, intern(iso, "c")) == 0
+            // A function in parentheses is compiled with its script.
+            assert sfi_is_compiled(function_shared(run_js(iso, "(function () {})")))
+        }
+    } }
+}
+test "compiler: source positions are collected when they are needed" {
+    provide { std.Unsafe } { provide { Sys } {
+        assert with_realm(0) { iso =>
+            let f = run_js(iso, "function f(x) {\n  return x.y;\n} f(1); f")
+            let shared = function_shared(f)
+            assert sfi_data(shared).f(BYTECODE_ARRAY_SOURCE_POSITION_TABLE) == iso.undefined()
+            // return x.y: the statement is at 18, the property at 27.
+            assert function_source_position(iso, shared, 0) == 27
+            assert has_type(sfi_data(shared).f(BYTECODE_ARRAY_SOURCE_POSITION_TABLE), BYTE_ARRAY_TYPE)
+            assert js_text(iso, "function g() {\n  null.x\n}\ntry { g() } catch (e) { e.stack }") == "TypeError: Cannot read properties of null (reading 'x')\n    at g (test.js:2:8)\n    at test.js:4:7"
+        }
+    } }
+}
+test "compiler: the compilation cache" {
+    provide { std.Unsafe } { provide { Sys } {
+        assert with_realm(0) { iso =>
+            let a = compiled(iso, "1 + 1", "a.js")
+            assert compiled(iso, "1 + 1", "a.js") == a
+            assert compiled(iso, "1 + 1", "b.js") != a
+            assert compiled(iso, "1 + 2", "a.js") != a
+            clear_compilation_cache(iso)
+            let again = compiled(iso, "1 + 1", "a.js")
+            assert again != a
+            // An eval is found again at the same place only.
+            let r = run_js(iso, "let fs = [], s = '(function () { return 1 })'; { for (let i = 0; i < 3; i++) fs.push(eval(s)); fs.push(eval(s)) } fs")
+            let first = shared_at(iso, r, "0")
+            assert shared_at(iso, r, "1") == first && shared_at(iso, r, "2") == first && shared_at(iso, r, "3") != first
+        }
+    } }
+}
+test "compiler: errors of the parser are thrown with their place" {
+    provide { std.Unsafe } { provide { Sys } {
+        assert with_realm(3) { iso =>
+            assert compile_error(iso, "let a = 1;\nlet a = 2;") == "SyntaxError: Identifier 'a' has already been declared"
+            assert compile_error(iso, "foo(") == "SyntaxError: Unexpected end of input"
+            // Early errors in a function that is only preparsed.
+            assert compile_error(iso, "function f() { 'use strict'; with (a) {} }") == "SyntaxError: Strict mode code may not include a with statement"
+            assert compile_error(iso, "function f() { return `$${` }") == "SyntaxError: Unexpected end of input"
+            assert js_text(iso, "try { eval('var x = ;') } catch (e) { e instanceof SyntaxError && e.message }") == "Unexpected token ';'"
+            assert js_text(iso, "try { new Function('a', '}, {') } catch (e) { e.message }") == "Single function literal required"
+            assert js_text(iso, "Function('a', 'b', 'return a + b').toString()") == "function anonymous(a,b\n) {\nreturn a + b\n}"
+        }
+    } }
+}
+test "compiler: a tree that is too deep is a stack overflow and not a crash" {
+    provide { std.Unsafe } { provide { Sys } {
+        assert with_realm(0) { iso =>
+            assert js_text(iso, "let r = []; for (const [a, b, c] of [['(', '1', ')'], ['[', '', ']'], ['!', '1', ''], ['{', '', '}'], ['a?', '1', ':1'], ['(function(){', '', '})']]) { try { eval(a.repeat(100000) + b + c.repeat(100000)); r.push('no') } catch (e) { r.push(e.name) } } r.join()") == "RangeError,RangeError,RangeError,RangeError,RangeError,RangeError"
+        }
+    } }
+}
+test "compiler: a wrapped function sees its parameters and extension objects" {
+    provide { std.Unsafe } { provide { Sys } {
+        assert with_realm(3) { iso =>
+            let extension = run_js(iso, "({ z: 100 })")
+            let d = new_script_details(js_string(iso, "wrap.js"))
+            d.wrapped_arguments = fixed_array_of(iso, [intern(iso, "x"), intern(iso, "y")])
+            let f = no_throw(iso, try compile_wrapped_function(iso, js_string(iso, "return x + y + z"), native_context(iso), [extension], d))
+            assert no_throw(iso, try call(iso, f, iso.undefined(), [smi(1), smi(2)])) == smi(103)
+        }
+    } }
+}
+test "compiler: feedback and constants of a function" {
+    provide { std.Unsafe } { provide { Sys } {
+        assert with_realm(3) { iso =>
+            let shared = function_shared(run_js(iso, "(function f(o) { o.a = 'text'; return [1, 2.5, o.b] })"))
+            assert std.text.join(bytecode_names(shared), " ") == "LdaConstant SetNamedProperty CreateArrayLiteral Star0 LdaSmi Star1 GetNamedProperty StaInArrayLiteral Ldar Return"
+            let constants = sfi_data(shared).f(BYTECODE_ARRAY_CONSTANT_POOL)
+            assert fa_len(constants) == 4
+            assert string_text(iso, fa_get(constants, 0)) == "text" && string_text(iso, fa_get(constants, 1)) == "a" && string_text(iso, fa_get(constants, 3)) == "b"
+            let literal = fa_get(constants, 2)
+            assert has_type(literal, ARRAY_BOILERPLATE_DESCRIPTION_TYPE)
+            assert elements_kind_name(literal.f(ARRAY_BOILERPLATE_DESCRIPTION_FLAGS).usmi().to_u8()) == "PACKED_DOUBLE_ELEMENTS"
+        }
+    } }
+}
+/// The SourceTextModuleInfo of a module.
+fn module_info_of(iso: Iso, source: str) -> Val needs { Rt } {
+    let d = new_script_details(NO_VAL)
+    d.origin_options = ORIGIN_IS_MODULE
+    let shared = no_throw(iso, try compile_script(iso, js_string(iso, source), d, false))
+    si_module_info(sfi_scope_info(iso, shared))
+}
+test "compiler: the descriptor of a module" {
+    provide { std.Unsafe } { provide { Sys } {
+        assert with_realm(3) { iso =>
+            let m = module_info_of(iso, "import d, { a as b } from 'one' with { type: 'json' }; import * as ns from 'two'; import {} from 'three'; export * from 'four'; export { b, x as 'the x', x }; export { q as r } from 'one'; let x = 1; export default function () {}")
+            let requests = module_info_requests(m)
+            let texts: Vec<str> = []
+            for i in 0..fa_len(requests) {
+                let r = fa_get(requests, i)
+                texts.push("${string_text(iso, r.f(MODULE_REQUEST_SPECIFIER))} ${module_request_phase(r)} ${module_request_position(r)} ${fa_len(r.f(MODULE_REQUEST_IMPORT_ATTRIBUTES))}")
+            }
+            assert std.text.join(texts, ", ") == "one 2 26 3, two 2 75 0, three 2 97 0, four 2 120 0, one 2 182 0"
+            assert fa_len(module_info_regular_imports(m)) == 2 && fa_len(module_info_namespace_imports(m)) == 1
+            assert fa_len(module_info_special_exports(m)) == 3
+            // x with two names, and the default export. The names are in the order of their characters.
+            assert module_info_regular_export_count(m) == 2
+            let names: Vec<str> = []
+            for i in 0..2u64 {
+                let list = module_info_export_names(m, i)
+                for k in 0..fa_len(list) { names.push("${string_text(iso, module_info_export_local_name(m, i))}=${string_text(iso, fa_get(list, k))}@${module_info_export_cell_index(m, i)}") }
+            }
+            assert std.text.join(names, ", ") == ".default=default@1, x=the x@2, x=x@2"
+        }
+    } }
+}
