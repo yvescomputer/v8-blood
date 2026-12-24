@@ -15,7 +15,7 @@ exports.install = function (oracle, dir, mode, dollar) {
 
   const chunk = Buffer.alloc(1 << 16);
   const HEX = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'));
-  const cc = String.prototype.charCodeAt, call = Function.prototype.call, apply = Reflect.apply;
+  const fromCharCode = String.fromCharCode, cc = String.prototype.charCodeAt, call = Function.prototype.call, apply = Reflect.apply;
   const hex = s => { let o = ''; for (let i = 0; i < s.length; i++) { const c = apply(cc, s, [i]); o += HEX[c >> 8] + HEX[c & 255]; } return o; };
   const count = { n: 0 };
   // Tests replace builtins, so nothing is looked up on a prototype later.
@@ -56,7 +56,7 @@ exports.install = function (oracle, dir, mode, dollar) {
         const x = split(parts[k], '=');
         const units = split(x[0], '.');
         units.length--;
-        v[v.length] = [String.fromCharCode(...map(units, Number)), +x[1]];
+        v[v.length] = [apply(fromCharCode, null, map(units, Number)), +x[1]];
       }
       // The groups object has the names in the order of the capture indices.
       apply(sortFn, v, [(x, y) => x[1] - y[1]]);
@@ -72,7 +72,7 @@ exports.install = function (oracle, dir, mode, dollar) {
       let last = +this.lastIndex;
       last = last > 0 ? Math.min(Math.floor(last), Number.MAX_SAFE_INTEGER) : 0;
       let flags = '';
-      for (const [c, g] of bits) if (apply(g, this, [])) flags += c;
+      for (let k = 0; k < bits.length; k++) if (apply(bits[k][1], this, [])) flags += bits[k][0];
       const advance = includes(flags, 'g') || includes(flags, 'y');
       if (!advance) last = 0;
       const src = apply(source, this, []);
@@ -97,7 +97,7 @@ exports.install = function (oracle, dir, mode, dollar) {
         const list = names(src, flags, `${flags || '-'}\t0\t${hex(pattern)}`);
         if (!list.length) return undefined;
         const g = create(null);
-        for (const [name, i] of list) if (!(name in g) || o[2 * i] >= 0) g[name] = f(i);
+        for (let k = 0; k < list.length; k++) { const name = list[k][0], i = list[k][1]; if (!(name in g) || o[2 * i] >= 0) g[name] = f(i); }
         return g;
       };
       const put = (t, k, value) => define(t, k, { value, writable: true, enumerable: true, configurable: true });
