@@ -1,0 +1,53 @@
+/// The cleanup task of finalization registries, with a collector that really runs.
+/// Cases from V8 test/mjsunit/harmony/weakrefs/{basics,cleanup-from-different-realm,cleanup-throws,multiple-dirty-finalization-registries}.js
+namespace v8
+
+fn collect_with(iso: Iso, source: str) -> str needs { Rt } {
+    no_throw(iso, try js_eval(iso, source))
+    clear_kept_objects(iso)
+    collect_garbage_without_stack(iso)
+    ""
+}
+fn value_after_tasks(iso: Iso, source: str) -> str needs { Rt } {
+    no_throw(iso, try run_all_tasks(iso))
+    show_value(iso, no_throw(iso, try js_eval(iso, source)), 0)
+}
+test "a finalization registry calls back once for every object that died" { provide { std.Unsafe } { provide { Sys } {
+    assert with_realm(0) { iso =>
+        complete_realm(iso)
+        let _ = collect_with(iso, "globalThis.log = []; globalThis.keep = {}; globalThis.r = new FinalizationRegistry(h => log.push(h)); r.register(keep, 'kept'); (function () { for (let i = 0; i < 50; i++) r.register({}, i) })(); 0")
+        // The stack is scanned conservatively, so a few objects may survive.
+        let early = value_after_tasks(iso, "log.length > 40 && log.length <= 50 && !log.includes('kept')")
+        assert early == "true"
+        assert value_after_tasks(iso, "let n = {}; log.forEach(h => { n[h] = (n[h] || 0) + 1 }); Object.keys(n).every(k => n[k] === 1)") == "true"
+    }
+} } }
+test "a callback that throws does not stop the other cleanups" { provide { std.Unsafe } { provide { Sys } {
+    assert with_realm(0) { iso =>
+        complete_realm(iso)
+        set_message_callback(iso, Sys.runtime_entry(entry_id(), |i, move a| js(i, try js_eval(i, "messages++"))))
+        let _ = collect_with(iso, "globalThis.messages = 0; globalThis.calls = 0; globalThis.jobs = []; globalThis.r = new FinalizationRegistry(h => { calls++; Promise.resolve().then(() => jobs.push(calls)); if (h % 2) throw h }); (function () { for (let i = 0; i < 50; i++) r.register({}, i) })(); 0")
+        assert value_after_tasks(iso, "calls > 40 && messages > 15 && messages <= 25") == "true"
+        // The microtasks run after each task, and a throw ends the task.
+        assert value_after_tasks(iso, "jobs.length === calls && jobs[jobs.length - 1] === calls && jobs[0] < 4") == "true"
+    }
+} } }
+test "unregistered and dead registries are not called" { provide { std.Unsafe } { provide { Sys } {
+    assert with_realm(0) { iso =>
+        complete_realm(iso)
+        let _ = collect_with(iso, "globalThis.log = []; globalThis.token = {}; globalThis.r = new FinalizationRegistry(h => log.push(h)); (function () { for (let i = 0; i < 50; i++) r.register({}, i, token) })(); globalThis.done = r.unregister(token); 0")
+        assert value_after_tasks(iso, "[done, log.length]") == "[true, 0]"
+    }
+} } }
+test "a WeakRef keeps its target until the job ends" { provide { std.Unsafe } { provide { Sys } {
+    assert with_realm(0) { iso =>
+        complete_realm(iso)
+        no_throw(iso, try js_eval(iso, "globalThis.refs = []; (function () { for (let i = 0; i < 50; i++) refs.push(new WeakRef({ i })) })(); 0"))
+        collect_garbage_without_stack(iso)
+        assert show_value(iso, no_throw(iso, try js_eval(iso, "refs.every(r => typeof r.deref() === 'object')")), 0) == "true"
+        no_throw(iso, try run_all_tasks(iso))
+        clear_kept_objects(iso)
+        collect_garbage_without_stack(iso)
+        assert show_value(iso, no_throw(iso, try js_eval(iso, "refs.filter(r => r.deref() === undefined).length > 40")), 0) == "true"
+    }
+} } }

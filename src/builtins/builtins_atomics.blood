@@ -1,4 +1,167 @@
-/// The builtins of Atomics. Nothing of them is ported yet; V8 has them in builtins-sharedarraybuffer.cc, builtins-sharedarraybuffer-gen.cc of src/builtins.
+/// The builtins of Atomics. Port of V8 src/builtins/builtins-sharedarraybuffer-gen.cc and src/builtins/builtins-sharedarraybuffer.cc
+///
+/// One thread runs JavaScript in an isolate and no buffer is shared between isolates, so plain loads and stores are atomic here.
 namespace v8
 
-pub fn install_atomics_builtins(iso: Iso, native: Val, global: Val) needs { Rt } {}
+enum AtomicOp { Add, Sub, And, Or, Xor, Exchange }
+
+pub fn install_atomics_builtins(iso: Iso, native: Val, global: Val) needs { Rt } {
+    let e = entry_id()
+    let o = new_js_object(iso, ctx_get(native, NC_OBJECT_FUNCTION))
+    add_property(iso, global, intern(iso, "Atomics"), o, DONT_ENUM)
+    install_to_string_tag(iso, o, "Atomics")
+    let _ = install_function(iso, o, "load", Sys.entry(e, |i, a| js(i, try atomics_load(i, a))), 2, true)
+    let _ = install_function(iso, o, "store", Sys.entry(e, |i, a| js(i, try atomics_store(i, a))), 3, true)
+    let _ = install_function(iso, o, "add", Sys.entry(e, |i, a| js(i, try atomics_modify(i, a, .Add, "Atomics.add"))), 3, true)
+    let _ = install_function(iso, o, "sub", Sys.entry(e, |i, a| js(i, try atomics_modify(i, a, .Sub, "Atomics.sub"))), 3, true)
+    let _ = install_function(iso, o, "and", Sys.entry(e, |i, a| js(i, try atomics_modify(i, a, .And, "Atomics.and"))), 3, true)
+    let _ = install_function(iso, o, "or", Sys.entry(e, |i, a| js(i, try atomics_modify(i, a, .Or, "Atomics.or"))), 3, true)
+    let _ = install_function(iso, o, "xor", Sys.entry(e, |i, a| js(i, try atomics_modify(i, a, .Xor, "Atomics.xor"))), 3, true)
+    let _ = install_function(iso, o, "exchange", Sys.entry(e, |i, a| js(i, try atomics_modify(i, a, .Exchange, "Atomics.exchange"))), 3, true)
+    let _ = install_function(iso, o, "compareExchange", Sys.entry(e, |i, a| js(i, try atomics_compare_exchange(i, a))), 4, true)
+    let _ = install_function(iso, o, "isLockFree", Sys.entry(e, |i, a| js(i, try atomics_is_lock_free(i, a))), 1, true)
+    let _ = install_function(iso, o, "wait", Sys.entry(e, |i, a| js(i, try atomics_wait(i, a, false))), 4, true)
+    let _ = install_function(iso, o, "waitAsync", Sys.entry(e, |i, a| js(i, try atomics_wait(i, a, true))), 4, true)
+    let _ = install_function(iso, o, "notify", Sys.entry(e, |i, a| js(i, try atomics_notify(i, a))), 3, true)
+    let _ = install_function(iso, o, "pause", Sys.entry(e, |i, a| js(i, try atomics_pause(i, a))), 0, false)
+}
+
+/// ValidateIntegerTypedArray and ValidateAtomicAccess of the CSA builtins: the index
+fn atomics_access(iso: Iso, a: Args, write: bool, method: str) -> u64 needs { Rt } fails { JsThrow } {
+    let array = a.arg(iso, 0)
+    if !is_js_typed_array(array) { return type_error<u64>(iso, .NotIntegerTypedArray, [array])? }
+    let n = valid_typed_length(array, write)
+    if n == OUT_OF_BOUNDS { return throw_invalid_typed_array<u64>(iso, write, method)? }
+    match non_rab_gsab_kind(map_elements_kind(array.map())) {
+        UINT8_CLAMPED_ELEMENTS | FLOAT16_ELEMENTS | FLOAT32_ELEMENTS | FLOAT64_ELEMENTS => return type_error<u64>(iso, .NotIntegerTypedArray, [array])?,
+        _ => (),
+    }
+    let i = to_index(iso, a.arg(iso, 1), .InvalidAtomicAccessIndex)?
+    if i >= n { range_error<u64>(iso, .InvalidAtomicAccessIndex, [a.arg(iso, 1)])? } else { i }
+}
+/// ValidateAtomicAccess of the C++ builtins: the error has the index after its conversion.
+fn atomics_index(iso: Iso, v: Val, length: u64) -> u64 needs { Rt } fails { JsThrow } {
+    let i = to_index(iso, v, .InvalidAtomicAccessIndex)?
+    if i >= length { range_error<u64>(iso, .InvalidAtomicAccessIndex, [number_from_u64(iso, i)])? } else { i }
+}
+/// RevalidateAtomicAccess, after the conversion of a value ran JavaScript: the address of the element
+fn atomics_address(iso: Iso, array: Val, index: u64, write: bool, method: str) -> u64 needs { Rt } fails { JsThrow } {
+    let n = valid_typed_length(array, write)
+    if n == OUT_OF_BOUNDS { return throw_invalid_typed_array<u64>(iso, write, method)? }
+    if index >= n { return range_error<u64>(iso, .InvalidAtomicAccessIndex, [number_from_u64(iso, index)])? }
+    typed_data(array) + (index << elements_kind_shift(map_elements_kind(array.map())))
+}
+fn atomics_value(iso: Iso, array: Val, v: Val) -> Val needs { Rt } fails { JsThrow } { if is_bigint_typed_kind(map_elements_kind(array.map())) { to_bigint(iso, v)? } else { to_integer(iso, v)? } }
+
+/// AtomicsLoad
+fn atomics_load(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let i = atomics_access(iso, a, false, "Atomics.load")?
+    let array = a.arg(iso, 0)
+    let kind = map_elements_kind(array.map())
+    let p = atomics_address(iso, array, i, false, "Atomics.load")?
+    typed_value_of_bits(iso, kind, typed_load_bits(p, 1 << elements_kind_shift(kind)))
+}
+/// AtomicsStore
+fn atomics_store(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let i = atomics_access(iso, a, true, "Atomics.store")?
+    let array = a.arg(iso, 0)
+    let v = atomics_value(iso, array, a.arg(iso, 2))?
+    let p = atomics_address(iso, array, i, true, "Atomics.store")?
+    let kind = map_elements_kind(array.map())
+    typed_store_bits(p, 1 << elements_kind_shift(kind), typed_bits_of_value(kind, v))
+    v
+}
+/// AtomicBinopBuiltinCommon and AtomicsExchange
+@overflow(wrap)
+fn atomics_modify(iso: Iso, a: Args, op: AtomicOp, method: str) -> Val needs { Rt } fails { JsThrow } {
+    let i = atomics_access(iso, a, true, method)?
+    let array = a.arg(iso, 0)
+    let v = atomics_value(iso, array, a.arg(iso, 2))?
+    let p = atomics_address(iso, array, i, true, method)?
+    let kind = map_elements_kind(array.map())
+    let size = 1 << elements_kind_shift(kind)
+    let x = typed_bits_of_value(kind, v)
+    let old = typed_load_bits(p, size)
+    typed_store_bits(p, size, match op {
+        .Add => old + x,
+        .Sub => old - x,
+        .And => old & x,
+        .Or => old | x,
+        .Xor => old ^ x,
+        .Exchange => x,
+    })
+    typed_value_of_bits(iso, kind, old)
+}
+/// AtomicsCompareExchange
+fn atomics_compare_exchange(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let i = atomics_access(iso, a, true, "Atomics.compareExchange")?
+    let array = a.arg(iso, 0)
+    let expected = atomics_value(iso, array, a.arg(iso, 2))?
+    let replacement = atomics_value(iso, array, a.arg(iso, 3))?
+    let p = atomics_address(iso, array, i, true, "Atomics.compareExchange")?
+    let kind = map_elements_kind(array.map())
+    let size = 1 << elements_kind_shift(kind)
+    let old = typed_load_bits(p, size)
+    let unused = 64 - size * 8
+    if (typed_bits_of_value(kind, expected) << unused) >> unused == old { typed_store_bits(p, size, typed_bits_of_value(kind, replacement)) }
+    typed_value_of_bits(iso, kind, old)
+}
+/// ES #sec-atomics.islockfree
+fn atomics_is_lock_free(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let n = number_value(to_integer(iso, a.arg(iso, 0))?)
+    iso.boolean(n == 1.0 || n == 2.0 || n == 4.0 || n == 8.0)
+}
+
+/// ValidateIntegerTypedArray of the C++ builtins with only_int32_and_big_int64: the array's length
+fn waitable_length(iso: Iso, array: Val, method: str) -> u64 needs { Rt } fails { JsThrow } {
+    if is_js_typed_array(array) {
+        let n = valid_typed_length(array, false)
+        if n == OUT_OF_BOUNDS { return throw_invalid_typed_array<u64>(iso, false, method)? }
+        let kind = non_rab_gsab_kind(map_elements_kind(array.map()))
+        if kind == INT32_ELEMENTS || kind == BIGINT64_ELEMENTS { return n }
+    }
+    type_error<u64>(iso, .NotInt32OrBigInt64TypedArray, [array])?
+}
+fn waitable_address(array: Val, index: u64) -> u64 needs { Rt } { typed_data(array) + (index << elements_kind_shift(map_elements_kind(array.map()))) }
+/// ES #sec-atomics.notify
+fn atomics_notify(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let array = a.arg(iso, 0)
+    let n = waitable_length(iso, array, "Atomics.notify")?
+    let i = atomics_index(iso, a.arg(iso, 1), n)?
+    let c = a.arg(iso, 2)
+    let count = 4294967295.0
+    if c != iso.undefined() { count = std.num.max(std.num.min(number_value(to_integer(iso, c)?), 4294967295.0), 0.0) }
+    if !buffer_flag(view_buffer(array), BUFFER_IS_SHARED) { return SMI_ZERO }
+    smi_u(futex_wake(iso, waitable_address(array, i), count))
+}
+/// DoWait. V8 also names Atomics.wait in the errors of Atomics.waitAsync.
+fn atomics_wait(iso: Iso, a: Args, is_async: bool) -> Val needs { Rt } fails { JsThrow } {
+    let array = a.arg(iso, 0)
+    let n = waitable_length(iso, array, "Atomics.wait")?
+    if !buffer_flag(view_buffer(array), BUFFER_IS_SHARED) { return type_error<Val>(iso, .NotSharedTypedArray, [array])? }
+    let i = atomics_index(iso, a.arg(iso, 1), n)?
+    let kind = map_elements_kind(array.map())
+    let expected = if is_bigint_typed_kind(kind) { bigint_as_u64(to_bigint(iso, a.arg(iso, 2))?) } else { to_int32(iso, a.arg(iso, 2))?.to_u32().to_u64() }
+    let timeout = std.f64.INFINITY
+    if a.arg(iso, 3) != iso.undefined() {
+        let t = number_value(to_number(iso, a.arg(iso, 3))?)
+        timeout = if t.is_nan() { std.f64.INFINITY } else if t < 0.0 { 0.0 } else { t }
+    }
+    if !is_async && !atomics_wait_allowed(iso) { return type_error<Val>(iso, .AtomicsOperationNotAllowed, [new_string(iso, "Atomics.wait")])? }
+    let p = waitable_address(array, i)
+    let equal = typed_load_bits(p, 1 << elements_kind_shift(kind)) == expected
+    if is_async { futex_wait_async(iso, view_buffer(array), p, equal, timeout)? } else { futex_wait_sync(iso, equal, timeout) }
+}
+/// Isolate::allow_atomics_wait
+pub fn atomics_wait_allowed(iso: Iso) -> bool needs { Rt } { async_root(iso, ASYNC_ROOT_ATOMICS_WAIT_FORBIDDEN) == iso.undefined() }
+pub fn set_atomics_wait_allowed(iso: Iso, on: bool) needs { Rt } { set_async_root(iso, ASYNC_ROOT_ATOMICS_WAIT_FORBIDDEN, if on { iso.undefined() } else { iso.boolean(true) }) }
+/// AtomicsPause: only checks its argument.
+fn atomics_pause(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let n = a.arg(iso, 0)
+    if n == iso.undefined() || n.is_smi() { return iso.undefined() }
+    if is_number(n) {
+        let x = number_value(n)
+        if x - x == 0.0 && x.trunc() == x { return iso.undefined() }
+    }
+    type_error<Val>(iso, .ArgumentIsNotUndefinedOrInteger, [new_string(iso, "Atomics.pause")])?
+}

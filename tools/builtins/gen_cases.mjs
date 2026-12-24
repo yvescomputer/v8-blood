@@ -5,6 +5,9 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+// The time zone that the test evaluator uses
+process.env.TZ = 'Europe/Zurich'
+
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const hex4 = (c) => c.toString(16).padStart(4, '0');
 const text = (s) => '"' + Array.from({ length: s.length }, (_, i) => s.charCodeAt(i)).map((c) => c >= 32 && c < 127 && c !== 34 && c !== 92 ? String.fromCharCode(c) : '\\u' + hex4(c)).join('') + '"';
@@ -42,6 +45,7 @@ for (const area of process.argv.slice(2)) {
       const v = (0, eval)(source);
       // What the microtasks do to the value is shown too.
       await new Promise(setImmediate);
+      if (source.includes('waitAsync')) await new Promise((r) => setTimeout(r, 340));
       result = show(v);
     } catch (e) { result = 'throws ' + show(e); }
     cases.push([source, result]);
