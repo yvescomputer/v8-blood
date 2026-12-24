@@ -1,0 +1,139 @@
+/// Date objects, and the isolate's cache of the time zone.
+/// Port of V8 src/objects/js-objects.cc (`JSDate`) and Isolate::date_cache of src/execution/isolate.cc
+namespace v8
+
+/// A box with the [[v8.date.DateCache]], 0 until it is needed.
+pub const ISO_DATE_CACHE: u64 = 1008
+/// Changes when the time zone does.
+pub const ISO_DATE_CACHE_STAMP: u64 = 1016
+
+/// Runs `body` with the date cache, which must not run JavaScript.
+fn with_date_cache<R>(iso: Iso, body: |mut v8.date.DateCache| -> R from {}) -> R needs { Rt } {
+    if ld(iso.addr + ISO_DATE_CACHE) == 0 {
+        let zone = load_time_zone(host_time_zone_name()) ?? v8.date.TimeZone.utc()
+        st(iso.addr + ISO_DATE_CACHE, std.hot.box_new(move v8.date.DateCache.new(move zone)))
+    }
+    std.hot.with_box_mut<v8.date.DateCache, R>(ld(iso.addr + ISO_DATE_CACHE), body)
+}
+/// The same as [[v8.date.host_time_zone_name]], with the effects of the runtime core
+fn host_time_zone_name() -> str needs { Rt } {
+    if environment_variable("TZ") is .Some(tz) && tz.len() > 0 { return v8.date.time_zone_of_variable(tz) }
+    v8.date.time_zone_of_path(read_link("/etc/localtime") ?? "")
+}
+fn load_time_zone(name: str) -> Option<v8.date.TimeZone> needs { Rt } {
+    if !v8.date.is_time_zone_name(name) { return .None }
+    if read_file("${v8.date.TIME_ZONE_DIRECTORY}/$name") is .Some(data) {
+        let zone: Option<v8.date.TimeZone> = try v8.date.TimeZone.from_file(name, data)
+        return zone
+    }
+    .None
+}
+/// Makes the isolate use the named time zone, which is what DateTimeConfigurationChangeNotification does when the system has a new one.
+/// False if there is no such zone.
+pub fn set_time_zone(iso: Iso, name: str) -> bool needs { Rt } {
+    if load_time_zone(name) is .Some(z) {
+        let old = ld(iso.addr + ISO_DATE_CACHE)
+        if old != 0 { let _ = std.hot.box_take<v8.date.DateCache>(old) }
+        st(iso.addr + ISO_DATE_CACHE, std.hot.box_new(move v8.date.DateCache.new(move z)))
+        st(iso.addr + ISO_DATE_CACHE_STAMP, (ld(iso.addr + ISO_DATE_CACHE_STAMP) + 1) & 0x3fff_ffff)
+        return true
+    }
+    false
+}
+
+/// JSDate::CurrentTimeValue, in milliseconds
+pub fn current_time_value() -> i64 needs { Rt } { wall_clock_ms() }
+
+pub fn is_js_date(v: Val) -> bool needs { std.Unsafe } { has_type(v, JS_DATE_TYPE) }
+pub fn js_date_value(d: Val) -> f64 needs { std.Unsafe } { d.f64_at(JS_DATE_VALUE) }
+
+/// JSDate::New
+pub fn new_js_date(iso: Iso, constructor: Val, new_target: Val, time: f64) -> Val needs { Rt } fails { JsThrow } {
+    let d = new_object_for(iso, constructor, new_target)?
+    let _ = js_date_set(iso, d, time)
+    d
+}
+/// SetDateValue: sets the time value and returns it. A time value that is out of range becomes NaN.
+pub fn js_date_set(iso: Iso, d: Val, time: f64) -> Val needs { Rt } {
+    if v8.date.try_time_clip(time) is .Some(t) {
+        d.set_f64(JS_DATE_VALUE, t)
+        js_date_fill(iso, d)
+        return new_number(iso, t)
+    }
+    let nan = iso.root(R_NAN_VALUE)
+    d.set_f64(JS_DATE_VALUE, std.f64.NAN)
+    let at = JS_DATE_YEAR
+    while at <= JS_DATE_CACHE_STAMP {
+        store_field(iso, d, at, nan)
+        at += 8
+    }
+    nan
+}
+/// SetLocalDateValue
+pub fn js_date_set_local(iso: Iso, d: Val, time: f64) -> Val needs { Rt } { js_date_set(iso, d, local_to_utc(iso, time)) }
+/// A time value for a local time, NaN if that is out of range.
+fn local_to_utc(iso: Iso, time: f64) -> f64 needs { Rt } {
+    let max = v8.date.MAX_TIME_BEFORE_UTC_IN_MS.to_f64()
+    if time >= -max && time <= max { with_date_cache(iso, |mut c| c.to_utc(time.to_i64())).to_f64() } else { std.f64.NAN }
+}
+/// SetCachedFields
+fn js_date_fill(iso: Iso, d: Val) needs { Rt } {
+    let ms = js_date_value(d).to_i64()
+    let t = with_date_cache(iso, |mut c| c.break_down_time(c.to_local(ms)))
+    let fields = [t.year, t.month, t.day, t.weekday, t.hour, t.min, t.sec]
+    for i in 0..7u64 { store_field(iso, d, JS_DATE_YEAR + 8 * i, smi(fields[i])) }
+    store_field(iso, d, JS_DATE_CACHE_STAMP, smi_u(ld(iso.addr + ISO_DATE_CACHE_STAMP)))
+}
+
+/// The fields that a Date has, in local time. JSDate::FieldIndex
+@derive(Copy, Eq)
+enum DateField { Year, Month, Day, Weekday, Hour, Minute, Second, Millisecond }
+
+/// JSDate::GetField
+fn js_date_field(iso: Iso, d: Val, field: DateField) -> Val needs { Rt } {
+    if field == .Millisecond {
+        let v = js_date_value(d)
+        if v.is_nan() { return iso.root(R_NAN_VALUE) }
+        return js_date_utc_field(iso, with_date_cache(iso, |mut c| c.to_local(v.to_i64())), field)
+    }
+    let stamp = d.f(JS_DATE_CACHE_STAMP)
+    if stamp.is_smi() && stamp != smi_u(ld(iso.addr + ISO_DATE_CACHE_STAMP)) { js_date_fill(iso, d) }
+    d.f(match field {
+        .Year => JS_DATE_YEAR,
+        .Month => JS_DATE_MONTH,
+        .Day => JS_DATE_DAY,
+        .Weekday => JS_DATE_WEEKDAY,
+        .Hour => JS_DATE_HOUR,
+        .Minute => JS_DATE_MIN,
+        _ => JS_DATE_SEC,
+    })
+}
+/// JSDate::GetUTCField
+fn js_date_utc_field(iso: Iso, ms: i64, field: DateField) -> Val needs { Rt } {
+    let t = with_date_cache(iso, |mut c| c.break_down_time(ms))
+    smi(match field {
+        .Year => t.year,
+        .Month => t.month,
+        .Day => t.day,
+        .Weekday => t.weekday,
+        .Hour => t.hour,
+        .Minute => t.min,
+        .Second => t.sec,
+        .Millisecond => t.ms,
+    })
+}
+/// ParseDateTimeString
+pub fn parse_date_time_string(iso: Iso, s0: Val) -> f64 needs { Rt } {
+    let s = flatten(iso, s0)
+    let c = flat_chars(s)
+    let r = with_date_cache(iso, |mut cache| if c.one_byte { with_bytes(c.addr, c.len, |b| v8.date.parse_date_time_string(b, mut cache)) } else { with_units(c.addr, c.len, |u| v8.date.parse_date_time_string(u, mut cache)) })
+    keep_alive(s)
+    r
+}
+/// ToDateString
+pub fn date_to_string(iso: Iso, time: f64, mode: v8.date.ToDateStringMode) -> Val needs { Rt } {
+    let out = std.bytes.Bytes.new()
+    with_date_cache(iso, |mut c| v8.date.to_date_string(mut out, time, mut c, mode))
+    // The name of a time zone can have other characters than ASCII's.
+    new_string(iso, std.text.from_utf8_lossy(out))
+}
