@@ -32,8 +32,8 @@ def mark_of(lines, i):
         while end < len(lines) and lines[end] != '}': end += 1
         size, body = end - i - 1, '\n'.join(lines[i:end])
     else: return None
-    if 'fatal(' in body or 'entry(' in body or PASSES_CLOSURE.search(body): return None
-    if size <= ALWAYS and not LOOP.search(body): return '@inline(always)'
+    if PASSES_CLOSURE.search(body): return None
+    if size <= ALWAYS and not LOOP.search(body) and 'fatal(' not in body: return '@inline(always)'
     return '@inline(never)' if size <= NEVER else None
 
 def annotate(text):
