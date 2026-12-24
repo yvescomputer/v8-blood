@@ -14,6 +14,41 @@ fn with_realm(stress: u64, body: (Iso) -> ()) needs { Rt } {
 /// The value as the message formatter shows it.
 fn text_of(iso: Iso, v: Val) -> str needs { Rt } { string_text(iso, no_side_effects_to_string(iso, v)) }
 
+/// A property key as source text would write it: "0" is an index.
+fn key(iso: Iso, name: str) -> Key needs { Rt } { key_of_name(iso, intern(iso, name)) }
+fn new_object(iso: Iso) -> Val needs { Rt } { new_js_object(iso, nc(iso, NC_OBJECT_FUNCTION)) }
+/// Strict assignment, which must work.
+fn put(iso: Iso, o: Val, name: str, v: Val) needs { Rt } { assert no_throw(iso, try set_property(iso, o, key(iso, name), v, .Throw)) }
+/// Object::DefinePropertyOrElementIgnoreAttributes
+fn define(iso: Iso, o: Val, name: str, v: Val, attributes: u32) needs { Rt } { assert no_throw(iso, try set_own_property(iso, o, key(iso, name), v, attributes)) }
+fn look(iso: Iso, o: Val, name: str) -> Val needs { Rt } { no_throw(iso, try get_property(iso, o, key(iso, name))) }
+fn erase(iso: Iso, o: Val, name: str) -> bool needs { Rt } { no_throw(iso, try delete_property(iso, o, key(iso, name), .ReturnFalse)) }
+fn attributes_of(iso: Iso, o: Val, name: str) -> u32 needs { Rt } { no_throw(iso, try own_property_attributes(iso, o, key(iso, name))) }
+/// The message of what was thrown; empty if nothing was.
+fn thrown<T>(iso: Iso, r: Result<T, JsThrow>) -> str needs { Rt } {
+    match r {
+        .Ok(_) => "",
+        .Err(_) => {
+            let e = iso.root(R_PENDING_EXCEPTION)
+            clear_exception(iso)
+            text_of(iso, e)
+        }
+    }
+}
+/// Factory::NewFunctionForTesting: an ordinary function without code.
+fn test_function(iso: Iso, name: str, expected: u8) -> Val needs { Rt } {
+    let s = new_shared_function_info(iso, intern(iso, name), smi_u(TEST_NATIVE), 0, false, FK_NORMAL)
+    s.set_u8(SHARED_FUNCTION_INFO_EXPECTED_NOF_PROPERTIES, expected)
+    new_js_function(iso, s, native_context(iso))
+}
+/// The keys joined with commas.
+fn joined(iso: Iso, keys: Val) -> str needs { Rt } {
+    let out = ""
+    for i in 0..fa_len(keys) { out = if i == 0 { text_of(iso, fa_get(keys, i)) } else { "$out,${text_of(iso, fa_get(keys, i))}" } }
+    out
+}
+const TEST_NATIVE: u64 = 1000
+
 test "object: a native context is made and survives collection" { provide { std.Unsafe } { provide { Sys } {
     with_realm(0) { iso =>
         let native = native_context(iso)
@@ -22,5 +57,274 @@ test "object: a native context is made and survives collection" { provide { std.
         verify_heap(iso, false)
         assert native == native_context(iso)
         assert class_name(iso, nc(iso, NC_INITIAL_ARRAY_PROTOTYPE)) == iso.root(R_ARRAY_STRING)
+        // unittests/objects/object-unittest.cc InitialObjects
+        assert nc(iso, NC_INITIAL_OBJECT_PROTOTYPE) == look(iso, nc(iso, NC_OBJECT_FUNCTION), "prototype")
+        assert nc(iso, NC_INITIAL_ARRAY_PROTOTYPE) == look(iso, nc(iso, NC_ARRAY_FUNCTION), "prototype")
+        assert ctx_get(native, EXTENSION_INDEX) == map_prototype(ctx_get(native, NC_GLOBAL_PROXY).map())
+        let global = ctx_get(native, EXTENSION_INDEX)
+        assert look(iso, global, "Array") == nc(iso, NC_ARRAY_FUNCTION)
+        assert look(iso, ctx_get(native, NC_GLOBAL_PROXY), "TypeError") == nc(iso, NC_TYPE_ERROR_FUNCTION)
+        assert text_of(iso, look(iso, nc(iso, NC_ERROR_FUNCTION), "name")) == "Error"
+        assert text_of(iso, look(iso, nc(iso, NC_OBJECT_FUNCTION), "length")) == "1"
+    }
+} } }
+
+test "object: a native context is made under stress" { provide { std.Unsafe } { provide { Sys } {
+    with_realm(97) { iso => assert text_of(iso, new_object(iso)) == "#<Object>" }
+} } }
+
+// unittests/objects/object-unittest.cc NoSideEffectsToString
+test "object: values in messages" { provide { std.Unsafe } { provide { Sys } {
+    with_realm(0) { iso =>
+        assert text_of(iso, new_string(iso, "fisk hest")) == "fisk hest"
+        assert text_of(iso, new_number(iso, 42.3)) == "42.3"
+        assert text_of(iso, smi(42)) == "42"
+        assert text_of(iso, iso.boolean(true)) == "true"
+        assert text_of(iso, iso.boolean(false)) == "false"
+        assert text_of(iso, iso.undefined()) == "undefined"
+        assert text_of(iso, iso.null()) == "null"
+        assert text_of(iso, iso.root(R_UNSCOPABLES_SYMBOL)) == "Symbol(Symbol.unscopables)"
+        let e = new_js_object(iso, nc(iso, NC_ERROR_FUNCTION))
+        assert text_of(iso, e) == "Error"
+        add_property(iso, e, iso.root(R_MESSAGE_STRING), new_string(iso, "fisk hest"), DONT_ENUM)
+        assert text_of(iso, e) == "Error: fisk hest"
+        assert text_of(iso, new_object(iso)) == "#<Object>"
+        assert text_of(iso, no_throw(iso, try new_proxy(iso, new_object(iso), new_object(iso), false))) == "#<Object>"
+        assert text_of(iso, nc(iso, NC_ARRAY_FUNCTION)) == "function Array() { [native code] }"
+        let o = object_create(iso, iso.null())
+        assert text_of(iso, o) == "[object Object]"
+        put(iso, new_object(iso), "constructor", iso.null())
+    }
+} } }
+
+fn check_shape(iso: Iso, o: Val, kind: u8, no_properties: bool, no_elements: bool) needs { Rt } {
+    assert map_elements_kind(o.map()) == kind
+    assert (o.f(JS_RECEIVER_PROPERTIES_OR_HASH) == iso.empty_fixed_array() || o.f(JS_RECEIVER_PROPERTIES_OR_HASH).is_smi()) == no_properties
+    assert (js_elements(o) == iso.empty_fixed_array()) == no_elements
+}
+
+// unittests/objects/elements-kind-unittest.cc
+test "elements: JSObjectAddingProperties" { provide { std.Unsafe } { provide { Sys } {
+    with_realm(0) { iso =>
+        let o = new_js_object(iso, test_function(iso, "", 0))
+        let m = o.map()
+        check_shape(iso, o, HOLEY_ELEMENTS, true, true)
+        define(iso, o, "property0", smi(42), NONE)
+        assert o.map() != m
+        check_shape(iso, o, HOLEY_ELEMENTS, false, true)
+    }
+} } }
+
+test "elements: JSObjectInObjectAddingProperties" { provide { std.Unsafe } { provide { Sys } {
+    with_realm(0) { iso =>
+        let o = new_js_object(iso, test_function(iso, "", 2))
+        let m = o.map()
+        check_shape(iso, o, HOLEY_ELEMENTS, true, true)
+        for i in 0..10 { define(iso, o, "property$i", smi(42), NONE) }
+        assert o.map() != m
+        check_shape(iso, o, HOLEY_ELEMENTS, true, true)
+        define(iso, o, "property11", smi(42), NONE)
+        check_shape(iso, o, HOLEY_ELEMENTS, false, true)
+    }
+} } }
+
+test "elements: JSObjectAddingElements" { provide { std.Unsafe } { provide { Sys } {
+    with_realm(0) { iso =>
+        let o = new_js_object(iso, test_function(iso, "", 0))
+        let m = o.map()
+        check_shape(iso, o, HOLEY_ELEMENTS, true, true)
+        define(iso, o, "0", smi(42), NONE)
+        assert o.map() == m
+        check_shape(iso, o, HOLEY_ELEMENTS, true, false)
+        for i in 1..100 { define(iso, o, "$i", smi(42), NONE) }
+        assert o.map() == m
+        assert fa_len(js_elements(o)) >= 100
+        define(iso, o, "100000000", smi(42), NONE)
+        assert o.map() != m
+        check_shape(iso, o, DICTIONARY_ELEMENTS, true, false)
+        assert number_of_elements(iso, o) == 101
+    }
+} } }
+
+test "elements: JSArrayAddingProperties" { provide { std.Unsafe } { provide { Sys } {
+    with_realm(0) { iso =>
+        let a = new_js_array(iso, PACKED_SMI_ELEMENTS, 0, 0)
+        let m = a.map()
+        check_shape(iso, a, PACKED_SMI_ELEMENTS, true, true)
+        define(iso, a, "property0", smi(42), NONE)
+        assert a.map() != m
+        check_shape(iso, a, PACKED_SMI_ELEMENTS, false, true)
+        assert js_array_len(a) == 0
+    }
+} } }
+
+test "elements: JSArrayAddingElements" { provide { std.Unsafe } { provide { Sys } {
+    with_realm(0) { iso =>
+        let a = new_js_array(iso, PACKED_SMI_ELEMENTS, 0, 0)
+        let m = a.map()
+        define(iso, a, "0", smi(42), NONE)
+        assert a.map() == m && js_array_len(a) == 1
+        for i in 1..100 { define(iso, a, "$i", smi(42), NONE) }
+        assert a.map() == m && js_array_len(a) == 100
+        check_shape(iso, a, PACKED_SMI_ELEMENTS, true, false)
+        define(iso, a, "100000000", smi(42), NONE)
+        assert a.map() != m && js_array_len(a) == 100000001
+        check_shape(iso, a, DICTIONARY_ELEMENTS, true, false)
+    }
+} } }
+
+/// Defines an element and says whether the map stayed the same.
+fn same_map_after(iso: Iso, a: Val, name: str, v: Val, kind: u8, len: u64) -> bool needs { Rt } {
+    let m = a.map()
+    define(iso, a, name, v, NONE)
+    assert map_elements_kind(a.map()) == kind
+    assert js_array_len(a) == len
+    a.map() == m
+}
+fn same_map_without(iso: Iso, a: Val, name: str, kind: u8, len: u64) -> bool needs { Rt } {
+    let m = a.map()
+    assert erase(iso, a, name)
+    assert map_elements_kind(a.map()) == kind
+    assert js_array_len(a) == len
+    a.map() == m
+}
+
+test "elements: JSArrayAddingElementsGeneralizingiFastSmiElements" { provide { std.Unsafe } { provide { Sys } {
+    with_realm(0) { iso =>
+        let s = new_string(iso, "value")
+        let a = new_js_array(iso, PACKED_SMI_ELEMENTS, 0, 0)
+        assert same_map_after(iso, a, "0", smi(42), PACKED_SMI_ELEMENTS, 1)
+        assert !same_map_without(iso, a, "0", HOLEY_SMI_ELEMENTS, 1)
+        assert same_map_after(iso, a, "0", smi(42), HOLEY_SMI_ELEMENTS, 1)
+        assert same_map_after(iso, a, "1", smi(42), HOLEY_SMI_ELEMENTS, 2)
+        assert !same_map_after(iso, a, "0", s, HOLEY_ELEMENTS, 2)
+        assert same_map_after(iso, a, "0", smi(42), HOLEY_ELEMENTS, 2)
+        assert same_map_after(iso, a, "0", new_number(iso, 3.1415), HOLEY_ELEMENTS, 2)
+    }
+} } }
+
+test "elements: JSArrayAddingElementsGeneralizingFastElements" { provide { std.Unsafe } { provide { Sys } {
+    with_realm(0) { iso =>
+        let a = new_js_array(iso, PACKED_ELEMENTS, 0, 0)
+        assert same_map_after(iso, a, "0", smi(42), PACKED_ELEMENTS, 1)
+        assert !same_map_without(iso, a, "0", HOLEY_ELEMENTS, 1)
+        assert same_map_after(iso, a, "0", new_string(iso, "value"), HOLEY_ELEMENTS, 1)
+        assert same_map_after(iso, a, "1", smi(42), HOLEY_ELEMENTS, 2)
+    }
+} } }
+
+test "elements: JSArrayAddingElementsGeneralizingiFastDoubleElements" { provide { std.Unsafe } { provide { Sys } {
+    with_realm(0) { iso =>
+        let d = new_number(iso, 3.1415)
+        let a = new_js_array(iso, PACKED_SMI_ELEMENTS, 0, 0)
+        assert !same_map_after(iso, a, "0", d, PACKED_DOUBLE_ELEMENTS, 1)
+        assert same_map_after(iso, a, "1", smi(42), PACKED_DOUBLE_ELEMENTS, 2)
+        assert !same_map_without(iso, a, "0", HOLEY_DOUBLE_ELEMENTS, 2)
+        assert same_map_after(iso, a, "0", d, HOLEY_DOUBLE_ELEMENTS, 2)
+        assert !same_map_after(iso, a, "1", new_string(iso, "value"), HOLEY_ELEMENTS, 2)
+        assert same_map_after(iso, a, "0", d, HOLEY_ELEMENTS, 2)
+        assert number_value(look(iso, a, "0")) == 3.1415
+    }
+} } }
+
+test "elements: JSArraySetLengthDictionaryElements" { provide { std.Unsafe } { provide { Sys } {
+    with_realm(0) { iso =>
+        let name = intern(iso, "Array")
+        let a = new_js_array(iso, PACKED_SMI_ELEMENTS, 0, 0)
+        assert no_throw(iso, try set_property(iso, a, key(iso, "length"), number_from_u64(iso, 0), .Throw))
+        assert js_array_len(a) == 0 && is_smi_or_object_kind(js_elements_kind(a))
+        put(iso, a, "0", name)
+        assert js_array_len(a) == 1 && look(iso, a, "0") == name
+        // Larger than a small integer can be.
+        assert no_throw(iso, try set_property(iso, a, key(iso, "length"), number_from_u64(iso, 0x8000_0000), .Throw))
+        assert js_array_len(a) == 0x8000_0000 && js_elements_kind(a) == DICTIONARY_ELEMENTS
+        put(iso, a, "2147483648", name)
+        assert js_array_len(a) == 0x8000_0001
+        assert look(iso, a, "2147483648") == name && look(iso, a, "0") == name
+        verify_heap(iso, false)
+    }
+} } }
+
+// unittests/objects/transitions-unittest.cc: `connected` maps whose transition is inserted by hand
+fn loose_field_map(iso: Iso, m: Val, name: Val, attributes: u32) -> Val needs { Rt } {
+    match map_copy_with_field(iso, m, name, RepType { rep: REP_TAGGED, field_type: FIELD_TYPE_ANY }, attributes, MUTABLE, false) {
+        .Some(r) => r,
+        .None => fatal<Val>("no room for a field"),
+    }
+}
+test "transitions: one and many, with names and attributes" { provide { std.Unsafe } { provide { Sys } {
+    with_realm(0) { iso =>
+        let foo = intern(iso, "foo")
+        let bar = intern(iso, "bar")
+        for flag in [SIMPLE_PROPERTY_TRANSITION, PROPERTY_TRANSITION] {
+            let m0 = map_create(iso, 0)
+            let m1 = loose_field_map(iso, m0, foo, NONE)
+            let m2 = loose_field_map(iso, m0, bar, NONE)
+            assert number_of_transitions(m0) == 0
+            insert_transition(iso, m0, foo, m1, flag)
+            assert (transitions_encoding(m0) == TRANSITIONS_WEAK_REF) == (flag == SIMPLE_PROPERTY_TRANSITION)
+            assert search_transition(iso, m0, foo, KIND_DATA, NONE) == m1
+            assert number_of_transitions(m0) == 1 && transition_key(m0, 0) == foo && transition_target(m0, 0) == m1
+            insert_transition(iso, m0, bar, m2, flag)
+            assert transitions_encoding(m0) == TRANSITIONS_FULL
+            assert search_transition(iso, m0, foo, KIND_DATA, NONE) == m1 && search_transition(iso, m0, bar, KIND_DATA, NONE) == m2
+            assert number_of_transitions(m0) == 2
+        }
+        let m0 = map_create(iso, 0)
+        let list = RootList.new(iso)
+        for i in 0..10 {
+            let name = intern(iso, "prop$i")
+            let m = loose_field_map(iso, m0, name, NONE)
+            let _ = list.push(m)
+            insert_transition(iso, m0, name, m, PROPERTY_TRANSITION)
+        }
+        for a in 0..8u32 {
+            let m = loose_field_map(iso, m0, foo, a)
+            let _ = list.push(m)
+            insert_transition(iso, m0, foo, m, PROPERTY_TRANSITION)
+        }
+        collect_garbage(iso, GC_FULL)
+        for i in 0..10u64 { assert search_transition(iso, m0, intern(iso, "prop$i"), KIND_DATA, NONE) == list.get(i) }
+        for a in 0..8u32 { assert search_transition(iso, m0, foo, KIND_DATA, a) == list.get(10 + a.to_u64()) }
+        assert number_of_transitions(m0) == 18
+        list.release(iso)
+        // Targets that nothing else holds are cleared.
+        collect_garbage_without_stack(iso)
+    }
+} } }
+
+// unittests/objects/object-unittest.cc EnumCache
+test "keys: EnumCache" { provide { std.Unsafe } { provide { Sys } {
+    with_realm(0) { iso =>
+        let f = test_function(iso, "O", 1)
+        let objects = RootList.new(iso)
+        for names in ["a", "a b", "a b c", "a b cc"] {
+            let o = new_js_object(iso, f)
+            for name in names.split(" ") { put(iso, o, name, smi(1)) }
+            let _ = objects.push(o)
+        }
+        let a = objects.get(0).map()
+        let b = objects.get(1).map()
+        let c = objects.get(2).map()
+        let cc = objects.get(3).map()
+        assert map_descriptors(a) == map_descriptors(b) && map_descriptors(b) == map_descriptors(c)
+        assert map_descriptors(c) != map_descriptors(cc)
+        let empty = iso.root(R_EMPTY_ENUM_CACHE)
+        for m in [a, b, c, cc] { assert map_enum_length(m) == NO_ENUM_CACHE && da_enum_cache(map_descriptors(m)) == empty }
+        assert joined(iso, no_throw(iso, try for_in_keys(iso, objects.get(3)))) == "a,b,cc"
+        assert map_enum_length(a) == NO_ENUM_CACHE && map_enum_length(b) == NO_ENUM_CACHE && map_enum_length(c) == NO_ENUM_CACHE
+        assert map_enum_length(cc) == 3 && da_enum_cache(map_descriptors(a)) == empty
+        assert fa_len(da_enum_cache(map_descriptors(cc)).f(ENUM_CACHE_KEYS)) == 3
+        assert joined(iso, no_throw(iso, try for_in_keys(iso, objects.get(0)))) == "a"
+        assert map_enum_length(a) == 1 && map_enum_length(b) == NO_ENUM_CACHE
+        let cache = da_enum_cache(map_descriptors(a))
+        assert cache != empty && fa_len(cache.f(ENUM_CACHE_KEYS)) == 1
+        assert joined(iso, no_throw(iso, try for_in_keys(iso, objects.get(2)))) == "a,b,c"
+        assert map_enum_length(a) == 1 && map_enum_length(b) == NO_ENUM_CACHE && map_enum_length(c) == 3
+        assert da_enum_cache(map_descriptors(a)) == cache && fa_len(cache.f(ENUM_CACHE_KEYS)) == 3
+        let keys = cache.f(ENUM_CACHE_KEYS)
+        assert joined(iso, no_throw(iso, try for_in_keys(iso, objects.get(1)))) == "a,b"
+        assert map_enum_length(b) == 2 && cache.f(ENUM_CACHE_KEYS) == keys
+        objects.release(iso)
     }
 } } }
