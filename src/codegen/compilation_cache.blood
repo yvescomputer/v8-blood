@@ -1,0 +1,241 @@
+/// The scripts and evals that were compiled already, by their source text.
+/// Port of V8 src/codegen/compilation-cache.h, src/codegen/compilation-cache.cc, src/objects/compilation-cache-table.cc and -inl.h
+/// (scripts and evals; regular expressions have their own cache)
+///
+/// V8 has a hash table for each kind, whose entries go when the garbage collector flushed their bytecode, which happens to code that was not used
+/// for several collections. Bytecode is not flushed here: an entry notes the collection at its last use, and entries that are old go when the
+/// table would have to grow.
+namespace v8
+
+/// The address of the tables' RootList
+pub const ISO_COMPILATION_CACHE: u64 = 792
+const CACHE_SCRIPT: u64 = 0
+const CACHE_EVAL_GLOBAL: u64 = 1
+const CACHE_EVAL_CONTEXTUAL: u64 = 2
+/// kInitialCacheSize
+const CACHE_INITIAL_CAPACITY: u64 = 64
+
+// Slots of an entry of an eval table. An entry of the script table uses the first three and CACHE_FUNCTIONS is undefined.
+const CACHE_SOURCE: u64 = 0
+const CACHE_VALUE: u64 = 1
+const CACHE_LAST_USE: u64 = 2
+const CACHE_OUTER: u64 = 3
+/// The position times two, plus one for strict code
+const CACHE_POSITION_AND_MODE: u64 = 4
+/// The hole, or a WeakFixedArray with functions of different native contexts
+const CACHE_FUNCTIONS: u64 = 5
+const CACHE_ENTRY: u64 = 6
+/// SharedFunctionInfo::kAgeThreshold, more or less: collections without a use
+const CACHE_OLD: u64 = 6
+
+pub fn init_compilation_cache(iso: Iso) needs { Rt } {
+    let roots = RootList.new(iso)
+    for _ in 0..3 { let _ = roots.push(iso.undefined()) }
+    iso.s(ISO_COMPILATION_CACHE, roots.address())
+}
+/// CompilationCache::Clear
+pub fn clear_compilation_cache(iso: Iso) needs { Rt } { for i in 0..3 { cache_tables(iso).set(i, iso.undefined()) } }
+fn cache_tables(iso: Iso) -> RootList needs { Rt } { root_list_at(iso.g(ISO_COMPILATION_CACHE)) }
+
+/// The tables are FixedArrays with the number of entries first. An entry without a source is free.
+fn cache_table(iso: Iso, which: u64) -> Val needs { Rt } {
+    let t = cache_tables(iso).get(which)
+    if t != iso.undefined() { return t }
+    t = new_cache_table(iso, CACHE_INITIAL_CAPACITY)
+    cache_tables(iso).set(which, t)
+    t
+}
+fn new_cache_table(iso: Iso, capacity: u64) -> Val needs { Rt } {
+    let t = new_fixed_array(iso, 1 + capacity * CACHE_ENTRY)
+    fa_set(iso, t, 0, SMI_ZERO)
+    t
+}
+fn cache_capacity(t: Val) -> u64 needs { std.Unsafe } { (fa_len(t) - 1) / CACHE_ENTRY }
+fn cache_at(t: Val, e: u64, slot: u64) -> Val needs { std.Unsafe } { fa_get(t, 1 + e * CACHE_ENTRY + slot) }
+fn cache_put(iso: Iso, t: Val, e: u64, slot: u64, v: Val) needs { Rt } { fa_set(iso, t, 1 + e * CACHE_ENTRY + slot, v) }
+
+/// CompilationCacheShape::EvalHash, ScriptHash
+@overflow(wrap)
+fn cache_hash(iso: Iso, source: Val, outer: Val, position_and_mode: i32) -> u64 needs { Rt } {
+    let hash = name_hash(iso, source)
+    if outer != iso.undefined() {
+        let script = outer.f(SHARED_FUNCTION_INFO_SCRIPT)
+        if script != iso.undefined() && is_string(script.f(SCRIPT_SOURCE)) { hash = hash ^ name_hash(iso, script.f(SCRIPT_SOURCE)) }
+    }
+    hash + position_and_mode.to_u32().to_u64() * 0x9e37
+}
+/// The entry of an eval, or the free entry where it would go
+fn find_eval_entry(iso: Iso, t: Val, source: Val, outer: Val, position_and_mode: i32) -> u64 needs { Rt } {
+    let mask = cache_capacity(t) - 1
+    let e = cache_hash(iso, source, outer, position_and_mode) & mask
+    while cache_at(t, e, CACHE_SOURCE) != iso.undefined() {
+        if cache_at(t, e, CACHE_OUTER) == outer && cache_at(t, e, CACHE_POSITION_AND_MODE).smi() == position_and_mode && string_equals_no_gc(cache_at(t, e, CACHE_SOURCE), source) { return e }
+        e = (e + 1) & mask
+    }
+    e
+}
+/// Room for another entry: the old ones go, and if that is not enough the table grows.
+fn ensure_cache_capacity(iso: Iso, which: u64) -> Val needs { Rt } {
+    let t = cache_table(iso, which)
+    let n = fa_get(t, 0).usmi()
+    let capacity = cache_capacity(t)
+    if (n + 1) * 2 <= capacity { return t }
+    let now = iso.g(ISO_FULL_GCS)
+    let live: u64 = 0
+    for e in 0..capacity { if is_live_entry(iso, t, e, now) { live += 1 } }
+    let to = new_cache_table(iso, if live * 4 > capacity { capacity * 2 } else { capacity })
+    let mask = cache_capacity(to) - 1
+    for e in 0..capacity {
+        if !is_live_entry(iso, t, e, now) { continue }
+        let f = cache_hash(iso, cache_at(t, e, CACHE_SOURCE), cache_at(t, e, CACHE_OUTER), if which == CACHE_SCRIPT { 0 } else { cache_at(t, e, CACHE_POSITION_AND_MODE).smi() }) & mask
+        while cache_at(to, f, CACHE_SOURCE) != iso.undefined() { f = (f + 1) & mask }
+        for slot in 0..CACHE_ENTRY { cache_put(iso, to, f, slot, cache_at(t, e, slot)) }
+    }
+    fa_set(iso, to, 0, smi_u(live))
+    cache_tables(iso).set(which, to)
+    to
+}
+fn is_live_entry(iso: Iso, t: Val, e: u64, now: u64) -> bool needs { std.Unsafe } { cache_at(t, e, CACHE_SOURCE) != iso.undefined() && now - cache_at(t, e, CACHE_LAST_USE).usmi() < CACHE_OLD }
+fn touch_entry(iso: Iso, t: Val, e: u64) needs { Rt } { cache_put(iso, t, e, CACHE_LAST_USE, smi_u(iso.g(ISO_FULL_GCS))) }
+
+// ---- scripts
+
+/// CompilationCacheScript::LookupResult. NO_VAL for what was not found.
+@derive(Copy)
+pub struct CachedScript { pub script: Val, pub shared: Val }
+
+/// ScriptCacheKey::MatchesScript: whether the script comes from the same place, so that errors will look the same.
+fn matches_origin(iso: Iso, script: Val, shared: Val, d: ScriptDetails) -> bool needs { Rt } {
+    if d.origin_options != script_origin_options(script) { return false }
+    let name = script.f(SCRIPT_NAME)
+    if d.name != NO_VAL && d.name != iso.undefined() {
+        if d.line_offset != script.f(SCRIPT_LINE_OFFSET).smi() || d.column_offset != script.f(SCRIPT_COLUMN_OFFSET).smi() { return false }
+        if !is_string(d.name) || !is_string(name) || !string_equals(iso, d.name, name) { return false }
+    } else if name != iso.undefined() { return false }
+    if d.wrapped_arguments != NO_VAL {
+        if !script_is_wrapped(script) { return false }
+        let other = script.f(SCRIPT_EVAL_FROM_SHARED_OR_WRAPPED_ARGUMENTS)
+        if fa_len(d.wrapped_arguments) != fa_len(other) { return false }
+        for i in 0..fa_len(other) { if !string_equals(iso, fa_get(d.wrapped_arguments, i), fa_get(other, i)) { return false } }
+        // SharedFunctionInfo::context_extension_count
+        let n: u32 = 0
+        let info = sfi_outer_scope_info(iso, shared)
+        while info != iso.undefined() {
+            if si_scope_type(info) == SCOPE_WITH { n += 1 }
+            info = if si_has_outer(info) { si_outer(info) } else { iso.undefined() }
+        }
+        if n != d.context_extension_count { return false }
+    } else if script_is_wrapped(script) { return false }
+    let options = if d.host_defined_options == NO_VAL { iso.empty_fixed_array() } else { d.host_defined_options }
+    let other = script.f(SCRIPT_HOST_DEFINED_OPTIONS)
+    if fa_len(options) != fa_len(other) { return false }
+    for i in 0..fa_len(other) { if !strict_equals(fa_get(options, i), fa_get(other, i)) { return false } }
+    true
+}
+/// The entry of a script, or the free one where it would go
+fn find_script_entry(iso: Iso, t: Val, source: Val, d: ScriptDetails) -> u64 needs { Rt } {
+    let mask = cache_capacity(t) - 1
+    let e = cache_hash(iso, source, iso.undefined(), 0) & mask
+    while cache_at(t, e, CACHE_SOURCE) != iso.undefined() {
+        let shared = cache_at(t, e, CACHE_VALUE)
+        if string_equals_no_gc(cache_at(t, e, CACHE_SOURCE), source) && matches_origin(iso, shared.f(SHARED_FUNCTION_INFO_SCRIPT), shared, d) { return e }
+        e = (e + 1) & mask
+    }
+    e
+}
+/// CompilationCache::LookupScript. `source` is flat.
+pub fn compilation_cache_lookup_script(iso: Iso, source: Val, d: ScriptDetails) -> CachedScript needs { Rt } {
+    let none = CachedScript { script: NO_VAL, shared: NO_VAL }
+    if !flag(iso, FLAG_COMPILATION_CACHE) { return none }
+    let t = cache_table(iso, CACHE_SCRIPT)
+    let e = find_script_entry(iso, t, source, d)
+    if cache_at(t, e, CACHE_SOURCE) == iso.undefined() { return none }
+    touch_entry(iso, t, e)
+    let shared = cache_at(t, e, CACHE_VALUE)
+    CachedScript { script: shared.f(SHARED_FUNCTION_INFO_SCRIPT), shared: if sfi_is_compiled(shared) { shared } else { NO_VAL } }
+}
+/// CompilationCache::PutScript
+pub fn compilation_cache_put_script(iso: Iso, source: Val, shared: Val) needs { Rt } {
+    if !flag(iso, FLAG_COMPILATION_CACHE) { return }
+    let t = ensure_cache_capacity(iso, CACHE_SCRIPT)
+    let script = shared.f(SHARED_FUNCTION_INFO_SCRIPT)
+    let d = new_script_details(script.f(SCRIPT_NAME))
+    d.line_offset = script.f(SCRIPT_LINE_OFFSET).smi()
+    d.column_offset = script.f(SCRIPT_COLUMN_OFFSET).smi()
+    d.origin_options = script_origin_options(script)
+    d.host_defined_options = script.f(SCRIPT_HOST_DEFINED_OPTIONS)
+    if script_is_wrapped(script) { d.wrapped_arguments = script.f(SCRIPT_EVAL_FROM_SHARED_OR_WRAPPED_ARGUMENTS) }
+    let e = find_script_entry(iso, t, source, d)
+    if cache_at(t, e, CACHE_SOURCE) == iso.undefined() { fa_set(iso, t, 0, smi_u(fa_get(t, 0).usmi() + 1)) }
+    cache_put(iso, t, e, CACHE_SOURCE, source)
+    cache_put(iso, t, e, CACHE_VALUE, shared)
+    touch_entry(iso, t, e)
+}
+
+// ---- evals
+
+/// InfoCellPair. NO_VAL for what was not found.
+@derive(Copy)
+pub struct CachedEval { pub shared: Val, pub function: Val }
+
+fn eval_table_of(context: Val) -> u64 needs { std.Unsafe } { if is_native_context(context) { CACHE_EVAL_GLOBAL } else { CACHE_EVAL_CONTEXTUAL } }
+fn position_and_mode(position: i32, strict: bool) -> i32 { position * 2 + (if strict { 1 } else { 0 }) }
+/// CompilationCache::LookupEval. `source` is flat; `context` is the one that the eval runs in.
+pub fn compilation_cache_lookup_eval(iso: Iso, source: Val, outer: Val, context: Val, strict: bool, position: i32) -> CachedEval needs { Rt } {
+    let none = CachedEval { shared: NO_VAL, function: NO_VAL }
+    if !flag(iso, FLAG_COMPILATION_CACHE) { return none }
+    let t = cache_table(iso, eval_table_of(context))
+    let e = find_eval_entry(iso, t, source, outer, position_and_mode(position, strict))
+    if cache_at(t, e, CACHE_SOURCE) == iso.undefined() || !sfi_is_compiled(cache_at(t, e, CACHE_VALUE)) { return none }
+    touch_entry(iso, t, e)
+    // SearchLiteralsMap
+    let native = context_native_context(context)
+    let functions = cache_at(t, e, CACHE_FUNCTIONS)
+    if functions.is_heap() && functions != iso.the_hole() {
+        for i in 0..fa_len(functions) {
+            let m = wfa_get(functions, i)
+            if m.is_weak() && function_native_context(m.val()) == native { return CachedEval { shared: cache_at(t, e, CACHE_VALUE), function: m.val() } }
+        }
+    }
+    CachedEval { shared: cache_at(t, e, CACHE_VALUE), function: NO_VAL }
+}
+/// AddToJSFunctionMap
+fn add_eval_function(iso: Iso, t: Val, e: u64, f: Val) needs { Rt } {
+    let old = cache_at(t, e, CACHE_FUNCTIONS)
+    let n: u64 = 0
+    if old != iso.the_hole() {
+        n = fa_len(old)
+        for i in 0..n {
+            if wfa_get(old, i).is_weak() { continue }
+            wfa_set(iso, old, i, f.weak())
+            return
+        }
+    }
+    let list = new_weak_fixed_array(iso, n + 1)
+    for i in 0..n { wfa_set(iso, list, i, wfa_get(old, i)) }
+    wfa_set(iso, list, n, f.weak())
+    cache_put(iso, t, e, CACHE_FUNCTIONS, list)
+}
+/// CompilationCache::UpdateEval
+pub fn compilation_cache_update_eval(iso: Iso, source: Val, outer: Val, f: Val, strict: bool, position: i32) needs { Rt } {
+    let t = cache_table(iso, eval_table_of(function_context(f)))
+    let e = find_eval_entry(iso, t, source, outer, position_and_mode(position, strict))
+    if cache_at(t, e, CACHE_SOURCE) != iso.undefined() { add_eval_function(iso, t, e, f) }
+}
+/// CompilationCache::PutEval
+pub fn compilation_cache_put_eval(iso: Iso, source: Val, outer: Val, f: Val, position: i32) needs { Rt } {
+    if !flag(iso, FLAG_COMPILATION_CACHE) { return }
+    let t = ensure_cache_capacity(iso, eval_table_of(function_context(f)))
+    let shared = function_shared(f)
+    // A strict eval in sloppy code is looked up as sloppy, and so never found: V8 has the same key.
+    let key = position_and_mode(position, sfi_is_strict(shared))
+    let e = find_eval_entry(iso, t, source, outer, key)
+    if cache_at(t, e, CACHE_SOURCE) == iso.undefined() { fa_set(iso, t, 0, smi_u(fa_get(t, 0).usmi() + 1)) }
+    cache_put(iso, t, e, CACHE_SOURCE, source)
+    cache_put(iso, t, e, CACHE_VALUE, shared)
+    cache_put(iso, t, e, CACHE_OUTER, outer)
+    cache_put(iso, t, e, CACHE_POSITION_AND_MODE, smi(key))
+    cache_put(iso, t, e, CACHE_FUNCTIONS, iso.the_hole())
+    touch_entry(iso, t, e)
+    add_eval_function(iso, t, e, f)
+}

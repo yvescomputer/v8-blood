@@ -1,4 +1,87 @@
-/// The builtins of WeakRef and FinalizationRegistry. Nothing of them is ported yet; V8 has them in builtins-weak-refs.cc, finalization-registry.tq, weak-ref.tq of src/builtins.
+/// The builtins of WeakRef and FinalizationRegistry, and the task that cleans registries up.
+/// Port of V8 src/builtins/weak-ref.tq, src/builtins/finalization-registry.tq, src/builtins/builtins-weak-refs.cc and
+/// src/heap/finalization-registry-cleanup-task.cc
 namespace v8
 
-pub fn install_weak_refs_builtins(iso: Iso, native: Val, global: Val) needs { Rt } {}
+pub fn install_weak_refs_builtins(iso: Iso, native: Val, global: Val) needs { Rt } {
+    let e = entry_id()
+    let registry = ctx_get(native, NC_JS_FINALIZATION_REGISTRY_FUNCTION)
+    set_builtin_code(iso, registry, Sys.entry(e, |i, a| js(i, try finalization_registry_constructor(i, a))))
+    let p = function_prototype(registry)
+    let _ = install_function(iso, p, "register", Sys.entry(e, |i, a| js(i, try registry_register(i, a))), 2, false)
+    let _ = install_function(iso, p, "unregister", Sys.entry(e, |i, a| js(i, try registry_unregister(i, a))), 1, false)
+    let weak_ref = ctx_get(native, NC_JS_WEAK_REF_FUNCTION)
+    set_builtin_code(iso, weak_ref, Sys.entry(e, |i, a| js(i, try weak_ref_constructor(i, a))))
+    let _ = install_function(iso, function_prototype(weak_ref), "deref", Sys.entry(e, |i, a| js(i, try weak_ref_prototype_deref(i, a))), 0, true)
+}
+/// WeakRefConstructor
+fn weak_ref_constructor(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    if !a.is_construct(iso) { return type_error<Val>(iso, .ConstructorNotFunction, [new_string(iso, "WeakRef")])? }
+    let target = a.arg(iso, 0)
+    if !can_be_held_weakly(target) { return type_error<Val>(iso, .InvalidWeakRefsWeakRefConstructorTarget, [])? }
+    let r = new_js_object_from_map(iso, derived_map(iso, a.target(), a.new_target())?)
+    init_weak_ref(iso, r, target)
+    r
+}
+/// WeakRefDeref
+fn weak_ref_prototype_deref(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let r = a.receiver()
+    if has_type(r, JS_WEAK_REF_TYPE) { weak_ref_deref(iso, r) } else { type_error<Val>(iso, .IncompatibleMethodReceiver, [new_string(iso, "WeakRef.prototype.deref"), r])? }
+}
+/// FinalizationRegistryConstructor
+fn finalization_registry_constructor(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    if !a.is_construct(iso) { return type_error<Val>(iso, .ConstructorNotFunction, [new_string(iso, "FinalizationRegistry")])? }
+    let cleanup = a.arg(iso, 0)
+    if !is_callable(cleanup) { return type_error<Val>(iso, .WeakRefsCleanupMustBeCallable, [])? }
+    let r = new_js_object_from_map(iso, derived_map(iso, a.target(), a.new_target())?)
+    store_field(iso, r, JS_FINALIZATION_REGISTRY_NATIVE_CONTEXT, function_native_context(a.target()))
+    store_field(iso, r, JS_FINALIZATION_REGISTRY_CLEANUP, cleanup)
+    finalization_registry_set_scheduled(r, false)
+    r
+}
+fn registry_receiver(iso: Iso, a: Args, method: str) -> Val needs { Rt } fails { JsThrow } {
+    let r = a.receiver()
+    if has_type(r, JS_FINALIZATION_REGISTRY_TYPE) { r } else { type_error<Val>(iso, .IncompatibleMethodReceiver, [new_string(iso, method), r])? }
+}
+/// FinalizationRegistryRegister
+fn registry_register(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let r = registry_receiver(iso, a, "FinalizationRegistry.prototype.register")?
+    let target = a.arg(iso, 0)
+    if !can_be_held_weakly(target) { return type_error<Val>(iso, .InvalidWeakRefsRegisterTarget, [])? }
+    let held = a.arg(iso, 1)
+    if target == held { return type_error<Val>(iso, .WeakRefsRegisterTargetAndHoldingsMustNotBeSame, [])? }
+    let token = a.arg(iso, 2)
+    if token != iso.undefined() && !can_be_held_weakly(token) { return type_error<Val>(iso, .InvalidWeakRefsUnregisterToken, [token])? }
+    finalization_registry_register(iso, r, target, held, token)
+    iso.undefined()
+}
+/// FinalizationRegistryUnregister
+fn registry_unregister(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let r = registry_receiver(iso, a, "FinalizationRegistry.prototype.unregister")?
+    let token = a.arg(iso, 0)
+    if !can_be_held_weakly(token) { return type_error<Val>(iso, .InvalidWeakRefsUnregisterToken, [token])? }
+    iso.boolean(finalization_registry_unregister(iso, r, token))
+}
+
+// ---- the cleanup task
+
+/// Heap::PostFinalizationRegistryCleanupTaskIfNeeded
+pub fn post_finalization_registry_cleanup_task(iso: Iso) needs { Rt } {
+    if iso.root(R_DIRTY_JS_FINALIZATION_REGISTRIES_LIST) == iso.undefined() || iso.g(ISO_FINALIZATION_TASK_POSTED) != 0 { return }
+    post_task(iso, Sys.runtime_entry(entry_id(), |i, move a| js(i, try nothing(i, try clean_up_one_registry(i)))), iso.undefined())
+    iso.s(ISO_FINALIZATION_TASK_POSTED, 1)
+}
+/// FinalizationRegistryCleanupTask::RunInternal. An exception ends the cleanup of the registry for now, so that the embedder can run
+/// the microtasks; the rest goes back into the list.
+fn clean_up_one_registry(iso: Iso) needs { Rt } fails { JsThrow } {
+    iso.s(ISO_FINALIZATION_TASK_POSTED, 0)
+    let registry = dequeue_dirty_finalization_registry(iso)
+    if registry == iso.undefined() { return }
+    finalization_registry_set_scheduled(registry, false)
+    let context = iso.root(R_CURRENT_CONTEXT)
+    iso.set_root(R_CURRENT_CONTEXT, registry.f(JS_FINALIZATION_REGISTRY_NATIVE_CONTEXT))
+    if failed(try finalization_registry_cleanup(iso, registry)) { report_pending_message(iso)? }
+    iso.set_root(R_CURRENT_CONTEXT, context)
+    if finalization_registry_needs_cleanup(registry) && !finalization_registry_scheduled(registry) { enqueue_dirty_finalization_registry(iso, registry) }
+    post_finalization_registry_cleanup_task(iso)
+}

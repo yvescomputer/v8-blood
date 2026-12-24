@@ -1,0 +1,142 @@
+/// Runs test262 tests, each in an isolate of its own, and writes down how they end. tools/test262/run.py says what to run.
+///
+///     runner MANIFEST [V8 FLAGS]
+///
+/// A line of the manifest: a name, "strict", "sloppy" or "raw", and the scripts to run one after the other, the test last, with tabs between.
+/// A result: the name, "ok", "throw" or "early" (a script did not compile), the exception or what was printed.
+namespace v8.test262
+
+/// `main` may not touch memory by address. The rest starts behind a C function, which may.
+extern service Runner {
+    fn run(manifest: [u8], flags: [u8]) -> i32 = "v8b_run_test262";
+    /// Keeps the C function in the program.
+    @c_symbol("v8b_run_test262") fn address() -> std.ffi.CFn<i32>;
+}
+@c_fn("v8b_run_test262")
+fn run_entry(manifest: u64, manifest_len: u64, flags: u64, flags_len: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { v8.Sys } {
+            let path = v8.with_bytes(manifest, manifest_len, |b| (std.text.from_utf8_slice(b) ?? "").clone())
+            let words = v8.with_bytes(flags, flags_len, |b| (std.text.from_utf8_slice(b) ?? "").clone())
+            run_manifest(path, words)
+        }
+    }
+}
+pub fn main() -> u8 needs { std.sys.Env } {
+    let args = std.os.args()
+    let flags = ""
+    for i in 1..args.len() { flags = "$flags ${args[i]}" }
+    provide { Runner } {
+        let _ = Runner.address()
+        Runner.run(std.bytes.of_str(args[0]), std.bytes.of_str(flags)).to_u8()
+    }
+}
+
+fn file_text(path: str) -> str needs { v8.Rt } {
+    match v8.read_file(path) {
+        .Some(bytes) => std.text.from_utf8_lossy(bytes),
+        .None => v8.fatal<str>("cannot read $path"),
+    }
+}
+fn run_manifest(path: str, flags: str) -> i32 needs { v8.Rt } {
+    let words: Vec<str> = []
+    for w in flags.split(" ") { if w.len() > 0 { words.push(w.clone()) } }
+    let manifest = file_text(path)
+    for line in manifest.split("\n") {
+        if line.len() == 0 { continue }
+        let parts: Vec<str> = []
+        for p in line.split("\t") { parts.push(p.clone()) }
+        // The name goes out first: if the test ends the process, it is known which one it was.
+        write_text("${parts[0]}\t")
+        write_text("${run_test(parts, words)}\n")
+    }
+    0
+}
+fn write_text(s: str) needs { v8.Rt } { let _ = v8.Sys.write(1, std.bytes.of_str(s)) }
+/// On one line
+fn line_text(iso: v8.Iso, v: v8.Val) -> str needs { v8.Rt } { v8.string_text(iso, v8.no_side_effects_to_string(iso, v)).replace("\n", "\\n").replace("\t", " ") }
+
+fn run_test(parts: Vec<str>, flags: Vec<str>) -> str needs { v8.Rt } {
+    let iso = match v8.new_isolate_with_flags(flags.view_of()) {
+        .Ok((i, _)) => i,
+        .Err(e) => return "throw\t$e",
+    }
+    let native = v8.create_environment(iso)
+    install_host(iso, native)
+    let result = "ok"
+    for i in 2..parts.len() {
+        let text = file_text(parts[i])
+        if i + 1 == parts.len() && parts[1] == "strict" { text = "\"use strict\";\n$text" }
+        let compiled = try v8.compile_script(iso, v8.new_string(iso, text), v8.new_script_details(v8.new_string(iso, parts[i])), false)
+        let .Ok(shared) = compiled else {
+            result = "early\t${taken(iso)}"
+            break
+        }
+        if (try v8.run_script(iso, shared, native)) is .Err(_) {
+            result = "throw\t${taken(iso)}"
+            break
+        }
+    }
+    if result == "ok" {
+        if (try v8.perform_microtask_checkpoint(iso)) is .Err(_) { result = "throw\t${taken(iso)}" } else { result = "ok\t${printed(iso, native)}" }
+    }
+    iso.dispose()
+    result
+}
+fn taken(iso: v8.Iso) -> str needs { v8.Rt } {
+    let e = iso.root(v8.R_PENDING_EXCEPTION)
+    v8.clear_exception(iso)
+    // Test262Error has a toString of its own.
+    if v8.is_js_receiver(e) && !v8.has_type(e, v8.JS_ERROR_TYPE) {
+        let r = try v8.to_string(iso, e)
+        if r is .Ok(s) { return line_text(iso, s) }
+        v8.clear_exception(iso)
+    }
+    line_text(iso, e)
+}
+
+// ---- the host functions of INTERPRETING.md
+
+fn output_key(iso: v8.Iso) -> v8.Key needs { v8.Rt } { v8.key_of_name(iso, v8.intern(iso, "%output")) }
+fn printed(iso: v8.Iso, native: v8.Val) -> str needs { v8.Rt } { line_text(iso, v8.get_data_property(iso, v8.ctx_get(native, v8.NC_EXTRAS_BINDING_OBJECT), v8.intern(iso, "%output"))) }
+fn host_print(iso: v8.Iso, a: v8.Args) -> v8.Val needs { v8.Rt } fails { v8.JsThrow } {
+    let s = v8.to_string(iso, a.arg(iso, 0))?
+    let o = v8.nc(iso, v8.NC_EXTRAS_BINDING_OBJECT)
+    v8.set_property(iso, o, output_key(iso), s, .Throw)?
+    iso.undefined()
+}
+fn install_host(iso: v8.Iso, native: v8.Val) needs { v8.Rt } {
+    let e = v8.entry_id()
+    let global = v8.ctx_get(native, v8.NC_GLOBAL_PROXY)
+    let _ = v8.install_function(iso, global, "print", v8.Sys.entry(e, |i, a| v8.js(i, try host_print(i, a))), 1, false)
+    let host = v8.new_js_object(iso, v8.ctx_get(native, v8.NC_OBJECT_FUNCTION))
+    v8.add_property(iso, host, v8.intern(iso, "global"), global, v8.NONE)
+    let _ = v8.install_function(iso, host, "createRealm", v8.Sys.entry(e, |i, a| v8.js(i, try host_create_realm(i))), 0, false)
+    let _ = v8.install_function(iso, host, "evalScript", v8.Sys.entry(e, |i, a| v8.js(i, try host_eval_script(i, a))), 1, false)
+    let _ = v8.install_function(iso, host, "gc", v8.Sys.entry(e, |i, a| v8.js(i, try host_gc(i))), 0, false)
+    let _ = v8.install_function(iso, host, "detachArrayBuffer", v8.Sys.entry(e, |i, a| v8.js(i, try host_detach(i, a))), 1, false)
+    v8.add_property(iso, global, v8.intern(iso, "$$262"), host, v8.DONT_ENUM)
+}
+fn host_create_realm(iso: v8.Iso) -> v8.Val needs { v8.Rt } fails { v8.JsThrow } {
+    let here = v8.native_context(iso)
+    let native = v8.create_environment(iso)
+    // Realms trust each other.
+    v8.ctx_set(iso, native, v8.NC_SECURITY_TOKEN, v8.ctx_get(here, v8.NC_SECURITY_TOKEN))
+    install_host(iso, native)
+    iso.set_root(v8.R_CURRENT_CONTEXT, here)
+    v8.get_data_property(iso, v8.ctx_get(native, v8.EXTENSION_INDEX), v8.intern(iso, "$$262"))
+}
+fn host_eval_script(iso: v8.Iso, a: v8.Args) -> v8.Val needs { v8.Rt } fails { v8.JsThrow } {
+    let native = v8.function_native_context(a.target())
+    let shared = v8.compile_script(iso, v8.to_string(iso, a.arg(iso, 0))?, v8.new_script_details(v8.NO_VAL), false)?
+    v8.run_script(iso, shared, native)?
+}
+fn host_gc(iso: v8.Iso) -> v8.Val needs { v8.Rt } fails { v8.JsThrow } {
+    v8.collect_garbage(iso, v8.GC_FULL)
+    iso.undefined()
+}
+fn host_detach(iso: v8.Iso, a: v8.Args) -> v8.Val needs { v8.Rt } fails { v8.JsThrow } {
+    if !v8.has_type(a.arg(iso, 0), v8.JS_ARRAY_BUFFER_TYPE) { return v8.type_error<v8.Val>(iso, .Unsupported, [])? }
+    v8.array_buffer_detach(iso, a.arg(iso, 0), if a.count() > 1 { .Some(a.arg(iso, 1)) } else { .None })?
+    iso.null()
+}

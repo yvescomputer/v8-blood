@@ -1,0 +1,291 @@
+/// The functions that d8 puts on the global object.
+/// Port of CreateGlobalTemplate and the functions it installs, of V8 src/d8/d8.cc, and of src/extensions/gc-extension.cc.
+/// d8.dom, d8.test, d8.serializer, d8.profiler, d8.log and async_hooks are left out.
+namespace v8
+
+/// SafeUtf8Value
+fn utf8_argument(iso: Iso, v: Val) -> Vec<u8> needs { Rt } fails { JsThrow } { string_to_utf8(iso, to_string(iso, v)?, true) }
+/// WriteToFile: the arguments with spaces between them
+fn d8_write_arguments(iso: Iso, fd: i32, a: Args, end: str) needs { Rt } fails { JsThrow } {
+    let out: Vec<u8> = []
+    for i in 0..a.count() {
+        if i > 0 { out.push(32) }
+        let v = a.arg(iso, i)
+        if is_symbol(v) { v = v.f(SYMBOL_DESCRIPTION) }
+        match try utf8_argument(iso, v) {
+            .Ok(b) => push_bytes(mut out, b)
+            .Err(e) => {
+                write_bytes(fd, out)
+                fail e
+            }
+        }
+    }
+    push_bytes(mut out, std.bytes.of_str(end))
+    write_bytes(fd, out)
+}
+fn d8_print_builtin(iso: Iso, a: Args, fd: i32, end: str) -> Val needs { Rt } fails { JsThrow } {
+    d8_write_arguments(iso, fd, a, end)?
+    iso.undefined()
+}
+fn d8_version(iso: Iso) -> Val needs { Rt } { new_string(iso, "14.6.0 (candidate)") }
+fn d8_read(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let name = std.text.from_utf8_lossy(utf8_argument(iso, a.arg(iso, 0))?)
+    if a.count() == 2 && std.text.from_utf8_lossy(utf8_argument(iso, a.arg(iso, 1))?) == "binary" { return d8_read_buffer(iso, a)? }
+    d8_read_source(iso, name)?
+}
+fn d8_read_buffer(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let name = std.text.from_utf8_lossy(utf8_argument(iso, a.arg(iso, 0))?)
+    match read_file(name) {
+        .None => d8_throw<Val>(iso, "Error reading file \"$name\"")?
+        .Some(b) => match new_array_buffer(iso, b.len(), false) {
+            .None => range_error<Val>(iso, .ArrayBufferAllocationFailed, [])?
+            .Some(buffer) => {
+                if b.len() > 0 { let _ = Sys.install(buffer_store(buffer), b) }
+                buffer
+            }
+        }
+    }
+}
+/// Shell::ReadLine
+fn d8_readline(iso: Iso) -> Val needs { Rt } {
+    let out: Vec<u8> = []
+    let one: Vec<u8> = [0]
+    let any = false
+    while Sys.read(0, mut one) == 1 {
+        any = true
+        if one[0] == 10 { break }
+        out.push(one[0])
+    }
+    if any { string_from_utf8(iso, out) } else { iso.null() }
+}
+/// Shell::ExecuteFile
+fn d8_load(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    for i in 0..a.count() {
+        let name = to_string(iso, a.arg(iso, i))?
+        let _ = d8_execute(iso, d8_read_source(iso, string_text(iso, name))?, name)?
+    }
+    iso.undefined()
+}
+/// Shell::WriteFile
+fn d8_write_file(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let name = utf8_argument(iso, a.arg(iso, 0))?
+    if a.count() < 2 { return d8_throw<Val>(iso, "Invalid number of arguments")? }
+    let bytes: Vec<u8> = []
+    let v = a.arg(iso, 1)
+    if has_type(v, JS_ARRAY_BUFFER_TYPE) {
+        bytes = Vec.filled(v.u64_at(JS_ARRAY_BUFFER_RAW_BYTE_LENGTH), 0u8)
+        let n = bytes.len()
+        let _ = Sys.copy_out(mut bytes, buffer_store(v), n)
+    } else { bytes = utf8_argument(iso, v)? }
+    let shown = std.text.from_utf8_lossy(name)
+    name.push(0)
+    // O_WRONLY | O_CREAT | O_TRUNC
+    let fd = Sys.open(name, 0x241, 0x1b6)
+    if fd < 0 { return d8_throw<Val>(iso, "Error opening file: $shown")? }
+    write_bytes(fd, bytes)
+    let _ = Sys.close(fd)
+    iso.undefined()
+}
+fn d8_file_exists(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let name = utf8_argument(iso, a.arg(iso, 0))?
+    name.push(0)
+    let fd = Sys.open(name, 0, 0)
+    if fd >= 0 { let _ = Sys.close(fd) }
+    iso.boolean(fd >= 0)
+}
+/// Shell::QuitOnce
+fn d8_quit(iso: Iso, a: Args) -> Val needs { Rt } {
+    let code = match try to_int32(iso, a.arg(iso, 0)) {
+        .Ok(c) => c
+        .Err(_) => 0
+    }
+    Sys.exit(code)
+    iso.undefined()
+}
+
+// ---- timers
+
+/// SetTimeout, SetInterval, RequestAnimationFrame
+fn d8_set_timer(iso: Iso, a: Args, kind: u64) -> Val needs { Rt } {
+    if a.count() == 0 || !is_js_function(a.arg(iso, 0)) { return SMI_ZERO }
+    let id = smi_u(d8_get(iso, D8_LAST_TIMER).usmi() + 1)
+    d8_set(iso, D8_LAST_TIMER, id)
+    d8_post(iso, kind, id, native_context(iso), a.arg(iso, 0))
+    id
+}
+fn d8_clear_timer(iso: Iso, a: Args) -> Val needs { Rt } {
+    let v = a.arg(iso, 0)
+    if a.count() == 0 || !is_number(v) || !v.is_smi() || v == SMI_ZERO { return iso.undefined() }
+    if d8_get(iso, D8_RUNNING_INTERVAL) == v { d8_set(iso, D8_RUNNING_INTERVAL, SMI_ZERO) }
+    let t = async_root(iso, ASYNC_ROOT_TASKS)
+    while t != iso.undefined() {
+        let data = fa_get(t, TASK_DATA)
+        if number_value(fa_get(t, TASK_ENTRY)) == number_value(d8_get(iso, D8_TASK_ENTRY)) && fa_get(data, D8_TASK_ID) == v && fa_get(data, D8_TASK_KIND) != smi_u(TASK_GC) { fa_init(data, D8_TASK_ID, SMI_ZERO) }
+        t = fa_get(t, TASK_NEXT)
+    }
+    iso.undefined()
+}
+
+// ---- performance
+
+fn performance_entry(iso: Iso, kind: str, name: Val, start: f64, duration: f64) -> Val needs { Rt } {
+    let o = new_js_object(iso, nc(iso, NC_OBJECT_FUNCTION))
+    add_property(iso, o, intern(iso, "entryType"), new_string(iso, kind), READ_ONLY)
+    add_property(iso, o, iso.root(R_NAME_STRING), name, READ_ONLY)
+    add_property(iso, o, intern(iso, "startTime"), new_number(iso, start), READ_ONLY)
+    add_property(iso, o, intern(iso, "duration"), new_number(iso, duration), READ_ONLY)
+    o
+}
+fn d8_marks(iso: Iso) -> Val needs { Rt } {
+    if d8_get(iso, D8_PERFORMANCE_MARKS) == SMI_ZERO { d8_set(iso, D8_PERFORMANCE_MARKS, object_create(iso, iso.null())) }
+    d8_get(iso, D8_PERFORMANCE_MARKS)
+}
+fn d8_performance_mark(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let name = a.arg(iso, 0)
+    if !is_string(name) { return d8_throw<Val>(iso, "Invalid 'name' argument")? }
+    let now = d8_now(iso)
+    let _ = set_property(iso, d8_marks(iso), key_of_name(iso, internalize_string(iso, name)), new_number(iso, now), .Throw)?
+    performance_entry(iso, "mark", name, now, 0.0)
+}
+/// Shell::LookupPerformanceMark
+fn performance_mark_time(iso: Iso, name: Val) -> f64 needs { Rt } fails { JsThrow } {
+    let t = get_property(iso, d8_marks(iso), key_of_name(iso, internalize_string(iso, name)))?
+    if t == iso.undefined() { return d8_throw<f64>(iso, "Mark '${string_text(iso, name)}' does not exist.")? }
+    number_value(t)
+}
+fn d8_performance_measure(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let name = a.arg(iso, 0)
+    if !is_string(name) { return d8_throw<Val>(iso, "Invalid 'name' argument")? }
+    let start = 0.0
+    let end = d8_now(iso)
+    let mark = a.arg(iso, 1)
+    if is_string(mark) {
+        start = performance_mark_time(iso, mark)?
+        if a.count() == 3 {
+            if !is_string(a.arg(iso, 2)) { return d8_throw<Val>(iso, "Expect string as end mark.")? }
+            end = performance_mark_time(iso, a.arg(iso, 2))?
+        }
+    } else if mark != iso.undefined() {
+        if !is_js_receiver(mark) { return d8_throw<Val>(iso, "Invalid 'startMark' argument: Not an Object")? }
+        if a.count() > 2 { return d8_throw<Val>(iso, "Too many arguments")? }
+        let t = get_named(iso, mark, intern(iso, "startTime"))?
+        if !is_number(t) { return d8_throw<Val>(iso, "Invalid 'startMark' argument: No numeric 'startTime' field")? }
+        start = number_value(t)
+    }
+    performance_entry(iso, "measure", name, start, end - start)
+}
+
+// ---- gc
+
+/// GCExtension::GC. gc() is a full collection; an argument that does not say otherwise asks for one of the young generation.
+fn d8_gc(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    if a.count() == 0 {
+        collect_garbage(iso, GC_FULL)
+        return iso.undefined()
+    }
+    let o = a.arg(iso, 0)
+    let kind = GC_FULL
+    let is_async = false
+    let found = false
+    if is_js_receiver(o) {
+        let t = gc_option(iso, o, "type")?
+        if t == "minor" { kind = GC_MINOR }
+        if t == "minor" || t == "major" || t == "major-snapshot" { found = true }
+        let x = gc_option(iso, o, "execution")?
+        if x == "async" { is_async = true }
+        if x == "async" || x == "sync" { found = true }
+        let f = gc_option(iso, o, "flavor")?
+        if f == "regular" || f == "last-resort" { found = true }
+        if t == "major-snapshot" { let _ = gc_option(iso, o, "filename")? }
+    }
+    if !found { kind = GC_MINOR }
+    if !is_async {
+        collect_garbage(iso, kind)
+        return iso.undefined()
+    }
+    let p = new_promise(iso)?
+    d8_post(iso, TASK_GC, smi_u(kind + 1), native_context(iso), p)
+    p
+}
+fn gc_option(iso: Iso, o: Val, name: str) -> str needs { Rt } fails { JsThrow } {
+    let v = get_named(iso, o, intern(iso, name))?
+    if is_string(v) { string_text(iso, v) } else { "" }
+}
+
+// ---- d8.*
+
+fn d8_set_promise_hooks(iso: Iso, a: Args) -> Val needs { Rt } {
+    let f: Vec<Val> = []
+    for i in 0..4u64 { f.push(if is_js_function(a.arg(iso, i)) { a.arg(iso, i) } else { iso.undefined() }) }
+    set_context_promise_hooks(iso, native_context(iso), f[0], f[1], f[2], f[3])
+    iso.undefined()
+}
+fn d8_terminate(iso: Iso) -> Val needs { Rt } fails { JsThrow } {
+    terminate_execution(iso)?
+    iso.undefined()
+}
+fn d8_object(iso: Iso, target: Val, name: str) -> Val needs { Rt } {
+    let o = new_js_object(iso, nc(iso, NC_OBJECT_FUNCTION))
+    add_property(iso, target, intern(iso, name), o, NONE)
+    o
+}
+fn d8_function(iso: Iso, target: Val, name: str, entry: u64) needs { Rt } {
+    let _ = install_function_as(iso, target, intern(iso, name), name, entry, 0, false, NONE)
+}
+/// CreateGlobalTemplate, CreateRealmTemplate, CreatePerformanceTemplate, CreateD8Template, for the native context `native`
+fn d8_install_globals(iso: Iso, native: Val) needs { Rt } {
+    let g = ctx_get(native, EXTENSION_INDEX)
+    let e = entry_id()
+    add_property(iso, g, iso.root(R_TO_STRING_TAG_SYMBOL), new_string(iso, "global"), NONE)
+    add_property(iso, g, intern(iso, "onerror"), iso.null(), NONE)
+    d8_function(iso, g, "version", Sys.entry(e, |i, _a| d8_version(i)))
+    d8_function(iso, g, "print", Sys.entry(e, |i, a| js(i, try d8_print_builtin(i, a, 1, "\n"))))
+    d8_function(iso, g, "printErr", Sys.entry(e, |i, a| js(i, try d8_print_builtin(i, a, 2, "\n"))))
+    d8_function(iso, g, "write", Sys.entry(e, |i, a| js(i, try d8_print_builtin(i, a, 1, ""))))
+    d8_function(iso, g, "writeFile", Sys.entry(e, |i, a| js(i, try d8_write_file(i, a))))
+    d8_function(iso, g, "read", Sys.entry(e, |i, a| js(i, try d8_read(i, a))))
+    d8_function(iso, g, "readbuffer", Sys.entry(e, |i, a| js(i, try d8_read_buffer(i, a))))
+    d8_function(iso, g, "readline", Sys.entry(e, |i, _a| d8_readline(i)))
+    d8_function(iso, g, "load", Sys.entry(e, |i, a| js(i, try d8_load(i, a))))
+    d8_function(iso, g, "setTimeout", Sys.entry(e, |i, a| d8_set_timer(i, a, TASK_TIMEOUT)))
+    d8_function(iso, g, "setInterval", Sys.entry(e, |i, a| d8_set_timer(i, a, TASK_INTERVAL)))
+    d8_function(iso, g, "clearTimeout", Sys.entry(e, |i, a| d8_clear_timer(i, a)))
+    d8_function(iso, g, "clearInterval", Sys.entry(e, |i, a| d8_clear_timer(i, a)))
+    d8_function(iso, g, "requestAnimationFrame", Sys.entry(e, |i, a| d8_set_timer(i, a, TASK_ANIMATION_FRAME)))
+    d8_function(iso, g, "cancelAnimationFrame", Sys.entry(e, |i, a| d8_clear_timer(i, a)))
+    let quit = Sys.entry(e, |i, a| d8_quit(i, a))
+    if !d8_option(iso, OPTION_OMIT_QUIT) { d8_function(iso, g, "quit", quit) }
+    d8_install_realm(iso, g)
+
+    let p = d8_object(iso, g, "performance")
+    d8_function(iso, p, "now", Sys.entry(e, |i, _a| new_number(i, d8_now(i))))
+    d8_function(iso, p, "mark", Sys.entry(e, |i, a| js(i, try d8_performance_mark(i, a))))
+    d8_function(iso, p, "measure", Sys.entry(e, |i, a| js(i, try d8_performance_measure(i, a))))
+    d8_function(iso, g, "Worker", Sys.entry(e, |i, _a| js(i, try d8_throw<Val>(i, "unimplemented: Worker"))))
+
+    let d8 = d8_object(iso, g, "d8")
+    let file = d8_object(iso, d8, "file")
+    d8_function(iso, file, "read", Sys.entry(e, |i, a| js(i, try d8_read(i, a))))
+    d8_function(iso, file, "execute", Sys.entry(e, |i, a| js(i, try d8_load(i, a))))
+    d8_function(iso, file, "exists", Sys.entry(e, |i, a| js(i, try d8_file_exists(i, a))))
+    let promise = d8_object(iso, d8, "promise")
+    d8_function(iso, promise, "setHooks", Sys.entry(e, |i, a| d8_set_promise_hooks(i, a)))
+    let debugger = d8_object(iso, d8, "debugger")
+    d8_function(iso, debugger, "enable", Sys.entry(e, |i, _a| i.undefined()))
+    d8_function(iso, debugger, "disable", Sys.entry(e, |i, _a| i.undefined()))
+    let constants = d8_object(iso, d8, "constants")
+    add_property(iso, constants, intern(iso, "maxFixedArrayCapacity"), smi(134217725), NONE)
+    add_property(iso, constants, intern(iso, "maxFastArrayLength"), smi(32 * 1024 * 1024), NONE)
+    d8_function(iso, d8, "terminateNow", Sys.entry(e, |i, _a| js(i, try d8_terminate(i))))
+    d8_function(iso, d8, "terminate", Sys.entry(e, |i, _a| js(i, try d8_terminate(i))))
+    d8_function(iso, d8, "getExtrasBindingObject", Sys.entry(e, |i, _a| nc(i, NC_EXTRAS_BINDING_OBJECT)))
+    if !d8_option(iso, OPTION_OMIT_QUIT) { d8_function(iso, d8, "quit", quit) }
+
+    if flag(iso, FLAG_EXPOSE_GC) {
+        let gc = Sys.entry(e, |i, a| js(i, try d8_gc(i, a)))
+        match flag_text(iso, FLAG_EXPOSE_GC_AS) {
+            .Some(name) => d8_function(iso, g, if name.len() == 0 { "gc" } else { name }, gc)
+            .None => d8_function(iso, g, "gc", gc)
+        }
+    }
+}

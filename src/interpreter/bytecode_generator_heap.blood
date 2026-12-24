@@ -1,0 +1,233 @@
+/// The last part of a function's compilation, on the heap: the constants that waited for it, the constant pool and the BytecodeArray.
+/// Port of V8 src/interpreter/bytecode-generator.cc (FinalizeBytecode, AllocateDeferredConstants, TopLevelDeclarationsBuilder),
+/// src/interpreter/constant-array-builder.cc (ToFixedArray), src/interpreter/bytecode-array-writer.cc (ToBytecodeArray),
+/// src/codegen/compiler.cc (GetSharedFunctionInfo) and FactoryBase::NewSharedFunctionInfoForLiteral with
+/// SharedFunctionInfo::InitFromFunctionLiteral
+namespace v8
+
+/// BytecodeGenerator::FinalizeBytecode. The feedback metadata has to be made afterwards, since the declarations add slots.
+pub fn finalize_bytecode(iso: Iso, mut g: BytecodeGenerator, h: ParseHeap, preparse_data: [v8.parsing.PreparseData]) -> Val needs { Rt } {
+    let registers = g.b.finish()
+    // The gaps between the slices stay holes.
+    let constants = new_fixed_array_with_holes(iso, g.b.writer.constants.size())
+    allocate_deferred_constants(iso, mut g, h, preparse_data, constants)
+    for i in 0..fa_len(constants) {
+        let e = g.b.writer.constants.at(i) ?? .Deferred
+        let v = match e {
+            .Deferred => { continue }
+            .Smi { value } | .JumpTableSmi { value } => smi(value)
+            .HeapNumber { bits } => new_number(iso, std.f64.from_bits(bits))
+            .RawString { id } => ast_string(iso, h.names, g.ast.strings, id)
+            .ConsString { index } => ast_name_flat(iso, g.ast, h.names, g.ast.cons_strings[index.to_u64()])
+            .BigInt { literal } => ast_literal_value(iso, g.ast, h.names, g.ast.literal(literal) ?? .Undefined)
+            .Scope { id } => {
+                let info = h.scope_info(g.ast, id)
+                check(info != iso.undefined(), "a scope that the bytecode names has a scope info")
+                info
+            }
+            .Singleton { which } => iso.root(singleton_constant_root(which))
+            .UninitializedJumpTableSmi => fatal<Val>("a jump table entry without a target")
+        }
+        fa_set(iso, constants, i, v)
+    }
+    let ranges = g.b.handler_ranges()
+    let handlers = new_handler_table(iso, ranges.view_of())
+    let new_target = if g.incoming_new_target_or_generator.is_valid() { g.incoming_new_target_or_generator.index } else { NO_REGISTER }
+    let bytecode = new_bytecode_array(iso, g.b.writer.bytes.view_of(), registers, g.b.parameter_count.to_u16(), g.b.max_arguments.to_u16(), new_target, constants, handlers)
+    if !g.flags.builder.omit_source_positions { bytecode_set_source_positions(iso, bytecode, new_source_position_table(iso, g)) }
+    bytecode
+}
+/// BytecodeArrayBuilder::ToSourcePositionTable
+pub fn new_source_position_table(iso: Iso, g: BytecodeGenerator) -> Val needs { Rt } {
+    let n = g.b.writer.positions.bytes.len()
+    if n == 0 { return iso.root(R_EMPTY_BYTE_ARRAY) }
+    let t = new_byte_array(iso, n)
+    for i in 0..n { t.set_u8(FIXED_ARRAY_BASE_SIZE + i, g.b.writer.positions.bytes[i]) }
+    t
+}
+fn singleton_constant_root(c: SingletonConstant) -> u64 {
+    match c {
+        .AsyncIteratorSymbol => R_ASYNC_ITERATOR_SYMBOL,
+        .ClassFieldsSymbol => R_CLASS_FIELDS_SYMBOL,
+        .DisposeSymbol => R_DISPOSE_SYMBOL,
+        .EmptyObjectBoilerplateDescription => R_EMPTY_OBJECT_BOILERPLATE_DESCRIPTION,
+        .EmptyArrayBoilerplateDescription => R_EMPTY_ARRAY_BOILERPLATE_DESCRIPTION,
+        .EmptyFixedArray => R_EMPTY_FIXED_ARRAY,
+        .IteratorSymbol => R_ITERATOR_SYMBOL,
+        .InterpreterTrampolineSymbol => R_INTERPRETER_TRAMPOLINE_SYMBOL,
+        .NaN => R_NAN_VALUE,
+    }
+}
+
+/// AllocateDeferredConstants
+fn allocate_deferred_constants(iso: Iso, mut g: BytecodeGenerator, h: ParseHeap, preparse_data: [v8.parsing.PreparseData], constants: Val) needs { Rt } {
+    if g.declaration_entry is .Some(entry) { fa_set(iso, constants, entry, allocate_declarations(iso, mut g, h, preparse_data)) }
+    for c in g.function_literals { fa_set(iso, constants, c.entry, get_shared_function_info(iso, g, h, preparse_data, c.node)) }
+    if g.native_function_literals.len() > 0 { let _ = fatal<u64>("unimplemented: native functions of extensions") }
+    // Later evals find the scope infos of their callers in the script.
+    for (call, scope) in g.eval_calls {
+        let index = g.ast.eval_scope_info_index(call).to_u64()
+        let infos = h.script.f(SCRIPT_INFOS)
+        let info = h.scope_info(g.ast, scope)
+        let known = wfa_get(infos, index)
+        if known.is_weak() { check(known.val() == info, "the scope info of an eval's caller") } else { wfa_set(iso, infos, index, info.weak()) }
+    }
+    for c in g.object_literals {
+        let .ObjectLiteral { index } = g.ast.kind(c.node) else { continue }
+        let l = g.ast.object_literals[index.to_u64()]
+        if l.properties.len > 0 { fa_set(iso, constants, c.entry, build_object_boilerplate(iso, g.ast, h.names, l)) }
+    }
+    for c in g.array_literals { fa_set(iso, constants, c.entry, build_array_boilerplate(iso, g.ast, h.names, c.literal)) }
+    for c in g.class_literals {
+        let l = g.ast.classes[c.node.raw.to_u64()]
+        fa_set(iso, constants, c.entry, new_class_boilerplate(iso, g.ast, h.names, c.node, l))
+    }
+    for c in g.template_objects {
+        let .GetTemplateObject { cooked, raw_strings } = g.ast.kind(c.node) else { continue }
+        fa_set(iso, constants, c.entry, build_template_object_description(iso, g.ast, h.names, cooked, raw_strings))
+    }
+    // ProtoAssignmentSeqBuilder::BuildBoilerplateDescription
+    for k in 0..g.proto_assign_sequences.len() {
+        let n = g.proto_assign_sequences[k].properties.len()
+        let d = new_object_boilerplate(iso, n, n)
+        for i in 0..n {
+            let (name, value) = g.proto_assign_sequences[k].properties[i]
+            let v = if g.ast.literal(value) is .Some(l) { ast_literal_value(iso, g.ast, h.names, l) } else { get_shared_function_info(iso, g, h, preparse_data, value) }
+            obd_set(iso, d, i, ast_string(iso, h.names, g.ast.strings, name), v)
+        }
+        obd_set_flags(d, 0)
+        fa_set(iso, constants, g.proto_assign_sequences[k].entry, d)
+    }
+}
+
+/// TopLevelDeclarationsBuilder::AllocateDeclarations
+fn allocate_declarations(iso: Iso, mut g: BytecodeGenerator, h: ParseHeap, preparse_data: [v8.parsing.PreparseData]) -> Val needs { Rt } {
+    let data = new_fixed_array(iso, g.declaration_slots)
+    let at: u64 = 0
+    let s = g.closure_scope
+    let is_module = g.ast.scope(s).is_module()
+    for i in 0..g.ast.scope(s).declarations.len() {
+        let d = g.ast.scope(s).declarations[i]
+        let var = g.ast.vars[g.ast.declaration_var(d).ix()]
+        if is_module {
+            if !var.is_used || var.location != .Module { continue }
+            if g.ast.kind(d) is .FunctionDeclaration { fun, .. } {
+                fa_set(iso, data, at, get_shared_function_info(iso, g, h, preparse_data, fun))
+                fa_set(iso, data, at + 1, smi_u(g.new_closure_slot(fun)))
+                fa_set(iso, data, at + 2, smi(var.index))
+                at += 3
+            } else if var.is_export() && var.binding_needs_init() {
+                fa_set(iso, data, at, smi(var.index))
+                at += 1
+            }
+            continue
+        }
+        if !var.is_used || var.location != .Unallocated { continue }
+        if g.ast.kind(d) is .FunctionDeclaration { fun, .. } {
+            fa_set(iso, data, at, get_shared_function_info(iso, g, h, preparse_data, fun))
+            fa_set(iso, data, at + 1, smi_u(g.new_closure_slot(fun)))
+            at += 2
+        } else {
+            fa_set(iso, data, at, ast_string(iso, h.names, g.ast.strings, var.name))
+            at += 1
+        }
+    }
+    check(at == g.declaration_slots, "array_index == data->length()")
+    data
+}
+
+/// Compiler::GetSharedFunctionInfo: the one the script has already, or a new one.
+fn get_shared_function_info(iso: Iso, g: BytecodeGenerator, h: ParseHeap, preparse_data: [v8.parsing.PreparseData], literal: v8.ast.NodeId) -> Val needs { Rt } {
+    let l = g.ast.functions[g.ast.function_index(literal)]
+    let existing = script_find_info(iso, h.script, l.function_literal_id.to_u64())
+    if existing != iso.undefined() {
+        // The function may have been preparsed for the first time now.
+        let data = sfi_data(existing)
+        if l.produced_preparse_data >= 0 && has_type(data, UNCOMPILED_DATA_WITHOUT_PREPARSE_DATA_TYPE) {
+            let p = new_preparse_data(iso, preparse_data, l.produced_preparse_data.to_u64())
+            let start = data.u32_at(UNCOMPILED_DATA_START_POSITION).to_i32()
+            sfi_set_data(iso, existing, new_uncompiled_data_with_preparse_data(iso, data.f(UNCOMPILED_DATA_INFERRED_NAME), start, data.u32_at(UNCOMPILED_DATA_END_POSITION).to_i32(), p))
+        }
+        return existing
+    }
+    let feedback_slot: Option<u64> = .None
+    for (node, slot) in g.prototype_feedback_slots { if node == literal { feedback_slot = .Some(slot) } }
+    new_shared_function_info_for_literal(iso, g.ast, h, preparse_data, literal, feedback_slot, false)
+}
+
+/// Factory::NewSharedFunctionInfoForLiteral, SharedFunctionInfo::InitFromFunctionLiteral
+pub fn new_shared_function_info_for_literal(iso: Iso, a: v8.ast.Ast, h: ParseHeap, preparse_data: [v8.parsing.PreparseData], literal: v8.ast.NodeId, feedback_slot: Option<u64>, is_toplevel: bool) -> Val needs { Rt } {
+    let l = a.functions[a.function_index(literal)]
+    let scope = l.scope
+    let kind = a.scopes[scope.ix()].function_kind
+    let name = if l.has_name { ast_name_flat(iso, a, h.names, l.name) } else { SMI_ZERO }
+    let s = new_shared_function_info(iso, name, COMPILE_LAZY_DATA, 0, false, kind.to_u32())
+    s.set_u16(SHARED_FUNCTION_INFO_FORMAL_PARAMETER_COUNT, (l.parameter_count + 1).to_u16())
+    // SetFunctionTokenPosition
+    if l.function_token_position != v8.ast.kNoSourcePosition {
+        let offset = a.scopes[scope.ix()].start_position - l.function_token_position
+        s.set_u16(SHARED_FUNCTION_INFO_FUNCTION_TOKEN_OFFSET, if offset >= FUNCTION_TOKEN_OUT_OF_RANGE.to_i32() { FUNCTION_TOKEN_OUT_OF_RANGE } else { offset.to_u16() })
+    }
+    let flags = syntax_kind_number(l.syntax_kind) << 7
+    if a.scopes[scope.ix()].allows_lazy_compilation() { flags |= SFI_ALLOW_LAZY }
+    if a.scopes[scope.ix()].is_strict() { flags |= SFI_STRICT }
+    if l.requires_instance_members_initializer { flags |= SFI_REQUIRES_MEMBERS_INITIALIZER }
+    if a.scopes[scope.ix()].is_hoisted_in_context { flags |= SFI_IS_HOISTED_IN_CONTEXT }
+    if a.scopes[scope.ix()].class_initializer_allows_await { flags |= SFI_CLASS_INITIALIZER_ALLOWS_AWAIT }
+    if is_toplevel { flags |= SFI_TOP_LEVEL }
+    let flags2: u8 = 0
+    if a.scopes[scope.ix()].class_scope_has_private_brand { flags2 |= SFI2_CLASS_SCOPE_HAS_PRIVATE_BRAND }
+    if l.has_static_private_methods_or_accessors { flags2 |= SFI2_HAS_STATIC_PRIVATE_METHODS_OR_ACCESSORS }
+    let outer = if a.scopes[scope.ix()].outer.is_some() { a.outer_scope_with_context(scope) } else { v8.ast.kNoScope }
+    if outer.is_some() {
+        store_field(iso, s, SHARED_FUNCTION_INFO_OUTER_SCOPE_INFO_OR_FEEDBACK_METADATA, h.scope_info(a, outer))
+        if a.scopes[scope.ix()].private_name_lookup_skips_outer_class { flags |= SFI_PRIVATE_NAME_LOOKUP_SKIPS_OUTER_CLASS }
+    }
+    sfi_set_flags(s, flags, flags)
+    sfi_set_flags2(s, flags2, flags2)
+    let info = h.scope_info(a, scope)
+    if info != iso.undefined() { sfi_set_scope_info(iso, s, info) }
+    s.set_u16(SHARED_FUNCTION_INFO_LENGTH, l.function_length.to_u16())
+    if feedback_slot is .Some(slot) { s.set_u16(SHARED_FUNCTION_INFO_FEEDBACK_SLOT, slot.to_u16()) }
+    if a.scopes[scope.ix()].should_eager_compile_now() {
+        if l.has_duplicate_parameters { sfi_set_flags(s, SFI_DUPLICATE_PARAMETERS, SFI_DUPLICATE_PARAMETERS) }
+        update_and_finalize_expected_properties(s, l.expected_property_count)
+    } else {
+        s.set_u8(SHARED_FUNCTION_INFO_EXPECTED_NOF_PROPERTIES, std.num.min(expected_properties_estimate(s, l.expected_property_count), 255).to_u8())
+        create_and_set_uncompiled_data(iso, a, h, preparse_data, literal, s)
+    }
+    sfi_set_script(iso, s, h.script, l.function_literal_id.to_u32())
+    s
+}
+/// SharedFunctionInfo::CreateAndSetUncompiledData
+pub fn create_and_set_uncompiled_data(iso: Iso, a: v8.ast.Ast, h: ParseHeap, preparse_data: [v8.parsing.PreparseData], literal: v8.ast.NodeId, s: Val) needs { Rt } {
+    let l = a.functions[a.function_index(literal)]
+    let start = a.scopes[l.scope.ix()].start_position
+    let end = a.scopes[l.scope.ix()].end_position
+    let inferred = ast_name_flat(iso, a, h.names, l.inferred_name)
+    sfi_set_data(iso, s, if l.produced_preparse_data >= 0 {
+        let p = new_preparse_data(iso, preparse_data, l.produced_preparse_data.to_u64())
+        new_uncompiled_data_with_preparse_data(iso, inferred, start, end, p)
+    } else { new_uncompiled_data(iso, inferred, start, end) })
+}
+/// SharedFunctionInfo::get_property_estimate_from_literal: a class constructor may have the count of its fields already.
+fn expected_properties_estimate(s: Val, literal_count: i32) -> u64 needs { std.Unsafe } {
+    let n = literal_count.to_u64()
+    if sfi_flags(s) & SFI_CLASS_CONSTRUCTOR != 0 { n += s.u8_at(SHARED_FUNCTION_INFO_EXPECTED_NOF_PROPERTIES).to_u64() }
+    n
+}
+/// SharedFunctionInfo::UpdateAndFinalizeExpectedNofPropertiesFromEstimate
+pub fn update_and_finalize_expected_properties(s: Val, literal_count: i32) needs { std.Unsafe } {
+    if sfi_flags(s) & SFI_PROPERTIES_ARE_FINAL != 0 { return }
+    let n = expected_properties_estimate(s, literal_count)
+    // If no properties are added in the constructor, they are more likely to be added later.
+    if n == 0 { n = 2 }
+    s.set_u8(SHARED_FUNCTION_INFO_EXPECTED_NOF_PROPERTIES, std.num.min(n, 255).to_u8())
+    sfi_set_flags(s, SFI_PROPERTIES_ARE_FINAL, SFI_PROPERTIES_ARE_FINAL)
+}
+fn syntax_kind_number(k: v8.objects.FunctionSyntaxKind) -> u32 {
+    match k {
+        .AnonymousExpression => SYNTAX_ANONYMOUS_EXPRESSION, .NamedExpression => SYNTAX_NAMED_EXPRESSION, .Declaration => SYNTAX_DECLARATION,
+        .AccessorOrMethod => SYNTAX_ACCESSOR_OR_METHOD, .Wrapped => SYNTAX_WRAPPED,
+    }
+}

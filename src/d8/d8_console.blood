@@ -1,0 +1,73 @@
+/// What console's methods do in d8.
+/// Port of V8 src/d8/d8-console.cc. There is no profiler, and console.trace prints nothing.
+namespace v8
+
+/// console.log and the methods like it: the arguments with spaces between them, after a prefix
+fn d8_console_write(iso: Iso, fd: i32, prefix: str, a: RuntimeArgs) needs { Rt } fails { JsThrow } {
+    let out: Vec<u8> = byte_vec(prefix)
+    for i in 3..a.n {
+        if i > 3 { out.push(32) }
+        let v = a.arg(i)
+        if is_symbol(v) { v = v.f(SYMBOL_DESCRIPTION) }
+        match try utf8_argument(iso, v) {
+            .Ok(b) => push_bytes(mut out, b)
+            .Err(e) => {
+                write_bytes(fd, out)
+                fail e
+            }
+        }
+    }
+    out.push(10)
+    write_bytes(fd, out)
+}
+/// D8Console: a hook that gets the method, the context's id and name, and the arguments
+fn d8_console_hook(iso: Iso, a: RuntimeArgs) -> Val needs { Rt } fails { JsThrow } {
+    let method = a.smi(0).to_u32()
+    match method {
+        CONSOLE_LOG => d8_console_write(iso, 1, "", a)?
+        CONSOLE_ERROR => d8_console_write(iso, 2, "console.error: ", a)?
+        CONSOLE_WARN => d8_console_write(iso, 1, "console.warn: ", a)?
+        CONSOLE_INFO => d8_console_write(iso, 1, "console.info: ", a)?
+        CONSOLE_DEBUG => d8_console_write(iso, 1, "console.debug: ", a)?
+        CONSOLE_ASSERT => {
+            d8_console_write(iso, 1, "console.assert: ", a)?
+            d8_throw<()>(iso, "console.assert failed")?
+        }
+        CONSOLE_TIME | CONSOLE_TIME_LOG | CONSOLE_TIME_END | CONSOLE_TIME_STAMP => {
+            let label = if a.n > 3 { to_string(iso, a.arg(3))? } else { new_string(iso, "default") }
+            d8_console_timer(iso, method, label)?
+        }
+        _ => ()
+    }
+    iso.undefined()
+}
+fn d8_console_timer(iso: Iso, method: u32, label: Val) needs { Rt } fails { JsThrow } {
+    if d8_get(iso, D8_CONSOLE_TIMERS) == SMI_ZERO { d8_set(iso, D8_CONSOLE_TIMERS, object_create(iso, iso.null())) }
+    let timers = d8_get(iso, D8_CONSOLE_TIMERS)
+    let k = key_of_name(iso, internalize_string(iso, label))
+    let text = string_text(iso, label)
+    let now = d8_now(iso)
+    if method == CONSOLE_TIME_STAMP {
+        d8_print("console.timeStamp: $text, ${six_digits(now)}\n")
+        return
+    }
+    let start = get_property(iso, timers, k)?
+    if method == CONSOLE_TIME {
+        if start != iso.undefined() { d8_print("console.time: Timer '$text' already exists\n") } else { let _ = set_property(iso, timers, k, new_number(iso, now), .Throw)? }
+        return
+    }
+    let name = if method == CONSOLE_TIME_LOG { "console.timeLog" } else { "console.timeEnd" }
+    if start == iso.undefined() {
+        d8_print("$name: Timer '$text' does not exist\n")
+        return
+    }
+    d8_print("$name: $text, ${six_digits(now - number_value(start))}\n")
+    if method == CONSOLE_TIME_END { let _ = delete_property(iso, timers, k, .ReturnFalse)? }
+}
+/// printf("%f") of a number of milliseconds
+fn six_digits(x: f64) -> str {
+    let micros = (x * 1000000.0).round().to_u64()
+    let fraction = "${micros % 1000000}"
+    while fraction.len() < 6 { fraction = "0$fraction" }
+    "${micros / 1000000}.$fraction"
+}

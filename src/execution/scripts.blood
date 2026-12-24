@@ -1,0 +1,69 @@
+/// Running scripts.
+/// Port of NewScriptContext and Execution::CallScript of V8 src/execution/execution.cc
+namespace v8
+
+/// Throws a SyntaxError at the start of the script.
+fn throw_script_redeclaration<T>(iso: Iso, script: Val, name: Val) -> T needs { Rt } fails { JsThrow } {
+    throw_at(iso, new_error(iso, NC_SYNTAX_ERROR_FUNCTION, .VarRedeclaration, [name]), MessageLocation { script: script, shared: NO_VAL, start: 0, end: 1 })?
+    fail JsThrow {}
+}
+/// NewScriptContext: the context with the let, const and class declarations of a script, which goes into the native context's table.
+fn new_context_for_script(iso: Iso, f: Val) -> Val needs { Rt } fails { JsThrow } {
+    let shared = function_shared(f)
+    let native = function_context(f)
+    check(is_native_context(native), "a script runs for the first time")
+    let script = shared.f(SHARED_FUNCTION_INFO_SCRIPT)
+    let s = sfi_scope_info(iso, shared)
+    let global = ctx_get(native, EXTENSION_INDEX)
+    let table = ctx_get(native, NC_SCRIPT_CONTEXT_TABLE)
+    let repl = si_scope_type(s) == SCOPE_REPL_MODE
+    let names = new_fixed_array(iso, si_context_local_count(s))
+    si_each_local(iso, s, |name, i| fa_set(iso, names, i, name))
+    // Find name clashes.
+    for i in 0..si_context_local_count(s) {
+        let name = fa_get(names, i)
+        let mode = si_local_info(s, i).mode()
+        let r = script_context_table_lookup(iso, table, name)
+        if r.context_index != NOT_FOUND && (is_lexical_mode(mode) || is_lexical_mode(r.info.mode())) {
+            // REPL scripts can declare their variables again, in the same way.
+            let again = repl && mode == r.info.mode() && si_scope_type(ctx_scope_info(sct_get(table, r.context_index))) == SCOPE_REPL_MODE
+            if !again { return throw_script_redeclaration<Val>(iso, script, name)? }
+        }
+        if is_lexical_mode(mode) {
+            let l = lookup_own(iso, global, key_of_name(iso, name))
+            let attributes = l.attributes()?
+            if attributes != ABSENT && attributes & DONT_DELETE != 0 { return throw_script_redeclaration<Val>(iso, script, name)? }
+            invalidate_global_property(iso, global, name)
+        }
+    }
+    let c = new_script_context(iso, native, s)
+    ctx_set(iso, native, NC_SCRIPT_CONTEXT_TABLE, script_context_table_add(iso, table, c, repl))
+    c
+}
+/// JSGlobalObject::InvalidatePropertyCell: code that found the property on the global object has to look again, because a script's variable
+/// hides it now.
+fn invalidate_global_property(iso: Iso, global: Val, name: Val) needs { Rt } {
+    invalidate_prototype_chains(iso, global.map())
+    let d = global.f(JS_RECEIVER_PROPERTIES_OR_HASH)
+    let e = gd_find(iso, d, name)
+    if e == NOT_FOUND { return }
+    let cell = gd_cell(d, e)
+    let _ = cell_invalidate_and_replace(iso, d, e, cell_property_details(cell).with_cell_type(CELL_MUTABLE), cell_value(cell))
+}
+
+/// Script::Run: calls the function of a script that was compiled for the native context `native`.
+pub fn run_script(iso: Iso, shared: Val, native: Val) -> Val needs { Rt } fails { JsThrow } {
+    let f = new_js_function(iso, shared, native)
+    initialize_feedback_cell(iso, f)
+    let s = sfi_scope_info(iso, shared)
+    if si_scope_type(s) == SCOPE_SCRIPT || si_scope_type(s) == SCOPE_REPL_MODE {
+        if si_context_local_count(s) > 0 {
+            let saved = iso.root(R_CURRENT_CONTEXT)
+            iso.set_root(R_CURRENT_CONTEXT, native)
+            let c = try new_context_for_script(iso, f)
+            iso.set_root(R_CURRENT_CONTEXT, saved)
+            store_field(iso, f, JS_FUNCTION_CONTEXT, c?)
+        }
+    }
+    call(iso, f, ctx_get(native, NC_GLOBAL_PROXY), [])?
+}

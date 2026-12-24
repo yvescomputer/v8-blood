@@ -1,0 +1,110 @@
+/// The foreground task runner of an isolate: what V8 leaves to the platform of the embedder.
+/// Port of the parts of V8 src/libplatform/default-foreground-task-runner.cc that one thread needs
+///
+/// A task is an entry `Sys.runtime_entry(e, |i, move a| ..)`, which gets the task's data. The embedder pumps the tasks with
+/// `run_foreground_task`; the engine posts Atomics.waitAsync's results and the cleanup of finalization registries here.
+namespace v8
+
+// A task is a FixedArray.
+const TASK_NEXT: u64 = 0
+const TASK_ENTRY: u64 = 1
+const TASK_DATA: u64 = 2
+/// When a delayed task is due, in nanoseconds of the monotonic clock
+const TASK_DUE: u64 = 3
+const TASK_LENGTH: u64 = 4
+
+const CLOCK_MONOTONIC: i32 = 1
+
+/// base::TimeTicks::Now in nanoseconds
+pub fn monotonic_nanoseconds(iso: Iso) -> f64 needs { Rt } {
+    let t: [i64; 2] = [0, 0]
+    let _ = Sys.clock_gettime(CLOCK_MONOTONIC, mut t)
+    t[0].to_f64() * 1e9 + t[1].to_f64()
+}
+/// Sleeps for that long, or less if a signal comes.
+pub fn sleep_nanoseconds(iso: Iso, ns: f64) needs { Rt } {
+    if ns <= 0.0 { return }
+    let n = std.num.min(ns, 1e17).to_u64()
+    let t: [i64; 2] = [(n / 1_000_000_000).to_i64(), (n % 1_000_000_000).to_i64()]
+    let _ = Sys.nanosleep(t, 0)
+}
+
+fn new_task(iso: Iso, entry: u64, data: Val, due: f64) -> Val needs { Rt } {
+    let t = new_fixed_array(iso, TASK_LENGTH)
+    fa_set(iso, t, TASK_ENTRY, number_from_u64(iso, entry))
+    fa_set(iso, t, TASK_DATA, data)
+    fa_set(iso, t, TASK_DUE, new_number(iso, due))
+    t
+}
+fn append_task(iso: Iso, t: Val) needs { Rt } {
+    fa_set(iso, t, TASK_NEXT, iso.undefined())
+    let tail = async_root(iso, ASYNC_ROOT_TASKS_TAIL)
+    if tail == iso.undefined() { set_async_root(iso, ASYNC_ROOT_TASKS, t) } else { fa_set(iso, tail, TASK_NEXT, t) }
+    set_async_root(iso, ASYNC_ROOT_TASKS_TAIL, t)
+}
+/// TaskRunner::PostTask
+pub fn post_task(iso: Iso, entry: u64, data: Val) needs { Rt } { append_task(iso, new_task(iso, entry, data, 0.0)) }
+/// TaskRunner::PostDelayedTask. Tasks that are due at the same time run in the order of posting. Returns the task for `cancel_task`.
+pub fn post_delayed_task(iso: Iso, entry: u64, data: Val, delay_ns: f64) -> Val needs { Rt } {
+    let due = monotonic_nanoseconds(iso) + delay_ns
+    let t = new_task(iso, entry, data, due)
+    let before = iso.undefined()
+    let after = async_root(iso, ASYNC_ROOT_DELAYED_TASKS)
+    loop {
+        if after == iso.undefined() || number_value(fa_get(after, TASK_DUE)) > due { break }
+        before = after
+        after = fa_get(after, TASK_NEXT)
+    }
+    fa_set(iso, t, TASK_NEXT, after)
+    if before == iso.undefined() { set_async_root(iso, ASYNC_ROOT_DELAYED_TASKS, t) } else { fa_set(iso, before, TASK_NEXT, t) }
+    t
+}
+/// CancelableTaskManager::TryAbort: whether the delayed task had not started yet.
+pub fn cancel_task(iso: Iso, task: Val) -> bool needs { Rt } {
+    let before = iso.undefined()
+    let t = async_root(iso, ASYNC_ROOT_DELAYED_TASKS)
+    loop {
+        if t == iso.undefined() { return false }
+        if t == task { break }
+        before = t
+        t = fa_get(t, TASK_NEXT)
+    }
+    let next = fa_get(t, TASK_NEXT)
+    if before == iso.undefined() { set_async_root(iso, ASYNC_ROOT_DELAYED_TASKS, next) } else { fa_set(iso, before, TASK_NEXT, next) }
+    true
+}
+/// DefaultForegroundTaskRunner::MoveExpiredDelayedTasks
+fn move_expired_tasks(iso: Iso) needs { Rt } {
+    let now = monotonic_nanoseconds(iso)
+    loop {
+        let t = async_root(iso, ASYNC_ROOT_DELAYED_TASKS)
+        if t == iso.undefined() || number_value(fa_get(t, TASK_DUE)) > now { return }
+        set_async_root(iso, ASYNC_ROOT_DELAYED_TASKS, fa_get(t, TASK_NEXT))
+        append_task(iso, t)
+    }
+}
+/// platform::PumpMessageLoop: runs the next task and then the microtasks. False if there is none. With `wait` it sleeps until the
+/// next delayed task is due, so false then means that no task is left at all. Fails on termination only.
+pub fn run_foreground_task(iso: Iso, wait: bool) -> bool needs { Rt } fails { JsThrow } {
+    // The collector cannot post a task, so what it found is posted here.
+    post_finalization_registry_cleanup_task(iso)
+    move_expired_tasks(iso)
+    while async_root(iso, ASYNC_ROOT_TASKS) == iso.undefined() {
+        let delayed = async_root(iso, ASYNC_ROOT_DELAYED_TASKS)
+        if !wait || delayed == iso.undefined() { return false }
+        sleep_nanoseconds(iso, number_value(fa_get(delayed, TASK_DUE)) - monotonic_nanoseconds(iso))
+        move_expired_tasks(iso)
+    }
+    let t = async_root(iso, ASYNC_ROOT_TASKS)
+    let next = fa_get(t, TASK_NEXT)
+    set_async_root(iso, ASYNC_ROOT_TASKS, next)
+    if next == iso.undefined() { set_async_root(iso, ASYNC_ROOT_TASKS_TAIL, next) }
+    let _ = call_hook(iso, number_value(fa_get(t, TASK_ENTRY)).to_u64(), [fa_get(t, TASK_DATA)])?
+    perform_microtask_checkpoint(iso)?
+    true
+}
+/// Runs the microtasks and then every task there is, and the ones they post, also the delayed ones.
+pub fn run_all_tasks(iso: Iso) needs { Rt } fails { JsThrow } {
+    perform_microtask_checkpoint(iso)?
+    while run_foreground_task(iso, true)? {}
+}
