@@ -1,0 +1,91 @@
+/// Port of V8 test/unittests/execution/unwinder-code-pages-unittest.cc
+///
+/// The cases that need builtins or optimized code of a running isolate are not here. Addresses of the
+/// fake code are made up; only the fake stack is real memory.
+namespace v8.diagnostics
+
+const CODE: u64 = 0x10_0000
+
+/// Writes `words` into the page at `page`.
+fn build_stack(page: u64, words: [u64]) needs { std.Unsafe } {
+    for i in 0..words.len() { std.ffi.MutPtr.from_raw<u64>(page).write_at(i, words[i]) }
+}
+fn new_page() -> u64 needs { v8.codegen.CodeVm, std.Unsafe } { v8.codegen.CodeVm.mmap(0, 4096, 3, 0x22, -1, 0) }
+fn free_page(page: u64) needs { v8.codegen.CodeVm, std.Unsafe } { let _ = v8.codegen.CodeVm.munmap(page, 4096) }
+
+test "unwinder: bad state fails" {
+    provide { std.Unsafe } {
+        let state = RegisterState {}
+        assert !try_unwind_v8_frames(JSEntryStubs {}, [], mut state, 0)
+        assert state == RegisterState {}
+        assert !pc_is_in_v8([], 0)
+    }
+}
+
+test "unwinder: a pc inside JSEntry fails" {
+    provide { std.Unsafe } { provide { v8.codegen.CodeVm } {
+        let s = new_page()
+        defer free_page(s)
+        build_stack(s, [101, 111, 121, 131, 141, 151, 100, 303, 404, 505])
+        let pages = [MemoryRange { start: CODE, length_in_bytes: 320 }]
+        let stubs = JSEntryStubs { js_entry_stub: MemoryRange { start: CODE + 80, length_in_bytes: 80 } }
+        for pc in [CODE + 96, CODE + 128] {
+            let state = RegisterState { pc, sp: s + 40, fp: s + 72 }
+            assert !try_unwind_v8_frames(stubs, pages, mut state, s + 80)
+            assert state == RegisterState { pc, sp: s + 40, fp: s + 72 }
+        }
+    } }
+}
+
+test "unwinder: two JavaScript frames" {
+    provide { std.Unsafe } { provide { v8.codegen.CodeVm } {
+        let s = new_page()
+        defer free_page(s)
+        // Saved fp, a return address in JSEntry, then the entry frame: saved fp, C++ return address, saved sp.
+        build_stack(s, [101, 111, s + 40, CODE + 80, 141, s + 40, 100, s + 56])
+        let pages = [MemoryRange { start: CODE, length_in_bytes: 320 }]
+        let stubs = JSEntryStubs { js_entry_stub: MemoryRange { start: CODE + 80, length_in_bytes: 8 } }
+        let state = RegisterState { pc: CODE + 240, sp: s, fp: s + 16 }
+        assert try_unwind_v8_frames(stubs, pages, mut state, s + 64)
+        assert state == RegisterState { pc: 100, sp: s + 56, fp: s + 40 }
+    } }
+}
+
+test "unwinder: stack bounds" {
+    provide { std.Unsafe } { provide { v8.codegen.CodeVm } {
+        let s = new_page()
+        defer free_page(s)
+        build_stack(s, [s + 16, 202, 303])
+        let pages = [MemoryRange { start: CODE, length_in_bytes: 80 }]
+        let state = RegisterState { pc: CODE, sp: s, fp: s }
+        assert !try_unwind_v8_frames(JSEntryStubs {}, pages, mut state, s - 8)
+        assert try_unwind_v8_frames(JSEntryStubs {}, pages, mut state, s + 24)
+        // A frame pointer that leaves the stack while unwinding.
+        build_stack(s, [101, 111, 121, 131, 141, s + 72, CODE + 160, 303, 404, s + 104, CODE + 160, s + 88])
+        let wide = [MemoryRange { start: CODE, length_in_bytes: 320 }]
+        let stubs = JSEntryStubs { js_entry_stub: MemoryRange { start: CODE + 160, length_in_bytes: 8 } }
+        let start = RegisterState { pc: CODE + 240, sp: s, fp: s + 40 }
+        let failed = start
+        assert !try_unwind_v8_frames(stubs, wide, mut failed, s + 96)
+        assert failed == start
+        // Once the return address is outside V8 the frame pointer no longer matters.
+        std.ffi.MutPtr.from_raw<u64>(s).write_at(10, 202)
+        let unwound = start
+        assert try_unwind_v8_frames(stubs, wide, mut unwound, s + 96)
+        assert unwound.pc == 202
+    } }
+}
+
+test "unwinder: range boundaries" {
+    let pages = [
+        MemoryRange { start: 0x1000, length_in_bytes: 0x100 },
+        MemoryRange { start: 0x3000, length_in_bytes: 0x80 },
+        MemoryRange { start: 0x9000, length_in_bytes: 0x1000 },
+    ]
+    assert !pc_is_in_v8(pages, 0)
+    for page in pages {
+        let end = page.start + page.length_in_bytes
+        for pc in [page.start - 1, end, end + 1] { assert !pc_is_in_v8(pages, pc) }
+        for pc in [page.start, page.start + 1, end - 1] { assert pc_is_in_v8(pages, pc) }
+    }
+}

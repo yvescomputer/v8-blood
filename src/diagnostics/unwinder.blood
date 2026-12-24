@@ -1,0 +1,74 @@
+/// Port of V8 src/diagnostics/unwinder.h, src/diagnostics/unwinder.cc, src/diagnostics/x64/unwinder-x64.cc, include/v8-unwinder.h
+///
+/// Walks JavaScript frames by frame pointer until it reaches the C++ frame that called into V8. It
+/// is meant for samplers, so it reads only the stack between `sp` and the given base.
+namespace v8.diagnostics
+
+/// Registers of an interrupted thread (V8's RegisterState; x64 has no callee-saved part).
+@derive(Copy, Eq) pub struct RegisterState { pub pc: u64 = 0, pub sp: u64 = 0, pub fp: u64 = 0, pub lr: u64 = 0 }
+
+@derive(Copy, Eq) pub struct MemoryRange { pub start: u64 = 0, pub length_in_bytes: u64 = 0 }
+
+/// Code ranges of the builtins that enter JavaScript.
+@derive(Copy) pub struct JSEntryStubs {
+    pub js_entry_stub: MemoryRange = MemoryRange {},
+    pub js_construct_entry_stub: MemoryRange = MemoryRange {},
+    pub js_run_microtasks_entry_stub: MemoryRange = MemoryRange {},
+    pub js_builtin_entry_stub: MemoryRange = MemoryRange {},
+}
+
+// CommonFrameConstants, relative to the frame pointer.
+const CALLER_FP_OFFSET: u64 = 0
+const CALLER_PC_OFFSET: u64 = 8
+const CALLER_SP_OFFSET: u64 = 16
+
+fn load(address: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(address).read() }
+
+fn MemoryRange.contains(r: MemoryRange, pc: u64) -> bool { pc >= r.start && pc - r.start < r.length_in_bytes }
+
+/// `code_pages` is sorted by start address.
+fn pc_is_in_code_pages(code_pages: [MemoryRange], pc: u64) -> bool {
+    // Upper bound: the first page that starts after `pc`.
+    let low = 0u64
+    let high = code_pages.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if code_pages[middle].start <= pc { low = middle + 1 } else { high = middle }
+    }
+    low > 0 && code_pages[low - 1].contains(pc)
+}
+
+pub fn pc_is_in_v8(code_pages: [MemoryRange], pc: u64) -> bool { pc != 0 && pc_is_in_code_pages(code_pages, pc) }
+
+/// The frame may be incomplete anywhere inside the entry builtins, so unwinding stops there.
+fn JSEntryStubs.contains(s: JSEntryStubs, pc: u64) -> bool {
+    s.js_entry_stub.contains(pc) || s.js_construct_entry_stub.contains(pc)
+        || s.js_run_microtasks_entry_stub.contains(pc) || s.js_builtin_entry_stub.contains(pc)
+}
+
+fn address_is_in_stack(address: u64, stack_base: u64, stack_top: u64) -> bool {
+    address <= stack_base && address >= stack_top
+}
+
+/// Unwinds the V8 frames on top of the stack. On success `state` describes the first frame outside
+/// V8; on failure it is unchanged.
+pub fn try_unwind_v8_frames(
+    entry_stubs: JSEntryStubs, code_pages: [MemoryRange], mut state: RegisterState, stack_base: u64,
+) -> bool needs { std.Unsafe } {
+    let stack_top = state.sp
+    if !pc_is_in_v8(code_pages, state.pc) || entry_stubs.contains(state.pc) { return false }
+    let current_fp = state.fp
+    if !address_is_in_stack(current_fp, stack_base, stack_top) { return false }
+    // When the caller's return address is in V8 too, its frame is a JavaScript frame.
+    let next_pc = load(current_fp + CALLER_PC_OFFSET)
+    while pc_is_in_v8(code_pages, next_pc) {
+        current_fp = load(current_fp + CALLER_FP_OFFSET)
+        if !address_is_in_stack(current_fp, stack_base, stack_top) { return false }
+        next_pc = load(current_fp + CALLER_PC_OFFSET)
+    }
+    let final_sp = current_fp + CALLER_SP_OFFSET
+    if !address_is_in_stack(final_sp, stack_base, stack_top) { return false }
+    // The final frame pointer is whatever the entry builtin pushed; it need not point into the stack.
+    state = RegisterState { pc: next_pc, sp: final_sp, fp: load(current_fp + CALLER_FP_OFFSET), lr: 0 }
+    true
+}

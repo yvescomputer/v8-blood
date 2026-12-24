@@ -1,0 +1,410 @@
+/// Port of V8 src/diagnostics/eh-frame.h, src/diagnostics/eh-frame.cc
+///
+/// Writes the DWARF `.eh_frame` and `.eh_frame_hdr` sections that let profilers unwind generated
+/// code. The `.eh_frame_hdr` offsets assume the layout perf inject produces: instructions (aligned
+/// to 16), padding to 8, then CIE, FDE, terminator, and the header table directly after.
+namespace v8.diagnostics
+
+pub const DW_NOP: u8 = 0x00
+pub const DW_ADVANCE_LOC1: u8 = 0x02
+pub const DW_ADVANCE_LOC2: u8 = 0x03
+pub const DW_ADVANCE_LOC4: u8 = 0x04
+pub const DW_RESTORE_EXTENDED: u8 = 0x06
+pub const DW_SAME_VALUE: u8 = 0x08
+pub const DW_DEF_CFA: u8 = 0x0c
+pub const DW_DEF_CFA_REGISTER: u8 = 0x0d
+pub const DW_DEF_CFA_OFFSET: u8 = 0x0e
+pub const DW_OFFSET_EXTENDED_SF: u8 = 0x11
+
+// Pointer encoding specifiers.
+const ENCODE_UDATA4: u8 = 0x03
+const ENCODE_SDATA4: u8 = 0x0b
+const ENCODE_PC_REL: u8 = 0x10
+const ENCODE_DATA_REL: u8 = 0x30
+const ENCODE_OMIT: u8 = 0xff
+
+const LOCATION_TAG: u8 = 1
+const SAVED_REGISTER_TAG: u8 = 2
+const FOLLOW_INITIAL_RULE_TAG: u8 = 3
+/// Operand bits below each of the three tags.
+const TAG_MASK: u32 = 0x3f
+const TAG_SHIFT: u8 = 6
+
+const PROCEDURE_ADDRESS_OFFSET_IN_FDE: i32 = 8
+const PROCEDURE_SIZE_OFFSET_IN_FDE: i32 = 12
+const INITIAL_STATE_OFFSET_IN_CIE: i32 = 19
+const DIRECTIVES_OFFSET_IN_FDE: i32 = 17
+const EH_FRAME_TERMINATOR_SIZE: i32 = 4
+const EH_FRAME_HDR_VERSION: u8 = 1
+const EH_FRAME_HDR_SIZE: i32 = 20
+const INT32_PLACEHOLDER: u32 = 0xdead_c0de
+
+/// What an architecture contributes (V8's eh-frame-<arch>.cc). Registers are DWARF numbers.
+@derive(Copy) pub struct EhFrameArch {
+    pub code_alignment_factor: i32,
+    pub data_alignment_factor: i32,
+    pub stack_pointer: i32,
+    pub return_address: i32,
+    /// Offset of the frame base from the stack pointer on entry, and of the return address from the base.
+    pub initial_base_offset: i32,
+    pub return_address_offset: i32,
+}
+
+@derive(Copy, Eq) enum WriterState { Undefined, Initialized, Finalized }
+
+pub struct EhFrameWriter {
+    pub arch: EhFrameArch,
+    cie_size: i32 = 0,
+    pub last_pc_offset: i32 = 0,
+    state: WriterState = .Undefined,
+    /// DWARF number of the base register, -1 before it is set.
+    pub base_register: i32 = -1,
+    pub base_offset: i32 = 0,
+    buffer: Vec<u8> = [],
+}
+
+pub fn EhFrameWriter.new(arch: EhFrameArch) -> EhFrameWriter { EhFrameWriter { arch } }
+
+fn round_up_8(value: i32) -> i32 { (value + 7) & ~7 }
+
+/// A valid `.eh_frame_hdr` with no entries. It makes Linux perf fall back to frame pointers.
+pub fn write_empty_eh_frame() -> Vec<u8> {
+    let out: Vec<u8> = [EH_FRAME_HDR_VERSION, ENCODE_SDATA4 | ENCODE_PC_REL, ENCODE_UDATA4, ENCODE_SDATA4 | ENCODE_DATA_REL]
+    for _ in 4..EH_FRAME_HDR_SIZE { out.push(0) }
+    out
+}
+
+/// Writes the CIE and the FDE header. Call it before any other method.
+pub fn EhFrameWriter.initialize(mut w: EhFrameWriter) {
+    v8.codegen.check(w.state == .Undefined, "eh-frame writer initialized twice")
+    w.state = .Initialized
+    w.write_cie()
+    w.write_fde_header()
+}
+
+fn EhFrameWriter.offset(w: EhFrameWriter) -> i32 { w.buffer.len().to_i32() }
+fn EhFrameWriter.write_byte(mut w: EhFrameWriter, value: u8) { w.buffer.push(value) }
+fn EhFrameWriter.write_int16(mut w: EhFrameWriter, value: u32) {
+    w.write_byte(value.to_u8())
+    w.write_byte((value >> 8).to_u8())
+}
+fn EhFrameWriter.write_int32(mut w: EhFrameWriter, value: u32) {
+    w.write_int16(value & 0xffff)
+    w.write_int16(value >> 16)
+}
+fn EhFrameWriter.patch_int32(mut w: EhFrameWriter, offset: i32, value: u32) {
+    let at = offset.to_u64()
+    v8.codegen.check(read_u32_at(w.buffer, at) == INT32_PLACEHOLDER, "eh-frame patch without a placeholder")
+    for i in 0u32..4 { w.buffer[at + i.to_u64()] = (value >> (i * 8)).to_u8() }
+}
+fn read_u32_at(bytes: [u8], at: u64) -> u32 {
+    let value = 0u32
+    for i in 0u32..4 { value |= bytes[at + i.to_u64()].to_u32() << (i * 8) }
+    value
+}
+fn EhFrameWriter.write_uleb128(mut w: EhFrameWriter, value: u32) {
+    let rest = value
+    while true {
+        let chunk = (rest & 0x7f).to_u8()
+        rest = rest >> 7
+        if rest == 0 { w.write_byte(chunk); break }
+        w.write_byte(chunk | 0x80)
+    }
+}
+fn EhFrameWriter.write_sleb128(mut w: EhFrameWriter, value: i32) {
+    let rest = value
+    while true {
+        let chunk = (rest & 0x7f).to_u8()
+        rest = rest >> 7
+        let negative = chunk & 0x40 != 0
+        if (rest == 0 && !negative) || (rest == -1 && negative) { w.write_byte(chunk); break }
+        w.write_byte(chunk | 0x80)
+    }
+}
+
+/// The common information entry: encodings, alignment factors, the return address register and the
+/// directives that build the unwinding table's initial state.
+fn EhFrameWriter.write_cie(mut w: EhFrameWriter) {
+    let size_offset = w.offset()
+    w.write_int32(INT32_PLACEHOLDER)
+    // CIE identifier and version.
+    let record_start_offset = w.offset()
+    w.write_int32(0)
+    w.write_byte(3)
+    // Augmentation "zLR": a data size, LSDA encoding and FDE encoding follow.
+    for c in [122u8, 76, 82, 0] { w.write_byte(c) }
+    let arch = w.arch
+    w.write_sleb128(arch.code_alignment_factor)
+    w.write_sleb128(arch.data_alignment_factor)
+    w.write_uleb128(arch.return_address.to_u32())
+    w.write_uleb128(2)
+    w.write_byte(ENCODE_OMIT)
+    w.write_byte(ENCODE_SDATA4 | ENCODE_PC_REL)
+    v8.codegen.check(w.offset() - size_offset == INITIAL_STATE_OFFSET_IN_CIE, "CIE layout")
+    w.set_base_address_register_and_offset(arch.stack_pointer, arch.initial_base_offset)
+    w.record_register_saved_to_stack(arch.return_address, arch.return_address_offset)
+    w.write_padding_to_aligned_size(w.offset() - record_start_offset)
+    let record_end_offset = w.offset()
+    w.cie_size = record_end_offset - size_offset
+    w.patch_int32(size_offset, (record_end_offset - record_start_offset).to_u32())
+}
+
+/// The frame description entry's header: a link to the CIE and the routine's position and size.
+fn EhFrameWriter.write_fde_header(mut w: EhFrameWriter) {
+    v8.codegen.check(w.cie_size != 0 && w.offset() == w.cie_size, "FDE follows the CIE")
+    w.write_int32(INT32_PLACEHOLDER)
+    w.write_int32((w.cie_size + 4).to_u32())
+    w.write_int32(INT32_PLACEHOLDER)
+    w.write_int32(INT32_PLACEHOLDER)
+    // No augmentation data.
+    w.write_byte(0)
+}
+
+fn EhFrameWriter.write_eh_frame_hdr(mut w: EhFrameWriter, code_size: i32) {
+    let eh_frame_size = w.offset()
+    w.write_byte(EH_FRAME_HDR_VERSION)
+    w.write_byte(ENCODE_SDATA4 | ENCODE_PC_REL)
+    w.write_byte(ENCODE_UDATA4)
+    w.write_byte(ENCODE_SDATA4 | ENCODE_DATA_REL)
+    // Pointer to .eh_frame, relative to this field: past the version and three encoding bytes.
+    w.write_int32((-(eh_frame_size + 4)).to_u32())
+    // One entry in the lookup table: the routine, then its FDE, both relative to the header's start.
+    w.write_int32(1)
+    w.write_int32((-(round_up_8(code_size) + eh_frame_size)).to_u32())
+    w.write_int32((-(eh_frame_size - w.cie_size)).to_u32())
+    v8.codegen.check(w.offset() - eh_frame_size == EH_FRAME_HDR_SIZE, "eh_frame_hdr layout")
+}
+
+fn EhFrameWriter.write_padding_to_aligned_size(mut w: EhFrameWriter, unpadded_size: i32) {
+    for _ in unpadded_size..round_up_8(unpadded_size) { w.write_byte(DW_NOP) }
+}
+
+/// The directives that follow describe the code from `pc_offset` on.
+pub fn EhFrameWriter.advance_location(mut w: EhFrameWriter, pc_offset: i32) {
+    v8.codegen.check(w.state == .Initialized && pc_offset >= w.last_pc_offset, "eh-frame location goes back")
+    let delta = pc_offset - w.last_pc_offset
+    v8.codegen.check(delta % w.arch.code_alignment_factor == 0, "unaligned eh-frame location")
+    let factored = (delta / w.arch.code_alignment_factor).to_u32()
+    if factored <= TAG_MASK {
+        w.write_byte(LOCATION_TAG << TAG_SHIFT | factored.to_u8())
+    } else if factored <= 0xff {
+        w.write_byte(DW_ADVANCE_LOC1)
+        w.write_byte(factored.to_u8())
+    } else if factored <= 0xffff {
+        w.write_byte(DW_ADVANCE_LOC2)
+        w.write_int16(factored)
+    } else {
+        w.write_byte(DW_ADVANCE_LOC4)
+        w.write_int32(factored)
+    }
+    w.last_pc_offset = pc_offset
+}
+
+/// The base address, to which saved-register offsets are relative, is `<base register> + offset`.
+pub fn EhFrameWriter.set_base_address_offset(mut w: EhFrameWriter, base_offset: i32) {
+    v8.codegen.check(w.state == .Initialized && base_offset >= 0, "eh-frame base offset")
+    w.write_byte(DW_DEF_CFA_OFFSET)
+    w.write_uleb128(base_offset.to_u32())
+    w.base_offset = base_offset
+}
+pub fn EhFrameWriter.increase_base_address_offset(mut w: EhFrameWriter, base_delta: i32) {
+    w.set_base_address_offset(w.base_offset + base_delta)
+}
+pub fn EhFrameWriter.set_base_address_register(mut w: EhFrameWriter, dwarf_register_code: i32) {
+    v8.codegen.check(w.state == .Initialized, "eh-frame writer state")
+    w.write_byte(DW_DEF_CFA_REGISTER)
+    w.write_uleb128(dwarf_register_code.to_u32())
+    w.base_register = dwarf_register_code
+}
+pub fn EhFrameWriter.set_base_address_register_and_offset(mut w: EhFrameWriter, dwarf_register_code: i32, base_offset: i32) {
+    v8.codegen.check(w.state == .Initialized && base_offset >= 0, "eh-frame base offset")
+    w.write_byte(DW_DEF_CFA)
+    w.write_uleb128(dwarf_register_code.to_u32())
+    w.write_uleb128(base_offset.to_u32())
+    w.base_offset = base_offset
+    w.base_register = dwarf_register_code
+}
+
+/// The register is saved at `<base address> + offset`, a multiple of the data alignment factor.
+pub fn EhFrameWriter.record_register_saved_to_stack(mut w: EhFrameWriter, dwarf_register_code: i32, offset: i32) {
+    v8.codegen.check(w.state == .Initialized && offset % w.arch.data_alignment_factor == 0, "eh-frame save offset")
+    let factored = offset / w.arch.data_alignment_factor
+    if factored >= 0 {
+        v8.codegen.check(dwarf_register_code.to_u32() <= TAG_MASK, "DWARF register code")
+        w.write_byte(SAVED_REGISTER_TAG << TAG_SHIFT | dwarf_register_code.to_u8())
+        w.write_uleb128(factored.to_u32())
+    } else {
+        w.write_byte(DW_OFFSET_EXTENDED_SF)
+        w.write_uleb128(dwarf_register_code.to_u32())
+        w.write_sleb128(factored)
+    }
+}
+/// The register has the value it had in the previous frame.
+pub fn EhFrameWriter.record_register_not_modified(mut w: EhFrameWriter, dwarf_register_code: i32) {
+    v8.codegen.check(w.state == .Initialized, "eh-frame writer state")
+    w.write_byte(DW_SAME_VALUE)
+    w.write_uleb128(dwarf_register_code.to_u32())
+}
+/// The register follows the rule defined in the CIE.
+pub fn EhFrameWriter.record_register_follows_initial_rule(mut w: EhFrameWriter, dwarf_register_code: i32) {
+    v8.codegen.check(w.state == .Initialized, "eh-frame writer state")
+    if dwarf_register_code.to_u32() <= TAG_MASK {
+        w.write_byte(FOLLOW_INITIAL_RULE_TAG << TAG_SHIFT | dwarf_register_code.to_u8())
+    } else {
+        w.write_byte(DW_RESTORE_EXTENDED)
+        w.write_uleb128(dwarf_register_code.to_u32())
+    }
+}
+
+/// Fills in the sizes and appends the terminator and `.eh_frame_hdr`.
+pub fn EhFrameWriter.finish(mut w: EhFrameWriter, code_size: i32) {
+    v8.codegen.check(w.state == .Initialized, "eh-frame writer state")
+    let fde_offset = w.cie_size
+    w.write_padding_to_aligned_size(w.offset() - fde_offset - 4)
+    // The encoded size leaves out the size field itself.
+    w.patch_int32(fde_offset, (w.offset() - fde_offset - 4).to_u32())
+    let address_offset = fde_offset + PROCEDURE_ADDRESS_OFFSET_IN_FDE
+    w.patch_int32(address_offset, (-(round_up_8(code_size) + address_offset)).to_u32())
+    w.patch_int32(fde_offset + PROCEDURE_SIZE_OFFSET_IN_FDE, code_size.to_u32())
+    for _ in 0..EH_FRAME_TERMINATOR_SIZE { w.write_byte(0) }
+    w.write_eh_frame_hdr(code_size)
+    w.state = .Finalized
+}
+
+/// The finished section bytes, for `CodeDesc.unwinding_info`.
+pub fn EhFrameWriter.eh_frame(w: EhFrameWriter) -> Vec<u8> {
+    v8.codegen.check(w.state == .Finalized, "eh-frame writer not finished")
+    w.buffer.clone()
+}
+
+/// Reads the encodings above; `bytes` is passed to each call.
+@derive(Copy) pub struct EhFrameIterator { pub next: u64, pub end: u64 }
+
+pub fn EhFrameIterator.new(bytes: [u8]) -> EhFrameIterator { EhFrameIterator { next: 0, end: bytes.len() } }
+pub fn EhFrameIterator.done(it: EhFrameIterator) -> bool { it.next == it.end }
+pub fn EhFrameIterator.skip(mut it: EhFrameIterator, how_many: u32) {
+    it.next += how_many.to_u64()
+    v8.codegen.check(it.next <= it.end, "eh-frame iterator past the end")
+}
+pub fn EhFrameIterator.skip_cie(mut it: EhFrameIterator, bytes: [u8]) {
+    v8.codegen.check(it.next == 0, "eh-frame iterator not at the start")
+    it.skip(read_u32_at(bytes, 0) + 4)
+}
+pub fn EhFrameIterator.skip_to_fde_directives(mut it: EhFrameIterator, bytes: [u8]) {
+    it.skip_cie(bytes)
+    it.skip(DIRECTIVES_OFFSET_IN_FDE.to_u32())
+}
+pub fn EhFrameIterator.next_byte(mut it: EhFrameIterator, bytes: [u8]) -> u8 {
+    let value = bytes[it.next]
+    it.skip(1)
+    value
+}
+pub fn EhFrameIterator.next_u16(mut it: EhFrameIterator, bytes: [u8]) -> u16 {
+    let low = it.next_byte(bytes).to_u16()
+    low | it.next_byte(bytes).to_u16() << 8
+}
+pub fn EhFrameIterator.next_u32(mut it: EhFrameIterator, bytes: [u8]) -> u32 {
+    let value = read_u32_at(bytes, it.next)
+    it.skip(4)
+    value
+}
+pub fn EhFrameIterator.next_uleb128(mut it: EhFrameIterator, bytes: [u8]) -> u32 {
+    let result = 0u32
+    let shift = 0u32
+    while true {
+        v8.codegen.check(shift < 32, "ULEB128 too long")
+        let chunk = it.next_byte(bytes)
+        result |= (chunk & 0x7f).to_u32() << shift
+        shift += 7
+        if chunk < 128 { break }
+    }
+    result
+}
+pub fn EhFrameIterator.next_sleb128(mut it: EhFrameIterator, bytes: [u8]) -> i32 {
+    let result = 0u32
+    let shift = 0u32
+    while true {
+        v8.codegen.check(shift < 32, "SLEB128 too long")
+        let chunk = it.next_byte(bytes)
+        result |= (chunk & 0x7f).to_u32() << shift
+        shift += 7
+        if chunk < 128 {
+            if chunk & 0x40 != 0 && shift < 32 { result |= ~0u32 << shift }
+            break
+        }
+    }
+    result.to_i32()
+}
+
+/// Names a DWARF register in listings.
+pub trait DwarfRegisterNames { fn name(x: Self, code: i32) -> str }
+
+fn signed(value: i32) -> str { if value >= 0 { "+$value" } else { "$value" } }
+
+/// Listing of a finished section (V8's EhFrameDisassembler). `address` is where `bytes` start.
+pub fn disassemble_eh_frame<N: DwarfRegisterNames>(bytes: [u8], arch: EhFrameArch, names: N, address: u64) -> str {
+    let cie_size = read_u32_at(bytes, 0).to_u64() + 4
+    let out = ""
+    out.push("0x${to_hex(address)}  .eh_frame: CIE\n")
+    dump_directives(mut out, bytes, INITIAL_STATE_OFFSET_IN_CIE.to_u64(), cie_size, arch, names, address)
+    let address_offset = cie_size + PROCEDURE_ADDRESS_OFFSET_IN_FDE.to_u64()
+    let size_offset = cie_size + PROCEDURE_SIZE_OFFSET_IN_FDE.to_u64()
+    out.push("0x${to_hex(address + cie_size)}  .eh_frame: FDE\n")
+    out.push("0x${to_hex(address + address_offset)}  | procedure_offset=${read_u32_at(bytes, address_offset).to_i32()}\n")
+    out.push("0x${to_hex(address + size_offset)}  | procedure_size=${read_u32_at(bytes, size_offset)}\n")
+    let terminator = bytes.len() - (EH_FRAME_HDR_SIZE + EH_FRAME_TERMINATOR_SIZE).to_u64()
+    dump_directives(mut out, bytes, cie_size + DIRECTIVES_OFFSET_IN_FDE.to_u64(), terminator, arch, names, address)
+    out.push("0x${to_hex(address + terminator)}  .eh_frame: terminator\n")
+    out.push("0x${to_hex(address + terminator + EH_FRAME_TERMINATOR_SIZE.to_u64())}  .eh_frame_hdr\n")
+    out
+}
+
+fn dump_directives<N: DwarfRegisterNames>(
+    mut out: str, bytes: [u8], start: u64, end: u64, arch: EhFrameArch, names: N, address: u64,
+) {
+    let it = EhFrameIterator { next: start, end }
+    let pc_offset = 0i32
+    while !it.done() {
+        out.push("0x${to_hex(address + it.next)}  | ")
+        let bytecode = it.next_byte(bytes)
+        let low = (bytecode.to_u32() & TAG_MASK).to_i32()
+        let tag = bytecode >> TAG_SHIFT
+        if tag == SAVED_REGISTER_TAG {
+            let offset = it.next_uleb128(bytes).to_i32() * arch.data_alignment_factor
+            out.push("${names.name(low)} saved at base${signed(offset)}\n")
+            continue
+        }
+        if tag == FOLLOW_INITIAL_RULE_TAG { out.push("${names.name(low)} follows rule in CIE\n"); continue }
+        let delta = -1i32
+        if tag == LOCATION_TAG {
+            delta = low
+        } else if bytecode == DW_ADVANCE_LOC1 {
+            delta = it.next_byte(bytes).to_i32()
+        } else if bytecode == DW_ADVANCE_LOC2 {
+            delta = it.next_u16(bytes).to_i32()
+        } else if bytecode == DW_ADVANCE_LOC4 {
+            delta = it.next_u32(bytes).to_i32()
+        }
+        if delta >= 0 {
+            let value = delta * arch.code_alignment_factor
+            pc_offset += value
+            out.push("pc_offset=$pc_offset (delta=$value)\n")
+        } else if bytecode == DW_OFFSET_EXTENDED_SF {
+            let name = names.name(it.next_uleb128(bytes).to_i32())
+            out.push("$name saved at base${signed(it.next_sleb128(bytes) * arch.data_alignment_factor)}\n")
+        } else if bytecode == DW_DEF_CFA {
+            let name = names.name(it.next_uleb128(bytes).to_i32())
+            out.push("base_register=$name, base_offset=${it.next_uleb128(bytes)}\n")
+        } else if bytecode == DW_DEF_CFA_OFFSET {
+            out.push("base_offset=${it.next_uleb128(bytes)}\n")
+        } else if bytecode == DW_DEF_CFA_REGISTER {
+            out.push("base_register=${names.name(it.next_uleb128(bytes).to_i32())}\n")
+        } else if bytecode == DW_SAME_VALUE {
+            out.push("${names.name(it.next_uleb128(bytes).to_i32())} not modified from previous frame\n")
+        } else if bytecode == DW_NOP {
+            out.push("nop\n")
+        } else {
+            v8.codegen.fatal<()>("unknown DWARF directive")
+        }
+    }
+}
