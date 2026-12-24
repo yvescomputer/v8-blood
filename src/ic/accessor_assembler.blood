@@ -53,13 +53,14 @@ pub fn cached_element(iso: Iso, fv: Val, slot: u64, o: Val, key: Val) -> Val nee
 /// An own field that can change and holds any value or Smis
 @inline(always)
 @overflow(wrap)
-pub fn store_cached_field(iso: Iso, fv: Val, slot: u64, o: Val, v: Val) -> bool needs { Rt } {
+pub fn store_cached_field(iso: Iso, fv: Val, slot: u64, o: Val, v: Val, in_literal: bool = false) -> bool needs { Rt } {
     if o.is_smi() || fv == iso.undefined() { return false }
     let at = fv.bits + FEEDBACK_VECTOR_SIZE - 1 + slot * 8
     if ld(at) != ld(o.bits - 1) | 2 { return false }
     let h = ld(at + 8)
     let config = (h >> 32).to_u32()
-    if h & 1 != 0 || config & (H_KIND_MASK | H_LOOKUP_ON_START | H_ACCESS_CHECK) != SH_FIELD { return false }
+    let kind = config & (H_KIND_MASK | H_LOOKUP_ON_START | H_ACCESS_CHECK)
+    if h & 1 != 0 || kind != SH_FIELD && (!in_literal || kind != SH_CONST_FIELD) { return false }
     let rep = (config >> SH_REPRESENTATION_SHIFT) & 7
     if rep != REP_TAGGED && (rep != REP_SMI || v.is_heap()) { return false }
     let holder = if config & SH_FIELD_IN_OBJECT != 0 { o } else { o.f(JS_RECEIVER_PROPERTIES_OR_HASH) }
@@ -335,9 +336,28 @@ fn generic_keyed_load(iso: Iso, o: Val, m: Val, key: Val) -> Val needs { Rt } fa
         if kind == NO_ELEMENTS || is_string_wrapper_kind(kind) { return NO_VAL }
         return load_element_with_handler(iso, handler_smi(load_element_handler(kind, t == JS_ARRAY_TYPE, mode)), o, key)?
     }
-    if !is_symbol(key) && !is_internalized(key) || key_of_name(iso, key).is_element() { return NO_VAL }
-    let h = stub_cache_get(iso, ISO_LOAD_STUB_CACHE, key, m)
-    if h.is_cleared() { NO_VAL } else { load_with_handler(iso, h, o, o, key)? }
+    let name = generic_name(iso, key)
+    if name == NO_VAL { return NO_VAL }
+    let h = stub_cache_get(iso, ISO_LOAD_STUB_CACHE, name, m)
+    if !h.is_cleared() {
+        let v = load_with_handler(iso, h, o, o, name)?
+        if v != NO_VAL { return v }
+    }
+    // GenericPropertyLoad: a lookup, which leaves the stub cache as it is
+    if !is_js_object(o) || is_special_receiver_type(map_type(m)) || map_is_deprecated(m) { return NO_VAL }
+    if map_is_dictionary(m) {
+        let d = property_dictionary(iso, o)
+        let e = nd_find(iso, d, name)
+        if e != NOT_FOUND && !nd_details(d, e).is_accessor() { return nd_value(d, e) }
+    }
+    get_property(iso, o, Key { name: name, index: NO_INDEX })?
+}
+/// TryToName for a key that is neither a number nor an index: the unique name, or NO_VAL for what the generic stubs leave to the runtime
+fn generic_name(iso: Iso, key: Val) -> Val needs { Rt } {
+    if !is_name(key) { return NO_VAL }
+    if is_symbol(key) { return if symbol_private_kind(key) != 0 { NO_VAL } else { key } }
+    let k = key_of_name(iso, key)
+    if k.is_element() { NO_VAL } else { k.name }
 }
 
 // ---- stores
@@ -368,29 +388,37 @@ fn store_transition_case(iso: Iso, o: Val, t: Val, v: Val, check_cell: bool) -> 
     write_to_field(iso, o, x, v)
     true
 }
+/// The part of HandleStoreICHandlerCase that writes to a dictionary: a constant property that gets another value is not constant any more.
+fn overwrite_in_dictionary(iso: Iso, d: Val, e: u64, x: Details, v: Val, mode: u8) needs { Rt } {
+    if x.constness() == CONST && mode != STORE_OWN_IN_LITERAL && nd_value(d, e) != v { nd_set_details(d, e, x.with_constness(MUTABLE)) }
+    nd_set_value(iso, d, e, v)
+}
 /// HandleStoreICSmiHandlerCase of a field. A constant field that would change is a miss.
-fn store_field_case(iso: Iso, config: u32, o: Val, v: Val) -> bool needs { Rt } {
+/// The object of a literal is not visible to anybody yet, so its constant fields can get their values.
+fn store_field_case(iso: Iso, config: u32, o: Val, v: Val, mode: u8) -> bool needs { Rt } {
     let i = ((config >> 6) & 0x3ff).to_u64()
     let d = map_descriptors(o.map())
     let x = da_details(d, i)
     if !field_can_hold(d, i, x, v) { return false }
-    if config & H_KIND_MASK == SH_CONST_FIELD {
+    if config & H_KIND_MASK == SH_CONST_FIELD && mode != STORE_OWN_IN_LITERAL {
         let old = raw_field(iso, o, x)
         return if x.representation() == REP_DOUBLE { old.is_heap() && old.map() == iso.root(R_HEAP_NUMBER_MAP) && same_number_value(old.f64_at(HEAP_NUMBER_VALUE), number_value(v)) } else { old == v }
     }
     write_to_field(iso, o, x, v)
     true
 }
-fn store_with_smi_handler(iso: Iso, config: u32, o: Val, name: Val, v: Val, f: OnFailure) -> bool needs { Rt } fails { JsThrow } {
+fn store_with_smi_handler(iso: Iso, config: u32, o: Val, name: Val, v: Val, mode: u8, f: OnFailure) -> bool needs { Rt } fails { JsThrow } {
     match config & H_KIND_MASK {
-        SH_FIELD | SH_CONST_FIELD => store_field_case(iso, config, o, v),
+        SH_FIELD | SH_CONST_FIELD => store_field_case(iso, config, o, v, mode),
         SH_NORMAL => {
             let d = property_dictionary(iso, o)
             let e = nd_find(iso, d, name)
             if e == NOT_FOUND { return false }
             let x = nd_details(d, e)
-            if x.is_accessor() || x.is_read_only() || map_is_prototype(o.map()) { return false }
-            nd_set_value(iso, d, e, v)
+            // Class fields check the property that is there in the slow path.
+            if mode == STORE_OWN || x.is_accessor() || x.is_read_only() || map_is_prototype(o.map()) { return false }
+            if mode == STORE_OWN_IN_LITERAL && x.attributes() != NONE { return false }
+            overwrite_in_dictionary(iso, d, e, x, v, mode)
             true
         }
         SH_SLOW | SH_PROXY | SH_NATIVE_DATA_PROPERTY => {
@@ -417,12 +445,16 @@ fn store_in_cell(iso: Iso, cell: Val, v: Val) -> bool needs { Rt } {
     store_field(iso, cell, PROPERTY_CELL_VALUE, v)
     true
 }
+/// StoreICMode
+const STORE_DEFAULT: u8 = 0
+pub const STORE_OWN: u8 = 1
+pub const STORE_OWN_IN_LITERAL: u8 = 2
 /// HandleStoreICHandlerCase
-fn store_with_handler(iso: Iso, h: MaybeVal, o: Val, name: Val, v: Val, own: bool, f: OnFailure) -> bool needs { Rt } fails { JsThrow } {
-    if h.is_smi() { return store_with_smi_handler(iso, h.val().usmi().to_u32(), o, name, v, f)? }
+fn store_with_handler(iso: Iso, h: MaybeVal, o: Val, name: Val, v: Val, mode: u8, f: OnFailure) -> bool needs { Rt } fails { JsThrow } {
+    if h.is_smi() { return store_with_smi_handler(iso, h.val().usmi().to_u32(), o, name, v, mode, f)? }
     if h.is_cleared() { return false }
     if h.is_weak() {
-        if is_map(h.val()) { return store_transition_case(iso, o, h.val(), v, !own) }
+        if is_map(h.val()) { return store_transition_case(iso, o, h.val(), v, mode == STORE_DEFAULT) }
         call_setter(iso, h.val().f(ACCESSOR_PAIR_SETTER), o, name, v, f)?
         return true
     }
@@ -436,7 +468,7 @@ fn store_with_handler(iso: Iso, h: MaybeVal, o: Val, name: Val, v: Val, own: boo
         if e != NOT_FOUND {
             let x = nd_details(d, e)
             if x.is_accessor() || x.is_read_only() || map_is_prototype(o.map()) { return false }
-            nd_set_value(iso, d, e, v)
+            overwrite_in_dictionary(iso, d, e, x, v, STORE_DEFAULT)
             return true
         }
         if config & H_KIND_MASK == SH_NORMAL {
@@ -474,7 +506,7 @@ pub fn store_ic(iso: Iso, fv: Val, slot: u64, o: Val, name: Val, v: Val) needs {
         let m = map_of(iso, o)
         let h = find_handler_for_map(iso, fv, slot, m)
         if h.is_cleared() && feedback_get(fv, slot) == iso.root(R_MEGAMORPHIC_SYMBOL).strong() { h = stub_cache_get(iso, ISO_STORE_STUB_CACHE, name, m) }
-        if !h.is_cleared() && store_with_handler(iso, h, o, name, v, false, f)? { return }
+        if !h.is_cleared() && store_with_handler(iso, h, o, name, v, STORE_DEFAULT, f)? { return }
     }
     let ic = new_ic(iso, fv, slot, if f == .Throw { SLOT_SET_NAMED_STRICT } else { SLOT_SET_NAMED_SLOPPY })
     ic.store(o, name, v, f)?
@@ -490,7 +522,7 @@ pub fn store_global_ic(iso: Iso, fv: Val, slot: u64, name: Val, v: Val) needs { 
         } else if a.is_weak() {
             if store_in_cell(iso, a.val(), v) { return }
         } else if a.is_cleared() && feedback_get(fv, slot + 1) != iso.root(R_UNINITIALIZED_SYMBOL).strong() && feedback_get(fv, slot + 1) != handler_smi(SH_SLOW) {
-            if store_with_handler(iso, feedback_get(fv, slot + 1), global_object(iso), name, v, false, f)? { return }
+            if store_with_handler(iso, feedback_get(fv, slot + 1), global_object(iso), name, v, STORE_DEFAULT, f)? { return }
         }
     }
     let ic = new_ic(iso, fv, slot, if f == .Throw { SLOT_STORE_GLOBAL_STRICT } else { SLOT_STORE_GLOBAL_SLOPPY })
@@ -498,12 +530,12 @@ pub fn store_global_ic(iso: Iso, fv: Val, slot: u64, name: Val, v: Val) needs { 
 }
 /// DefineNamedOwnIC
 @inline(never)
-pub fn define_named_own_ic(iso: Iso, fv: Val, slot: u64, o: Val, name: Val, v: Val) needs { Rt } fails { JsThrow } {
+pub fn define_named_own_ic(iso: Iso, fv: Val, slot: u64, o: Val, name: Val, v: Val, mode: u8) needs { Rt } fails { JsThrow } {
     if fv != iso.undefined() {
         let m = map_of(iso, o)
         let h = find_handler_for_map(iso, fv, slot, m)
         if h.is_cleared() && feedback_get(fv, slot) == iso.root(R_MEGAMORPHIC_SYMBOL).strong() { h = stub_cache_get(iso, ISO_DEFINE_OWN_STUB_CACHE, name, m) }
-        if !h.is_cleared() && h != handler_smi(SH_SLOW) && store_with_handler(iso, h, o, name, v, true, .Throw)? { return }
+        if !h.is_cleared() && h != handler_smi(SH_SLOW) && store_with_handler(iso, h, o, name, v, mode, .Throw)? { return }
     }
     let ic = new_ic(iso, fv, slot, SLOT_DEFINE_NAMED_OWN)
     ic.store(o, name, v, .Throw)?
@@ -600,7 +632,7 @@ pub fn keyed_store_ic(iso: Iso, fv: Val, slot: u64, o: Val, key: Val, v: Val) ne
                 if store_element_with_handler(iso, h, o, key, v, f)? { return }
             } else if a.bits == key.bits && key.is_heap() && feedback_get(fv, slot + 1).is_strong() {
                 h = handler_in_array(feedback_get(fv, slot + 1).val(), m)
-                if !h.is_cleared() && store_with_handler(iso, h, o, key, v, false, f)? { return }
+                if !h.is_cleared() && store_with_handler(iso, h, o, key, v, STORE_DEFAULT, f)? { return }
             }
         }
     }
@@ -620,9 +652,25 @@ fn generic_keyed_store(iso: Iso, o: Val, m: Val, key: Val, v: Val, f: OnFailure)
         if element_entry(iso, o, key.usmi()) == NOT_FOUND { return false }
         return store_fast_element(iso, SH_ELEMENT | (STORE_HANDLE_COW << 6) | (if js_array { SH_IS_JS_ARRAY } else { 0 }) | (kind.to_u32() << SH_ELEMENTS_KIND_SHIFT), o, key, v)?
     }
-    if !is_name(key) || !is_symbol(key) && !is_internalized(key) || key_of_name(iso, key).is_element() { return false }
-    let h = stub_cache_get(iso, ISO_STORE_STUB_CACHE, key, m)
-    !h.is_cleared() && store_with_handler(iso, h, o, key, v, false, f)?
+    let name = generic_name(iso, key)
+    if name == NO_VAL { return false }
+    let h = stub_cache_get(iso, ISO_STORE_STUB_CACHE, name, m)
+    if !h.is_cleared() && store_with_handler(iso, h, o, name, v, STORE_DEFAULT, f)? { return true }
+    // EmitGenericPropertyStore
+    if is_special_receiver_type(map_type(m)) || map_is_deprecated(m) || map_is_prototype(m) { return false }
+    if map_is_dictionary(m) {
+        let d = property_dictionary(iso, o)
+        let e = nd_find(iso, d, name)
+        if e != NOT_FOUND {
+            let x = nd_details(d, e)
+            if !x.is_accessor() && !x.is_read_only() {
+                overwrite_in_dictionary(iso, d, e, x, v, STORE_DEFAULT)
+                return true
+            }
+        }
+    }
+    let _ = set_keyed_property(iso, o, Key { name: name, index: NO_INDEX }, v, f)?
+    true
 }
 /// StoreInArrayLiteralIC
 @inline(never)
@@ -640,7 +688,7 @@ pub fn define_keyed_own_ic(iso: Iso, fv: Val, slot: u64, o: Val, key: Val, v: Va
     if flags & 1 != 0 { set_function_name(iso, v, to_property_key(iso, key)?, iso.root(R_EMPTY_STRING))? }
     if fv != iso.undefined() && o.is_heap() && feedback_get(fv, slot).bits == key.bits && key.is_heap() && feedback_get(fv, slot + 1).is_strong() {
         let h = handler_in_array(feedback_get(fv, slot + 1).val(), o.map())
-        if !h.is_cleared() && h != handler_smi(SH_SLOW) && store_with_handler(iso, h, o, key, v, true, .Throw)? { return }
+        if !h.is_cleared() && h != handler_smi(SH_SLOW) && store_with_handler(iso, h, o, key, v, STORE_OWN, .Throw)? { return }
     }
     let ic = new_ic(iso, fv, slot, SLOT_DEFINE_KEYED_OWN)
     ic.define_keyed_own(o, key, v)?
