@@ -13,6 +13,11 @@ priv fn stack_visitor(stack: u64, visitor: u64, sp: u64) {
 }
 
 priv extern service VisitorAddr { @c_symbol("v8b_test_stack_visitor") fn addr() -> std.ffi.CFn<u64> }
+/// Calls into the stubs; the first argument is the stub's address.
+priv extern service StackStubCalls {
+    @indirect fn push_and_iterate(entry: u64, stack: u64, visitor: u64, callback: u64)
+    @indirect fn stack_pointer(entry: u64) -> u64
+}
 priv extern service Harness { @indirect fn run(fp: u64, target: u64, a: u64, b: u64, c: u64) -> u64 }
 
 /// Loads known values into the callee-saved registers, calls target(a, b, c), restores them.
@@ -32,7 +37,7 @@ priv fn harness_code() -> Vec<u8> {
         0x41, 0xbf, 0x66, 0, 0, 0, // mov r15d, 0x66
         0xff, 0xd0, // call rax
         0x48, 0x89, 0xe1, // mov rcx, rsp
-        0x48, 0x29, 0xc8, // sub rax, rcx  (0 when spill returned our own sp)
+        0x48, 0x29, 0xc8, // sub rax, rcx  (0 when the target returned our own sp)
         0x48, 0x83, 0xc4, 0x08, // add rsp, 8
         0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5b, 0x5d, 0xc3,
     ]
@@ -40,24 +45,24 @@ priv fn harness_code() -> Vec<u8> {
 
 test "stack stubs expose every callee-saved register and the stack pointer" {
     if false { stack_visitor(0, 0, 0) }
-    provide { std.Unsafe } { provide { v8.codegen.CodeVm, StackStubCalls, VisitorAddr, Harness } {
+    provide { std.Unsafe } { provide { v8.Sys, StackStubCalls, VisitorAddr, Harness } {
         let r = v8.codegen.CodeRange.reserve(0x1_0000, 0)?
         defer r.release()
-        let stubs = StackStubs.install(r)?
+        let push_and_iterate = r.install(push_and_iterate_code())?
+        let stack_pointer = r.install(stack_pointer_code())?
         let run = r.install(harness_code())?
-        let page = v8.codegen.CodeVm.mmap(0, 4096, 3, 0x22, -1, 0)
+        let page = v8.Sys.mmap(0, 4096, 3, 0x22, -1, 0)
         let words = std.ffi.Ptr.from_raw<u64>(page)
-        // spill returns the caller's sp, so the harness's difference is 0.
-        assert Harness.run(run, stubs.spill, page, 0, 0) == 0
-        assert [words.read_at(i) for i in 0..6] == [0x11, 0x22, 0x33, 0x44, 0x55, 0x66]
-        let _ = Harness.run(run, stubs.push_and_iterate, page, 0x77, VisitorAddr.addr().raw())
+        // It returns the caller's sp, so the harness's difference is 0.
+        assert Harness.run(run, stack_pointer, 0, 0, 0) == 0
+        let _ = Harness.run(run, push_and_iterate, page, 0x77, VisitorAddr.addr().raw())
         assert words.read_at(0) == 0x77 && words.read_at(1) % 16 == 0
         assert [words.read_at(i) for i in 2..9] == [0x66, 0x55, 0x44, 0x33, 0x11, 0xcdcdcd, 0x22]
         assert r.find_start(words.read_at(9)) == run
         // Called straight from Blood: sp is an address in this thread's stack, above the callback's frame.
-        StackStubCalls.push_and_iterate(stubs.push_and_iterate, page, 5, VisitorAddr.addr().raw())
-        let sp = StackStubCalls.spill(stubs.spill, page + 256)
+        StackStubCalls.push_and_iterate(push_and_iterate, page, 5, VisitorAddr.addr().raw())
+        let sp = StackStubCalls.stack_pointer(stack_pointer)
         assert words.read_at(0) == 5 && words.read_at(1) < sp && sp - words.read_at(1) < 4096
-        let _ = v8.codegen.CodeVm.munmap(page, 4096)
+        let _ = v8.Sys.munmap(page, 4096)
     } }
 }

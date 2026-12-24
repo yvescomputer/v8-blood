@@ -124,26 +124,15 @@ pub fn set_builtin_entry(iso: Iso, index: u64, code: u64) needs { Rt } {
 @overflow(wrap)
 pub fn builtin_entry(iso: Iso, index: u64) -> u64 needs { std.Unsafe } { iso.g(ISO_BUILTINS + index * 8) }
 
-// push rbx, rbp, r12..r15; sub rsp, 8; mov rax, rdi; mov rdi, rsp; call rax; add rsp, 8; pop ...; ret
-// The codegen branch has the same stub (V8 src/heap/base/asm/x64/push_registers_asm.cc); this one is a minimal copy.
-const PUSH_REGISTERS_STUB: [u8; 37] = [
-    0x53, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xec, 0x08, 0x48, 0x89, 0xf8, 0x48, 0x89, 0xe7,
-    0xff, 0xd0, 0x48, 0x83, 0xc4, 0x08, 0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5d, 0x5b, 0xc3,
-]
-// lea rax, [rsp+8]; ret
-const GET_SP_STUB: [u8; 6] = [0x48, 0x8d, 0x44, 0x24, 0x08, 0xc3]
+/// The page of stubs has `push_and_iterate` at its start and `stack_pointer` here.
 const GET_SP_OFFSET: u64 = 64
 
 /// Isolate::New up to the empty heap: no roots yet. `new_isolate` in src/heap/setup.blood calls this and then fills the heap.
 pub fn allocate_isolate_block() -> Iso needs { Rt } {
     let iso = Iso { addr: page_map(ISO_SIZE) }
     let stubs = page_map(4096)
-    let push: Vec<u8> = Vec.with_capacity(64)
-    for i in 0..37 { push.push(PUSH_REGISTERS_STUB[i]) }
-    let sp: Vec<u8> = Vec.with_capacity(8)
-    for i in 0..6 { sp.push(GET_SP_STUB[i]) }
-    let _ = Sys.install(stubs, push)
-    let _ = Sys.install(stubs + GET_SP_OFFSET, sp)
+    let _ = Sys.install(stubs, v8.codegen.x64.push_and_iterate_code())
+    let _ = Sys.install(stubs + GET_SP_OFFSET, v8.codegen.x64.stack_pointer_code())
     let _ = Sys.mprotect(stubs, 4096, 5)
     iso.s(ISO_STUBS, stubs)
     iso.s(ISO_GC_ENTRY, Sys.gc_entry_address().raw())
@@ -235,18 +224,14 @@ pub fn native_context(iso: Iso) -> Val needs { std.Unsafe } {
     context_native_context(iso.root(R_CURRENT_CONTEXT))
 }
 
-/// xorshift128+, as base::RandomNumberGenerator.
-@overflow(wrap)
+/// base::RandomNumberGenerator::XorShift128 on the isolate's state.
 pub fn next_random(iso: Iso) -> u64 needs { std.Unsafe } {
-    let s1 = iso.g(ISO_RNG0)
-    let s0 = iso.g(ISO_RNG1)
-    iso.s(ISO_RNG0, s0)
-    s1 = s1 ^ (s1 << 23)
-    s1 = s1 ^ (s1 >> 17)
-    s1 = s1 ^ s0
-    s1 = s1 ^ (s0 >> 26)
-    iso.s(ISO_RNG1, s1)
-    s0 + s1
+    let state0 = iso.g(ISO_RNG0)
+    let state1 = iso.g(ISO_RNG1)
+    let r = v8.base.utils.xor_shift128(mut state0, mut state1)
+    iso.s(ISO_RNG0, state0)
+    iso.s(ISO_RNG1, state1)
+    r
 }
 
 /// Isolate::GenerateIdentityHash: a random hash in 1..=mask.

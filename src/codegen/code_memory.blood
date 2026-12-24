@@ -11,16 +11,6 @@
 /// One bit in each bitmap stands for one 64-byte granule (V8's kCodeAlignment on x64).
 namespace v8.codegen
 
-/// The memory calls the code range makes.
-pub extern service CodeVm {
-    fn mmap(addr: u64, len: u64, prot: i32, flags: i32, fd: i32, off: i64) -> u64 = "mmap"
-    fn munmap(addr: u64, len: u64) -> i32 = "munmap"
-    fn mprotect(addr: u64, len: u64, prot: i32) -> i32 = "mprotect"
-    fn copy_in(dst: u64, @ptr src: [u8], len: u64) -> u64 = "memmove"
-    fn copy_out(@ptr mut dst: [u8], src: u64, len: u64) -> u64 = "memmove"
-    fn fill(dst: u64, byte: i32, len: u64) -> u64 = "memset"
-}
-
 pub const CODE_GRANULE: u64 = 64
 pub const CODE_PAGE: u64 = 4096
 /// V8's kMaximalCodeRangeSize on x64 without external code space (128 MiB): any two addresses are within rel32.
@@ -59,17 +49,17 @@ pub struct CodeRange { pub addr: u64 }
 
 /// Reserves `size` bytes of address space for code (rounded up to a page), near `hint` when the
 /// kernel can (0: anywhere). Nothing is executable yet.
-pub fn CodeRange.reserve(size: u64, hint: u64) -> CodeRange needs { CodeVm, std.Unsafe } fails { CodeSpaceExhausted } {
+pub fn CodeRange.reserve(size: u64, hint: u64) -> CodeRange needs { v8.Rt } fails { CodeSpaceExhausted } {
     let room = round_up(size, CODE_PAGE)
     if room == 0 || room > MAX_CODE_RANGE_SIZE { fail CodeSpaceExhausted { requested: size } }
     // One bit per granule, in whole words.
     let bitmap = round_up(room / CODE_GRANULE / 8, 8)
     let head = round_up(64 + bitmap * 2, CODE_PAGE)
     let total = head + CODE_PAGE + room
-    let at = CodeVm.mmap(hint, total, PROT_NONE, MAP_FLAGS, -1, 0)
+    let at = v8.Sys.mmap(hint, total, PROT_NONE, MAP_FLAGS, -1, 0)
     if at == MAP_FAILED { fail CodeSpaceExhausted { requested: size } }
-    if CodeVm.mprotect(at, head, PROT_RW) != 0 {
-        let _ = CodeVm.munmap(at, total)
+    if v8.Sys.mprotect(at, head, PROT_RW) != 0 {
+        let _ = v8.Sys.munmap(at, total)
         fail CodeSpaceExhausted { requested: size }
     }
     cr_store(at + CB_TOTAL, total)
@@ -80,8 +70,8 @@ pub fn CodeRange.reserve(size: u64, hint: u64) -> CodeRange needs { CodeVm, std.
 }
 
 /// Unmaps everything. No code in the range may be on any stack.
-pub fn CodeRange.release(r: CodeRange) needs { CodeVm, std.Unsafe } {
-    assert CodeVm.munmap(r.addr, cr_load(r.addr + CB_TOTAL)) == 0
+pub fn CodeRange.release(r: CodeRange) needs { v8.Rt } {
+    assert v8.Sys.munmap(r.addr, cr_load(r.addr + CB_TOTAL)) == 0
 }
 
 /// First address of the code region.
@@ -136,7 +126,7 @@ priv fn find_run(r: CodeRange, from: u64, to: u64, count: u64) -> u64 needs { st
 }
 
 /// Reserves `len` bytes of the region, 64-byte aligned. The bytes are not writable: fill them with `write`.
-pub fn CodeRange.allocate(r: CodeRange, len: u64) -> u64 needs { CodeVm, std.Unsafe } fails { CodeSpaceExhausted } {
+pub fn CodeRange.allocate(r: CodeRange, len: u64) -> u64 needs { v8.Rt } fails { CodeSpaceExhausted } {
     let count = std.num.max(round_up(len, CODE_GRANULE) / CODE_GRANULE, 1)
     let total = r.size() / CODE_GRANULE
     let cursor = cr_load(r.addr + CB_CURSOR)
@@ -155,9 +145,9 @@ pub fn CodeRange.allocate(r: CodeRange, len: u64) -> u64 needs { CodeVm, std.Uns
     if end > committed {
         // Fresh pages: fill with int3 (V8 zaps free code space with 0xcc), then make them executable.
         let from = r.base() + committed
-        assert CodeVm.mprotect(from, end - committed, PROT_RW) == 0
-        let _ = CodeVm.fill(from, 0xcc, end - committed)
-        assert CodeVm.mprotect(from, end - committed, PROT_RX) == 0
+        assert v8.Sys.mprotect(from, end - committed, PROT_RW) == 0
+        let _ = v8.Sys.fill(from, 0xcc, end - committed)
+        assert v8.Sys.mprotect(from, end - committed, PROT_RX) == 0
         cr_store(r.addr + CB_COMMITTED, end)
     }
     r.base() + at * CODE_GRANULE
@@ -194,7 +184,7 @@ pub fn CodeRange.find_start(r: CodeRange, pc: u64) -> u64 needs { std.Unsafe } {
 }
 
 /// Gives an allocation back and overwrites it with int3, so a stale jump traps.
-pub fn CodeRange.free(r: CodeRange, start: u64) needs { CodeVm, std.Unsafe } {
+pub fn CodeRange.free(r: CodeRange, start: u64) needs { v8.Rt } {
     let g = r.granule_of_start(start)
     let len = r.allocation_size(start)
     let sw = start_word(r, g / 64)
@@ -203,9 +193,9 @@ pub fn CodeRange.free(r: CodeRange, start: u64) needs { CodeVm, std.Unsafe } {
     cr_store(r.addr + CB_USED_BYTES, r.used_bytes() - len)
     if g < cr_load(r.addr + CB_CURSOR) { cr_store(r.addr + CB_CURSOR, g) }
     let (page, span) = page_span(start, len)
-    assert CodeVm.mprotect(page, span, PROT_RW) == 0
-    let _ = CodeVm.fill(start, 0xcc, len)
-    assert CodeVm.mprotect(page, span, PROT_RX) == 0
+    assert v8.Sys.mprotect(page, span, PROT_RW) == 0
+    let _ = v8.Sys.fill(start, 0xcc, len)
+    assert v8.Sys.mprotect(page, span, PROT_RX) == 0
 }
 
 priv fn page_span(at: u64, len: u64) -> (u64, u64) {
@@ -215,26 +205,26 @@ priv fn page_span(at: u64, len: u64) -> (u64, u64) {
 
 /// Copies `code` to `at` inside the region: maps the touched pages RW, copies, flips them back to RX.
 /// x64 keeps instruction fetch coherent with stores (V8's CpuFeatures::FlushICache is empty there).
-pub fn CodeRange.write(r: CodeRange, at: u64, code: [u8]) needs { CodeVm, std.Unsafe } {
+pub fn CodeRange.write(r: CodeRange, at: u64, code: [u8]) needs { v8.Rt } {
     if code.len() == 0 { return }
     assert r.contains(at) && r.contains(at + code.len() - 1)
     let (page, span) = page_span(at, code.len())
-    assert CodeVm.mprotect(page, span, PROT_RW) == 0
-    let _ = CodeVm.copy_in(at, code, code.len())
-    assert CodeVm.mprotect(page, span, PROT_RX) == 0
+    assert v8.Sys.mprotect(page, span, PROT_RW) == 0
+    let _ = v8.Sys.install(at, code)
+    assert v8.Sys.mprotect(page, span, PROT_RX) == 0
 }
 
 /// Copies `len` bytes of installed code out, for the disassembler and for re-relocation.
-pub fn CodeRange.read(r: CodeRange, at: u64, len: u64) -> Vec<u8> needs { CodeVm, std.Unsafe } {
+pub fn CodeRange.read(r: CodeRange, at: u64, len: u64) -> Vec<u8> needs { v8.Rt } {
     if len == 0 { return [] }
     assert r.contains(at) && r.contains(at + len - 1)
     let out = Vec.filled<u8>(len, 0)
-    let _ = CodeVm.copy_out(mut out.items.slice_mut(0, len), at, len)
+    let _ = v8.Sys.copy_out(mut out.items.slice_mut(0, len), at, len)
     out
 }
 
 /// Allocates and writes in one step; returns the entry address.
-pub fn CodeRange.install(r: CodeRange, code: [u8]) -> u64 needs { CodeVm, std.Unsafe } fails { CodeSpaceExhausted } {
+pub fn CodeRange.install(r: CodeRange, code: [u8]) -> u64 needs { v8.Rt } fails { CodeSpaceExhausted } {
     let at = r.allocate(code.len())?
     r.write(at, code)
     at
