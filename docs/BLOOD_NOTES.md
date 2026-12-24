@@ -51,6 +51,10 @@ What the stages so far ran into, with the way around it.
 
 ## Closures
 - A closure is a literal at a call. A stored callback is a field of type `fn(..)` holding a `priv fn`; copy it to a local before calling it.
+- A closure without captures at an `extern service` parameter becomes a C function, and an identity `@c_fn` gives its address back: `Sys.entry` and
+  `Sys.runtime_entry` make the entries of builtins like that. The body may use `Sys` and `std.Unsafe`, not `fails`.
+- A callback type that must not let its argument escape is `|[u8]| -> T from {}`.
+- Two closures of one call cannot both use `mut p`: move the code into a function that owns `p`.
 
 ## Effects and errors
 - `needs` comes before `fails`. `try` on a function that cannot fail is an error.
@@ -66,12 +70,16 @@ What the stages so far ran into, with the way around it.
 - `Vec.pop` fails with `NotFound`. There is no `while let`: `while expr is .Some(x)`. A search loop is `for .. { break x } else { y }`.
 
 ## Raw memory and the collector
-- There is no public way to see raw memory as a slice, so code over heap memory cannot share functions that take slices.
+- There is no public function that makes a slice from an address. `src/base/views.blood` has the way around: an `@indirect` service operation whose closure
+  parameter takes a slice is called by C with a pointer and a length, and the "C" is a `@c_fn` that passes on the address it got.
+- Two views of which one is `mut`: make the mutable one innermost, or the closure in between captures it (`view_escapes`).
 - The conservative scan sees the stack and registers. Values in a Blood `Vec` are invisible to it: use `RootList` or the register stack.
 - A stack overflow is a plain SIGSEGV, and `std` cannot tell how much stack is left. Count the depth, use an explicit stack, or ask `v8.current_sp`.
 
 ## Tests and debugging
 - `assert` takes no message, and `std.test.assert_eq` prints only the label.
+- A pure function cannot write to stderr (any I/O needs a capability), so `v8.base.fatal` and `check` say nothing in a release build. `--symbols` gives the
+  trap a backtrace with names, and `blood test --dev` prints the message. The runtime's `v8.fatal` has `Sys` and always writes its message.
 - `dbg(x)` moves a read parameter (`dbg(x.clone())`), prints only with `--show-output`, and is removed from release builds.
 
 ## Speed

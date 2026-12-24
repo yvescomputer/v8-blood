@@ -102,6 +102,14 @@ Behaviour that is left out or done elsewhere:
   runtime call statistics are left out. Use counters are in `Parser.use_counts`.
 - The AST and scope printers print ids where V8 prints addresses, and can leave those out so that two parses can be compared.
 
+## Execution, builtins and flags
+- Frames are on the isolate's own register stack, with V8's order of slots; the return address is a small number, since the callers are Blood code.
+- `BuiltinArguments` are read from the frame. Builtins are found by the address of their entry (`builtin_id`), not by V8's numbers; `Builtin::kIllegal` is 0.
+- `Runtime::FunctionForId` is a table of C entries of one signature `(iso, arguments, count)`.
+- Flags belong to an isolate, not to the process, and are not frozen. There is no `--help`, no flag hash, no `ResolveContradictionsWhenFuzzing` and no check of
+  `DEFINE_REQUIREMENT`. `--stack-size` limits the native stack only. Values are those of a release build for x64 on Linux.
+- The bytecode decoder prints a constant that is not a string or a number as `<TYPE>`.
+
 ## RegExp
 Representation:
 - Parse trees, nodes, range lists, alternatives and traces live in arenas (`Zone`, `Compiler`) and are addressed by u32 ids;
@@ -192,11 +200,15 @@ information, no CET landing pads (`endbr64` emits nothing). Macros that exist on
 
 ## Between the parts
 - One service, `v8.Sys`, has the memory calls of the heap and of the code range. One, `v8.base.logging`, has fatal errors and checks.
-  `dbg` prints nothing in a release build, so a fatal error or an `unimplemented` trap there ends the process without its message.
+  `dbg` prints nothing in a release build, so a failed `v8.base.check` or `fatal` of the heap-free code ends the process there without its message: those
+  functions are pure, and Blood lets only a function that declares it write to a file. The runtime's `v8.fatal` and `unimplemented` write theirs.
 - The heap's string hash reads raw memory (`rapidhash_memory`), because Blood has no slices over it. `v8.strings` has the same function
   for slices, and a test compares the two.
 - The collector and `current_sp` run the stubs of `src/codegen/x64/stack_stub.blood`, V8's `PushAllRegistersAndIterateStack` and a stub that
   returns the stack pointer.
 - The defaults of `HeapLayout`, `IsolateLayout` and `RootLayout` repeat numbers of the runtime. `macro_assembler_layout_tests.blood` compares them.
-- Not connected yet: the heap does not allocate code objects from a `CodeRange`, the front end's strings, scopes and literals do not become
-  heap objects, and the regexp engine has no `JSRegExp`.
+- Not connected yet: the heap does not allocate code objects from a `CodeRange`, the front end's scopes and literals do not become
+  heap objects (strings and BigInts do), and the regexp engine has no `JSRegExp`.
+- The parser's strings are internalized when they are first asked for, not all at once after the parse.
+- Every BigInt operation has a `Processor` of its own, so the cached inverse of a divisor (`CachedMod`) does not last from one `%` to the next, and
+  long operations are not interrupted.
