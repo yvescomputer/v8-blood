@@ -1,0 +1,104 @@
+/// Map, Set, WeakMap and WeakSet objects, and iterators over the first two.
+/// Port of V8 src/objects/js-collection.{h,tq}, src/objects/js-collection-inl.h and of JSSet, JSMap and JSWeakCollection in src/objects/objects.cc
+namespace v8
+
+pub fn is_js_weak_collection(v: Val) -> bool needs { std.Unsafe } { has_type(v, JS_WEAK_MAP_TYPE) || has_type(v, JS_WEAK_SET_TYPE) }
+/// JSCollection::table and JSWeakCollection::table
+pub fn collection_table(c: Val) -> Val needs { std.Unsafe } { c.f(JS_COLLECTION_TABLE) }
+
+/// JSMap::Initialize, JSSet::Initialize, JSWeakCollection::Initialize: an empty table for a new object.
+pub fn init_collection(iso: Iso, c: Val) needs { Rt } {
+    let table = match instance_type(c) {
+        JS_MAP_TYPE => new_ordered_hash_map(iso),
+        JS_SET_TYPE => new_ordered_hash_set(iso),
+        JS_WEAK_MAP_TYPE | JS_WEAK_SET_TYPE => new_ephemeron_table(iso, 0),
+        _ => fatal<Val>("not a collection: ${instance_type_name(instance_type(c))}"),
+    }
+    store_field(iso, c, JS_COLLECTION_TABLE, table)
+}
+/// CollectionsBuiltinsAssembler::NormalizeNumberKey: -0 is stored as 0.
+pub fn collection_key(iso: Iso, key: Val) -> Val needs { Rt } { if has_type(key, HEAP_NUMBER_TYPE) && number_value(key) == 0.0 { SMI_ZERO } else { key } }
+
+/// Map.prototype.set, after its receiver check
+pub fn js_map_set(iso: Iso, m: Val, key: Val, v: Val) needs { Rt } fails { JsThrow } { store_field(iso, m, JS_COLLECTION_TABLE, ordered_map_put(iso, collection_table(m), collection_key(iso, key), v)?) }
+/// Map.prototype.get: undefined if there is no such key.
+pub fn js_map_get(iso: Iso, m: Val, key: Val) -> Val needs { Rt } {
+    let t = collection_table(m)
+    let e = ordered_map_find(iso, t, collection_key(iso, key))
+    if e == NOT_FOUND { iso.undefined() } else { ordered_map_value(t, e) }
+}
+/// Set.prototype.add
+pub fn js_set_add(iso: Iso, s: Val, key: Val) needs { Rt } fails { JsThrow } { store_field(iso, s, JS_COLLECTION_TABLE, ordered_set_add(iso, collection_table(s), collection_key(iso, key))?) }
+/// Map.prototype.has and Set.prototype.has
+pub fn js_collection_has(iso: Iso, c: Val, key: Val) -> bool needs { Rt } {
+    let k = collection_key(iso, key)
+    if has_type(c, JS_MAP_TYPE) { ordered_map_find(iso, collection_table(c), k) != NOT_FOUND } else { ordered_set_has(iso, collection_table(c), k) }
+}
+/// Map.prototype.delete and Set.prototype.delete
+pub fn js_collection_delete(iso: Iso, c: Val, key: Val) -> bool needs { Rt } {
+    let t = collection_table(c)
+    if !oht_delete(iso, t, collection_key(iso, key)) { return false }
+    store_field(iso, c, JS_COLLECTION_TABLE, oht_shrink(iso, t))
+    true
+}
+/// JSMap::Clear and JSSet::Clear
+pub fn js_collection_clear(iso: Iso, c: Val) needs { Rt } { store_field(iso, c, JS_COLLECTION_TABLE, oht_clear(iso, collection_table(c))) }
+/// The number of entries of a Map or Set
+pub fn js_collection_size(c: Val) -> u64 needs { std.Unsafe } { oht_len(collection_table(c)) }
+
+/// Factory::NewJSMapIterator and Factory::NewJSSetIterator. `m` is one of the maps for iterators in the native context.
+pub fn new_collection_iterator(iso: Iso, m: Val, table: Val, index: u64) -> Val needs { Rt } {
+    let it = new_js_object_from_map(iso, m)
+    store_field(iso, it, JS_COLLECTION_ITERATOR_TABLE, table)
+    store_init(it, JS_COLLECTION_ITERATOR_INDEX, smi_u(index))
+    it
+}
+
+/// CanBeHeldWeakly: objects and symbols that are not registered.
+pub fn can_be_held_weakly(v: Val) -> bool needs { std.Unsafe } {
+    // V8 has shared structs here, which are not ported.
+    is_js_receiver(v) || (has_type(v, SYMBOL_TYPE) && v.u32_at(SYMBOL_FLAGS) & SYMBOL_IS_IN_PUBLIC_TABLE == 0)
+}
+/// JSWeakCollection::Set. The caller has checked the key with `can_be_held_weakly`.
+pub fn weak_collection_set(iso: Iso, c: Val, key: Val, v: Val) needs { Rt } {
+    let old = collection_table(c)
+    replace_weak_table(iso, c, old, object_table_put(iso, old, key, v))
+}
+/// JSWeakCollection::Delete
+pub fn weak_collection_delete(iso: Iso, c: Val, key: Val) -> bool needs { Rt } {
+    let old = collection_table(c)
+    let r = object_table_remove(iso, old, key)
+    replace_weak_table(iso, c, old, r.table)
+    r.was_present
+}
+/// The value of a key in a WeakMap (or whether it is in a WeakSet), or the hole.
+pub fn weak_collection_get(iso: Iso, c: Val, key: Val) -> Val needs { Rt } { object_table_lookup(iso, collection_table(c), key) }
+/// V8 fills the old table with holes, because it did not record slots for its elements. Here it only frees the entries earlier.
+fn replace_weak_table(iso: Iso, c: Val, old: Val, new: Val) needs { Rt } {
+    if old == new { return }
+    store_field(iso, c, JS_COLLECTION_TABLE, new)
+    for e in 0..hash_table_capacity(old) {
+        let i = ht_index(SHAPE_PAIRS, e)
+        fa_init(old, i, iso.the_hole())
+        fa_init(old, i + 1, iso.the_hole())
+    }
+}
+/// JSWeakCollection::GetEntries: an array of keys, for a WeakMap of keys and values. `max` 0 means all.
+pub fn weak_collection_entries(iso: Iso, c: Val, max: u64) -> Val needs { Rt } {
+    let width: u64 = if has_type(c, JS_WEAK_MAP_TYPE) { 2 } else { 1 }
+    let n = ht_nof(collection_table(c))
+    let wanted = if max == 0 || max > n { n } else { max }
+    let entries = new_fixed_array(iso, wanted * width)
+    // The allocation may have dropped entries.
+    let table = collection_table(c)
+    let count: u64 = 0
+    for e in 0..hash_table_capacity(table) {
+        if count == wanted { break }
+        let key = ht_key(table, SHAPE_PAIRS, e)
+        if key == iso.undefined() || key == iso.the_hole() { continue }
+        fa_set(iso, entries, count * width, key)
+        if width == 2 { fa_set(iso, entries, count * width + 1, fa_get(table, ht_index(SHAPE_PAIRS, e) + 1)) }
+        count += 1
+    }
+    new_js_array_with_elements(iso, entries, PACKED_ELEMENTS, count * width)
+}
