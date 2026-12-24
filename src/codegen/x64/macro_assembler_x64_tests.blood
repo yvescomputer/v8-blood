@@ -1,0 +1,785 @@
+/// Port of V8 test/unittests/assembler/macro-assembler-x64-unittest.cc (Smis, operands, checks, conversions) and of the
+/// FMA tests of test/unittests/assembler/assembler-x64-unittest.cc
+///
+/// The tests of the SIMD macros are in `macro_assembler_simd_tests.blood`.
+namespace v8.codegen.x64
+
+fn smi(value: i32) -> v8.codegen.Smi { v8.codegen.Smi.of(value) }
+const SMI_MIN: i32 = -2147483647 - 1
+const SMI_MAX: i32 = 2147483647
+
+/// Jumps to `exit` when the registers differ.
+fn expect_equal(mut a: Assembler, x: Register, y: Register, exit: v8.codegen.Label) {
+    a.cmpq(x, y)
+    a.j(not_equal, exit)
+}
+/// Finishes a test whose code leaves its step number in rax when it jumps to `exit`.
+fn finish_steps(r: v8.codegen.CodeRange, mut a: Assembler, exit: v8.codegen.Label) -> u64 needs { v8.codegen.CodeVm, std.Unsafe, Generated } fails { v8.codegen.CodeSpaceExhausted } {
+    a.xorq(rax, rax)
+    a.bind(exit)
+    a.ret(0)
+    Generated.call0(install(r, mut a)?)
+}
+
+test "macro assembler x64: Smi" {
+    for number in [0i64, 1, -1, 127, 128, -128, -129, 255, 256, -256, -257, 2147483647, 2147483648, -2147483648, -2147483649] {
+        if number < -2147483648 || number > 2147483647 { continue }
+        let s = smi(number.to_i32())
+        assert s.word() == number * 0x1_0000_0000
+        assert s.word() >> 32 == number
+    }
+}
+
+test "macro assembler x64: SmiMove" {
+    provide { std.Unsafe } { provide { v8.codegen.CodeVm, Generated } {
+        let r = v8.codegen.CodeRange.reserve(0x1_0000, 0)?
+        defer r.release()
+        let a = new_assembler()
+        let exit = a.new_label()
+        let id = 0i32
+        for value in [0i32, 127, 128, 255, 256, 0xfffe, 0xffff, 0x10000, SMI_MAX, -1, -128, -129, -256, -257, -0xfffe, -0xffff, -0x10000, SMI_MIN] {
+            id += 1
+            a.movl(rax, imm(id))
+            a.Move_smi(rcx, smi(value))
+            a.Move_int(rdx, smi(value).word())
+            expect_equal(mut a, rcx, rdx, exit)
+            a.movq(rdx, imm(value))
+            a.shlq(rdx, imm(32))
+            expect_equal(mut a, rcx, rdx, exit)
+            // Pushed without a register, and stored to memory.
+            a.Push_smi(smi(value))
+            a.popq(r8)
+            expect_equal(mut a, rcx, r8, exit)
+            a.pushq(imm(0))
+            a.Move_smi(mem(rsp, 0), smi(value))
+            a.popq(r8)
+            expect_equal(mut a, rcx, r8, exit)
+        }
+        assert finish_steps(r, mut a, exit)? == 0
+    } }
+}
+
+test "macro assembler x64: SmiCompare" {
+    provide { std.Unsafe } { provide { v8.codegen.CodeVm, Generated } {
+        let r = v8.codegen.CodeRange.reserve(0x1_0000, 0)?
+        defer r.release()
+        for debug_code in [false, true] {
+            let a = Assembler.new(v8.codegen.AssemblerOptions { debug_code })
+            a.masm.trap_on_abort = true
+            let exit = a.new_label()
+            let id = 0i32
+            for pair in [(0i32, 0i32), (0, 1), (1, 0), (1, 1), (0, -1), (-1, 0), (-1, -1), (0, SMI_MIN), (SMI_MIN, 0), (0, SMI_MAX), (SMI_MAX, 0), (-1, SMI_MIN), (SMI_MIN, -1), (-1, SMI_MAX), (SMI_MAX, -1), (SMI_MIN, SMI_MIN), (SMI_MIN, SMI_MAX), (SMI_MAX, SMI_MIN), (SMI_MAX, SMI_MAX)] {
+                id += 1
+                a.movl(rax, imm(id))
+                let x = pair.0
+                let y = pair.1
+                let not_expected = if x < y { greater_equal } else if x > y { less_equal } else { not_equal }
+                a.Move_smi(rcx, smi(x))
+                a.movq(r8, rcx)
+                a.Move_smi(rdx, smi(y))
+                a.movq(r9, rdx)
+                a.SmiCompare(rcx, rdx)
+                a.j(not_expected, exit)
+                expect_equal(mut a, rcx, r8, exit)
+                expect_equal(mut a, rdx, r9, exit)
+                a.SmiCompare_smi(rcx, smi(y))
+                a.j(not_expected, exit)
+                // With the first Smi in memory.
+                a.pushq(rcx)
+                a.SmiCompare(mem(rsp, 0), rdx)
+                a.leaq(rsp, mem(rsp, 8))
+                a.j(not_expected, exit)
+                a.pushq(rcx)
+                a.SmiCompare_smi(mem(rsp, 0), smi(y))
+                a.leaq(rsp, mem(rsp, 8))
+                a.j(not_expected, exit)
+                if x != y {
+                    a.SmiCompare(rdx, rcx)
+                    a.j(if y < x { greater_equal } else { less_equal }, exit)
+                }
+            }
+            assert finish_steps(r, mut a, exit)? == 0
+        }
+    } }
+}
+
+test "macro assembler x64: SmiTag" {
+    provide { std.Unsafe } { provide { v8.codegen.CodeVm, Generated } {
+        let r = v8.codegen.CodeRange.reserve(0x1_0000, 0)?
+        defer r.release()
+        let a = new_assembler()
+        let exit = a.new_label()
+        let id = 0i32
+        for value in [0i32, 1024, -1, SMI_MAX, SMI_MIN] {
+            id += 1
+            a.movl(rax, imm(id))
+            a.movq(rcx, imm(value))
+            a.SmiTag(rcx)
+            a.Move_int(rdx, smi(value).word())
+            expect_equal(mut a, rcx, rdx, exit)
+            for target in [r8, rcx] {
+                a.movq(rcx, imm(value))
+                a.SmiTag2(target, rcx)
+                expect_equal(mut a, target, rdx, exit)
+            }
+            // And back.
+            a.movq(r9, imm(value))
+            for target in [r8, rdx] {
+                a.Move_int(rdx, smi(value).word())
+                a.SmiUntag2(target, rdx)
+                expect_equal(mut a, target, r9, exit)
+            }
+            a.Move_int(rdx, smi(value).word())
+            a.pushq(rdx)
+            a.SmiUntag2(r8, mem(rsp, 0))
+            expect_equal(mut a, r8, r9, exit)
+            a.SmiUntagUnsigned2(r8, mem(rsp, 0))
+            a.movl(r9, r9)
+            expect_equal(mut a, r8, r9, exit)
+            a.SmiToInt32(rdx)
+            expect_equal(mut a, rdx, r9, exit)
+            a.SmiAddConstant(mem(rsp, 0), smi(5))
+            a.popq(rdx)
+            a.shrq(rdx, imm(32))
+            a.addl(r9, imm(5))
+            expect_equal(mut a, rdx, r9, exit)
+        }
+        assert finish_steps(r, mut a, exit)? == 0
+    } }
+}
+
+test "macro assembler x64: SmiCheck" {
+    provide { std.Unsafe } { provide { v8.codegen.CodeVm, Generated } {
+        let r = v8.codegen.CodeRange.reserve(0x1_0000, 0)?
+        defer r.release()
+        let a = new_assembler()
+        let exit = a.new_label()
+        let id = 0i32
+        for value in [0i32, -1, SMI_MAX, SMI_MIN] {
+            id += 1
+            a.movl(rax, imm(id))
+            a.movl(rcx, imm(value))
+            a.SmiTag(rcx)
+            let is_smi = a.CheckSmi(rcx)
+            a.j(negate_condition(is_smi), exit)
+            a.JumpIfNotSmi(rcx, exit)
+            a.xorq(rcx, imm(1))
+            let still = a.CheckSmi(rcx)
+            a.j(still, exit)
+            a.JumpIfSmi(rcx, exit)
+        }
+        assert finish_steps(r, mut a, exit)? == 0
+    } }
+}
+
+test "macro assembler x64: SmiIndex" {
+    provide { std.Unsafe } { provide { v8.codegen.CodeVm, Generated } {
+        let r = v8.codegen.CodeRange.reserve(0x1_0000, 0)?
+        defer r.release()
+        let a = new_assembler()
+        let exit = a.new_label()
+        let id = 0i32
+        for x in [0i32, 1, 100, 1000, SMI_MAX] {
+            for shift in 0i32..8 {
+                for dst in [rdx, rcx] {
+                    id += 1
+                    a.movl(rax, imm(id))
+                    a.Move_smi(rcx, smi(x))
+                    let index = a.SmiToIndex(dst, rcx, shift)
+                    assert index.reg == dst
+                    a.shlq(index.reg, imm(index.scale.shift.to_i32()))
+                    a.Move_int(r8, x.to_i64() << shift.to_i64())
+                    expect_equal(mut a, index.reg, r8, exit)
+                }
+            }
+        }
+        assert finish_steps(r, mut a, exit)? == 0
+    } }
+}
+
+test "macro assembler x64: OperandOffset" {
+    provide { std.Unsafe } { provide { v8.codegen.CodeVm, Generated } {
+        let r = v8.codegen.CodeRange.reserve(0x1_0000, 0)?
+        defer r.release()
+        let page = v8.codegen.CodeVm.mmap(0, 4096, 3, 0x22, -1, 0)
+        let data = std.ffi.MutPtr.from_raw<u32>(page)
+        for i in 0u32..256 { data.write_at(i.to_u64(), i * 0x0101_0101) }
+        let a = new_assembler()
+        let exit = a.new_label()
+        a.pushq(rbx)
+        a.pushq(rbp)
+        a.pushq(imm(0x100))
+        a.movq(rbp, rsp)
+        for i in 1i32..10 { a.pushq(imm(0x100 + i)) }
+        a.leaq(rbx, mem(rbp, -40))
+        a.movl(rcx, imm(2))
+        a.Move_int(r8, (page + 512).to_i64())
+        a.movl(rax, imm(1))
+        // An operand, an offset to add to it, and what is there.
+        let steps: Vec<(Operand, i32, u32)> = [
+            (mem(rsp, 0), 0, 0x109u32),
+            (mem(rsp, 0), 16, 0x107),
+            (mem(rsp, 16), 0, 0x107u32),
+            (mem(rsp, 16), 16, 0x105),
+            (mem(rsp, 16), -16, 0x109),
+            (mem_indexed(rsp, rcx, times_8, 16), 0, 0x105u32),
+            (mem_indexed(rsp, rcx, times_8, 16), 16, 0x103),
+            (mem_indexed(rsp, rcx, times_8, 16), -16, 0x107),
+            (mem(rbp, 0), 0, 0x100u32),
+            (mem(rbp, 0), -16, 0x102),
+            (mem(rbp, -16), 0, 0x102u32),
+            (mem(rbp, -16), 16, 0x100),
+            (mem(rbp, -16), -16, 0x104),
+            (mem_indexed(rbp, rcx, times_8, -32), 0, 0x102u32),
+            (mem_indexed(rbp, rcx, times_8, -32), 16, 0x100),
+            (mem_indexed(rbp, rcx, times_8, -32), -16, 0x104),
+            (mem(rbx, 0), 0, 0x105u32),
+            (mem(rbx, 0), 40, 0x100),
+            (mem(rbx, 0), -32, 0x109),
+            (mem(rbx, 16), 0, 0x103u32),
+            (mem(rbx, 16), 16, 0x101),
+            (mem(rbx, 16), -16, 0x105),
+            (mem_indexed(rbx, rcx, times_8, -16), 0, 0x105u32),
+            (mem_indexed(rbx, rcx, times_8, -16), 16, 0x103),
+            (mem_indexed(rbx, rcx, times_8, -16), -16, 0x107),
+            (mem(r8, 0), 0, 0x80808080u32),
+            (mem(r8, 0), -32, 0x78787878),
+            (mem(r8, 0), 32, 0x88888888),
+            (mem(r8, 0), -256, 0x40404040),
+            (mem(r8, 0), 256, 0xc0c0c0c0),
+            (mem(r8, 32), 0, 0x88888888u32),
+            (mem(r8, 32), -32, 0x80808080),
+            (mem(r8, 32), 32, 0x90909090),
+            (mem(r8, 32), -256, 0x48484848),
+            (mem(r8, 32), 256, 0xc8c8c8c8),
+            (mem(r8, 256), 0, 0xc0c0c0c0u32),
+            (mem(r8, 256), -32, 0xb8b8b8b8),
+            (mem(r8, 256), 32, 0xc8c8c8c8),
+            (mem(r8, 256), -256, 0x80808080),
+            (mem(r8, 256), 128, 0xe0e0e0e0),
+            (mem(r8, 256), -240, 0x84848484),
+            (mem(r8, 256), 240, 0xfcfcfcfc),
+            (mem(r8, 0), 0, 0x80808080u32),
+            (mem(r8, 0), 2, 0x81818080),
+            (mem(r8, 0), -2, 0x80807f7f),
+            (mem(r8, 0), 126, 0xa0a09f9f),
+            (mem(r8, 0), -126, 0x61616060),
+            (mem(r8, 0), 254, 0xc0c0bfbf),
+            (mem(r8, 0), -254, 0x41414040),
+        ]
+        for step in steps {
+            a.movl(rdx, if step.1 == 0 { step.0 } else { mem_offset(step.0, step.1) })
+            a.cmpl(rdx, imm(step.2.to_i32()))
+            a.j(not_equal, exit)
+            a.incq(rax)
+        }
+        a.movl(rax, imm(0))
+        a.bind(exit)
+        a.leaq(rsp, mem(rbp, 8))
+        a.popq(rbp)
+        a.popq(rbx)
+        a.ret(0)
+        assert Generated.call0(install(r, mut a)?) == 0
+        let _ = v8.codegen.CodeVm.munmap(page, 4096)
+    } }
+}
+
+/// Installs a function that stands in for the runtime's abort: it goes back to the stack pointer saved at `slot` and
+/// returns 1000 plus the reason from there.
+fn install_abort_stub(r: v8.codegen.CodeRange, slot: u64) -> v8.codegen.ExternalReference needs { v8.codegen.CodeVm, std.Unsafe } fails { v8.codegen.CodeSpaceExhausted } {
+    let a = new_assembler()
+    a.leaq(rax, mem(rdi, 1000))
+    a.movq(rcx, imm64(slot.to_i64()))
+    a.movq(rsp, mem(rcx, 0))
+    a.ret(0)
+    v8.codegen.ExternalReference.at(install(r, mut a)?)
+}
+/// Saves the stack pointer for `install_abort_stub`.
+fn save_stack_for_abort(mut a: Assembler, slot: u64) {
+    a.movq(rcx, imm64(slot.to_i64()))
+    a.movq(mem(rcx, 0), rsp)
+}
+/// An assembler that aborts by calling a C function, without the isolate.
+fn hard_abort_assembler(abort: v8.codegen.ExternalReference) -> Assembler {
+    let a = Assembler.new(v8.codegen.AssemblerOptions { debug_code: true })
+    a.masm.root_array_available = false
+    a.masm.hard_abort = true
+    a.masm.runtime.abort_with_reason = abort
+    a
+}
+
+test "macro assembler x64: TestHardAbort and TestCheck" {
+    provide { std.Unsafe } { provide { v8.codegen.CodeVm, Generated } {
+        let r = v8.codegen.CodeRange.reserve(0x1_0000, 0)?
+        defer r.release()
+        let page = v8.codegen.CodeVm.mmap(0, 4096, 3, 0x22, -1, 0)
+        let abort = install_abort_stub(r, page)?
+        let a = hard_abort_assembler(abort)
+        save_stack_for_abort(mut a, page)
+        a.Abort(.NoReason)
+        assert Generated.call0(install(r, mut a)?) == 1000 + v8.codegen.AbortReason.NoReason.id().to_u64()
+        let b = hard_abort_assembler(abort)
+        save_stack_for_abort(mut b, page)
+        b.movl(rax, imm(17))
+        b.cmpl(rax, rdi)
+        b.Check(not_equal, .OperandIsASmi)
+        b.ret(0)
+        let f = install(r, mut b)?
+        assert Generated.call1(f, 0) == 17
+        assert Generated.call1(f, 18) == 17
+        assert Generated.call1(f, 17) == 1000 + v8.codegen.AbortReason.OperandIsASmi.id().to_u64()
+        // Without --debug-code an abort is a breakpoint, and Assert emits nothing.
+        let c = new_assembler()
+        c.Assert(equal, .NoReason)
+        assert c.pc_offset() == 0
+        c.Abort(.NoReason)
+        assert c.base.buf == [0xccu8]
+        let _ = v8.codegen.CodeVm.munmap(page, 4096)
+    } }
+}
+
+test "macro assembler x64: AreAliased" {
+    not_aliased([rax])
+    not_aliased([rax, no_reg])
+    not_aliased([no_reg, rax, no_reg])
+    not_aliased([no_reg, no_reg])
+    not_aliased([rax, no_reg, rbx, no_reg, rcx, no_reg, rdx, no_reg])
+}
+
+/// V8's exits are 4 bytes because the deoptimization entries are at the start of its isolate. Here the size follows from
+/// the isolate's layout, and all exits of one layout have the same.
+test "macro assembler x64: DeoptExitSizeIsFixed" {
+    let a = new_assembler()
+    a.masm.isolate.builtin_entry_table = 0
+    for id in 0i32..3 {
+        let before = a.pc_offset()
+        a.CallForDeoptimization(Builtin { id })
+        assert a.pc_offset() - before == 4
+    }
+    let b = new_assembler()
+    for id in [0i32, 1, 500] {
+        let before = b.pc_offset()
+        b.CallForDeoptimization(Builtin { id })
+        assert b.pc_offset() - before == 7
+    }
+}
+
+test "macro assembler x64: Cvtpd2ph" {
+    provide { std.Unsafe } { provide { v8.codegen.CodeVm, Generated, CpuidCalls } {
+        let r = v8.codegen.CodeRange.reserve(0x1_0000, 0)?
+        defer r.release()
+        if !host_has(r, [F16C, AVX])? { return }
+        let a = assembler_with([SSE3, SSSE3, SSE4_1, SSE4_2, AVX, F16C])
+        a.vmovsd(xmm1, mem(rdi, 0))
+        a.Cvtpd2ph(xmm0, xmm1, r8)
+        a.vmovd(rax, xmm0)
+        a.Cvtph2pd(xmm2, xmm0)
+        a.vmovsd(mem(rdi, 8), xmm2)
+        a.ret(0)
+        let f = install(r, mut a)?
+        let page = v8.codegen.CodeVm.mmap(0, 4096, 3, 0x22, -1, 0)
+        let words = std.ffi.MutPtr.from_raw<u64>(page)
+        // V8's values with the nearest halves as NumPy computes them.
+        let cases: Vec<(u64, u64)> = [
+            (0x3e77ffffffffffff, 0x1), (0x3f0ff40000000000, 0x3fe), (0x3f0ff40000000001, 0x3ff), (0x3f0ffffff0000000, 0x400),
+            (0x3f10000000000000, 0x400), (0x3f10020000000000, 0x400), (0x3f10020000000001, 0x401), (0x3f1005ffffffffff, 0x401),
+            (0xc08f3e0000000000, 0xe3d0), (0x3e60000020000000, 0x1), (0x3e5fffffe0000000, 0x0), (0x40f0000000000000, 0x7c00),
+            (0x40a0020000000000, 0x6800), (0x40a0060000000000, 0x6802), (0x3f10000000000000, 0x400), (0x3f0ff80000000000, 0x3ff),
+            (0x3e70000000000000, 0x1), (0x3e60000000000000, 0x0), (0x3e60000000000001, 0x1), (0x3e78000000000000, 0x2),
+            (0x3e84000000000000, 0x2), (0x3e84000000000001, 0x3), (0x40effc0000000000, 0x7bff), (0x40effe0000000000, 0x7c00),
+            (0x40effdffffffffff, 0x7bff), (0x3f0ffc0000000000, 0x400), (0x3f0ffbffffffffff, 0x3ff),
+        ]
+        for case in cases {
+            words.write_at(0, case.0)
+            assert Generated.call1(f, page) & 0xffff == case.1
+        }
+        // The last case is the largest subnormal; its double is exact.
+        words.write_at(0, 0x3f00_0000_0000_0000)
+        assert Generated.call1(f, page) & 0xffff == 0x200
+        assert words.read_at(1) == 0x3f00_0000_0000_0000
+        let _ = v8.codegen.CodeVm.munmap(page, 4096)
+    } }
+}
+
+test "macro assembler x64: short forms of shifts and shuffles" {
+    provide { std.Unsafe } { provide { v8.codegen.CodeVm, Generated } {
+        // I64x2ShrS_SignReplication_63 and I8x16ShrS_SignReplication_7; the results are checked with the SIMD macros.
+        for avx in [false, true] {
+            let size = [0i32, 0, 0, 0]
+            for i in 0u64..4 {
+                let a = if avx { assembler_with(AVX_FEATURES) } else { assembler_with(SSE_FEATURES) }
+                match i {
+                    0 => a.I64x2ShrSPreAvx10_imm(xmm0, xmm0, 63, xmm1),
+                    1 => a.I64x2ShrSPreAvx10_imm(xmm0, xmm0, 13, xmm1),
+                    2 => a.I8x16ShrS_imm(xmm0, xmm0, 7, xmm1),
+                    _ => a.I8x16ShrS_imm(xmm0, xmm0, 3, xmm1),
+                }
+                size[i] = a.pc_offset()
+            }
+            assert size[0] < size[1]
+            assert size[2] < size[3]
+        }
+        // PshufdOptimization
+        for d in 0u8..16 {
+            for s in 0u8..16 {
+                let dst = XMMRegister { code: d }
+                let src = XMMRegister { code: s }
+                let a = assembler_with([SSE3, SSSE3, SSE4_1, SSE4_2, AVX, AVX2])
+                a.Pshufd(dst, src, 0)
+                let code = a.base.buf.clone()
+                assert code.len() == 5
+                if s > 7 {
+                    assert code[0] == 0xc4 && code[3] == 0x58
+                } else {
+                    assert code[0] == 0xc5 && code[2] == 0x70 && code[4] == 0
+                }
+                let b = assembler_with([SSE3, SSSE3, SSE4_1, SSE4_2, AVX, AVX2])
+                b.Pshufd(dst, src, 0x55)
+                let other = b.base.buf.clone()
+                if s > 7 {
+                    assert other.len() == 6 && other[0] == 0xc4 && other[3] == 0x70 && other[5] == 0x55
+                } else {
+                    assert other.len() == 5 && other[0] == 0xc5 && other[2] == 0x70 && other[4] == 0x55
+                }
+            }
+        }
+    } }
+}
+
+test "assembler x64: AssemblerX64FMA_sd" {
+    provide { std.Unsafe } { provide { v8.codegen.CodeVm, Generated, CpuidCalls } {
+        let r = v8.codegen.CodeRange.reserve(0x1_0000, 0)?
+        defer r.release()
+        if !host_has(r, [FMA3])? { return }
+        let a = new_assembler()
+        let exit = a.new_label()
+        a.AllocateStackSpace(8)
+        a.movl(rax, imm(1))
+        // xmm0 * xmm1 + xmm2
+        a.movaps(xmm3, xmm0)
+        a.mulsd(xmm3, xmm1)
+        a.addsd(xmm3, xmm2)
+        a.movaps(xmm8, xmm0)
+        a.vfmadd132sd(xmm8, xmm2, xmm1)
+        a.ucomisd(xmm8, xmm3)
+        a.j(not_equal, exit)
+        a.incq(rax)
+        a.movaps(xmm8, xmm1)
+        a.vfmadd213sd(xmm8, xmm0, xmm2)
+        a.ucomisd(xmm8, xmm3)
+        a.j(not_equal, exit)
+        a.incq(rax)
+        a.movaps(xmm8, xmm2)
+        a.vfmadd231sd(xmm8, xmm0, xmm1)
+        a.ucomisd(xmm8, xmm3)
+        a.j(not_equal, exit)
+        a.incq(rax)
+        a.movaps(xmm8, xmm0)
+        a.movsd(mem(rsp, 0), xmm1)
+        a.vfmadd132sd(xmm8, xmm2, mem(rsp, 0))
+        a.ucomisd(xmm8, xmm3)
+        a.j(not_equal, exit)
+        a.incq(rax)
+        a.movaps(xmm8, xmm1)
+        a.movsd(mem(rsp, 0), xmm2)
+        a.vfmadd213sd(xmm8, xmm0, mem(rsp, 0))
+        a.ucomisd(xmm8, xmm3)
+        a.j(not_equal, exit)
+        a.incq(rax)
+        a.movaps(xmm8, xmm2)
+        a.movsd(mem(rsp, 0), xmm1)
+        a.vfmadd231sd(xmm8, xmm0, mem(rsp, 0))
+        a.ucomisd(xmm8, xmm3)
+        a.j(not_equal, exit)
+        a.incq(rax)
+        // xmm0 * xmm1 - xmm2
+        a.movaps(xmm3, xmm0)
+        a.mulsd(xmm3, xmm1)
+        a.subsd(xmm3, xmm2)
+        a.movaps(xmm8, xmm0)
+        a.vfmsub132sd(xmm8, xmm2, xmm1)
+        a.ucomisd(xmm8, xmm3)
+        a.j(not_equal, exit)
+        a.incq(rax)
+        a.movaps(xmm8, xmm1)
+        a.vfmsub213sd(xmm8, xmm0, xmm2)
+        a.ucomisd(xmm8, xmm3)
+        a.j(not_equal, exit)
+        a.incq(rax)
+        a.movaps(xmm8, xmm2)
+        a.vfmsub231sd(xmm8, xmm0, xmm1)
+        a.ucomisd(xmm8, xmm3)
+        a.j(not_equal, exit)
+        a.incq(rax)
+        a.movaps(xmm8, xmm0)
+        a.movsd(mem(rsp, 0), xmm1)
+        a.vfmsub132sd(xmm8, xmm2, mem(rsp, 0))
+        a.ucomisd(xmm8, xmm3)
+        a.j(not_equal, exit)
+        a.incq(rax)
+        a.movaps(xmm8, xmm1)
+        a.movsd(mem(rsp, 0), xmm2)
+        a.vfmsub213sd(xmm8, xmm0, mem(rsp, 0))
+        a.ucomisd(xmm8, xmm3)
+        a.j(not_equal, exit)
+        a.incq(rax)
+        a.movaps(xmm8, xmm2)
+        a.movsd(mem(rsp, 0), xmm1)
+        a.vfmsub231sd(xmm8, xmm0, mem(rsp, 0))
+        a.ucomisd(xmm8, xmm3)
+        a.j(not_equal, exit)
+        a.incq(rax)
+        // -xmm0 * xmm1 + xmm2
+        a.movaps(xmm3, xmm0)
+        a.mulsd(xmm3, xmm1)
+        a.Move_f64_bits(xmm4, 0x8000_0000_0000_0000)
+        a.xorpd(xmm3, xmm4)
+        a.addsd(xmm3, xmm2)
+        a.movaps(xmm8, xmm0)
+        a.vfnmadd132sd(xmm8, xmm2, xmm1)
+        a.ucomisd(xmm8, xmm3)
+        a.j(not_equal, exit)
+        a.incq(rax)
+        a.movaps(xmm8, xmm1)
+        a.vfnmadd213sd(xmm8, xmm0, xmm2)
+        a.ucomisd(xmm8, xmm3)
+        a.j(not_equal, exit)
+        a.incq(rax)
+        a.movaps(xmm8, xmm2)
+        a.vfnmadd231sd(xmm8, xmm0, xmm1)
+        a.ucomisd(xmm8, xmm3)
+        a.j(not_equal, exit)
+        a.incq(rax)
+        a.movaps(xmm8, xmm0)
+        a.movsd(mem(rsp, 0), xmm1)
+        a.vfnmadd132sd(xmm8, xmm2, mem(rsp, 0))
+        a.ucomisd(xmm8, xmm3)
+        a.j(not_equal, exit)
+        a.incq(rax)
+        a.movaps(xmm8, xmm1)
+        a.movsd(mem(rsp, 0), xmm2)
+        a.vfnmadd213sd(xmm8, xmm0, mem(rsp, 0))
+        a.ucomisd(xmm8, xmm3)
+        a.j(not_equal, exit)
+        a.incq(rax)
+        a.movaps(xmm8, xmm2)
+        a.movsd(mem(rsp, 0), xmm1)
+        a.vfnmadd231sd(xmm8, xmm0, mem(rsp, 0))
+        a.ucomisd(xmm8, xmm3)
+        a.j(not_equal, exit)
+        a.incq(rax)
+        // -xmm0 * xmm1 - xmm2
+        a.movaps(xmm3, xmm0)
+        a.mulsd(xmm3, xmm1)
+        a.Move_f64_bits(xmm4, 0x8000_0000_0000_0000)
+        a.xorpd(xmm3, xmm4)
+        a.subsd(xmm3, xmm2)
+        a.movaps(xmm8, xmm0)
+        a.vfnmsub132sd(xmm8, xmm2, xmm1)
+        a.ucomisd(xmm8, xmm3)
+        a.j(not_equal, exit)
+        a.incq(rax)
+        a.movaps(xmm8, xmm1)
+        a.vfnmsub213sd(xmm8, xmm0, xmm2)
+        a.ucomisd(xmm8, xmm3)
+        a.j(not_equal, exit)
+        a.incq(rax)
+        a.movaps(xmm8, xmm2)
+        a.vfnmsub231sd(xmm8, xmm0, xmm1)
+        a.ucomisd(xmm8, xmm3)
+        a.j(not_equal, exit)
+        a.incq(rax)
+        a.movaps(xmm8, xmm0)
+        a.movsd(mem(rsp, 0), xmm1)
+        a.vfnmsub132sd(xmm8, xmm2, mem(rsp, 0))
+        a.ucomisd(xmm8, xmm3)
+        a.j(not_equal, exit)
+        a.incq(rax)
+        a.movaps(xmm8, xmm1)
+        a.movsd(mem(rsp, 0), xmm2)
+        a.vfnmsub213sd(xmm8, xmm0, mem(rsp, 0))
+        a.ucomisd(xmm8, xmm3)
+        a.j(not_equal, exit)
+        a.incq(rax)
+        a.movaps(xmm8, xmm2)
+        a.movsd(mem(rsp, 0), xmm1)
+        a.vfnmsub231sd(xmm8, xmm0, mem(rsp, 0))
+        a.ucomisd(xmm8, xmm3)
+        a.j(not_equal, exit)
+        a.incq(rax)
+        a.xorl(rax, rax)
+        a.bind(exit)
+        a.addq(rsp, imm(8))
+        a.ret(0)
+        assert Generated.call_f64x3(install(r, mut a)?, 0.000092662107262076, -2.460774966188315, -1.0958787393627414) == 0
+    } }
+}
+
+test "assembler x64: AssemblerX64FMA_ss" {
+    provide { std.Unsafe } { provide { v8.codegen.CodeVm, Generated, CpuidCalls } {
+        let r = v8.codegen.CodeRange.reserve(0x1_0000, 0)?
+        defer r.release()
+        if !host_has(r, [FMA3])? { return }
+        let a = new_assembler()
+        let exit = a.new_label()
+        a.AllocateStackSpace(8)
+        a.movl(rax, imm(1))
+        // xmm0 * xmm1 + xmm2
+        a.movaps(xmm3, xmm0)
+        a.mulss(xmm3, xmm1)
+        a.addss(xmm3, xmm2)
+        a.movaps(xmm8, xmm0)
+        a.vfmadd132ss(xmm8, xmm2, xmm1)
+        a.ucomiss(xmm8, xmm3)
+        a.j(not_equal, exit)
+        a.incq(rax)
+        a.movaps(xmm8, xmm1)
+        a.vfmadd213ss(xmm8, xmm0, xmm2)
+        a.ucomiss(xmm8, xmm3)
+        a.j(not_equal, exit)
+        a.incq(rax)
+        a.movaps(xmm8, xmm2)
+        a.vfmadd231ss(xmm8, xmm0, xmm1)
+        a.ucomiss(xmm8, xmm3)
+        a.j(not_equal, exit)
+        a.incq(rax)
+        a.movaps(xmm8, xmm0)
+        a.movss(mem(rsp, 0), xmm1)
+        a.vfmadd132ss(xmm8, xmm2, mem(rsp, 0))
+        a.ucomiss(xmm8, xmm3)
+        a.j(not_equal, exit)
+        a.incq(rax)
+        a.movaps(xmm8, xmm1)
+        a.movss(mem(rsp, 0), xmm2)
+        a.vfmadd213ss(xmm8, xmm0, mem(rsp, 0))
+        a.ucomiss(xmm8, xmm3)
+        a.j(not_equal, exit)
+        a.incq(rax)
+        a.movaps(xmm8, xmm2)
+        a.movss(mem(rsp, 0), xmm1)
+        a.vfmadd231ss(xmm8, xmm0, mem(rsp, 0))
+        a.ucomiss(xmm8, xmm3)
+        a.j(not_equal, exit)
+        a.incq(rax)
+        // xmm0 * xmm1 - xmm2
+        a.movaps(xmm3, xmm0)
+        a.mulss(xmm3, xmm1)
+        a.subss(xmm3, xmm2)
+        a.movaps(xmm8, xmm0)
+        a.vfmsub132ss(xmm8, xmm2, xmm1)
+        a.ucomiss(xmm8, xmm3)
+        a.j(not_equal, exit)
+        a.incq(rax)
+        a.movaps(xmm8, xmm1)
+        a.vfmsub213ss(xmm8, xmm0, xmm2)
+        a.ucomiss(xmm8, xmm3)
+        a.j(not_equal, exit)
+        a.incq(rax)
+        a.movaps(xmm8, xmm2)
+        a.vfmsub231ss(xmm8, xmm0, xmm1)
+        a.ucomiss(xmm8, xmm3)
+        a.j(not_equal, exit)
+        a.incq(rax)
+        a.movaps(xmm8, xmm0)
+        a.movss(mem(rsp, 0), xmm1)
+        a.vfmsub132ss(xmm8, xmm2, mem(rsp, 0))
+        a.ucomiss(xmm8, xmm3)
+        a.j(not_equal, exit)
+        a.incq(rax)
+        a.movaps(xmm8, xmm1)
+        a.movss(mem(rsp, 0), xmm2)
+        a.vfmsub213ss(xmm8, xmm0, mem(rsp, 0))
+        a.ucomiss(xmm8, xmm3)
+        a.j(not_equal, exit)
+        a.incq(rax)
+        a.movaps(xmm8, xmm2)
+        a.movss(mem(rsp, 0), xmm1)
+        a.vfmsub231ss(xmm8, xmm0, mem(rsp, 0))
+        a.ucomiss(xmm8, xmm3)
+        a.j(not_equal, exit)
+        a.incq(rax)
+        // -xmm0 * xmm1 + xmm2
+        a.movaps(xmm3, xmm0)
+        a.mulss(xmm3, xmm1)
+        a.Move_f32_bits(xmm4, 0x8000_0000)
+        a.xorps(xmm3, xmm4)
+        a.addss(xmm3, xmm2)
+        a.movaps(xmm8, xmm0)
+        a.vfnmadd132ss(xmm8, xmm2, xmm1)
+        a.ucomiss(xmm8, xmm3)
+        a.j(not_equal, exit)
+        a.incq(rax)
+        a.movaps(xmm8, xmm1)
+        a.vfnmadd213ss(xmm8, xmm0, xmm2)
+        a.ucomiss(xmm8, xmm3)
+        a.j(not_equal, exit)
+        a.incq(rax)
+        a.movaps(xmm8, xmm2)
+        a.vfnmadd231ss(xmm8, xmm0, xmm1)
+        a.ucomiss(xmm8, xmm3)
+        a.j(not_equal, exit)
+        a.incq(rax)
+        a.movaps(xmm8, xmm0)
+        a.movss(mem(rsp, 0), xmm1)
+        a.vfnmadd132ss(xmm8, xmm2, mem(rsp, 0))
+        a.ucomiss(xmm8, xmm3)
+        a.j(not_equal, exit)
+        a.incq(rax)
+        a.movaps(xmm8, xmm1)
+        a.movss(mem(rsp, 0), xmm2)
+        a.vfnmadd213ss(xmm8, xmm0, mem(rsp, 0))
+        a.ucomiss(xmm8, xmm3)
+        a.j(not_equal, exit)
+        a.incq(rax)
+        a.movaps(xmm8, xmm2)
+        a.movss(mem(rsp, 0), xmm1)
+        a.vfnmadd231ss(xmm8, xmm0, mem(rsp, 0))
+        a.ucomiss(xmm8, xmm3)
+        a.j(not_equal, exit)
+        a.incq(rax)
+        // -xmm0 * xmm1 - xmm2
+        a.movaps(xmm3, xmm0)
+        a.mulss(xmm3, xmm1)
+        a.Move_f32_bits(xmm4, 0x8000_0000)
+        a.xorps(xmm3, xmm4)
+        a.subss(xmm3, xmm2)
+        a.movaps(xmm8, xmm0)
+        a.vfnmsub132ss(xmm8, xmm2, xmm1)
+        a.ucomiss(xmm8, xmm3)
+        a.j(not_equal, exit)
+        a.incq(rax)
+        a.movaps(xmm8, xmm1)
+        a.vfnmsub213ss(xmm8, xmm0, xmm2)
+        a.ucomiss(xmm8, xmm3)
+        a.j(not_equal, exit)
+        a.incq(rax)
+        a.movaps(xmm8, xmm2)
+        a.vfnmsub231ss(xmm8, xmm0, xmm1)
+        a.ucomiss(xmm8, xmm3)
+        a.j(not_equal, exit)
+        a.incq(rax)
+        a.movaps(xmm8, xmm0)
+        a.movss(mem(rsp, 0), xmm1)
+        a.vfnmsub132ss(xmm8, xmm2, mem(rsp, 0))
+        a.ucomiss(xmm8, xmm3)
+        a.j(not_equal, exit)
+        a.incq(rax)
+        a.movaps(xmm8, xmm1)
+        a.movss(mem(rsp, 0), xmm2)
+        a.vfnmsub213ss(xmm8, xmm0, mem(rsp, 0))
+        a.ucomiss(xmm8, xmm3)
+        a.j(not_equal, exit)
+        a.incq(rax)
+        a.movaps(xmm8, xmm2)
+        a.movss(mem(rsp, 0), xmm1)
+        a.vfnmsub231ss(xmm8, xmm0, mem(rsp, 0))
+        a.ucomiss(xmm8, xmm3)
+        a.j(not_equal, exit)
+        a.incq(rax)
+        a.xorl(rax, rax)
+        a.bind(exit)
+        a.addq(rsp, imm(8))
+        a.ret(0)
+        assert Generated.call_f32x3(install(r, mut a)?, 0.0000926621069, -2.4607749, -1.09587872) == 0
+    } }
+}
