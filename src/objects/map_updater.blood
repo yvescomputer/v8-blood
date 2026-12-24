@@ -1,0 +1,413 @@
+/// Changing a property or the elements kind of a map while keeping the transition tree in shape, and generalizing fields in place.
+/// Port of V8 src/objects/map-updater.cc
+namespace v8
+
+pub struct MapUpdater {
+    iso: Iso,
+    old: Val,
+    descriptors: Val,
+    count: u64,
+    /// NOT_FOUND, or the descriptor that is reconfigured to the data field below.
+    modified: u64,
+    attributes: u32,
+    constness: u32,
+    x: RepType,
+    kind: u8,
+    instance_type: u16,
+    /// SMI_ZERO for the prototype of the old map.
+    prototype: Val,
+    root: Val,
+    target: Val,
+    /// The transition that made the old map non-extensible, if the root map is extensible.
+    has_integrity: bool,
+    integrity_level: u32,
+    integrity_symbol: Val,
+    integrity_source: Val,
+}
+
+pub fn MapUpdater.new(iso: Iso, m: Val) -> MapUpdater needs { Rt } {
+    MapUpdater {
+        iso: iso,
+        old: m,
+        descriptors: map_descriptors(m),
+        count: map_own_descriptors(m),
+        modified: NOT_FOUND,
+        attributes: NONE,
+        constness: MUTABLE,
+        x: RepType { rep: REP_NONE, field_type: FIELD_TYPE_NONE },
+        kind: map_elements_kind(m),
+        instance_type: map_type(m),
+        prototype: SMI_ZERO,
+        root: NO_MAP,
+        target: NO_MAP,
+        has_integrity: false,
+        integrity_level: NONE,
+        integrity_symbol: SMI_ZERO,
+        integrity_source: NO_MAP,
+    }
+}
+
+fn generalize_constness(a: u32, b: u32) -> u32 { if a == MUTABLE { MUTABLE } else { b } }
+
+fn MapUpdater.details(u: MapUpdater, i: u64) -> Details needs { std.Unsafe } {
+    let old = da_details(u.descriptors, i)
+    if i != u.modified { return old }
+    // An integrity level transition later on adds attributes that the source map did not have.
+    let a = if (u.integrity_level == SEALED || u.integrity_level == FROZEN) && u.attributes & READ_ONLY == 0 { old.attributes() } else { u.attributes }
+    field_details(KIND_DATA, a, u.constness, u.x.rep, 0, false)
+}
+fn MapUpdater.field_type(u: MapUpdater, i: u64, location: u32, rep: u32) -> Val needs { std.Unsafe } {
+    if location != LOCATION_FIELD { return optimal_type(da_strong_value(u.descriptors, i), rep) }
+    if i == u.modified { u.x.field_type } else { da_field_type(u.descriptors, i) }
+}
+fn field_type_or_optimal(d: Val, i: u64, location: u32, rep: u32) -> Val needs { std.Unsafe } { if location == LOCATION_FIELD { da_field_type(d, i) } else { optimal_type(da_strong_value(d, i), rep) } }
+
+/// MapUpdater::ReconfigureToDataField
+pub fn MapUpdater.reconfigure_to_data_field(mut u: MapUpdater, i: u64, attributes: u32, constness: u32, x: RepType) -> Val needs { Rt } {
+    let old = da_details(u.descriptors, i)
+    u.modified = i
+    u.attributes = attributes
+    if old.kind() == KIND_DATA {
+        u.constness = generalize_constness(constness, old.constness())
+        let rep = rep_generalize(x.rep, old.representation())
+        u.x = RepType { rep: rep, field_type: generalize_field_type(field_type_or_optimal(u.descriptors, i, old.location(), rep), x.field_type) }
+    } else {
+        u.constness = MUTABLE
+        u.x = x
+    }
+    u.x = generalize_if_transitionable(map_type(u.old), u.x)
+    // TryReconfigureToDataFieldInplace
+    if !map_is_deprecated(u.old) && u.x.rep != REP_NONE && old.attributes() == attributes && old.kind() == KIND_DATA && old.location() == LOCATION_FIELD &&
+        rep_can_change_in_place(old.representation(), u.x.rep) {
+        generalize_field(u.iso, u.old, i, u.constness, u.x)
+        return u.old
+    }
+    u.update()
+}
+/// MapUpdater::ReconfigureElementsKind
+pub fn MapUpdater.reconfigure_elements_kind(mut u: MapUpdater, kind: u8) -> Val needs { Rt } {
+    u.kind = kind
+    u.update()
+}
+/// MapUpdater::ChangeInstanceType(kTypedArrayDetaching)
+pub fn MapUpdater.detach_typed_array(mut u: MapUpdater) -> Val needs { Rt } {
+    check(u.instance_type == JS_TYPED_ARRAY_TYPE, "only typed arrays detach")
+    u.instance_type = JS_DETACHED_TYPED_ARRAY_TYPE
+    u.update()
+}
+/// MapUpdater::ApplyPrototypeTransition
+pub fn MapUpdater.apply_prototype(mut u: MapUpdater, prototype: Val) -> Val needs { Rt } {
+    if map_is_prototype(u.old) { return map_copy_for_prototype_transition(u.iso, u.old, prototype) }
+    u.prototype = prototype
+    u.update()
+}
+/// MapUpdater::UpdateImpl
+pub fn MapUpdater.update(mut u: MapUpdater) -> Val needs { Rt } {
+    let r = u.find_root_map()
+    if r != NO_MAP { return r }
+    r = u.find_target_map()
+    if r != NO_MAP { return r }
+    r = u.construct_new_map()
+    if r != NO_MAP { return r }
+    // ConstructNewMapWithIntegrityLevelTransition
+    if !can_have_more_transitions(u.target) { return u.normalize() }
+    map_copy_for_prevent_extensions(u.iso, u.target, u.integrity_level, u.integrity_symbol, map_elements_kind(u.old) == DICTIONARY_ELEMENTS)
+}
+fn MapUpdater.normalize(u: MapUpdater) -> Val needs { Rt } { map_normalize(u.iso, u.old, u.instance_type, u.kind, u.prototype, CLEAR_INOBJECT_PROPERTIES, true) }
+
+/// MapUpdater::TrySaveIntegrityLevelTransitions
+fn MapUpdater.save_integrity_transitions(mut u: MapUpdater) -> bool needs { Rt } {
+    let iso = u.iso
+    let previous = map_back_pointer(u.old)
+    let t = integrity_level_transition_to(iso, previous, u.old)
+    u.integrity_level = t.level
+    if !t.found { return false }
+    u.integrity_symbol = t.symbol
+    // Skip all the integrity level transitions before the last one.
+    let source = previous
+    while !map_is_extensible(source) {
+        previous = map_back_pointer(source)
+        if !integrity_level_transition_to(iso, previous, source).found { return false }
+        source = previous
+    }
+    check(map_own_descriptors(u.old) == map_own_descriptors(source), "integrity level source map")
+    u.integrity_source = source
+    u.has_integrity = true
+    u.descriptors = map_descriptors(source)
+    true
+}
+/// MapUpdater::FindRootMap. All steps return the result map or NO_MAP to go on.
+fn MapUpdater.find_root_map(mut u: MapUpdater) -> Val needs { Rt } {
+    let iso = u.iso
+    let old = u.old
+    let prototype = if u.prototype == SMI_ZERO { map_prototype(old) } else { u.prototype }
+    let root = map_find_root(old)
+    check(!map_is_deprecated(root), "a root map is never deprecated")
+    let from = map_elements_kind(root)
+    let to = u.kind
+    if !equivalent_for_transition(old, root, map_prototype(root), map_type(root)) { return u.normalize() }
+    if !map_is_extensible(root) && old != root { return u.normalize() }
+    if map_is_extensible(old) != map_is_extensible(root) {
+        if !u.save_integrity_transitions() { return u.normalize() }
+        to = map_elements_kind(u.integrity_source)
+    }
+    // Check if elements kind transition is possible.
+    if from != to && to != DICTIONARY_ELEMENTS && to != SLOW_STRING_WRAPPER_ELEMENTS && to != SLOW_SLOPPY_ARGUMENTS_ELEMENTS &&
+        !(is_transitionable_fast_kind(from) && is_more_general_kind_transition(from, to)) {
+        return u.normalize()
+    }
+    if u.modified != NOT_FOUND && u.modified < map_own_descriptors(root) {
+        let x = da_details(u.descriptors, u.modified)
+        if x.kind() != KIND_DATA || x.attributes() != u.attributes || x.location() != LOCATION_FIELD || !rep_fits_into(u.x.rep, x.representation()) { return u.normalize() }
+        generalize_field(iso, old, u.modified, u.constness, RepType { rep: x.representation(), field_type: u.x.field_type })
+    }
+    if map_prototype(root) != prototype {
+        root = map_transition_to_prototype(iso, root, prototype)
+        if !equivalent_for_transition(old, root, prototype, map_type(root)) { return u.normalize() }
+    }
+    root = map_as_elements_kind(iso, root, to)
+    if map_type(root) != u.instance_type { root = map_as_detached_typed_array(iso, root) }
+    check(equivalent_for_transition(old, root, prototype, u.instance_type), "the new root map fits the old map")
+    u.root = root
+    NO_MAP
+}
+/// The transition from the target map with the property `i`, or NO_MAP
+fn MapUpdater.next_target(u: MapUpdater, i: u64, x: Details) -> Val needs { Rt } { search_transition(u.iso, u.target, da_key(u.descriptors, i), x.kind(), x.attributes()) }
+
+/// MapUpdater::FindTargetMap
+fn MapUpdater.find_target_map(mut u: MapUpdater) -> Val needs { Rt } {
+    let iso = u.iso
+    u.target = u.root
+    for i in map_own_descriptors(u.root)..u.count {
+        let x = u.details(i)
+        let next = u.next_target(i, x)
+        if next == NO_MAP { break }
+        let d = map_descriptors(next)
+        let y = da_details(d, i)
+        // Check if target map is incompatible.
+        if x.is_accessor() && da_strong_value(u.descriptors, i) != da_strong_value(d, i) { return u.normalize() }
+        if x.location() == LOCATION_FIELD && y.location() != LOCATION_FIELD { break }
+        let rep = y.representation()
+        if !rep_fits_into(x.representation(), rep) {
+            // Try updating the field in-place to a generalized type.
+            let general = rep_generalize(rep, x.representation())
+            if !rep_can_change_in_place(rep, general) { break }
+            rep = general
+        }
+        if y.location() == LOCATION_FIELD {
+            generalize_field(iso, next, i, x.constness(), RepType { rep: rep, field_type: u.field_type(i, x.location(), rep) })
+        } else if da_strong_value(u.descriptors, i) != da_strong_value(d, i) { break }
+        u.target = next
+    }
+    let n = map_own_descriptors(u.target)
+    // Directly change the map if the target map is more general.
+    if n == u.count {
+        if u.target != u.old { map_notify_layout_change(iso, u.old) }
+        if !u.has_integrity { return u.target }
+        // Now try to find the integrity level transition.
+        let r = search_special_transition(iso, u.target, u.integrity_symbol)
+        if r != NO_MAP { return r }
+    }
+    // Find the last compatible target map in the transition tree.
+    for i in n..u.count {
+        let x = u.details(i)
+        let next = u.next_target(i, x)
+        if next == NO_MAP { break }
+        if x.is_accessor() && da_strong_value(u.descriptors, i) != da_strong_value(map_descriptors(next), i) { return u.normalize() }
+        u.target = next
+    }
+    NO_MAP
+}
+
+/// MapUpdater::BuildDescriptorArray
+fn MapUpdater.build_descriptors(u: MapUpdater) -> Val needs { Rt } {
+    let iso = u.iso
+    let t = map_type(u.old)
+    let target = map_descriptors(u.target)
+    let inobject = map_inobject_properties(u.target)
+    let start = map_inobject_start_in_words(u.target)
+    let r = new_descriptor_array(iso, 0, std.num.max(u.count, da_len(u.descriptors)))
+    let root_count = map_own_descriptors(u.root)
+    let target_count = map_own_descriptors(u.target)
+    let field: u64 = 0
+    for i in 0..root_count {
+        let x = da_details(u.descriptors, i)
+        if x.location() == LOCATION_FIELD { field += 1 }
+        da_append(iso, r, Descriptor { key: da_key(u.descriptors, i), value: da_value(u.descriptors, i), details: x })
+    }
+    for i in root_count..u.count {
+        let key = da_key(u.descriptors, i)
+        let x = u.details(i)
+        let location = x.location()
+        let constness = x.constness()
+        let n = RepType { rep: x.representation(), field_type: FIELD_TYPE_NONE }
+        if i < target_count {
+            let y = da_details(target, i)
+            constness = generalize_constness(constness, y.constness())
+            if location != LOCATION_FIELD && (y.location() == LOCATION_FIELD || da_strong_value(target, i) != da_strong_value(u.descriptors, i)) { location = LOCATION_FIELD }
+            n.rep = rep_generalize(x.representation(), y.representation())
+            if location == LOCATION_FIELD {
+                n.field_type = generalize_field_type(u.field_type(i, x.location(), n.rep), field_type_or_optimal(target, i, y.location(), n.rep))
+                n = generalize_if_transitionable(t, n)
+            }
+        } else if location == LOCATION_FIELD { n.field_type = u.field_type(i, location, n.rep) }
+        if location != LOCATION_FIELD {
+            da_append(iso, r, Descriptor { key: key, value: da_value(u.descriptors, i), details: descriptor_details(x.kind(), x.attributes(), CONST, x.representation()) })
+        } else {
+            check(!x.is_accessor(), "unimplemented: accessors in fields (V8 has none either)")
+            let l = if field < inobject { FieldLocation { offset: start + field, in_object: true } } else { FieldLocation { offset: FIRST_OUT_OF_OBJECT_OFFSET_IN_WORDS + field - inobject, in_object: false } }
+            field += 1
+            let details = field_details(KIND_DATA, x.attributes(), constness, n.rep, l.offset, l.in_object)
+            da_append(iso, r, Descriptor { key: key, value: wrap_field_type(n.field_type), details: details })
+        }
+    }
+    r
+}
+/// MapUpdater::FindSplitMap: the last map of the target path that the new descriptors agree with.
+fn MapUpdater.find_split_map(u: MapUpdater, d: Val) -> Val needs { Rt } {
+    let m = u.root
+    for i in map_own_descriptors(u.root)..u.count {
+        let x = da_details(d, i)
+        let next = search_transition(u.iso, m, da_key(d, i), x.kind(), x.attributes())
+        if next == NO_MAP { break }
+        let e = map_descriptors(next)
+        let y = da_details(e, i)
+        if x.constness() != y.constness() || x.location() != y.location() || x.representation() != y.representation() { break }
+        if y.location() == LOCATION_FIELD {
+            if !field_type_is(da_field_type(d, i), da_field_type(e, i)) { break }
+        } else if da_strong_value(d, i) != da_strong_value(e, i) { break }
+        m = next
+    }
+    m
+}
+/// MapUpdater::ConstructNewMap: the new map, or NO_MAP if the integrity level transition from `target` is still missing.
+fn MapUpdater.construct_new_map(mut u: MapUpdater) -> Val needs { Rt } {
+    let iso = u.iso
+    let d = u.build_descriptors()
+    let split = u.find_split_map(d)
+    let n = map_own_descriptors(split)
+    if n == u.count {
+        check(u.has_integrity, "nothing to construct")
+        // V8 goes on from the target map, which is the split map here.
+        return NO_MAP
+    }
+    let x = u.details(n)
+    let t = search_transition(iso, split, da_key(u.descriptors, n), x.kind(), x.attributes())
+    // Invalidate a transition target at |key|, or make sure that one can be added.
+    if t != NO_MAP { deprecate_transition_tree(iso, t) } else if !can_have_more_transitions(split) { return u.normalize() }
+    map_notify_layout_change(iso, u.old)
+    let r = map_add_missing_transitions(iso, split, d)
+    let had_cache = fa_len(da_enum_cache(map_descriptors(split)).f(ENUM_CACHE_KEYS)) > 0 || fa_len(da_enum_cache(u.descriptors).f(ENUM_CACHE_KEYS)) > 0
+    // Replace descriptors by new_descriptors in all maps that share it. The old descriptors will not be trimmed in the mark-compactor.
+    map_replace_descriptors(iso, split, d)
+    // If the old descriptors had an enum cache (or if {split_map}'s descriptors had one), make sure the new ones do too.
+    if had_cache {
+        let count = map_number_of_enumerable_properties(r)
+        if count > 0 { let _ = initialize_enum_cache(iso, r, count) }
+    }
+    if u.has_integrity {
+        u.target = r
+        return NO_MAP
+    }
+    r
+}
+
+/// MapUpdater::ReconfigureExistingProperty
+pub fn reconfigure_existing_property(iso: Iso, m: Val, i: u64, attributes: u32, constness: u32) -> Val needs { Rt } {
+    // There is no benefit from reconstructing transition tree for maps without back pointers.
+    if !map_back_pointer(m).is_heap() { return map_normalize(iso, m, map_type(m), map_elements_kind(m), SMI_ZERO, CLEAR_INOBJECT_PROPERTIES, true) }
+    let u = MapUpdater.new(iso, m)
+    u.reconfigure_to_data_field(i, attributes, constness, RepType { rep: REP_NONE, field_type: FIELD_TYPE_NONE })
+}
+
+/// MapUpdater::TryUpdateNoLock and Map::TryUpdate: the up-to-date version of `m` if the transition tree has it, or NO_MAP.
+pub fn map_try_update(iso: Iso, m: Val) -> Val needs { Rt } {
+    if !map_is_deprecated(m) { return m }
+    let root = map_find_root(m)
+    check(!map_is_deprecated(root), "a root map is never deprecated")
+    if map_prototype(root) != map_prototype(m) {
+        root = get_prototype_transition(iso, root, map_prototype(m))
+        if root == NO_MAP { return NO_MAP }
+    }
+    if !equivalent_for_transition(m, root, map_prototype(m), map_type(m)) { return NO_MAP }
+    let source = m
+    let symbol = SMI_ZERO
+    if !map_is_extensible(root) && m != root { return NO_MAP }
+    if map_is_extensible(root) != map_is_extensible(m) {
+        // DetectIntegrityLevelTransitions
+        let previous = map_back_pointer(m)
+        let t = integrity_level_transition_to(iso, previous, m)
+        if !t.found { return NO_MAP }
+        symbol = t.symbol
+        source = previous
+        while !map_is_extensible(source) {
+            previous = map_back_pointer(source)
+            if !integrity_level_transition_to(iso, previous, source).found { return NO_MAP }
+            source = previous
+        }
+    }
+    if map_elements_kind(root) != map_elements_kind(source) {
+        root = lookup_elements_transition_map(iso, root, map_elements_kind(source))
+        if root == NO_MAP { return NO_MAP }
+    }
+    let r = try_replay_property_transitions(iso, root, source)
+    if r != NO_MAP && symbol != SMI_ZERO { r = search_special_transition(iso, r, symbol) }
+    if r == NO_MAP { return NO_MAP }
+    check(map_elements_kind(m) == map_elements_kind(r) && map_type(m) == map_type(r), "elements kind mismatch after map update")
+    r
+}
+
+/// MapUpdater::GeneralizeField: makes field `i` of `m`, and of all maps that share it, hold what `constness` and `x` say.
+pub fn generalize_field(iso: Iso, m: Val, i: u64, constness0: u32, x: RepType) needs { Rt } {
+    check(!map_is_deprecated(m), "fields of a deprecated map")
+    let d = map_descriptors(m)
+    let old = da_details(d, i)
+    let old_type = da_field_type(d, i)
+    // Return if the current map is general enough to hold requested constness and representation/field type.
+    if constness0 >= old.constness() && old.representation() == x.rep && field_type_is(x.field_type, old_type) { return }
+    let owner = map_find_field_owner(m, i)
+    let t = generalize_field_type(old_type, x.field_type)
+    let constness = generalize_constness(old.constness(), constness0)
+    update_field_type(iso, owner, i, constness, RepType { rep: x.rep, field_type: t })
+    let groups: u32 = 0
+    if constness != old.constness() { groups = groups | DEP_FIELD_CONST }
+    if t != old_type { groups = groups | DEP_FIELD_TYPE }
+    if x.rep != old.representation() { groups = groups | DEP_FIELD_REPRESENTATION }
+    deoptimize_dependency_groups(iso, owner, MAP_DEPENDENT_CODE, groups)
+}
+/// MapUpdater::UpdateFieldType
+fn update_field_type(iso: Iso, m: Val, i: u64, constness: u32, x: RepType) needs { Rt } {
+    let first = da_details(map_descriptors(m), i)
+    if first.location() != LOCATION_FIELD { return }
+    check(!first.is_accessor(), "an accessor in a field")
+    if constness != first.constness() && map_is_prototype(m) { invalidate_prototype_chains(iso, m) }
+    // Maps are reachable from `m`, so that no collection can free them.
+    let backlog = Vec.new<Val>()
+    backlog.push(m)
+    let side_steps = Vec.new<Val>()
+    let next: u64 = 0
+    while next < backlog.len() {
+        let current = backlog[next]
+        next += 1
+        for k in 0..number_of_transitions(current) { backlog.push(transition_target(current, k)) }
+        if has_side_step_transitions(current) {
+            for k in [SIDE_STEP_CLONE_OBJECT, SIDE_STEP_OBJECT_ASSIGN] {
+                let t = side_step_transition(current, k)
+                if t.is_heap() && !map_is_deprecated(t) { side_steps.push(t) }
+            }
+        }
+        let d = map_descriptors(current)
+        let y = da_details(d, i)
+        check(rep_can_change_in_place(y.representation(), x.rep), "field representations change in place")
+        if constness == y.constness() && x.rep == y.representation() && da_field_type(d, i) == x.field_type { continue }
+        da_set(iso, d, i, da_key(d, i), wrap_field_type(x.field_type), y.with_constness(constness).with_representation(x.rep))
+    }
+    for t in side_steps {
+        let d = map_descriptors(t)
+        let y = da_details(d, i)
+        let rep = rep_generalize(x.rep, y.representation())
+        let n = RepType { rep: rep, field_type: generalize_field_type(da_field_type(d, i), x.field_type) }
+        let c = generalize_constness(constness, y.constness())
+        if c != y.constness() || rep != y.representation() || n.field_type != da_field_type(d, i) { generalize_field(iso, t, i, c, n) }
+    }
+}

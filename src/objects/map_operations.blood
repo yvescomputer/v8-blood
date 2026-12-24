@@ -1,0 +1,822 @@
+/// Making maps from maps: copies, transitions, normalization, prototypes.
+/// Port of V8 src/objects/map.cc, src/objects/field-type.cc and src/objects/prototype-info-inl.h
+namespace v8
+
+// PropertyNormalizationMode
+pub const CLEAR_INOBJECT_PROPERTIES: u32 = 0
+pub const KEEP_INOBJECT_PROPERTIES: u32 = 1
+/// TransitionKindFlag PROTOTYPE_TRANSITION, next to those in transitions.blood
+pub const PROTOTYPE_TRANSITION: u32 = 3
+/// "No prototype given" where a prototype is optional.
+const SAME_PROTOTYPE: Val = SMI_ZERO
+/// JSObject::kMaxInObjectProperties: instances have at most 255 words.
+pub const MAX_INOBJECT_PROPERTIES: u64 = 252
+/// flag fast_properties_soft_limit
+const FAST_PROPERTIES_SOFT_LIMIT: u64 = 12
+
+// ---- field types
+
+@derive(Copy)
+pub struct RepType { pub rep: u32, pub field_type: Val }
+
+/// Object::OptimalRepresentation
+pub fn optimal_rep(iso: Iso, v: Val) -> u32 needs { std.Unsafe } {
+    if v.is_smi() { return REP_SMI }
+    if v == iso.root(R_UNINITIALIZED_VALUE) { return REP_NONE }
+    if instance_type(v) == HEAP_NUMBER_TYPE { REP_DOUBLE } else { REP_HEAP_OBJECT }
+}
+/// Object::OptimalType: only JavaScript objects with stable maps are tracked.
+pub fn optimal_type(v: Val, rep: u32) -> Val needs { std.Unsafe } {
+    if rep == REP_NONE { return FIELD_TYPE_NONE }
+    if rep == REP_HEAP_OBJECT && is_js_receiver(v) && map_is_stable(v.map()) { v.map() } else { FIELD_TYPE_ANY }
+}
+/// FieldType::NowIs
+pub fn field_type_is(t: Val, other: Val) -> bool {
+    if other == FIELD_TYPE_ANY || t == FIELD_TYPE_NONE { return true }
+    if other == FIELD_TYPE_NONE || t == FIELD_TYPE_ANY { return false }
+    t == other
+}
+/// FieldType::NowContains
+pub fn field_type_contains(t: Val, v: Val) -> bool needs { std.Unsafe } {
+    if t == FIELD_TYPE_ANY { return true }
+    t != FIELD_TYPE_NONE && v.is_heap() && v.map() == t
+}
+fn generalize_field_type(a: Val, b: Val) -> Val { if field_type_is(a, b) { b } else if field_type_is(b, a) { a } else { FIELD_TYPE_ANY } }
+/// Map::WrapFieldType
+pub fn wrap_field_type(t: Val) -> MaybeVal { if t.is_heap() { t.weak() } else { t.strong() } }
+/// Map::GeneralizeIfCanHaveTransitionableFastElementsKind: field generalizations do not cross elements kind transitions, so objects that
+/// have those start with the most general fields.
+fn generalize_if_transitionable(t: u16, x: RepType) -> RepType { if can_have_transitionable_elements(t) { RepType { rep: REP_TAGGED, field_type: FIELD_TYPE_ANY } } else { x } }
+
+// ---- fields
+
+/// FieldStorageLocation
+@derive(Copy)
+pub struct FieldLocation { pub offset: u64, pub in_object: bool }
+fn first_field_location(m: Val) -> FieldLocation needs { std.Unsafe } {
+    if map_inobject_start_in_words(m) < map_instance_size_in_words(m) { return FieldLocation { offset: map_inobject_start_in_words(m), in_object: true } }
+    FieldLocation { offset: FIRST_OUT_OF_OBJECT_OFFSET_IN_WORDS, in_object: false }
+}
+fn FieldLocation.next(l: FieldLocation, instance_size_in_words: u64) -> FieldLocation {
+    if l.in_object && l.offset + 1 >= instance_size_in_words { return FieldLocation { offset: FIRST_OUT_OF_OBJECT_OFFSET_IN_WORDS, in_object: false } }
+    FieldLocation { offset: l.offset + 1, in_object: l.in_object }
+}
+/// Map::NextFreeFieldStorageLocation
+fn next_free_field_location(m: Val) -> FieldLocation needs { std.Unsafe } {
+    let d = map_descriptors(m)
+    let i = map_own_descriptors(m)
+    while i > 0 {
+        i -= 1
+        let x = da_details(d, i)
+        if x.location() == LOCATION_FIELD { return FieldLocation { offset: x.offset_in_words(), in_object: x.is_in_object() }.next(map_instance_size_in_words(m)) }
+    }
+    first_field_location(m)
+}
+/// Map::NumberOfFields
+pub fn map_number_of_fields(m: Val) -> u64 needs { std.Unsafe } {
+    let d = map_descriptors(m)
+    let n: u64 = 0
+    for i in 0..map_own_descriptors(m) { if da_details(d, i).location() == LOCATION_FIELD { n += 1 } }
+    n
+}
+/// Map::TooManyFastProperties. `keyed` is StoreOrigin::kMaybeKeyed.
+pub fn map_too_many_fast_properties(m: Val, keyed: bool) -> bool needs { std.Unsafe } {
+    if map_unused_property_fields(m) != 0 || !keyed || map_is_prototype(m) { return false }
+    let inobject = map_inobject_properties(m)
+    map_number_of_fields(m) > inobject + std.num.max(FAST_PROPERTIES_SOFT_LIMIT, inobject)
+}
+
+/// Map::InstancesNeedRewriting
+pub fn instances_need_rewriting(from: Val, target: Val) -> bool needs { std.Unsafe } {
+    let fields = map_number_of_fields(target)
+    if fields != map_number_of_fields(from) { return true }
+    let a = map_descriptors(from)
+    let b = map_descriptors(target)
+    for i in 0..map_own_descriptors(from) { if (da_details(a, i).representation() == REP_DOUBLE) != (da_details(b, i).representation() == REP_DOUBLE) { return true } }
+    let inobject = map_inobject_properties(target)
+    inobject != map_inobject_properties(from) && fields > inobject
+}
+
+// ---- descriptors
+
+/// Map::SetInstanceDescriptors
+fn map_set_descriptors(iso: Iso, m: Val, d: Val, n: u64) needs { Rt } {
+    store_field(iso, m, MAP_INSTANCE_DESCRIPTORS, d)
+    map_set_own_descriptors(m, n)
+}
+/// Map::InitializeDescriptors
+fn map_initialize_descriptors(iso: Iso, m: Val, d: Val) needs { Rt } { map_set_descriptors(iso, m, d, da_len(d)) }
+fn map_set_interesting(m: Val, on: bool) needs { std.Unsafe } { map_set_bits3(m, MAP3_MAY_HAVE_INTERESTING_PROPERTIES, on) }
+fn map_add_interesting_name(iso: Iso, m: Val, name: Val) needs { std.Unsafe } { if is_interesting_name(iso, name) { map_set_interesting(m, true) } }
+
+/// Map::EnsureDescriptorSlack: the maps that share the array share the bigger one.
+pub fn ensure_descriptor_slack(iso: Iso, m: Val, slack: u64) needs { Rt } {
+    check(map_owns_descriptors(m), "EnsureDescriptorSlack without ownership")
+    let old = map_descriptors(m)
+    let n = map_own_descriptors(m)
+    if slack <= da_slack(old) { return }
+    let d = da_copy_up_to(iso, old, n, NONE, slack)
+    if n != 0 { store_field(iso, d, DESCRIPTOR_ARRAY_ENUM_CACHE, da_enum_cache(old)) }
+    map_set_descriptors(iso, m, d, n)
+    if n == 0 { return }
+    let parent = map_back_pointer(m)
+    while parent.is_heap() && map_descriptors(parent) == old {
+        map_set_descriptors(iso, parent, d, map_own_descriptors(parent))
+        parent = map_back_pointer(parent)
+    }
+}
+/// Map::ReplaceDescriptors: moves the transition tree branch above `m` over to `d`.
+fn map_replace_descriptors(iso: Iso, m: Val, d: Val) needs { Rt } {
+    let n = map_own_descriptors(m)
+    let parent = map_back_pointer(m)
+    // Don't overwrite the empty descriptor array or the array of an initial map.
+    if n == 0 || !parent.is_heap() || map_own_descriptors(parent) == n { return }
+    let old = map_descriptors(m)
+    let current = m
+    while map_descriptors(current) == old {
+        let next = map_back_pointer(current)
+        if !next.is_heap() { break }
+        map_set_enum_length(current, INVALID_ENUM_CACHE_SENTINEL)
+        map_set_descriptors(iso, current, d, map_own_descriptors(current))
+        current = next
+    }
+    map_set_bits3(m, MAP3_OWNS_DESCRIPTORS, false)
+}
+/// Map::FindFieldOwner
+fn map_find_field_owner(m: Val, i: u64) -> Val needs { std.Unsafe } {
+    let r = m
+    while true {
+        let parent = map_back_pointer(r)
+        if !parent.is_heap() || map_own_descriptors(parent) <= i { return r }
+        r = parent
+    }
+    r
+}
+/// Map::DeprecateTransitionTree
+fn deprecate_transition_tree(iso: Iso, m: Val) needs { Rt } {
+    if map_is_deprecated(m) { return }
+    for i in 0..number_of_transitions(m) { deprecate_transition_tree(iso, transition_target(m, i)) }
+    map_set_bits3(m, MAP3_IS_DEPRECATED, true)
+    deoptimize_dependency_groups(iso, m, MAP_DEPENDENT_CODE, DEP_TRANSITION)
+    map_notify_layout_change(iso, m)
+}
+
+// ---- copies
+
+/// Map::RawCopy
+fn map_raw_copy(iso: Iso, src: Val, instance_size: u64, inobject: u64) -> Val needs { Rt } {
+    let m = new_map(iso, src.map(), map_type(src), instance_size, TERMINAL_FAST_ELEMENTS_KIND, inobject)
+    store_field(iso, m, MAP_CONSTRUCTOR_OR_BACK_POINTER, src.f(MAP_CONSTRUCTOR_OR_BACK_POINTER))
+    m.set_u8(MAP_BIT_FIELD, src.u8_at(MAP_BIT_FIELD))
+    m.set_u8(MAP_BIT_FIELD2, src.u8_at(MAP_BIT_FIELD2))
+    let bits = src.u32_at(MAP_BIT_FIELD3) & ~(0xf_ffff | MAP3_IS_DEPRECATED | MAP3_IN_RETAINED_LIST)
+    bits = bits | MAP3_OWNS_DESCRIPTORS | INVALID_ENUM_CACHE_SENTINEL.to_u32()
+    if bits & MAP3_IS_DICTIONARY_MAP == 0 { bits = bits & ~MAP3_IS_UNSTABLE }
+    m.set_u32(MAP_BIT_FIELD3, bits)
+    map_set_prototype(iso, m, map_prototype(src), true)
+    m
+}
+/// Map::CopyDropDescriptors
+fn map_copy_drop_descriptors(iso: Iso, m: Val) -> Val needs { Rt } {
+    let js = is_js_object_type(map_type(m))
+    let r = map_raw_copy(iso, m, map_instance_size(m), if js { map_inobject_properties(m) } else { 0 })
+    // Please note instance_type and instance_size are set when allocated.
+    if js { r.set_u8(MAP_USED_OR_UNUSED_SIZE_IN_WORDS, m.u8_at(MAP_USED_OR_UNUSED_SIZE_IN_WORDS)) }
+    map_notify_layout_change(iso, m)
+    r
+}
+/// Map::CopyInitialMap
+pub fn map_copy_initial(iso: Iso, m: Val, instance_size: u64, inobject: u64, unused: u64) -> Val needs { Rt } {
+    let r = map_raw_copy(iso, m, instance_size, inobject)
+    map_set_inobject_unused(r, unused)
+    let n = map_own_descriptors(m)
+    if n > 0 {
+        // The copy uses the same descriptors as its initial map, and does not own them.
+        map_set_bits3(r, MAP3_OWNS_DESCRIPTORS, false)
+        map_set_descriptors(iso, r, map_descriptors(m), n)
+    }
+    r
+}
+fn map_copy_initial_map(iso: Iso, m: Val) -> Val needs { Rt } { map_copy_initial(iso, m, map_instance_size(m), map_inobject_properties(m), map_unused_property_fields(m)) }
+
+/// Map::ConnectTransition
+fn connect_transition(iso: Iso, parent: Val, child: Val, name: Val, flag: u32, force: bool) needs { Rt } {
+    if map_back_pointer(parent).is_heap() { map_set_bits3(parent, MAP3_OWNS_DESCRIPTORS, false) }
+    if !map_is_detached(parent) || force { insert_transition(iso, parent, name, child, flag) }
+}
+
+/// Bootstrapper::IsActive: maps made while a context is set up are not connected.
+pub fn is_bootstrapping(iso: Iso) -> bool needs { std.Unsafe } { iso.g(ISO_BOOTSTRAPPING) != 0 }
+
+/// Map::ShareDescriptor: appends to the array that `m` owns, for its new child.
+fn map_share_descriptor(iso: Iso, m: Val, x: Descriptor) -> Val needs { Rt } {
+    let r = map_copy_drop_descriptors(iso, m)
+    map_add_interesting_name(iso, r, x.key)
+    let d = map_descriptors(m)
+    if da_slack(d) == 0 {
+        let n = da_len(d)
+        if n == 0 { d = new_descriptor_array(iso, 0, 1) } else {
+            ensure_descriptor_slack(iso, m, slack_for_array_size(n, MAX_NUMBER_OF_DESCRIPTORS))
+            d = map_descriptors(m)
+        }
+    }
+    da_append(iso, d, x)
+    map_initialize_descriptors(iso, r, d)
+    if x.details.location() == LOCATION_FIELD { map_account_added_field(r) }
+    connect_transition(iso, m, r, x.key, SIMPLE_PROPERTY_TRANSITION, false)
+    r
+}
+
+/// Map::CopyReplaceDescriptors. `name` is SMI_ZERO for copies without one; `init` runs before the copy is connected.
+fn map_copy_replace_descriptors(iso: Iso, m: Val, d: Val, insert: bool, name: Val, flag: u32, init: (Val) -> ()) -> Val needs { Rt } {
+    let r = map_copy_drop_descriptors(iso, m)
+    if name.is_heap() { map_add_interesting_name(iso, r, name) }
+    let connect = insert && !map_is_prototype(m) && can_have_more_transitions(m)
+    // A map nobody can find by a transition cannot be generalized later.
+    if !connect && !map_is_prototype(m) && flag != PROTOTYPE_TRANSITION && !is_bootstrapping(iso) { da_generalize_all_fields(iso, d) }
+    map_initialize_descriptors(iso, r, d)
+    init(r)
+    if connect { connect_transition(iso, m, r, name, flag, false) }
+    r
+}
+/// Map::Copy
+pub fn map_copy(iso: Iso, m: Val, flag: u32) -> Val needs { Rt } {
+    let d = da_copy_up_to(iso, map_descriptors(m), map_own_descriptors(m), NONE, 0)
+    map_copy_replace_descriptors(iso, m, d, false, SMI_ZERO, flag) { _ => () }
+}
+/// Map::Create: a map for object literals and Object.create with room for `inobject` properties.
+pub fn map_create(iso: Iso, inobject0: u64) -> Val needs { Rt } {
+    let inobject = std.num.min(inobject0, MAX_INOBJECT_PROPERTIES)
+    let m = map_copy(iso, object_function_initial_map(iso), SPECIAL_TRANSITION)
+    map_set_instance_size(m, JS_OBJECT_SIZE + inobject * 8)
+    m.set_u8(MAP_INOBJECT_START_OR_CTOR_INDEX, (JS_OBJECT_SIZE / 8).to_u8())
+    map_set_inobject_unused(m, inobject)
+    m
+}
+
+/// Map::AddMissingTransitions: `descriptors` belongs to the last of the maps made.
+fn map_add_missing_transitions(iso: Iso, split: Val, d: Val) -> Val needs { Rt } {
+    let from = map_own_descriptors(split)
+    let n = da_len(d)
+    check(from < n, "AddMissingTransitions")
+    // The last map keeps the whole array alive while the others are made.
+    let last = map_copy_drop_descriptors(iso, split)
+    map_set_inobject_unused(last, 0)
+    map_initialize_descriptors(iso, last, d)
+    map_set_interesting(last, true)
+    let m = split
+    for i in from..n - 1 {
+        let next = map_copy_drop_descriptors(iso, m)
+        map_install_descriptors(iso, m, next, i, d, true)
+        m = next
+    }
+    map_notify_layout_change(iso, m)
+    map_set_interesting(last, false)
+    map_install_descriptors(iso, m, last, n - 1, d, false)
+    last
+}
+/// Map::InstallDescriptors
+fn map_install_descriptors(iso: Iso, parent: Val, child: Val, i: u64, d: Val, force: bool) needs { Rt } {
+    map_set_descriptors(iso, child, d, i + 1)
+    child.set_u8(MAP_USED_OR_UNUSED_SIZE_IN_WORDS, parent.u8_at(MAP_USED_OR_UNUSED_SIZE_IN_WORDS))
+    if da_details(d, i).location() == LOCATION_FIELD { map_account_added_field(child) }
+    let name = da_key(d, i)
+    if map_bits3(parent, MAP3_MAY_HAVE_INTERESTING_PROPERTIES) { map_set_interesting(child, true) }
+    map_add_interesting_name(iso, child, name)
+    connect_transition(iso, parent, child, name, SIMPLE_PROPERTY_TRANSITION, force)
+}
+
+/// Map::CopyWithField, or None if the map has too many descriptors.
+fn map_copy_with_field(iso: Iso, m: Val, name: Val, x0: RepType, attributes: u32, constness0: u32, insert: bool) -> Option<Val> needs { Rt } {
+    if map_own_descriptors(m) >= MAX_NUMBER_OF_DESCRIPTORS { return .None }
+    let l = next_free_field_location(m)
+    let constness = constness0
+    let x = x0
+    if map_type(m) == JS_CONTEXT_EXTENSION_OBJECT_TYPE {
+        constness = MUTABLE
+        x = RepType { rep: REP_TAGGED, field_type: FIELD_TYPE_ANY }
+    } else { x = generalize_if_transitionable(map_type(m), x) }
+    let details = field_details(KIND_DATA, attributes, constness, x.rep, l.offset, l.in_object)
+    .Some(map_copy_add_descriptor(iso, m, Descriptor { key: name, value: wrap_field_type(x.field_type), details: details }, insert))
+}
+/// Map::CopyAddDescriptor
+fn map_copy_add_descriptor(iso: Iso, m: Val, x: Descriptor, insert: bool) -> Val needs { Rt } {
+    let n = map_own_descriptors(m)
+    // Share descriptors only if map owns descriptors and is not an initial map.
+    if insert && map_owns_descriptors(m) && map_back_pointer(m).is_heap() && map_own_descriptors(map_back_pointer(m)) != n && can_have_more_transitions(m) {
+        return map_share_descriptor(iso, m, x)
+    }
+    let d = da_copy_up_to(iso, map_descriptors(m), n, NONE, 1)
+    da_append(iso, d, x)
+    map_copy_replace_descriptors(iso, m, d, insert, x.key, SIMPLE_PROPERTY_TRANSITION) { r => if x.details.location() == LOCATION_FIELD { map_account_added_field(r) } }
+}
+/// Map::CopyInsertDescriptor and Map::CopyReplaceDescriptor
+fn map_copy_insert_descriptor(iso: Iso, m: Val, x: Descriptor, insert: bool) -> Val needs { Rt } {
+    let i = map_find_descriptor(iso, m, x.key)
+    if i == NOT_FOUND { return map_copy_add_descriptor(iso, m, x, insert) }
+    let old = map_descriptors(m)
+    let d = da_copy_up_to(iso, old, map_own_descriptors(m), NONE, 0)
+    da_set(iso, d, i, x.key, x.value, x.details)
+    map_copy_replace_descriptors(iso, m, d, insert, x.key, if i == da_len(old) - 1 { SIMPLE_PROPERTY_TRANSITION } else { PROPERTY_TRANSITION }) { _ => () }
+}
+
+/// Map::AsDetachedTypedArray
+pub fn map_as_detached_typed_array(iso: Iso, m: Val) -> Val needs { Rt } {
+    let detached = iso.root(R_DETACHED_SYMBOL)
+    let r = search_special_transition(iso, m, detached)
+    if r != NO_MAP { return r }
+    r = map_copy(iso, m, SPECIAL_TRANSITION)
+    r.set_u16(MAP_INSTANCE_TYPE, JS_DETACHED_TYPED_ARRAY_TYPE)
+    if can_have_more_transitions(m) { connect_transition(iso, m, r, detached, SPECIAL_TRANSITION, false) }
+    map_notify_layout_change(iso, m)
+    r
+}
+
+/// Map::CopyForPreventExtensions
+pub fn map_copy_for_prevent_extensions(iso: Iso, m: Val, attributes: u32, marker: Val, old_is_dictionary: bool) -> Val needs { Rt } {
+    let d = da_copy_up_to(iso, map_descriptors(m), map_own_descriptors(m), attributes, 0)
+    let kind = map_elements_kind(m)
+    map_copy_replace_descriptors(iso, m, d, !is_bootstrapping(iso), marker, SPECIAL_TRANSITION) { r =>
+        map_set_bits3(r, MAP3_IS_EXTENSIBLE, false)
+        if !is_typed_array_or_rab_gsab_kind(kind) { map_set_elements_kind(r, nonextensible_kind_for(kind, attributes, old_is_dictionary)) }
+    }
+}
+fn nonextensible_kind_for(kind: u8, attributes: u32, old_is_dictionary: bool) -> u8 {
+    if is_string_wrapper_kind(kind) { return SLOW_STRING_WRAPPER_ELEMENTS }
+    if old_is_dictionary { return DICTIONARY_ELEMENTS }
+    if !is_object_kind(kind) && !is_any_nonextensible_kind(kind) { return DICTIONARY_ELEMENTS }
+    let holey = if is_holey_kind(kind) { 1 } else { 0 }
+    let to = if attributes == SEALED { PACKED_SEALED_ELEMENTS } else if attributes == FROZEN { PACKED_FROZEN_ELEMENTS } else { PACKED_NONEXTENSIBLE_ELEMENTS }
+    to = to + holey
+    // Only towards more restrictions; V8's switch falls back to dictionaries for the rest.
+    if is_object_kind(kind) || integrity_rank(to) > integrity_rank(kind) { to } else { DICTIONARY_ELEMENTS }
+}
+fn integrity_rank(k: u8) -> u32 { if is_nonextensible_kind(k) { 1 } else if is_sealed_kind(k) { 2 } else if is_frozen_kind(k) { 3 } else { 0 } }
+
+/// Map::TransitionToImmutableProto
+pub fn map_transition_to_immutable_prototype(iso: Iso, m: Val) -> Val needs { Rt } {
+    let r = map_copy(iso, m, SPECIAL_TRANSITION)
+    map_set_bits2(r, MAP_IS_IMMUTABLE_PROTOTYPE, true)
+    r
+}
+
+// ---- elements kinds
+
+/// Map::ElementsTransitionMap, or NO_MAP
+pub fn elements_transition_map(iso: Iso, m: Val) -> Val needs { Rt } { search_special_transition(iso, m, iso.root(R_ELEMENTS_TRANSITION_SYMBOL)) }
+/// FindClosestElementsTransition
+fn closest_elements_transition(iso: Iso, m0: Val, to: u8) -> Val needs { Rt } {
+    let m = m0
+    while map_elements_kind(m) != to {
+        let next = elements_transition_map(iso, m)
+        if next == NO_MAP { return m }
+        m = next
+    }
+    m
+}
+/// Map::LookupElementsTransitionMap, or NO_MAP
+pub fn lookup_elements_transition_map(iso: Iso, m: Val, to: u8) -> Val needs { Rt } {
+    let r = closest_elements_transition(iso, m, to)
+    if map_elements_kind(r) == to { r } else { NO_MAP }
+}
+/// Map::CopyAsElementsKind
+pub fn map_copy_as_elements_kind(iso: Iso, m: Val, kind: u8, insert: bool) -> Val needs { Rt } {
+    if insert && can_have_more_transitions(m) && elements_transition_map(iso, m) == NO_MAP {
+        let r = map_copy_for_elements_transition(iso, m)
+        map_set_elements_kind(r, kind)
+        connect_transition(iso, m, r, iso.root(R_ELEMENTS_TRANSITION_SYMBOL), SPECIAL_TRANSITION, false)
+        return r
+    }
+    let r = map_copy(iso, m, SPECIAL_TRANSITION)
+    map_set_elements_kind(r, kind)
+    r
+}
+/// Map::CopyForElementsTransition
+fn map_copy_for_elements_transition(iso: Iso, m: Val) -> Val needs { Rt } {
+    let r = map_copy_drop_descriptors(iso, m)
+    if map_owns_descriptors(m) {
+        // In case the map owned its own descriptors, share the descriptors and transfer ownership to the new map.
+        map_set_bits3(m, MAP3_OWNS_DESCRIPTORS, false)
+        // V8 takes all descriptors of the array; more than the map's own can only be there if the map does not own it.
+        map_initialize_descriptors(iso, r, map_descriptors(m))
+    } else {
+        map_initialize_descriptors(iso, r, da_copy_up_to(iso, map_descriptors(m), map_own_descriptors(m), NONE, 0))
+    }
+    r
+}
+/// Map::AsElementsKind with AddMissingElementsTransitions
+pub fn map_as_elements_kind(iso: Iso, m0: Val, to: u8) -> Val needs { Rt } {
+    let m = closest_elements_transition(iso, m0, to)
+    let kind = map_elements_kind(m)
+    if kind == to { return m }
+    let insert = !map_is_detached(m)
+    if insert && is_fast_kind(kind) {
+        while kind != to && kind != TERMINAL_FAST_ELEMENTS_KIND {
+            kind = next_transition_kind(kind)
+            m = map_copy_as_elements_kind(iso, m, kind, true)
+        }
+    }
+    if kind != to { m = map_copy_as_elements_kind(iso, m, to, insert) }
+    m
+}
+/// Context::ArrayMapIndex
+pub fn js_array_map_slot(kind: u8) -> u64 { NC_JS_ARRAY_PACKED_SMI_ELEMENTS_MAP + kind.to_u64() }
+
+/// Map::TransitionElementsTo
+pub fn map_transition_elements_to(iso: Iso, m: Val, to: u8) -> Val needs { Rt } {
+    let from = map_elements_kind(m)
+    if from == to { return m }
+    if from == FAST_SLOPPY_ARGUMENTS_ELEMENTS {
+        if m == nc(iso, NC_FAST_ALIASED_ARGUMENTS_MAP) { return nc(iso, NC_SLOW_ALIASED_ARGUMENTS_MAP) }
+    } else if from == SLOW_SLOPPY_ARGUMENTS_ELEMENTS {
+        if m == nc(iso, NC_SLOW_ALIASED_ARGUMENTS_MAP) { return nc(iso, NC_FAST_ALIASED_ARGUMENTS_MAP) }
+    } else if is_fast_kind(from) && is_fast_kind(to) && nc(iso, js_array_map_slot(from)) == m {
+        // Reuse map transitions for JSArrays.
+        let r = nc(iso, js_array_map_slot(to))
+        if is_map(r) { return r }
+    }
+    let transition = is_fast_kind(from) || is_any_nonextensible_kind(from) || is_typed_array_or_rab_gsab_kind(from) || is_sloppy_arguments_kind(from) || is_string_wrapper_kind(from)
+    if is_fast_kind(to) { transition = transition && is_transitionable_fast_kind(from) && is_more_general_kind_transition(from, to) }
+    if !transition { return map_copy_as_elements_kind(iso, m, to, false) }
+    let u = MapUpdater.new(iso, m)
+    u.reconfigure_elements_kind(to)
+}
+
+// ---- normalization
+
+/// Map::Hash without base::Hasher's exact mixing: only the cache below uses it.
+fn map_cache_index(iso: Iso, m: Val, prototype: Val) -> u64 needs { Rt } {
+    let h = if prototype == iso.null() { 1 } else { get_or_create_identity_hash(iso, prototype) }
+    (hash64(h) ^ hash64((m.u8_at(MAP_BIT_FIELD2).to_u64() << 16) | map_type(m).to_u64())) % 64
+}
+/// Map::EquivalentToForNormalization
+fn equivalent_for_normalization(r: Val, m: Val, kind: u8, prototype: Val, mode: u32) -> bool needs { Rt } {
+    let mask = MAP3_IS_EXTENSIBLE
+    let inobject = if mode == CLEAR_INOBJECT_PROPERTIES || !is_js_object_type(map_type(m)) { 0 } else { map_inobject_properties(m) }
+    r.f(MAP_CONSTRUCTOR_OR_BACK_POINTER) == m.f(MAP_CONSTRUCTOR_OR_BACK_POINTER) && map_type(r) == map_type(m) && r.u8_at(MAP_BIT_FIELD) == m.u8_at(MAP_BIT_FIELD) &&
+        r.u32_at(MAP_BIT_FIELD3) & mask == m.u32_at(MAP_BIT_FIELD3) & mask && map_prototype(r) == prototype &&
+        r.u8_at(MAP_BIT_FIELD2) == (m.u8_at(MAP_BIT_FIELD2) & 3) | (kind << 2) && map_inobject_properties(r) == inobject &&
+        map_inobject_start_in_words(r) == map_inobject_start_in_words(m)
+}
+/// Map::Normalize. `prototype` is SAME_PROTOTYPE to keep the map's.
+pub fn map_normalize(iso: Iso, m: Val, t: u16, kind: u8, prototype0: Val, mode: u32, use_cache0: bool) -> Val needs { Rt } {
+    let prototype = if prototype0 == SAME_PROTOTYPE { map_prototype(m) } else { prototype0 }
+    let use_cache = use_cache0 && !map_is_prototype(m) && map_type(m) == t
+    let cache = iso.undefined()
+    if use_cache {
+        let native = map_native_context(m)
+        cache = if native.is_heap() && is_native_context(native) { ctx_get(native, NC_NORMALIZED_MAP_CACHE) } else { iso.undefined() }
+        use_cache = cache != iso.undefined()
+    }
+    if use_cache {
+        let x = wfa_get(cache, map_cache_index(iso, m, prototype))
+        if x.is_weak() && equivalent_for_normalization(x.val(), m, kind, prototype, mode) {
+            map_notify_layout_change(iso, m)
+            return x.val()
+        }
+    }
+    let r = map_copy_normalized(iso, m, mode)
+    r.set_u16(MAP_INSTANCE_TYPE, t)
+    map_set_elements_kind(r, kind)
+    if prototype0 != SAME_PROTOTYPE { map_set_prototype(iso, r, prototype, true) }
+    if use_cache { wfa_set(iso, cache, map_cache_index(iso, m, map_prototype(r)), r.weak()) }
+    map_notify_layout_change(iso, m)
+    r
+}
+/// Map::Normalize for the map's own type, elements and prototype
+fn map_to_slow(iso: Iso, m: Val, mode: u32) -> Val needs { Rt } { map_normalize(iso, m, map_type(m), map_elements_kind(m), SAME_PROTOTYPE, mode, true) }
+/// Map::CopyNormalized
+pub fn map_copy_normalized(iso: Iso, m: Val, mode: u32) -> Val needs { Rt } {
+    let inobject = map_inobject_properties(m)
+    let r = if mode == CLEAR_INOBJECT_PROPERTIES { map_raw_copy(iso, m, map_instance_size(m) - inobject * 8, 0) } else { map_raw_copy(iso, m, map_instance_size(m), inobject) }
+    // Clear the unused_property_fields explicitly as this field should not be accessed for normalized maps.
+    map_set_inobject_unused(r, 0)
+    map_set_is_dictionary(r, true)
+    map_set_bits3(r, MAP3_IS_MIGRATION_TARGET, false)
+    map_set_interesting(r, true)
+    map_set_construction_counter(r, NO_SLACK_TRACKING)
+    r
+}
+/// NormalizedMapCache::New
+pub fn new_normalized_map_cache(iso: Iso) -> Val needs { Rt } { new_weak_fixed_array(iso, 64) }
+
+// ---- adding and changing properties
+
+fn can_hold_value(iso: Iso, d: Val, i: u64, constness: u32, v: Val) -> bool needs { std.Unsafe } {
+    let x = da_details(d, i)
+    if x.location() != LOCATION_FIELD || x.kind() != KIND_DATA { return false }
+    if constness < x.constness() { return false }
+    if v == iso.root(R_UNINITIALIZED_VALUE) { return true }
+    fits_representation(v, x.representation()) && field_type_contains(da_field_type(d, i), v)
+}
+/// Map::PrepareForDataProperty: `m`, or a map whose field `i` can hold `v`.
+pub fn map_prepare_for_data_property(iso: Iso, m0: Val, i: u64, constness: u32, v: Val) -> Val needs { Rt } {
+    let m = map_update(iso, m0)
+    if map_is_dictionary(m) { return m }
+    if can_hold_value(iso, map_descriptors(m), i, constness, v) { return m }
+    let rep = optimal_rep(iso, v)
+    let u = MapUpdater.new(iso, m)
+    u.reconfigure_to_data_field(i, da_details(map_descriptors(m), i).attributes(), constness, RepType { rep: rep, field_type: optimal_type(v, rep) })
+}
+/// Map::TransitionToDataProperty
+pub fn map_transition_to_data_property(iso: Iso, m0: Val, name: Val, v: Val, attributes: u32, constness: u32, keyed: bool) -> Val needs { Rt } {
+    let m = map_update(iso, m0)
+    if map_is_dictionary(m) { return m }
+    let t = search_transition(iso, m, name, KIND_DATA, attributes)
+    if t != NO_MAP { return map_prepare_for_data_property(iso, t, map_own_descriptors(t) - 1, constness, v) }
+    if !map_too_many_fast_properties(m, keyed) {
+        let rep = optimal_rep(iso, v)
+        let r = map_copy_with_field(iso, m, name, RepType { rep: rep, field_type: optimal_type(v, rep) }, attributes, constness, !is_bootstrapping(iso))
+        if r is .Some(x) { return x }
+    }
+    map_normalize(iso, m, map_type(m), map_elements_kind(m), SAME_PROTOTYPE, CLEAR_INOBJECT_PROPERTIES, true)
+}
+
+fn accessor_pair_equals(p: Val, getter: Val, setter: Val) -> bool needs { std.Unsafe } { p.f(ACCESSOR_PAIR_GETTER) == getter && p.f(ACCESSOR_PAIR_SETTER) == setter }
+/// AccessorPair::SetComponents: null leaves a component as it is.
+pub fn accessor_pair_set(iso: Iso, p: Val, getter: Val, setter: Val) needs { Rt } {
+    if getter != iso.null() { store_field(iso, p, ACCESSOR_PAIR_GETTER, getter) }
+    if setter != iso.null() { store_field(iso, p, ACCESSOR_PAIR_SETTER, setter) }
+}
+/// Map::TransitionToAccessorProperty. `i` is the property's descriptor or NOT_FOUND; a null component stays as it is.
+pub fn map_transition_to_accessor_property(iso: Iso, m0: Val, name: Val, i: u64, getter: Val, setter: Val, attributes: u32) -> Val needs { Rt } {
+    let m = map_update(iso, m0)
+    // Dictionary maps can always have additional accessors.
+    if map_is_dictionary(m) { return m }
+    let mode = if map_is_prototype(m) { KEEP_INOBJECT_PROPERTIES } else { CLEAR_INOBJECT_PROPERTIES }
+    let t = search_transition(iso, m, name, KIND_ACCESSOR, attributes)
+    if t != NO_MAP {
+        let old = da_strong_value(map_descriptors(t), map_own_descriptors(t) - 1)
+        return if has_type(old, ACCESSOR_PAIR_TYPE) && accessor_pair_equals(old, getter, setter) { t } else { map_to_slow(iso, m, mode) }
+    }
+    let pair = SMI_ZERO
+    let d = map_descriptors(m)
+    let null = iso.null()
+    if i != NOT_FOUND {
+        let parent = map_back_pointer(m)
+        if i != map_own_descriptors(m) - 1 || !parent.is_heap() || map_own_descriptors(parent) == map_own_descriptors(m) { return map_to_slow(iso, m, mode) }
+        let x = da_details(d, i)
+        if x.kind() != KIND_ACCESSOR || x.attributes() != attributes { return map_to_slow(iso, m, mode) }
+        let old = da_strong_value(d, i)
+        if !has_type(old, ACCESSOR_PAIR_TYPE) { return map_to_slow(iso, m, mode) }
+        if accessor_pair_equals(old, getter, setter) { return m }
+        let g = old.f(ACCESSOR_PAIR_GETTER)
+        let s = old.f(ACCESSOR_PAIR_SETTER)
+        if (getter != null && g != null && g != getter) || (setter != null && s != null && s != setter) { return map_to_slow(iso, m, mode) }
+        pair = new_accessor_pair(iso, g, s)
+    } else if map_own_descriptors(m) >= MAX_NUMBER_OF_DESCRIPTORS || map_too_many_fast_properties(m, false) {
+        return map_to_slow(iso, m, CLEAR_INOBJECT_PROPERTIES)
+    } else {
+        pair = new_accessor_pair(iso, null, null)
+    }
+    accessor_pair_set(iso, pair, getter, setter)
+    let x = Descriptor { key: name, value: pair.strong(), details: descriptor_details(KIND_ACCESSOR, attributes, CONST, REP_TAGGED) }
+    map_copy_insert_descriptor(iso, m, x, !is_bootstrapping(iso))
+}
+
+// ---- updating deprecated maps
+
+/// Map::Update
+pub fn map_update(iso: Iso, m: Val) -> Val needs { Rt } {
+    if !map_is_deprecated(m) { return m }
+    let u = MapUpdater.new(iso, m)
+    u.update()
+}
+/// Map::EquivalentToForTransition
+fn equivalent_for_transition(m: Val, other: Val, prototype: Val, t: u16) -> bool needs { Rt } {
+    check(map_constructor(m) == map_constructor(other), "maps of one tree have one constructor")
+    t == map_type(other) && m.u8_at(MAP_BIT_FIELD) == other.u8_at(MAP_BIT_FIELD) && prototype == map_prototype(other) &&
+        map_bits2(m, MAP_NEW_TARGET_IS_BASE) == map_bits2(other, MAP_NEW_TARGET_IS_BASE)
+}
+/// Map::TryReplayPropertyTransitions, or NO_MAP
+fn try_replay_property_transitions(iso: Iso, root: Val, old: Val) -> Val needs { Rt } {
+    let d = map_descriptors(old)
+    let n = map_own_descriptors(old)
+    let m = root
+    for i in map_own_descriptors(root)..n {
+        let x = da_details(d, i)
+        m = search_transition(iso, m, da_key(d, i), x.kind(), x.attributes())
+        if m == NO_MAP { return NO_MAP }
+        let e = map_descriptors(m)
+        let y = da_details(e, i)
+        if x.constness() < y.constness() || !rep_fits_into(x.representation(), y.representation()) { return NO_MAP }
+        if y.location() == LOCATION_FIELD {
+            if !field_type_is(da_field_type(d, i), da_field_type(e, i)) { return NO_MAP }
+        } else if x.location() == LOCATION_FIELD || da_strong_value(d, i) != da_strong_value(e, i) { return NO_MAP }
+    }
+    if map_own_descriptors(m) == n { m } else { NO_MAP }
+}
+/// Map::FindElementsKindTransitionedMap: the most general map of `candidates` that `m` transitions to, or NO_MAP.
+pub fn find_elements_kind_transitioned_map(iso: Iso, m: Val, candidates: [Val]) -> Val needs { Rt } {
+    let kind = map_elements_kind(m)
+    if map_is_detached(m) || !is_transitionable_fast_kind(kind) { return NO_MAP }
+    let packed = is_fast_packed_kind(kind)
+    let result = NO_MAP
+    let root = map_find_root(m)
+    if !equivalent_for_transition(m, root, map_prototype(m), map_type(m)) { return NO_MAP }
+    root = lookup_elements_transition_map(iso, root, kind)
+    if root == NO_MAP { return NO_MAP }
+    root = elements_transition_map(iso, root)
+    while root != NO_MAP && is_fast_kind(map_elements_kind(root)) {
+        let has_kind = false
+        for c in candidates { if map_elements_kind(c) == map_elements_kind(root) { has_kind = true } }
+        if has_kind {
+            let current = try_replay_property_transitions(iso, root, m)
+            if current != NO_MAP && !instances_need_rewriting(m, current) {
+                let current_packed = is_fast_packed_kind(map_elements_kind(current))
+                for c in candidates {
+                    if c == current && (packed || !current_packed) {
+                        result = current
+                        packed = packed && current_packed
+                        break
+                    }
+                }
+            }
+        }
+        root = elements_transition_map(iso, root)
+    }
+    result
+}
+
+// ---- prototypes
+
+/// Map::SetPrototype
+pub fn map_set_prototype(iso: Iso, m: Val, prototype: Val, setup_mode: bool) needs { Rt } {
+    if is_js_object(prototype) { optimize_as_prototype(iso, prototype, setup_mode) }
+    store_field(iso, m, MAP_PROTOTYPE, prototype)
+}
+/// Map::StartInobjectSlackTracking
+pub fn start_slack_tracking(m: Val) needs { std.Unsafe } { if map_unused_property_fields(m) != 0 { map_set_construction_counter(m, SLACK_TRACKING_COUNTER_START) } }
+/// Map::InobjectSlackTrackingStep
+pub fn slack_tracking_step(iso: Iso, m: Val) needs { Rt } {
+    let n = map_construction_counter(m)
+    if n == NO_SLACK_TRACKING { return }
+    if n == SLACK_TRACKING_COUNTER_END { complete_slack_tracking(iso, m) } else { map_set_construction_counter(m, n - 1) }
+}
+/// MapUpdater::CompleteInobjectSlackTracking: shrinks all maps of the tree by what none of them uses.
+pub fn complete_slack_tracking(iso: Iso, initial: Val) needs { Rt } {
+    let slack = map_unused_property_fields(initial)
+    traverse_transition_tree(iso, initial) { m => slack = std.num.min(slack, map_unused_property_fields(m)) }
+    traverse_transition_tree(iso, initial) { m =>
+        if slack != 0 { map_set_instance_size(m, map_instance_size(m) - slack * 8) }
+        map_set_construction_counter(m, NO_SLACK_TRACKING)
+    }
+}
+
+/// Map::TransitionToUpdatePrototype
+pub fn map_transition_to_prototype(iso: Iso, m: Val, prototype: Val) -> Val needs { Rt } {
+    let r = get_prototype_transition(iso, m, prototype)
+    if r != NO_MAP { return r }
+    r = map_copy_for_prototype_transition(iso, m, prototype)
+    if !map_is_detached(m) { let _ = put_prototype_transition(iso, m, r) }
+    r
+}
+/// Map::CopyForPrototypeTransition
+fn map_copy_for_prototype_transition(iso: Iso, m: Val, prototype: Val) -> Val needs { Rt } {
+    let r = map_copy(iso, m, PROTOTYPE_TRANSITION)
+    map_set_prototype(iso, r, prototype, true)
+    r
+}
+/// Map::TransitionRootMapToPrototypeForNewObject
+fn map_root_transition_to_prototype(iso: Iso, m: Val, prototype: Val) -> Val needs { Rt } {
+    let r = map_transition_to_prototype(iso, m, prototype)
+    // Objects of the new map would otherwise not count for slack tracking.
+    if map_back_pointer(r) != m { slack_tracking_step(iso, m) }
+    r
+}
+
+/// The PrototypeInfo of a prototype map, or SMI_ZERO.
+pub fn map_prototype_info(m: Val) -> Val needs { std.Unsafe } {
+    if !map_is_prototype(m) { return SMI_ZERO }
+    let v = m.f(MAP_TRANSITIONS_OR_PROTOTYPE_INFO)
+    if has_type(v, PROTOTYPE_INFO_TYPE) { v } else { SMI_ZERO }
+}
+/// Map::GetOrCreatePrototypeInfo
+pub fn get_or_create_prototype_info(iso: Iso, m: Val) -> Val needs { Rt } {
+    let old = map_prototype_info(m)
+    if old.is_heap() { return old }
+    check(map_is_prototype(m), "PrototypeInfo of a map that is not a prototype's")
+    let p = new_struct(iso, R_PROTOTYPE_INFO_MAP, PROTOTYPE_INFO_SIZE)
+    store_init(p, PROTOTYPE_INFO_PROTOTYPE_USERS, SMI_ZERO)
+    store_init(p, PROTOTYPE_INFO_PROTOTYPE_CHAIN_ENUM_CACHE, SMI_ZERO)
+    store_init(p, PROTOTYPE_INFO_REGISTRY_SLOT, PROTOTYPE_UNREGISTERED)
+    store_init(p, PROTOTYPE_INFO_BIT_FIELD, SMI_ZERO)
+    for i in 0..4u64 { store_init(p, PROTOTYPE_INFO_CACHED_HANDLER0 + i * 8, SMI_ZERO) }
+    store_field(iso, m, MAP_TRANSITIONS_OR_PROTOTYPE_INFO, p)
+    p
+}
+/// PrototypeInfo::UNREGISTERED: a Smi -1.
+const PROTOTYPE_UNREGISTERED: Val = Val { bits: 0xffff_ffff_0000_0000 }
+pub fn should_be_fast_prototype_map(m: Val) -> bool needs { std.Unsafe } {
+    let p = map_prototype_info(m)
+    p.is_heap() && p.f(PROTOTYPE_INFO_BIT_FIELD).usmi() & 1 == 1
+}
+/// Map::SetShouldBeFastPrototypeMap
+pub fn set_should_be_fast_prototype_map(iso: Iso, m: Val, on: bool) needs { Rt } {
+    if !on && !map_prototype_info(m).is_heap() { return }
+    store_init(get_or_create_prototype_info(iso, m), PROTOTYPE_INFO_BIT_FIELD, if on { smi(1) } else { SMI_ZERO })
+}
+
+fn belongs_to_native_context(m: Val, native: Val) -> bool needs { std.Unsafe } { m.map() == native.map().map() }
+/// The initial map of the Object function.
+pub fn object_function_initial_map(iso: Iso) -> Val needs { std.Unsafe } { nc(iso, NC_OBJECT_FUNCTION).f(JS_FUNCTION_WITH_PROTOTYPE_PROTOTYPE_OR_INITIAL_MAP) }
+
+/// Map::GetObjectCreateMap: the map for Object.create(prototype).
+pub fn get_object_create_map(iso: Iso, prototype: Val) -> Val needs { Rt } {
+    let m = object_function_initial_map(iso)
+    if map_prototype(m) == prototype { return m }
+    if prototype == iso.null() { return nc(iso, NC_SLOW_OBJECT_WITH_NULL_PROTOTYPE_MAP) }
+    if is_js_object(prototype) {
+        if !map_is_prototype(prototype.map()) { optimize_as_prototype(iso, prototype, true) }
+        if belongs_to_native_context(prototype.map(), native_context(iso)) {
+            let info = get_or_create_prototype_info(iso, prototype.map())
+            let list = info.f(PROTOTYPE_INFO_DERIVED_MAPS)
+            if list != iso.undefined() && wal_get(list, 0).is_weak() { return wal_get(list, 0).val() }
+            let r = map_copy_initial_map(iso, m)
+            map_set_prototype(iso, r, prototype, true)
+            list = info.f(PROTOTYPE_INFO_DERIVED_MAPS)
+            if list == iso.undefined() {
+                list = new_weak_array_list(iso, 1)
+                al_set_len(list, 1)
+                store_field(iso, info, PROTOTYPE_INFO_DERIVED_MAPS, list)
+            }
+            wal_set(iso, list, 0, r.weak())
+            return r
+        }
+    }
+    map_root_transition_to_prototype(iso, m, prototype)
+}
+/// Map::GetDerivedMap
+pub fn get_derived_map(iso: Iso, from: Val, prototype: Val) -> Val needs { Rt } {
+    if !is_js_object(prototype) { return if map_prototype(from) == prototype { from } else { map_root_transition_to_prototype(iso, from, prototype) } }
+    if !map_is_prototype(prototype.map()) { optimize_as_prototype(iso, prototype, true) }
+    let info = get_or_create_prototype_info(iso, prototype.map())
+    let list = info.f(PROTOTYPE_INFO_DERIVED_MAPS)
+    let free = NOT_FOUND
+    if list != iso.undefined() {
+        for i in 1..al_len(list) {
+            let x = wal_get(list, i)
+            if x.is_weak() {
+                if map_constructor(x.val()) == map_constructor(from) && map_type(x.val()) == map_type(from) { return x.val() }
+            } else if free == NOT_FOUND { free = i }
+        }
+    }
+    let r = map_copy_initial_map(iso, from)
+    map_set_bits2(r, MAP_NEW_TARGET_IS_BASE, false)
+    if map_prototype(r) != prototype { map_set_prototype(iso, r, prototype, true) }
+    // PrototypeInfo::AddDerivedMap
+    if list == iso.undefined() {
+        list = new_weak_array_list(iso, 2)
+        al_set_len(list, 1)
+    }
+    if free == NOT_FOUND {
+        free = std.num.max(al_len(list), 1)
+        list = weak_list_ensure_space(iso, list, free + 1)
+        al_set_len(list, free + 1)
+    }
+    wal_set(iso, list, free, r.weak())
+    store_field(iso, info, PROTOTYPE_INFO_DERIVED_MAPS, list)
+    r
+}
+/// Map::TryGetValidityCellHolderMap, or NO_MAP
+fn validity_cell_holder_map(iso: Iso, m: Val) -> Val needs { std.Unsafe } {
+    if map_is_prototype(m) { return m }
+    let p = map_prototype(prototype_chain_root_map(iso, m))
+    if is_js_object(p) { p.map() } else { NO_MAP }
+}
+/// Map::GetPrototypeChainRootMap: the map itself for objects, that of the wrapper's initial map for primitives.
+pub fn prototype_chain_root_map(iso: Iso, m: Val) -> Val needs { std.Unsafe } {
+    if is_js_receiver_type(map_type(m)) { return m }
+    let slot = m.u8_at(MAP_INOBJECT_START_OR_CTOR_INDEX).to_u64()
+    if slot == 0 { return iso.root(R_NULL_MAP) }
+    nc(iso, slot).f(JS_FUNCTION_WITH_PROTOTYPE_PROTOTYPE_OR_INITIAL_MAP)
+}
+/// Map::GetOrCreatePrototypeChainValidityCell: SMI_ZERO, or a Cell that is cleared when an object on the prototype chain changes.
+pub fn get_or_create_validity_cell(iso: Iso, m: Val) -> Val needs { Rt } {
+    let h = validity_cell_holder_map(iso, m)
+    if h == NO_MAP { return NO_VALIDITY_CELL }
+    lazy_register_prototype_user(iso, h)
+    let old = h.f(MAP_PROTOTYPE_VALIDITY_CELL)
+    if old != NO_VALIDITY_CELL && !old.mf(CELL_MAYBE_VALUE).is_cleared() { return old }
+    let c = new_cell(iso, SMI_ZERO)
+    let native = map_native_context(h)
+    store_maybe_weak_field(iso, c, CELL_MAYBE_VALUE, if native.is_heap() && is_native_context(native) { native.weak() } else { SMI_ZERO.strong() })
+    store_field(iso, h, MAP_PROTOTYPE_VALIDITY_CELL, c)
+    c
+}
+
+/// Map::ShouldCheckForReadOnlyElementsInPrototypeChain
+pub fn should_check_for_read_only_elements(iso: Iso, m: Val) -> bool needs { std.Unsafe } {
+    if is_typed_array_kind(map_elements_kind(m)) { return false }
+    let o = map_prototype(prototype_chain_root_map(iso, m))
+    while o != iso.null() {
+        let x = o.map()
+        if is_custom_elements_receiver_type(map_type(x)) { return true }
+        let kind = map_elements_kind(x)
+        if is_typed_array_or_rab_gsab_kind(kind) || is_frozen_kind(kind) { return true }
+        if is_dictionary_kind(kind) && num_requires_slow(o.f(JS_OBJECT_ELEMENTS)) { return true }
+        if kind == SLOW_SLOPPY_ARGUMENTS_ELEMENTS && num_requires_slow(o.f(JS_OBJECT_ELEMENTS).f(SLOPPY_ARGUMENTS_ELEMENTS_ARGUMENTS)) { return true }
+        o = map_prototype(x)
+    }
+    false
+}
