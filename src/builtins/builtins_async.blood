@@ -1,0 +1,175 @@
+/// `await`: what suspends a function, and the jobs that resume it.
+/// Port of V8 src/builtins/builtins-async-gen.cc, src/builtins/builtins-async-function-gen.cc, and CallResumeGeneratorTrampolineAndCatch
+/// of src/builtins/generator.tq
+///
+/// V8 also makes an AsyncResumeTask when an async function awaits a promise that is fulfilled. It runs when the job here runs, and
+/// does the same.
+namespace v8
+
+// JSGeneratorObject::ResumeMode, and the continuation of a generator that isn't suspended
+pub const RESUME_NEXT: i32 = 0
+pub const RESUME_NEXT_TRY_SKIP_ALLOC: i32 = 1
+pub const RESUME_RETURN: i32 = 2
+pub const RESUME_THROW: i32 = 3
+pub const RESUME_RETHROW: i32 = 4
+pub const RESUME_NEXT_ALLOC_SKIPPED: i32 = 5
+pub const GENERATOR_EXECUTING: i32 = -2
+pub const GENERATOR_CLOSED: i32 = -1
+
+pub fn is_js_generator(v: Val) -> bool needs { std.Unsafe } {
+    if !v.is_heap() { return false }
+    let t = instance_type(v)
+    t == JS_GENERATOR_OBJECT_TYPE || t == JS_ASYNC_FUNCTION_OBJECT_TYPE || t == JS_ASYNC_GENERATOR_OBJECT_TYPE
+}
+pub fn generator_continuation(g: Val) -> i32 needs { std.Unsafe } { g.f(JS_GENERATOR_OBJECT_CONTINUATION).smi() }
+pub fn generator_set_continuation(g: Val, c: i32) needs { std.Unsafe } { store_init(g, JS_GENERATOR_OBJECT_CONTINUATION, smi(c)) }
+pub fn generator_set_resume_mode(g: Val, mode: i32) needs { std.Unsafe } { store_init(g, JS_GENERATOR_OBJECT_RESUME_MODE, smi(mode)) }
+pub fn async_function_promise(f: Val) -> Val needs { std.Unsafe } { f.f(JS_ASYNC_FUNCTION_OBJECT_PROMISE) }
+
+/// ResumeGeneratorTrampoline: runs a suspended function until it suspends or ends. The interpreter does that.
+pub fn resume_generator(iso: Iso, g: Val, value: Val) -> Val needs { Rt } fails { JsThrow } {
+    if iso.g(ISO_RESUME_GENERATOR_HOOK) == 0 { return unimplemented("resuming a generator without an interpreter") }
+    let context = iso.root(R_CURRENT_CONTEXT)
+    let r = try call_hook(iso, iso.g(ISO_RESUME_GENERATOR_HOOK), [g, value])
+    iso.set_root(R_CURRENT_CONTEXT, context)
+    r?
+}
+/// CallResumeGeneratorTrampolineAndCatch: only a stack overflow before the body starts comes out of an async function.
+pub fn resume_async(iso: Iso, g: Val, value: Val) needs { Rt } fails { JsThrow } {
+    if failed(try resume_generator(iso, g, value)) {
+        let e = take_exception(iso)?
+        generator_set_continuation(g, GENERATOR_CLOSED)
+        if instance_type(g) == JS_ASYNC_GENERATOR_OBJECT_TYPE { async_generator_reject(iso, g, e)? } else { reject_promise(iso, async_function_promise(g), e)? }
+    }
+}
+/// ResumeGenerator of promise-reaction-job.tq: the handler of the job is what waits.
+pub fn resume_awaiting_generator(iso: Iso, g: Val, value: Val, fulfill: bool) needs { Rt } fails { JsThrow } {
+    let of_generator = instance_type(g) == JS_ASYNC_GENERATOR_OBJECT_TYPE
+    generator_set_resume_mode(g, if fulfill { RESUME_NEXT } else { RESUME_THROW })
+    if of_generator { store_init(g, JS_ASYNC_GENERATOR_OBJECT_IS_AWAITING, SMI_ZERO) }
+    resume_async(iso, g, value)?
+    if of_generator { async_generator_resume_next(iso, g)? }
+}
+
+// ---- Await
+
+/// BranchIfNonThenable: whether `v` can be seen to have no "then" without a lookup that JavaScript notices.
+pub fn is_non_thenable(iso: Iso, v: Val) -> bool needs { std.Unsafe } {
+    if needs_any_promise_hooks(iso) { return false }
+    if !is_js_receiver(v) { return true }
+    let m = v.map()
+    if instance_type(v) == JS_PROMISE_TYPE || map_bits3(m, MAP3_MAY_HAVE_INTERESTING_PROPERTIES) { return false }
+    map_prototype(m) == nc(iso, NC_INITIAL_OBJECT_PROTOTYPE) && is_protector_intact(iso, R_PROMISE_THEN_PROTECTOR)
+}
+/// AllocateAwaitContext: the context of the closures that resume `g`
+pub fn new_await_context(iso: Iso, g: Val) -> Val needs { Rt } {
+    let native = native_context(iso)
+    let c = new_context(iso, NC_AWAIT_CONTEXT_MAP, ctx_get(native, SCOPE_INFO_INDEX), native, MIN_CONTEXT_EXTENDED_SLOTS)
+    ctx_set(iso, c, EXTENSION_INDEX, g)
+    c
+}
+/// The generator of the closure that runs
+pub fn awaiting_generator(iso: Iso) -> Val needs { std.Unsafe } { ctx_get(iso.root(R_CURRENT_CONTEXT), EXTENSION_INDEX) }
+
+/// AsyncBuiltinsAssembler::Await. `outer` is the promise that the function has given out. The closures are `on_resolve` and
+/// `on_reject`. With `resume_only` they do no more than to resume the generator, which can then be the handler itself.
+pub fn await_value(iso: Iso, g: Val, value: Val, outer: Val, on_resolve: u64, on_reject: u64, resume_only: bool) needs { Rt } fails { JsThrow } {
+    let bypass = resume_only && !needs_any_promise_hooks(iso)
+    if is_non_thenable(iso, value) {
+        enqueue_fulfilled_job(iso, value, if bypass { g } else { new_internal_closure(iso, on_resolve, new_await_context(iso, g)) }, iso.undefined())
+        return
+    }
+    let p = value
+    let is_native = is_js_promise(value) && is_promise_species_intact(iso, value)
+    if !is_native && is_js_promise(value) { is_native = get_named(iso, value, iso.root(R_CONSTRUCTOR_STRING))? == nc(iso, NC_PROMISE_FUNCTION) }
+    if !is_native {
+        p = new_promise_with_parent(iso, outer)?
+        resolve_promise(iso, p, value)?
+    }
+    let (resolve, reject) = if bypass { (g, g) } else { await_closures(iso, g, on_resolve, on_reject) }
+    // The promise that then() would return: there is one for the hooks only.
+    let throwaway = iso.undefined()
+    if needs_any_promise_hooks(iso) {
+        throwaway = new_promise_with_parent(iso, p)?
+        // Runtime_DebugAsyncFunctionSuspended: nobody handles it, which is not to be reported.
+        if has_promise_instrumentation(iso) { promise_set_has_handler(throwaway) }
+    }
+    perform_promise_then(iso, p, resolve, reject, throwaway)?
+}
+/// AwaitWithReusableClosures: an async function keeps those of its first await.
+fn await_closures(iso: Iso, g: Val, on_resolve: u64, on_reject: u64) -> (Val, Val) needs { Rt } {
+    let keep = on_resolve == CL_ASYNC_FUNCTION_AWAIT_RESOLVE
+    if keep && g.f(JS_ASYNC_FUNCTION_OBJECT_AWAIT_RESOLVE_CLOSURE) != iso.undefined() { return (g.f(JS_ASYNC_FUNCTION_OBJECT_AWAIT_RESOLVE_CLOSURE), g.f(JS_ASYNC_FUNCTION_OBJECT_AWAIT_REJECT_CLOSURE)) }
+    let c = new_await_context(iso, g)
+    let resolve = new_internal_closure(iso, on_resolve, c)
+    let reject = new_internal_closure(iso, on_reject, c)
+    if keep {
+        store_field(iso, g, JS_ASYNC_FUNCTION_OBJECT_AWAIT_RESOLVE_CLOSURE, resolve)
+        store_field(iso, g, JS_ASYNC_FUNCTION_OBJECT_AWAIT_REJECT_CLOSURE, reject)
+    }
+    (resolve, reject)
+}
+
+// ---- async functions
+
+/// AsyncFunctionEnter, with the length of the register file of the function's bytecode
+pub fn async_function_enter(iso: Iso, closure: Val, receiver: Val) -> Val needs { Rt } fails { JsThrow } {
+    let shared = function_shared(closure)
+    let registers = generator_register_count(shared)
+    let file = new_tagged_array(iso, R_FIXED_ARRAY_MAP, registers, iso.undefined())
+    let p = new_promise(iso)?
+    let u = iso.undefined()
+    let f = new_js_object_from_map(iso, nc(iso, NC_ASYNC_FUNCTION_OBJECT_MAP))
+    init_generator(iso, f, closure, receiver, file)
+    store_init(f, JS_ASYNC_FUNCTION_OBJECT_PROMISE, p)
+    store_init(f, JS_ASYNC_FUNCTION_OBJECT_AWAIT_RESOLVE_CLOSURE, u)
+    store_init(f, JS_ASYNC_FUNCTION_OBJECT_AWAIT_REJECT_CLOSURE, u)
+    f
+}
+/// How many values a generator keeps while it is suspended: those of its parameters and registers.
+pub fn generator_register_count(shared: Val) -> u64 needs { Rt } {
+    let code = sfi_data(shared)
+    check(has_type(code, BYTECODE_ARRAY_TYPE), "a resumable function has bytecode")
+    bytecode_registers(code) + bytecode_parameters(code).to_u64() - 1
+}
+/// The fields that all generators have, for one that is just being called
+pub fn init_generator(iso: Iso, g: Val, function: Val, receiver: Val, file: Val) needs { Rt } {
+    store_init(g, JS_GENERATOR_OBJECT_FUNCTION, function)
+    store_init(g, JS_GENERATOR_OBJECT_CONTEXT, iso.root(R_CURRENT_CONTEXT))
+    store_init(g, JS_GENERATOR_OBJECT_RECEIVER, receiver)
+    store_init(g, JS_GENERATOR_OBJECT_INPUT_OR_DEBUG_POS, iso.undefined())
+    generator_set_resume_mode(g, RESUME_NEXT)
+    generator_set_continuation(g, GENERATOR_EXECUTING)
+    store_init(g, JS_GENERATOR_OBJECT_PARAMETERS_AND_REGISTERS, file)
+}
+/// AsyncFunctionAwait: returns the promise of the function, which the caller gets when the function suspends for the first time.
+pub fn async_function_await(iso: Iso, f: Val, value: Val) -> Val needs { Rt } fails { JsThrow } {
+    let outer = async_function_promise(f)
+    await_value(iso, f, value, outer, CL_ASYNC_FUNCTION_AWAIT_RESOLVE, CL_ASYNC_FUNCTION_AWAIT_REJECT, true)?
+    outer
+}
+/// AsyncFunctionReject
+pub fn async_function_reject(iso: Iso, f: Val, reason: Val) -> Val needs { Rt } fails { JsThrow } {
+    reject_promise(iso, async_function_promise(f), reason)?
+    async_function_promise(f)
+}
+/// AsyncFunctionResolve
+pub fn async_function_resolve(iso: Iso, f: Val, value: Val) -> Val needs { Rt } fails { JsThrow } {
+    resolve_promise(iso, async_function_promise(f), value)?
+    async_function_promise(f)
+}
+/// AsyncFunctionResume
+fn async_function_resume(iso: Iso, f: Val, value: Val, mode: i32) -> Val needs { Rt } fails { JsThrow } {
+    generator_set_resume_mode(f, mode)
+    resume_async(iso, f, value)?
+    iso.undefined()
+}
+/// The closures of async functions, and AsyncModuleEvaluate, which runs the body of an async module that is its receiver.
+pub fn install_async_function_builtins(iso: Iso, native: Val) needs { Rt } {
+    let e = entry_id()
+    define_internal_closure(iso, CL_ASYNC_FUNCTION_AWAIT_RESOLVE, Sys.entry(e, |i, a| js(i, try async_function_resume(i, awaiting_generator(i), a.arg(i, 0), RESUME_NEXT))), 1)
+    define_internal_closure(iso, CL_ASYNC_FUNCTION_AWAIT_REJECT, Sys.entry(e, |i, a| js(i, try async_function_resume(i, awaiting_generator(i), a.arg(i, 0), RESUME_THROW))), 1)
+    let f = create_builtin_function(iso, iso.root(R_EMPTY_STRING), Sys.entry(e, |i, a| js(i, try async_function_resume(i, a.receiver(), i.undefined(), RESUME_NEXT))), 1, false)
+    sfi_set_flags(function_shared(f), SFI_NATIVE, 0)
+    ctx_set(iso, native, NC_ASYNC_MODULE_EVALUATE_INTERNAL, f)
+}

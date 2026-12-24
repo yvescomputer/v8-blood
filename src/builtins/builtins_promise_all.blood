@@ -1,0 +1,286 @@
+/// Promise.all, allSettled and any, and allKeyed and allSettledKeyed of the await dictionary proposal.
+/// Port of V8 src/builtins/promise-all.tq, promise-all-element-closure.tq, promise-any.tq, promise-all-keyed.tq
+///
+/// The closures of one call share a context: how many promises are still open, the capability, the values, and the keys. Which element
+/// a closure is for is its identity hash, counted from 1.
+namespace v8
+
+const REMAINING_SLOT: u64 = 0
+const CAPABILITY_SLOT: u64 = 1
+const VALUES_SLOT: u64 = 2
+const KEYS_SLOT: u64 = 3
+/// PropertyArray::HashField::kMax
+const MAX_ELEMENTS: u64 = 0x1f_ffff
+
+/// Which of the combinators runs
+@derive(Copy, Eq)
+enum Combinator { All, AllSettled, Any, AllKeyed, AllSettledKeyed }
+fn combinator_name(k: Combinator) -> str {
+    match k {
+        .All => "Promise.all",
+        .AllSettled => "Promise.allSettled",
+        .Any => "Promise.any",
+        .AllKeyed => "Promise.allKeyed",
+        .AllSettledKeyed => "Promise.allSettledKeyed",
+    }
+}
+pub fn define_promise_all_closures(iso: Iso) needs { Rt } {
+    let e = entry_id()
+    define_internal_closure(iso, CL_PROMISE_ALL_RESOLVE_ELEMENT, Sys.entry(e, |i, a| js(i, try element_settled(i, a, "", false))), 1)
+    define_internal_closure(iso, CL_PROMISE_ALL_SETTLED_RESOLVE_ELEMENT, Sys.entry(e, |i, a| js(i, try element_settled(i, a, "fulfilled", false))), 1)
+    define_internal_closure(iso, CL_PROMISE_ALL_SETTLED_REJECT_ELEMENT, Sys.entry(e, |i, a| js(i, try element_settled(i, a, "rejected", false))), 1)
+    define_internal_closure(iso, CL_PROMISE_ALL_KEYED_RESOLVE_ELEMENT, Sys.entry(e, |i, a| js(i, try element_settled(i, a, "", true))), 1)
+    define_internal_closure(iso, CL_PROMISE_ALL_SETTLED_KEYED_RESOLVE_ELEMENT, Sys.entry(e, |i, a| js(i, try element_settled(i, a, "fulfilled", true))), 1)
+    define_internal_closure(iso, CL_PROMISE_ALL_SETTLED_KEYED_REJECT_ELEMENT, Sys.entry(e, |i, a| js(i, try element_settled(i, a, "rejected", true))), 1)
+}
+pub fn define_promise_any_closures(iso: Iso) needs { Rt } {
+    define_internal_closure(iso, CL_PROMISE_ANY_REJECT_ELEMENT, Sys.entry(entry_id(), |i, a| js(i, try promise_any_element_rejected(i, a))), 1)
+}
+
+fn slot(c: Val, i: u64) -> Val needs { std.Unsafe } { ctx_get(c, MIN_CONTEXT_SLOTS + i) }
+fn set_slot(iso: Iso, c: Val, i: u64, v: Val) needs { Rt } { ctx_set(iso, c, MIN_CONTEXT_SLOTS + i, v) }
+/// Counts the open elements up or down, and returns how many there are then.
+fn add_remaining(iso: Iso, c: Val, by: i32) -> i32 needs { Rt } {
+    let n = slot(c, REMAINING_SLOT).smi() + by
+    check(n >= 0, "Promise.all counts its elements")
+    set_slot(iso, c, REMAINING_SLOT, smi(n))
+    n
+}
+/// CreatePromiseAllResolveElementContext and its like
+fn new_combinator_context(iso: Iso, capability: Val) -> Val needs { Rt } { new_closure_context(iso, [smi(1), capability, iso.empty_fixed_array(), iso.empty_fixed_array()]) }
+/// CreatePromiseAllResolveElementFunction: `index` counts from 1.
+fn new_element_closure(iso: Iso, id: u64, context: Val, index: u64) -> Val needs { Rt } {
+    let f = new_internal_closure(iso, id, context)
+    store_init(f, JS_RECEIVER_PROPERTIES_OR_HASH, smi_u(index))
+    f
+}
+/// The values with room for `n`, where those that are not there yet are the promise hole.
+fn values_with_room(iso: Iso, c: Val, n: u64) -> Val needs { Rt } {
+    let values = slot(c, VALUES_SLOT)
+    let old = fa_len(values)
+    if old >= n { return values }
+    let grown = new_tagged_array(iso, R_FIXED_ARRAY_MAP, n, iso.root(R_PROMISE_HOLE_VALUE))
+    if old > 0 { fa_copy(iso, grown, 0, values, 0, old) }
+    set_slot(iso, c, VALUES_SLOT, grown)
+    grown
+}
+/// PromiseAllSettledWrapResultAs...Functor: { status, value } or { status, reason }
+fn settled_result(iso: Iso, status: str, value: Val) -> Val needs { Rt } {
+    let o = new_js_object(iso, nc(iso, NC_OBJECT_FUNCTION))
+    add_property(iso, o, intern(iso, "status"), intern(iso, status), NONE)
+    add_property(iso, o, intern(iso, if status == "rejected" { "reason" } else { "value" }), value, NONE)
+    o
+}
+/// PromiseAllResolveElementClosure
+fn element_settled(iso: Iso, a: Args, status: str, keyed: bool) -> Val needs { Rt } fails { JsThrow } {
+    let c = iso.root(R_CURRENT_CONTEXT)
+    let index = identity_hash(a.target()) - 1
+    if slot(c, REMAINING_SLOT).smi() == 0 { return iso.undefined() }
+    let values = values_with_room(iso, c, index + 1)
+    if fa_get(values, index) != iso.root(R_PROMISE_HOLE_VALUE) { return iso.undefined() }
+    let v = if status == "" { a.arg(iso, 0) } else { settled_result(iso, status, a.arg(iso, 0)) }
+    fa_set(iso, values, index, v)
+    if add_remaining(iso, c, -1) != 0 { return iso.undefined() }
+    set_slot(iso, c, VALUES_SLOT, iso.empty_fixed_array())
+    let r = NO_VAL
+    if keyed {
+        let keys = slot(c, KEYS_SLOT)
+        set_slot(iso, c, KEYS_SLOT, iso.empty_fixed_array())
+        r = keyed_result(iso, keys, values)?
+    } else { r = new_js_array_with_elements(iso, values, PACKED_ELEMENTS, fa_len(values)) }
+    call(iso, capability_resolve(slot(c, CAPABILITY_SLOT)), iso.undefined(), [r])?
+}
+/// PerformPromiseAllElement
+fn combine_element(iso: Iso, k: Combinator, constructor: Val, capability: Val, resolve: Val, c: Val, index: u64, v: Val) needs { Rt } fails { JsThrow } {
+    if index == MAX_ELEMENTS { return range_error<()>(iso, .TooManyElements, [intern(iso, combinator_name(k))])? }
+    let _ = add_remaining(iso, c, 1)
+    let on_fulfilled = new_element_closure(iso, match k {
+        .All => CL_PROMISE_ALL_RESOLVE_ELEMENT,
+        .AllSettled => CL_PROMISE_ALL_SETTLED_RESOLVE_ELEMENT,
+        .AllKeyed => CL_PROMISE_ALL_KEYED_RESOLVE_ELEMENT,
+        _ => CL_PROMISE_ALL_SETTLED_KEYED_RESOLVE_ELEMENT,
+    }, c, index)
+    let on_rejected = match k {
+        .AllSettled => new_element_closure(iso, CL_PROMISE_ALL_SETTLED_REJECT_ELEMENT, c, index),
+        .AllSettledKeyed => new_element_closure(iso, CL_PROMISE_ALL_SETTLED_KEYED_REJECT_ELEMENT, c, index),
+        _ => capability_reject(capability),
+    }
+    if resolve == iso.undefined() && !needs_any_promise_hooks(iso) && is_protector_intact(iso, R_PROMISE_SPECIES_PROTECTOR) && is_promise_then_intact(iso, v) {
+        // Nobody sees the promise that then() would return.
+        return perform_promise_then(iso, v, on_fulfilled, on_rejected, iso.undefined())?
+    }
+    let p = call_promise_resolve(iso, constructor, resolve, v)?
+    let then = get_named(iso, p, iso.root(R_THEN_STRING))?
+    let _ = call(iso, then, p, [on_fulfilled, on_rejected])?
+}
+/// FinishPerformPromiseAll: `n` elements were added.
+fn finish_promise_all(iso: Iso, capability: Val, c: Val, n: u64) needs { Rt } fails { JsThrow } {
+    if add_remaining(iso, c, -1) > 0 {
+        let _ = values_with_room(iso, c, n)
+        return
+    }
+    let values = slot(c, VALUES_SLOT)
+    set_slot(iso, c, VALUES_SLOT, iso.empty_fixed_array())
+    let _ = call(iso, capability_resolve(capability), iso.undefined(), [new_js_array_with_elements(iso, values, PACKED_ELEMENTS, fa_len(values))])?
+}
+/// PerformPromiseAllFastArray: an array that iterates in the ordinary way, without its iterator.
+fn combine_fast_array(iso: Iso, k: Combinator, array: Val, constructor: Val, capability: Val, resolve: Val) needs { Rt } fails { JsThrow } {
+    let c = new_combinator_context(iso, capability)
+    let i: u64 = 0
+    // What the elements do can change the array under way.
+    while i < js_array_len(array) {
+        let v = if is_fast_array_without_custom_iteration(iso, array) {
+            let e = element_entry(iso, array, i)
+            if e == NOT_FOUND { iso.undefined() } else { element_get(iso, array, e) }
+        } else { get_property(iso, array, key_of_index(i))? }
+        if failed(try combine_element(iso, k, constructor, capability, resolve, c, i + 1, v)) {
+            // An array iterator has no "return", unless someone gave it one.
+            let (e, message) = take_exception_with_message(iso)?
+            iterator_close_after(iso, array, i + 1)?
+            return rethrow<()>(iso, e, message)?
+        }
+        i += 1
+    }
+    finish_promise_all(iso, capability, c, i)?
+}
+/// IteratorCloseOnException for the array iterator that the fast path did not make
+fn iterator_close_after(iso: Iso, array: Val, next: u64) needs { Rt } fails { JsThrow } {
+    let it = new_js_object_from_map(iso, nc(iso, NC_INITIAL_ARRAY_ITERATOR_MAP))
+    store_init(it, JS_ARRAY_ITERATOR_ITERATED_OBJECT, array)
+    store_init(it, JS_ARRAY_ITERATOR_NEXT_INDEX, smi_u(next))
+    store_init(it, JS_ARRAY_ITERATOR_KIND, smi_u(1))
+    let method = try get_named(iso, it, iso.root(R_RETURN_STRING))
+    if method is .Err(_) {
+        let _ = take_exception(iso)?
+        return
+    }
+    let m = method?
+    if is_null_or_undefined(iso, m) { return }
+    if failed(try call(iso, m, it, [])) { let _ = take_exception(iso)? }
+}
+/// PerformPromiseAll
+fn combine_iterable(iso: Iso, k: Combinator, iterable: Val, constructor: Val, capability: Val, resolve: Val) needs { Rt } fails { JsThrow } {
+    let it = get_iterator(iso, iterable)?
+    let c = new_combinator_context(iso, capability)
+    let n: u64 = 0
+    while true {
+        let v = iterator_step_value(iso, it)?
+        if v == NO_VAL { break }
+        if failed(try combine_element(iso, k, constructor, capability, resolve, c, n + 1, v)) { return iterator_close_on_exception<()>(iso, it.object)? }
+        n += 1
+    }
+    finish_promise_all(iso, capability, c, n)?
+}
+/// GeneratePromiseAll, and what PromiseAny and GeneratePromiseAllKeyed have in common with it.
+fn combine(iso: Iso, a: Args, k: Combinator) -> Val needs { Rt } fails { JsThrow } {
+    let constructor = receiver_object(iso, a, combinator_name(k))?
+    let capability = new_promise_capability(iso, constructor)?
+    if failed(try perform_combination(iso, k, a.arg(iso, 0), constructor, capability)) {
+        let e = take_exception(iso)?
+        let _ = call(iso, capability_reject(capability), iso.undefined(), [e])?
+    }
+    capability_promise(capability)
+}
+fn perform_combination(iso: Iso, k: Combinator, iterable: Val, constructor: Val, capability: Val) needs { Rt } fails { JsThrow } {
+    let resolve = get_promise_resolve(iso, constructor)?
+    match k {
+        .Any => perform_promise_any(iso, iterable, constructor, capability, resolve)?,
+        .AllKeyed | .AllSettledKeyed => perform_promise_all_keyed(iso, k, iterable, constructor, capability, resolve)?,
+        _ => if is_fast_array_without_custom_iteration(iso, iterable) { combine_fast_array(iso, k, iterable, constructor, capability, resolve)? } else { combine_iterable(iso, k, iterable, constructor, capability, resolve)? },
+    }
+}
+/// PromiseAll
+pub fn promise_all(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } { combine(iso, a, .All)? }
+/// PromiseAllSettled
+pub fn promise_all_settled(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } { combine(iso, a, .AllSettled)? }
+/// PromiseAny
+pub fn promise_any(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } { combine(iso, a, .Any)? }
+/// PromiseAllKeyed
+pub fn promise_all_keyed(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } { combine(iso, a, .AllKeyed)? }
+/// PromiseAllSettledKeyed
+pub fn promise_all_settled_keyed(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } { combine(iso, a, .AllSettledKeyed)? }
+
+// ---- Promise.any
+
+/// PromiseAnyRejectElementClosure. The values of the context are the errors.
+fn promise_any_element_rejected(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let c = iso.root(R_CURRENT_CONTEXT)
+    let index = identity_hash(a.target()) - 1
+    let remaining = slot(c, REMAINING_SLOT).smi()
+    if remaining == 0 { return iso.undefined() }
+    let errors = values_with_room(iso, c, std.num.max((remaining - 1).to_u64(), index + 1))
+    if fa_get(errors, index) != iso.root(R_PROMISE_HOLE_VALUE) { return iso.undefined() }
+    fa_set(iso, errors, index, a.arg(iso, 0))
+    if add_remaining(iso, c, -1) != 0 { return iso.undefined() }
+    let e = new_all_rejected_error(iso, errors)?
+    set_slot(iso, c, VALUES_SLOT, iso.empty_fixed_array())
+    call(iso, capability_reject(slot(c, CAPABILITY_SLOT)), iso.undefined(), [e])?
+}
+/// ConstructAggregateError
+fn new_all_rejected_error(iso: Iso, errors: Val) -> Val needs { Rt } fails { JsThrow } {
+    let e = new_error(iso, NC_AGGREGATE_ERROR_FUNCTION, .AllPromisesRejected, [])
+    let list = new_js_array_with_elements(iso, errors, PACKED_ELEMENTS, fa_len(errors))
+    let _ = set_own_property(iso, e, key_of_name(iso, intern(iso, "errors")), list, DONT_ENUM)?
+    e
+}
+/// PerformPromiseAny
+fn perform_promise_any(iso: Iso, iterable: Val, constructor: Val, capability: Val, resolve: Val) needs { Rt } fails { JsThrow } {
+    let it = get_iterator(iso, iterable)?
+    let c = new_combinator_context(iso, capability)
+    let n: u64 = 0
+    while true {
+        let v = iterator_step_value(iso, it)?
+        if v == NO_VAL { break }
+        if failed(try any_element(iso, constructor, capability, resolve, c, n + 1, v)) { return iterator_close_on_exception<()>(iso, it.object)? }
+        n += 1
+    }
+    if add_remaining(iso, c, -1) != 0 { return }
+    let errors = slot(c, VALUES_SLOT)
+    set_slot(iso, c, VALUES_SLOT, iso.empty_fixed_array())
+    check(fa_len(errors) == n, "every element of Promise.any was rejected")
+    let e = new_all_rejected_error(iso, errors)?
+    throw(iso, e)?
+}
+fn any_element(iso: Iso, constructor: Val, capability: Val, resolve: Val, c: Val, index: u64, v: Val) needs { Rt } fails { JsThrow } {
+    if index == MAX_ELEMENTS { return range_error<()>(iso, .TooManyElements, [intern(iso, "Promise.any")])? }
+    let p = call_promise_resolve(iso, constructor, resolve, v)?
+    let on_rejected = new_element_closure(iso, CL_PROMISE_ANY_REJECT_ELEMENT, c, index)
+    let _ = add_remaining(iso, c, 1)
+    let then = get_named(iso, p, iso.root(R_THEN_STRING))?
+    let _ = call(iso, then, p, [capability_resolve(capability), on_rejected])?
+}
+
+// ---- Promise.allKeyed
+
+/// CreateKeyedPromiseCombinatorResultObject
+fn keyed_result(iso: Iso, keys: Val, values: Val) -> Val needs { Rt } fails { JsThrow } {
+    let o = new_js_object_from_map(iso, nc(iso, NC_SLOW_OBJECT_WITH_NULL_PROTOTYPE_MAP))
+    for i in 0..fa_len(keys) { let _ = create_data_property(iso, o, key_of_value(iso, fa_get(keys, i)), fa_get(values, i), .Throw)? }
+    o
+}
+/// PerformPromiseAllKeyed
+fn perform_promise_all_keyed(iso: Iso, k: Combinator, promises: Val, constructor: Val, capability: Val, resolve: Val) needs { Rt } fails { JsThrow } {
+    if !is_js_receiver(promises) { return type_error<()>(iso, .ArgumentIsNonObject, [intern(iso, combinator_name(k))])? }
+    let all = own_property_keys(iso, promises)?
+    let c = new_combinator_context(iso, capability)
+    let keys = new_value_list(iso)
+    for i in 0..fa_len(all) {
+        let name = fa_get(all, i)
+        let d = own_property_descriptor(iso, promises, key_of_value(iso, name))?
+        let enumerable = if d is .Some(p) { p.enumerable() } else { false }
+        if !enumerable { continue }
+        let v = get_property(iso, promises, key_of_value(iso, name))?
+        combine_element(iso, k, constructor, capability, resolve, c, keys.len + 1, v)?
+        keys.add(iso, name)
+    }
+    let names = keys.to_fixed_array(iso)
+    if add_remaining(iso, c, -1) > 0 {
+        set_slot(iso, c, KEYS_SLOT, names)
+        let _ = values_with_room(iso, c, keys.len)
+        return
+    }
+    let values = slot(c, VALUES_SLOT)
+    set_slot(iso, c, VALUES_SLOT, iso.empty_fixed_array())
+    let r = keyed_result(iso, names, values)?
+    let _ = call(iso, capability_resolve(capability), iso.undefined(), [r])?
+}

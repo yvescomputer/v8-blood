@@ -1,0 +1,249 @@
+/// The microtask queue: promise jobs, queueMicrotask and callbacks of the embedder, in the order in which they were added.
+/// Port of V8 src/execution/microtask-queue.h, src/execution/microtask-queue.cc and src/builtins/builtins-microtask-queue-gen.cc
+///
+/// There is one queue for all contexts of an isolate (Isolate::default_microtask_queue). V8's embedder can give a context another.
+namespace v8
+
+pub const ISO_MICROTASK_RING: u64 = 888
+pub const ISO_MICROTASK_CAPACITY: u64 = 896
+pub const ISO_MICROTASK_SIZE: u64 = 904
+pub const ISO_MICROTASK_START: u64 = 912
+pub const ISO_FINISHED_MICROTASK_COUNT: u64 = 920
+pub const ISO_IS_RUNNING_MICROTASKS: u64 = 928
+pub const ISO_MICROTASKS_SCOPE_DEPTH: u64 = 936
+pub const ISO_MICROTASKS_SUPPRESSIONS: u64 = 944
+pub const ISO_MICROTASKS_POLICY: u64 = 952
+/// Raw vector (3 words) of pairs: the entry of a hook and a number that the embedder chose.
+pub const ISO_MICROTASKS_COMPLETED: u64 = 960
+
+/// v8::MicrotasksPolicy. An isolate starts with kAuto.
+pub const MICROTASKS_AUTO: u64 = 0
+pub const MICROTASKS_EXPLICIT: u64 = 1
+pub const MICROTASKS_SCOPED: u64 = 2
+
+const MINIMUM_CAPACITY: u64 = 8
+/// A ring buffer that got larger than this is given back when the queue is empty. V8 shrinks it in the collector instead.
+const KEPT_CAPACITY: u64 = 1024
+
+/// MicrotaskQueue::SetUpDefaultMicrotaskQueue
+pub fn init_microtask_queue(iso: Iso) needs { Rt } { resize_microtask_ring(iso, MINIMUM_CAPACITY) }
+fn ring(iso: Iso) -> RootList needs { std.Unsafe } { root_list_at(iso.g(ISO_MICROTASK_RING)) }
+fn ring_index(iso: Iso, i: u64) -> u64 needs { std.Unsafe } { (iso.g(ISO_MICROTASK_START) + i) & (iso.g(ISO_MICROTASK_CAPACITY) - 1) }
+/// MicrotaskQueue::ResizeBuffer. The capacity is a power of two.
+fn resize_microtask_ring(iso: Iso, capacity: u64) needs { Rt } {
+    let size = iso.g(ISO_MICROTASK_SIZE)
+    check(size <= capacity, "the microtasks fit")
+    let old = iso.g(ISO_MICROTASK_RING)
+    let r = RootList.new(iso)
+    for i in 0..capacity { let _ = r.push(if i < size { ring(iso).get(ring_index(iso, i)) } else { SMI_ZERO }) }
+    iso.s(ISO_MICROTASK_RING, r.address())
+    iso.s(ISO_MICROTASK_CAPACITY, capacity)
+    iso.s(ISO_MICROTASK_START, 0)
+    if old != 0 { root_list_at(old).release(iso) }
+}
+pub fn microtask_count(iso: Iso) -> u64 needs { std.Unsafe } { iso.g(ISO_MICROTASK_SIZE) }
+/// MicrotaskQueue::get
+pub fn microtask_at(iso: Iso, i: u64) -> Val needs { Rt } {
+    check(i < microtask_count(iso), "index of a microtask")
+    ring(iso).get(ring_index(iso, i))
+}
+/// MicrotaskQueue::EnqueueMicrotask
+pub fn enqueue_microtask(iso: Iso, task: Val) needs { Rt } {
+    let size = iso.g(ISO_MICROTASK_SIZE)
+    if size == iso.g(ISO_MICROTASK_CAPACITY) { resize_microtask_ring(iso, size * 2) }
+    ring(iso).set(ring_index(iso, size), task)
+    iso.s(ISO_MICROTASK_SIZE, size + 1)
+}
+/// MicrotaskQueue::ClearMicrotasks
+pub fn clear_microtasks(iso: Iso) needs { Rt } {
+    iso.s(ISO_MICROTASK_SIZE, 0)
+    resize_microtask_ring(iso, MINIMUM_CAPACITY)
+}
+
+/// Factory::NewCallableTask: `context` is a native context.
+pub fn new_callable_task(iso: Iso, callable: Val, context: Val) -> Val needs { Rt } {
+    let t = new_struct(iso, R_CALLABLE_TASK_MAP, CALLABLE_TASK_SIZE)
+    store_init(t, CALLABLE_TASK_CALLABLE, callable)
+    store_init(t, CALLABLE_TASK_CONTEXT, context)
+    t
+}
+/// MicrotaskQueue::EnqueueMicrotask with a callback of the embedder: `entry` is a hook that gets `data`.
+pub fn enqueue_microtask_callback(iso: Iso, entry: u64, data: Val) needs { Rt } {
+    let callback = allocate_raw(iso, FOREIGN_SIZE)
+    store_init(callback, 0, iso.root(R_FOREIGN_MAP))
+    callback.set_u64(FOREIGN_FOREIGN_ADDRESS, entry)
+    let t = new_struct(iso, R_CALLBACK_TASK_MAP, CALLBACK_TASK_SIZE)
+    store_init(t, CALLBACK_TASK_CALLBACK, callback)
+    store_init(t, CALLBACK_TASK_DATA, data)
+    enqueue_microtask(iso, t)
+}
+
+// ---- running
+
+/// MicrotaskQueue::ShouldPerformCheckpoint
+pub fn should_perform_checkpoint(iso: Iso) -> bool needs { std.Unsafe } { iso.g(ISO_IS_RUNNING_MICROTASKS) == 0 && iso.g(ISO_MICROTASKS_SCOPE_DEPTH) == 0 && iso.g(ISO_MICROTASKS_SUPPRESSIONS) == 0 }
+/// MicrotaskQueue::PerformCheckpoint: runs the microtasks unless something says that this is not the time. Fails on termination only.
+pub fn perform_microtask_checkpoint(iso: Iso) needs { Rt } fails { JsThrow } {
+    if !should_perform_checkpoint(iso) { return }
+    if iso.g(ISO_MICROTASK_SIZE) == 0 && rv_len(iso.addr + ISO_MICROTASKS_COMPLETED) == 0 && iso.root(R_WEAK_REFS_KEEP_DURING_JOB) == iso.undefined() { return }
+    let _ = run_microtasks(iso)?
+    clear_kept_objects(iso)
+}
+/// MicrotaskQueue::RunMicrotasks: how many microtasks ran. Fails on termination only.
+pub fn run_microtasks(iso: Iso) -> u64 needs { Rt } fails { JsThrow } {
+    check(iso.g(ISO_IS_RUNNING_MICROTASKS) == 0, "microtasks do not run already")
+    let base = iso.g(ISO_FINISHED_MICROTASK_COUNT)
+    if iso.g(ISO_MICROTASK_SIZE) == 0 {
+        run_microtasks_completed_callbacks(iso)?
+        return 0
+    }
+    iso.s(ISO_IS_RUNNING_MICROTASKS, 1)
+    iso.s(ISO_MICROTASKS_SUPPRESSIONS, iso.g(ISO_MICROTASKS_SUPPRESSIONS) + 1)
+    let embedder_data = async_root(iso, ASYNC_ROOT_EMBEDDER_DATA)
+    let context = iso.root(R_CURRENT_CONTEXT)
+    let r = try drain_microtasks(iso, context)
+    iso.set_root(R_CURRENT_CONTEXT, context)
+    set_async_root(iso, ASYNC_ROOT_EMBEDDER_DATA, embedder_data)
+    iso.s(ISO_IS_RUNNING_MICROTASKS, 0)
+    iso.s(ISO_MICROTASKS_SUPPRESSIONS, iso.g(ISO_MICROTASKS_SUPPRESSIONS) - 1)
+    if r is .Err(_) {
+        clear_microtasks(iso)
+        finish_terminated_microtask(iso)
+        let _ = try run_microtasks_completed_callbacks(iso)
+        fail JsThrow {}
+    }
+    if iso.g(ISO_MICROTASK_CAPACITY) > KEPT_CAPACITY { resize_microtask_ring(iso, MINIMUM_CAPACITY) }
+    run_microtasks_completed_callbacks(iso)?
+    iso.g(ISO_FINISHED_MICROTASK_COUNT) - base
+}
+/// Isolate::OnTerminationDuringRunMicrotasks: what the hooks have to hear about the microtask that was cut off.
+fn finish_terminated_microtask(iso: Iso) needs { Rt } {
+    let task = iso.root(R_CURRENT_MICROTASK)
+    iso.set_root(R_CURRENT_MICROTASK, iso.undefined())
+    if !task.is_heap() || !needs_any_promise_hooks(iso) { return }
+    let promise = match instance_type(task) {
+        PROMISE_FULFILL_REACTION_JOB_TASK_TYPE | PROMISE_REJECT_REACTION_JOB_TASK_TYPE => task.f(PROMISE_REACTION_JOB_TASK_PROMISE_OR_CAPABILITY),
+        PROMISE_RESOLVE_THENABLE_JOB_TASK_TYPE => task.f(PROMISE_RESOLVE_THENABLE_JOB_TASK_PROMISE_TO_RESOLVE),
+        _ => return,
+    }
+    let termination = iso.root(R_PENDING_EXCEPTION)
+    let _ = try run_microtask_promise_hooks(iso, PROMISE_HOOK_AFTER, promise)
+    iso.set_root(R_PENDING_EXCEPTION, termination)
+}
+/// The builtin RunMicrotasks
+fn drain_microtasks(iso: Iso, entry_context: Val) needs { Rt } fails { JsThrow } {
+    set_async_root(iso, ASYNC_ROOT_EMBEDDER_DATA, iso.undefined())
+    while iso.g(ISO_MICROTASK_SIZE) != 0 {
+        let start = iso.g(ISO_MICROTASK_START)
+        let task = ring(iso).get(start)
+        ring(iso).set(start, SMI_ZERO)
+        iso.s(ISO_MICROTASK_SIZE, iso.g(ISO_MICROTASK_SIZE) - 1)
+        iso.s(ISO_MICROTASK_START, (start + 1) & (iso.g(ISO_MICROTASK_CAPACITY) - 1))
+        iso.set_root(R_CURRENT_MICROTASK, task)
+        set_async_root(iso, ASYNC_ROOT_EMBEDDER_DATA, task.f(MICROTASK_CONTINUATION_PRESERVED_EMBEDDER_DATA))
+        run_single_microtask(iso, entry_context, task)?
+        set_async_root(iso, ASYNC_ROOT_EMBEDDER_DATA, iso.undefined())
+        iso.s(ISO_FINISHED_MICROTASK_COUNT, iso.g(ISO_FINISHED_MICROTASK_COUNT) + 1)
+    }
+    iso.set_root(R_CURRENT_MICROTASK, iso.undefined())
+}
+/// MicrotaskQueueBuiltinsAssembler::RunSingleMicrotask
+fn run_single_microtask(iso: Iso, entry_context: Val, task: Val) needs { Rt } fails { JsThrow } {
+    let threw = match instance_type(task) {
+        CALLABLE_TASK_TYPE => {
+            iso.set_root(R_CURRENT_CONTEXT, task.f(CALLABLE_TASK_CONTEXT))
+            failed(try call(iso, task.f(CALLABLE_TASK_CALLABLE), iso.undefined(), []))
+        }
+        CALLBACK_TASK_TYPE => {
+            iso.set_root(R_CURRENT_CONTEXT, entry_context)
+            // Runtime_RunMicrotaskCallback: a callback has to catch its exceptions itself, so one that comes out is dropped.
+            let c = try call_hook(iso, task.f(CALLBACK_TASK_CALLBACK).u64_at(FOREIGN_FOREIGN_ADDRESS), [task.f(CALLBACK_TASK_DATA)])
+            if failed(c) { let _ = take_exception(iso)? }
+            return
+        }
+        PROMISE_FULFILL_REACTION_JOB_TASK_TYPE | PROMISE_REJECT_REACTION_JOB_TASK_TYPE => {
+            iso.set_root(R_CURRENT_CONTEXT, context_native_context(task.f(PROMISE_REACTION_JOB_TASK_CONTEXT)))
+            let promise = task.f(PROMISE_REACTION_JOB_TASK_PROMISE_OR_CAPABILITY)
+            run_microtask_promise_hooks(iso, PROMISE_HOOK_BEFORE, promise)?
+            let j = try promise_reaction_job(iso, task.f(PROMISE_REACTION_JOB_TASK_ARGUMENT), task.f(PROMISE_REACTION_JOB_TASK_HANDLER), promise, instance_type(task) == PROMISE_FULFILL_REACTION_JOB_TASK_TYPE)
+            if j is .Ok(_) { run_microtask_promise_hooks(iso, PROMISE_HOOK_AFTER, promise)? }
+            failed(j)
+        }
+        PROMISE_RESOLVE_THENABLE_JOB_TASK_TYPE => {
+            iso.set_root(R_CURRENT_CONTEXT, context_native_context(task.f(PROMISE_RESOLVE_THENABLE_JOB_TASK_CONTEXT)))
+            let promise = task.f(PROMISE_RESOLVE_THENABLE_JOB_TASK_PROMISE_TO_RESOLVE)
+            run_microtask_promise_hooks(iso, PROMISE_HOOK_BEFORE, promise)?
+            let j = try promise_resolve_thenable_job(iso, promise, task.f(PROMISE_RESOLVE_THENABLE_JOB_TASK_THENABLE), task.f(PROMISE_RESOLVE_THENABLE_JOB_TASK_THEN))
+            if j is .Ok(_) { run_microtask_promise_hooks(iso, PROMISE_HOOK_AFTER, promise)? }
+            failed(j)
+        }
+        _ => unimplemented("a microtask of type ${instance_type_name(instance_type(task))}"),
+    }
+    if threw {
+        let e = take_exception(iso)?
+        set_async_root(iso, ASYNC_ROOT_EMBEDDER_DATA, iso.undefined())
+        report_message(iso, e)?
+    }
+}
+
+// ---- the embedder's side
+
+/// MicrotaskQueue::AddMicrotasksCompletedCallback: `entry` is a hook without arguments but `data`.
+pub fn add_microtasks_completed_callback(iso: Iso, entry: u64, data: u64) needs { Rt } {
+    let v = iso.addr + ISO_MICROTASKS_COMPLETED
+    if completed_callback_index(iso, entry, data) != NOT_FOUND { return }
+    rv_push(v, entry)
+    rv_push(v, data)
+}
+/// MicrotaskQueue::RemoveMicrotasksCompletedCallback
+pub fn remove_microtasks_completed_callback(iso: Iso, entry: u64, data: u64) needs { Rt } {
+    let v = iso.addr + ISO_MICROTASKS_COMPLETED
+    let at = completed_callback_index(iso, entry, data)
+    if at == NOT_FOUND { return }
+    for i in at..rv_len(v) - 2 { rv_set(v, i, rv_get(v, i + 2)) }
+    let _ = rv_pop(v)
+    let _ = rv_pop(v)
+}
+fn completed_callback_index(iso: Iso, entry: u64, data: u64) -> u64 needs { std.Unsafe } {
+    let v = iso.addr + ISO_MICROTASKS_COMPLETED
+    for i in 0..rv_len(v) / 2 { if rv_get(v, i * 2) == entry && rv_get(v, i * 2 + 1) == data { return i * 2 } }
+    NOT_FOUND
+}
+/// MicrotaskQueue::OnCompleted. What a callback adds or removes counts from the next time on.
+fn run_microtasks_completed_callbacks(iso: Iso) needs { Rt } fails { JsThrow } {
+    let v = iso.addr + ISO_MICROTASKS_COMPLETED
+    if rv_len(v) == 0 { return }
+    let now: Vec<u64> = []
+    for i in 0..rv_len(v) { now.push(rv_get(v, i)) }
+    for i in 0..now.len() / 2 { let _ = call_hook(iso, now[i * 2], [smi_u(now[i * 2 + 1])])? }
+}
+/// Runs `body` inside of a v8::MicrotasksScope with kRunMicrotasks: with the policy kScoped, the microtasks run when the outermost
+/// scope ends.
+pub fn with_microtasks_scope(iso: Iso, body: (Iso) -> ()) needs { Rt } fails { JsThrow } {
+    iso.s(ISO_MICROTASKS_SCOPE_DEPTH, iso.g(ISO_MICROTASKS_SCOPE_DEPTH) + 1)
+    body(iso)
+    iso.s(ISO_MICROTASKS_SCOPE_DEPTH, iso.g(ISO_MICROTASKS_SCOPE_DEPTH) - 1)
+    if iso.g(ISO_MICROTASKS_POLICY) == MICROTASKS_SCOPED && !has_exception(iso) { perform_microtask_checkpoint(iso)? }
+}
+
+/// GlobalQueueMicrotask: queueMicrotask(callback)
+pub fn global_queue_microtask(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let callback = a.arg(iso, 0)
+    if !is_callable(callback) { return type_error<Val>(iso, .NotCallable, [callback])? }
+    let task = new_callable_task(iso, callback, microtask_context_of(iso, callback))
+    enqueue_microtask(iso, task)
+    iso.undefined()
+}
+/// JSReceiver::GetContextForMicrotask: the native context in which a callback runs.
+pub fn microtask_context_of(iso: Iso, callback: Val) -> Val needs { std.Unsafe } {
+    let c = callback
+    while true {
+        if !is_js_receiver(c) { break }
+        match instance_type(c) {
+            JS_PROXY_TYPE => c = c.f(JS_PROXY_TARGET),
+            JS_BOUND_FUNCTION_TYPE => c = c.f(JS_BOUND_FUNCTION_BOUND_TARGET_FUNCTION),
+            _ => return if is_js_function(c) { function_native_context(c) } else { map_native_context(c.map()) },
+        }
+    }
+    native_context(iso)
+}

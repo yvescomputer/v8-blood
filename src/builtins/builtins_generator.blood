@@ -1,4 +1,156 @@
-/// The builtins of generators and async generators. Nothing of them is ported yet; V8 has them in builtins-generator-gen.cc, builtins-async-generator-gen.cc of src/builtins.
+/// Generators, and the iterator that makes a sync iterator async.
+/// Port of V8 src/builtins/builtins-generator-gen.cc, src/builtins/builtins-async-iterator-gen.cc, CreateAsyncFromSyncIterator of
+/// src/codegen/code-stub-assembler.cc and AsyncIteratorPrototypeAsyncDispose of src/builtins/iterator.tq
+///
+/// SuspendGeneratorBaseline and ResumeGeneratorBaseline are for the baseline compiler, which there is not.
 namespace v8
 
-pub fn install_generator_builtins(iso: Iso, native: Val, global: Val) needs { Rt } {}
+pub fn install_generator_builtins(iso: Iso, native: Val, global: Val) needs { Rt } {
+    let e = entry_id()
+    let next = Sys.entry(e, |i, a| js(i, try generator_resume(i, a, RESUME_NEXT, "[Generator].prototype.next")))
+    let p = ctx_get(native, NC_INITIAL_GENERATOR_PROTOTYPE)
+    let _ = install_function(iso, p, "next", next, 1, false)
+    let _ = install_function(iso, p, "return", Sys.entry(e, |i, a| js(i, try generator_resume(i, a, RESUME_RETURN, "[Generator].prototype.return"))), 1, false)
+    let _ = install_function(iso, p, "throw", Sys.entry(e, |i, a| js(i, try generator_resume(i, a, RESUME_THROW, "[Generator].prototype.throw"))), 1, false)
+    // Not native, so that it doesn't show up in stack traces.
+    let f = create_builtin_function(iso, iso.root(R_NEXT_STRING), next, 1, false)
+    sfi_set_flags(function_shared(f), SFI_NATIVE, 0)
+    ctx_set(iso, native, NC_GENERATOR_NEXT_INTERNAL, f)
+
+    install_async_function_builtins(iso, native)
+    install_async_generator_builtins(iso, native)
+    define_internal_closure(iso, CL_ASYNC_ITERATOR_VALUE_UNWRAP, Sys.entry(e, |i, a| new_iterator_result(i, a.arg(i, 0), closure_slot(i, 0) == i.boolean(true))), 1)
+    define_internal_closure(iso, CL_ASYNC_FROM_SYNC_ITERATOR_CLOSE, Sys.entry(e, |i, a| js(i, try close_sync_and_rethrow(i, a))), 1)
+    define_internal_closure(iso, CL_ASYNC_ITERATOR_DISPOSE_RESOLVE, Sys.entry(e, |i, a| i.undefined()), 0)
+    let from_sync = map_prototype(ctx_get(native, NC_ASYNC_FROM_SYNC_ITERATOR_MAP))
+    let _ = install_function(iso, from_sync, "next", Sys.entry(e, |i, a| js(i, try from_sync_method(i, a, RESUME_NEXT))), 1, false)
+    let _ = install_function(iso, from_sync, "return", Sys.entry(e, |i, a| js(i, try from_sync_method(i, a, RESUME_RETURN))), 1, false)
+    let _ = install_function(iso, from_sync, "throw", Sys.entry(e, |i, a| js(i, try from_sync_method(i, a, RESUME_THROW))), 1, false)
+    let async_iterator = ctx_get(native, NC_INITIAL_ASYNC_ITERATOR_PROTOTYPE)
+    let _ = install_function_as(iso, async_iterator, iso.root(R_ASYNC_ITERATOR_SYMBOL), "[Symbol.asyncIterator]", Sys.entry(e, |i, a| a.receiver()), 0, true, DONT_ENUM)
+}
+/// GeneratorPrototypeResume and InnerResume
+fn generator_resume(iso: Iso, a: Args, mode: i32, method: str) -> Val needs { Rt } fails { JsThrow } {
+    let g = a.receiver()
+    if !has_type(g, JS_GENERATOR_OBJECT_TYPE) { return type_error<Val>(iso, .IncompatibleMethodReceiver, [intern(iso, method), g])? }
+    let value = a.arg(iso, 0)
+    let state = generator_continuation(g)
+    if state == GENERATOR_CLOSED {
+        if mode == RESUME_THROW { throw(iso, value)? }
+        return new_iterator_result(iso, if mode == RESUME_NEXT { iso.undefined() } else { value }, true)
+    }
+    if state < GENERATOR_CLOSED { return type_error<Val>(iso, .GeneratorRunning, [])? }
+    generator_set_resume_mode(g, mode)
+    let r = try resume_generator(iso, g, value)
+    if r is .Err(_) {
+        generator_set_continuation(g, GENERATOR_CLOSED)
+        return r?
+    }
+    // The generator function returned if it has not suspended.
+    if generator_continuation(g) != GENERATOR_EXECUTING { return r? }
+    generator_set_continuation(g, GENERATOR_CLOSED)
+    new_iterator_result(iso, r?, true)
+}
+/// Runtime_CreateJSGeneratorObject, CreateGeneratorObject
+pub fn new_generator(iso: Iso, f: Val, receiver: Val) -> Val needs { Rt } fails { JsThrow } {
+    let file = new_tagged_array(iso, R_FIXED_ARRAY_MAP, generator_register_count(function_shared(f)), iso.undefined())
+    let g = new_js_object_from_map(iso, ensure_initial_map(iso, f))
+    init_generator(iso, g, f, receiver, file)
+    if instance_type(g) == JS_ASYNC_GENERATOR_OBJECT_TYPE {
+        store_init(g, JS_ASYNC_GENERATOR_OBJECT_QUEUE, iso.undefined())
+        store_init(g, JS_ASYNC_GENERATOR_OBJECT_IS_AWAITING, SMI_ZERO)
+    }
+    g
+}
+
+// ---- %AsyncFromSyncIteratorPrototype%
+
+/// CreateAsyncFromSyncIterator
+pub fn new_async_from_sync_iterator(iso: Iso, sync: Val) -> Val needs { Rt } fails { JsThrow } {
+    if !is_js_receiver(sync) { return type_error<Val>(iso, .SymbolIteratorInvalid, [])? }
+    let next = get_named(iso, sync, iso.root(R_NEXT_STRING))?
+    let r = new_js_object_from_map(iso, nc(iso, NC_ASYNC_FROM_SYNC_ITERATOR_MAP))
+    store_init(r, JS_ASYNC_FROM_SYNC_ITERATOR_SYNC_ITERATOR, sync)
+    store_init(r, JS_ASYNC_FROM_SYNC_ITERATOR_NEXT, next)
+    r
+}
+/// Generate_AsyncFromSyncIteratorMethod: the methods next, return and throw. Reading the method is not guarded: what a getter throws
+/// comes out at once.
+fn from_sync_method(iso: Iso, a: Args, mode: i32) -> Val needs { Rt } fails { JsThrow } {
+    let it = a.receiver()
+    let p = new_promise(iso)?
+    check(has_type(it, JS_ASYNC_FROM_SYNC_ITERATOR_TYPE), "the receiver of an async-from-sync iterator method")
+    let sync = it.f(JS_ASYNC_FROM_SYNC_ITERATOR_SYNC_ITERATOR)
+    let method = match mode {
+        RESUME_NEXT => it.f(JS_ASYNC_FROM_SYNC_ITERATOR_NEXT),
+        RESUME_RETURN => get_named(iso, sync, iso.root(R_RETURN_STRING))?,
+        _ => get_named(iso, sync, iso.root(R_THROW_STRING))?,
+    }
+    if mode != RESUME_NEXT && is_null_or_undefined(iso, method) {
+        if mode == RESUME_RETURN {
+            resolve_promise(iso, p, new_iterator_result(iso, a.arg(iso, 0), true))?
+            return p
+        }
+        // There is no way to tell the iterator but to close it.
+        let r = try iterator_close(iso, sync)
+        reject_promise(iso, p, if r is .Err(_) { take_exception(iso)? } else { new_error(iso, NC_TYPE_ERROR_FUNCTION, .ThrowMethodMissing, []) })?
+        return p
+    }
+    let close = mode != RESUME_RETURN
+    let result = try from_sync_result(iso, sync, method, a)
+    if result is .Err(_) { return from_sync_failed(iso, p, sync, close)? }
+    let (value, done) = result?
+    let wrapper = try promise_resolve(iso, nc(iso, NC_PROMISE_FUNCTION), value)
+    if wrapper is .Err(_) { return from_sync_failed(iso, p, sync, close && !done)? }
+    let on_fulfilled = new_internal_closure(iso, CL_ASYNC_ITERATOR_VALUE_UNWRAP, new_closure_context(iso, [iso.boolean(done)]))
+    let on_rejected = if close && !done { new_internal_closure(iso, CL_ASYNC_FROM_SYNC_ITERATOR_CLOSE, new_closure_context(iso, [sync])) } else { iso.undefined() }
+    perform_promise_then(iso, wrapper?, on_fulfilled, on_rejected, p)?
+    p
+}
+/// Calls the method, and LoadIteratorResult: the value and whether it is the last.
+fn from_sync_result(iso: Iso, sync: Val, method: Val, a: Args) -> (Val, bool) needs { Rt } fails { JsThrow } {
+    let r = if a.count() > 0 { call(iso, method, sync, [a.arg(iso, 0)])? } else { call(iso, method, sync, [])? }
+    if !is_js_receiver(r) { return type_error<(Val, bool)>(iso, .IteratorResultNotAnObject, [r])? }
+    let done = get_named(iso, r, iso.root(R_DONE_STRING))?
+    let value = get_named(iso, r, iso.root(R_VALUE_STRING))?
+    (value, boolean_value(iso, done))
+}
+fn from_sync_failed(iso: Iso, p: Val, sync: Val, close: bool) -> Val needs { Rt } fails { JsThrow } {
+    let e = take_exception(iso)?
+    if close { close_quietly(iso, sync)? }
+    reject_promise(iso, p, e)?
+    p
+}
+/// IteratorCloseOnException where nothing is thrown afterwards: what `return` does or throws doesn't matter.
+pub fn close_quietly(iso: Iso, iterator: Val) needs { Rt } fails { JsThrow } {
+    let r = try get_method(iso, iterator, iso.root(R_RETURN_STRING))
+    if r is .Err(_) {
+        let _ = take_exception(iso)?
+        return
+    }
+    let method = r?
+    if method == iso.undefined() { return }
+    if failed(try call(iso, method, iterator, [])) { let _ = take_exception(iso)? }
+}
+/// AsyncFromSyncIteratorCloseSyncAndRethrow
+fn close_sync_and_rethrow(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    close_quietly(iso, closure_slot(iso, 0))?
+    throw(iso, a.arg(iso, 0))?
+    iso.undefined()
+}
+/// AsyncIteratorPrototypeAsyncDispose. Its symbol goes on the prototype with the disposable stacks.
+pub fn async_iterator_dispose(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let p = new_promise(iso)?
+    if failed(try dispose_async_iterator(iso, a.receiver(), p)) {
+        let e = take_exception(iso)?
+        reject_promise(iso, p, e)?
+    }
+    p
+}
+fn dispose_async_iterator(iso: Iso, o: Val, p: Val) needs { Rt } fails { JsThrow } {
+    let method = get_method(iso, o, iso.root(R_RETURN_STRING))?
+    if method == iso.undefined() { return resolve_promise(iso, p, iso.undefined())? }
+    let r = call(iso, method, o, [])?
+    let wrapper = promise_resolve(iso, nc(iso, NC_PROMISE_FUNCTION), r)?
+    perform_promise_then(iso, wrapper, new_internal_closure(iso, CL_ASYNC_ITERATOR_DISPOSE_RESOLVE, new_closure_context(iso, [])), iso.undefined(), p)?
+}
