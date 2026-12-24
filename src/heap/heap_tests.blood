@@ -129,3 +129,72 @@ test "heap: stress mode collects at every allocation" { provide { std.Unsafe } {
         list.release(iso)
     }
 } } }
+
+/// The heap with one word of an object overwritten, without a barrier, by what `bits` gives. The verifier has to stop with `message`.
+fn assert_fault(message: str, generational: bool, off: u64, bits: (Iso) -> u64) -> bool needs { Rt, std.r#test.TrapChild, std.r#test.Asserts } {
+    with_isolate(0) { iso =>
+        let list = RootList.new(iso)
+        let old = new_fixed_array(iso, 4)
+        let _ = list.push(old)
+        collect_garbage(iso, GC_FULL)
+        verify_heap(iso, true)
+        let good = old.u64_at(off)
+        old.set_u64(off, bits(iso))
+        std.r#test.expect_trap_msg(message, || { verify_heap(iso, generational) })
+        old.set_u64(off, good)
+        list.release(iso)
+    }
+}
+
+test "heap: the verifier finds what is wrong" { provide { std.Unsafe, std.r#test.TrapChild } { provide { Sys } {
+    let slot = FIXED_ARRAY_BASE_SIZE + 8
+    assert assert_fault("old object with an unremembered young value", true, slot) { iso => new_heap_number(iso, 1.5).bits }
+    // Two words into an object of three.
+    assert assert_fault("not an object", false, slot) { iso => new_fixed_array(iso, 1).bits + 16 }
+    assert assert_fault("not an object", false, slot) { iso => iso.g(ISO_REGION) + iso.g(ISO_REGION_SIZE) + 1 }
+    assert assert_fault("weak reference in a strong slot", false, slot) { iso => iso.undefined().weak().bits }
+    assert assert_fault("cleared reference in a strong slot", false, slot) { iso => CLEARED.bits }
+    assert assert_fault("malformed Smi", false, slot) { iso => smi(1).bits + 2 }
+    assert assert_fault("object without a map", false, 0) { iso => smi(1).bits }
+    // The same store with the barrier is fine.
+    assert with_isolate(0) { iso =>
+        let list = RootList.new(iso)
+        let old = new_fixed_array(iso, 4)
+        let _ = list.push(old)
+        collect_garbage(iso, GC_FULL)
+        fa_set(iso, old, 1, new_heap_number(iso, 1.5))
+        verify_heap(iso, true)
+        // A root that points into an object.
+        let i = list.push(Val { bits: old.bits + 8 })
+        std.r#test.expect_trap_msg("is not an object", || { verify_heap(iso, false) })
+        list.truncate(i)
+        list.release(iso)
+    }
+} } }
+
+test "heap: a bulk copy into an old array is remembered" { provide { std.Unsafe } { provide { Sys } {
+    assert with_isolate(0) { iso =>
+        let list = RootList.new(iso)
+        let old = new_fixed_array(iso, 64)
+        let filled = new_fixed_array(iso, 8)
+        let _ = list.push(old)
+        let _ = list.push(filled)
+        collect_garbage(iso, GC_FULL)
+        assert is_marked(iso, old)
+        let young = new_fixed_array(iso, 32)
+        for i in 0..32u64 { fa_set(iso, young, i, new_heap_number(iso, i.to_f64() + 0.5)) }
+        fa_copy(iso, old, 16, young, 0, 32)
+        fa_fill(iso, filled, 2, 6, new_heap_number(iso, 9.5))
+        verify_heap(iso, true)
+        // Without the stack, only the remembered set keeps the numbers alive.
+        iso.s(ISO_SKIP_STACK, 1)
+        collect_garbage(iso, GC_MINOR)
+        iso.s(ISO_SKIP_STACK, 0)
+        verify_heap(iso, true)
+        // Takes the place of anything that was freed.
+        for i in 0..2000u64 { let _ = new_heap_number(iso, -1.0) }
+        for i in 0..32u64 { assert number_value(fa_get(old, 16 + i)) == i.to_f64() + 0.5 }
+        assert number_value(fa_get(filled, 5)) == 9.5 && fa_get(filled, 6) == iso.undefined()
+        list.release(iso)
+    }
+} } }
