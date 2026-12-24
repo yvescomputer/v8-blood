@@ -1,0 +1,268 @@
+/// Tests of bytecodes, their operands and the walk over them.
+/// Port of V8 test/unittests/interpreter/{bytecodes,bytecode-operands,bytecode-decoder,bytecode-array-iterator,
+/// bytecode-array-random-iterator,interpreter-intrinsics}-unittest.cc
+namespace v8
+
+const ALL_SCALES: [OperandScale; 3] = [.Single, .Double, .Quadruple]
+/// The bytecodes for which `f` holds, by name.
+fn bytecodes_where(f: (u8) -> bool) -> str {
+    let names: Vec<str> = []
+    for b in 0..BYTECODE_COUNT.to_u8() { if f(b) { names.push(bc_name(b)) } }
+    std.text.join(names, " ")
+}
+
+test "bytecodes: V8's numbers" {
+    assert BYTECODE_COUNT == 217
+    for (b, number, name) in [(BC_WIDE, 0u64, "Wide"), (BC_LDAR, 11, "Ldar"), (BC_STAR, 27, "Star"), (BC_ADD, 68, "Add"), (BC_JUMP_LOOP, 153, "JumpLoop"), (BC_RETURN, 187, "Return"), (BC_STAR15, 200, "Star15"), (BC_STAR0, 215, "Star0"), (BC_ILLEGAL, 216, "Illegal")] {
+        assert b.to_u64() == number
+        assert bc_name(b) == name
+    }
+}
+test "bytecodes: registers are operands and back" {
+    for i in 0..300i32 { assert Register.from_operand(register(i).to_operand()) == register(i) }
+    for i in 0..99u64 { assert Register.from_operand(Register.from_parameter(i).to_operand()).to_parameter() == i }
+    // V8's encoding on x64: r0 is 0xf9, the receiver 2, the first argument 3.
+    assert register(0).to_operand() == -7 && Register.receiver().to_operand() == 2 && Register.from_parameter(1).to_operand() == 3
+    assert Register.function_closure().to_operand() == -2 && Register.current_context().to_operand() == -1
+    // No parameter has the operand of a register.
+    let seen: Vec<bool> = []
+    for _ in 0..256 { seen.push(false) }
+    for i in 0..228u64 {
+        let r = if i < 128 { register(i.to_i32()) } else { Register.from_parameter(i - 128) }
+        let at = (r.to_operand() & 255).to_u64()
+        assert !seen[at]
+        seen[at] = true
+    }
+    assert register(121).operand_scale() == .Single && register(122).operand_scale() == .Double && register(32762).operand_scale() == .Quadruple
+}
+test "bytecodes: names of registers" {
+    for (r, name) in [(register(0), "r0"), (register(17), "r17"), (Register.receiver(), "<this>"), (Register.from_parameter(3), "a2"), (Register.current_context(), "<context>"), (Register.function_closure(), "<closure>"), (Register.virtual_accumulator(), "<accumulator>")] { assert r.text() == name }
+}
+test "bytecodes: register lists and short stars" {
+    let l = RegisterList { first: 4, count: 3 }
+    assert l.text() == "r4-r6" && l.truncate(1).last_register() == register(4) && l.pop_left().first_register() == register(5)
+    assert RegisterList.empty().first_register() == register(0)
+    for b in BC_STAR15..BC_ILLEGAL { assert Register.from_short_star(b).to_short_star() == .Some(b) }
+    assert Register.from_short_star(BC_STAR15) == register(15) && register(16).to_short_star() is .None && Register.receiver().to_short_star() is .None
+}
+test "bytecodes: sizes and offsets follow from the operand types" {
+    for scale in ALL_SCALES {
+        let s = scale.bytes()
+        assert bc_size(BC_CALL_RUNTIME, scale) == 1 + 2 + 2 * s
+        assert bc_size(BC_CREATE_OBJECT_LITERAL, scale) == 1 + 2 * s + 1
+        assert bc_size(BC_TEST_IN, scale) == 1 + 2 * s
+        for b in 0..BYTECODE_COUNT.to_u8() {
+            let at: u64 = 1
+            for i in 0..5u64 {
+                let t = bc_operand_type(b, i)
+                assert (t == .None) == (i >= bc_operand_count(b))
+                if t == .None { continue }
+                assert bc_operand_offset(b, i, scale) == at
+                at += t.size(scale)
+            }
+            assert bc_size(b, scale) == at
+        }
+    }
+}
+test "bytecodes: groups of operand types" {
+    let registers = [OperandType.Reg, .RegList, .RegPair, .RegOut, .RegOutList, .RegOutPair, .RegOutTriple, .RegInOut]
+    for t in registers { assert t.is_register() && t.is_scalable_signed() && !t.is_unsigned() }
+    for t in [OperandType.Reg, .RegPair, .RegList, .RegInOut] { assert t.is_register_input() }
+    for t in [OperandType.RegOut, .RegOutPair, .RegOutTriple, .RegOutList, .RegInOut] { assert t.is_register_output() }
+    assert !OperandType.Reg.is_register_output() && !OperandType.RegOut.is_register_input()
+    for t in [OperandType.Flag8, .RuntimeId, .EmbeddedFeedback, .ConstantPoolIndex, .RegCount] { assert t.is_unsigned() && !t.is_register() }
+    assert OperandType.Imm.is_scalable_signed() && !OperandType.Imm.is_unsigned() && !OperandType.Imm.is_register()
+    assert !OperandType.RuntimeId.is_scalable() && OperandType.UImm.is_scalable_unsigned()
+}
+test "bytecodes: scales" {
+    for (v, scale) in [(0i32, OperandScale.Single), (127, .Single), (-128, .Single), (128, .Double), (-129, .Double), (32767, .Double), (-32768, .Double), (32768, .Quadruple), (-32769, .Quadruple), (std.i32.MAX, .Quadruple), (std.i32.MIN, .Quadruple)] { assert scale_for_signed_operand(v) == scale }
+    for (v, scale) in [(0u32, OperandScale.Single), (255, .Single), (256, .Double), (65535, .Double), (65536, .Quadruple), (std.u32.MAX, .Quadruple)] { assert scale_for_unsigned_operand(v) == scale }
+    assert bc_prefix(.Double) == BC_WIDE && bc_prefix(.Quadruple) == BC_EXTRA_WIDE
+    assert bc_scale_of_prefix(BC_DEBUG_BREAK_WIDE) == .Double && bc_scale_of_prefix(BC_EXTRA_WIDE) == .Quadruple
+    assert bc_has_handler(BC_LDAR, .Double) && !bc_has_handler(BC_LDA_ZERO, .Double) && bc_has_handler(BC_STAR0, .Single) && !bc_has_handler(BC_STAR1, .Single)
+}
+test "bytecodes: debug breaks" {
+    for b in 0..BYTECODE_COUNT.to_u8() {
+        if bc_is_debug_break(b) || bc_is_prefix(b) { continue }
+        assert bc_is_debug_break(bc_debug_break(b)) && bc_size(bc_debug_break(b), .Single) == bc_size(b, .Single)
+    }
+    assert bc_debug_break(BC_WIDE) == BC_DEBUG_BREAK_WIDE && bc_debug_break(BC_EXTRA_WIDE) == BC_DEBUG_BREAK_EXTRA_WIDE
+}
+test "bytecodes: groups" {
+    // The lists of bytecodes.h: JUMP_*_BYTECODE_LIST in the order of the numbers.
+    let conditional_constant = "JumpIfNullConstant JumpIfNotNullConstant JumpIfUndefinedConstant JumpIfNotUndefinedConstant JumpIfUndefinedOrNullConstant JumpIfTrueConstant JumpIfFalseConstant JumpIfJSReceiverConstant JumpIfForInDoneConstant JumpIfToBooleanTrueConstant JumpIfToBooleanFalseConstant"
+    let conditional_immediate = "JumpIfToBooleanTrue JumpIfToBooleanFalse JumpIfTrue JumpIfFalse JumpIfNull JumpIfNotNull JumpIfUndefined JumpIfNotUndefined JumpIfUndefinedOrNull JumpIfJSReceiver JumpIfForInDone"
+    assert bytecodes_where(bc_is_conditional_jump_constant) == conditional_constant
+    assert bytecodes_where(bc_is_conditional_jump_immediate) == conditional_immediate
+    assert bytecodes_where(bc_is_conditional_jump) == "$conditional_constant $conditional_immediate"
+    assert bytecodes_where(bc_is_unconditional_jump) == "JumpLoop Jump JumpConstant"
+    assert bytecodes_where(bc_is_jump) == "JumpLoop Jump JumpConstant $conditional_constant $conditional_immediate"
+    assert bytecodes_where(bc_is_forward_jump) == "Jump JumpConstant $conditional_constant $conditional_immediate"
+    assert bytecodes_where(bc_is_jump_immediate) == "JumpLoop Jump $conditional_immediate"
+    assert bytecodes_where(bc_is_jump_constant) == "JumpConstant $conditional_constant"
+    assert bytecodes_where(bc_is_jump_if_to_boolean) == "JumpIfToBooleanTrueConstant JumpIfToBooleanFalseConstant JumpIfToBooleanTrue JumpIfToBooleanFalse"
+    assert bytecodes_where(bc_is_switch) == "SwitchOnSmiNoFeedback SwitchOnGeneratorState"
+    assert bytecodes_where(bc_is_call_or_construct) == "CallAnyReceiver CallProperty CallProperty0 CallProperty1 CallProperty2 CallUndefinedReceiver CallUndefinedReceiver0 CallUndefinedReceiver1 CallUndefinedReceiver2 CallWithSpread CallJSRuntime Construct ConstructWithSpread ConstructForwardAllArgs"
+    assert bytecodes_where(bc_is_compare_with_embedded_feedback) == "TestEqual TestEqualStrict TestLessThan TestGreaterThan TestLessThanOrEqual TestGreaterThanOrEqual"
+    assert bytecodes_where(bc_is_unary_op_with_embedded_feedback) == "Inc Dec Negate BitwiseNot ToNumber ToNumeric"
+    assert bytecodes_where(bc_is_binary_op_with_embedded_feedback) == "Add Sub Mul Div Mod Exp BitwiseOr BitwiseXor BitwiseAnd ShiftLeft ShiftRight ShiftRightLogical AddSmi SubSmi MulSmi DivSmi ModSmi ExpSmi BitwiseOrSmi BitwiseXorSmi BitwiseAndSmi ShiftLeftSmi ShiftRightSmi ShiftRightLogicalSmi"
+    // Exactly those have an operand for it.
+    assert bytecodes_where(bc_has_embedded_feedback) == bytecodes_where(|b| bc_operand_type(b, 0) == .EmbeddedFeedback || bc_operand_type(b, 1) == .EmbeddedFeedback)
+    assert bytecodes_where(bc_is_accumulator_load_without_effects) == "Ldar LdaZero LdaSmi LdaUndefined LdaNull LdaTheHole LdaTdzHole LdaTrue LdaFalse LdaConstant LdaContextSlotNoCell LdaContextSlot LdaImmutableContextSlot LdaCurrentContextSlotNoCell LdaCurrentContextSlot LdaImmutableCurrentContextSlot"
+}
+test "bytecodes: use of the accumulator" {
+    assert bc_reads_accumulator(BC_STAR) && !bc_writes_accumulator(BC_STAR)
+    assert !bc_reads_accumulator(BC_LDAR) && bc_writes_accumulator(BC_LDAR)
+    assert bc_reads_accumulator(BC_ADD) && bc_writes_accumulator(BC_ADD)
+    assert bc_clobbers_accumulator(BC_STA_GLOBAL) && bc_writes_or_clobbers_accumulator(BC_STA_GLOBAL) && !bc_writes_accumulator(BC_STA_GLOBAL)
+    assert bc_writes_implicit_register(BC_STAR3) && !bc_writes_implicit_register(BC_STAR)
+}
+test "bytecodes: flags" {
+    assert encode_literal_flags(5, true) == 37 && literal_runtime_flags(37) == 5 && encode_create_closure_flags(true) == 1
+    assert typeof_flag_for_literal(v8.ast.kBigintString) == TYPEOF_BIGINT && typeof_flag_for_literal(v8.ast.kEvalString) == TYPEOF_OTHER
+    // V8's interpreter relies on "undefined" being the only name after "u".
+    for f in 0..TYPEOF_OTHER { assert (typeof_flag_name(f) > "u") == (f == TYPEOF_UNDEFINED) }
+    assert encode_store_lookup_slot_flags(.Strict, false) == 1 && encode_store_lookup_slot_flags(.Sloppy, true) == 2
+    assert encode_resolve_eval_flags(.Strict, false, true) == 5
+}
+test "bytecodes: intrinsics and runtime functions" {
+    for i in 0..INTRINSIC_COUNT.to_u8() { assert intrinsic_from_runtime_id(intrinsic_to_runtime_id(i)) == .Some(i) }
+    assert intrinsic_from_runtime_id(RT_INLINE_DEOPTIMIZE_NOW) is .None && intrinsic_from_runtime_id(RT_ASYNC_FUNCTION_AWAIT) is .None
+    assert RUNTIME_NAMES[intrinsic_to_runtime_id(INTRINSIC_CREATE_ASYNC_FROM_SYNC_ITERATOR)] == "_CreateAsyncFromSyncIterator"
+}
+test "type feedback: combining" {
+    assert combine_binary_feedback(BINARY_NONE, BINARY_NUMBER) == BINARY_NUMBER
+    assert combine_binary_feedback(BINARY_SIGNED_SMALL, BINARY_NUMBER) == BINARY_NUMBER
+    assert combine_binary_feedback(BINARY_STRING, BINARY_STRING_WRAPPER) == BINARY_STRING_OR_STRING_WRAPPER
+    assert combine_binary_feedback(BINARY_BIGINT64, BINARY_STRING) == BINARY_ANY
+    assert combine_compare_feedback(COMPARE_BOOLEAN, COMPARE_SIGNED_SMALL) == COMPARE_NUMBER_OR_BOOLEAN
+    assert combine_compare_feedback(COMPARE_RECEIVER, COMPARE_NULL_OR_UNDEFINED) == COMPARE_RECEIVER_OR_NULL_OR_UNDEFINED
+    assert combine_compare_feedback(COMPARE_SYMBOL, COMPARE_STRING) == COMPARE_ANY
+    for i in 0..12u8 { assert binary_feedback_index(BINARY_FEEDBACK_BITS[i.to_u64()]) == i }
+    for i in 0..17u8 { assert compare_feedback_index(COMPARE_FEEDBACK_BITS[i.to_u64()]) == i }
+    assert compare_operation_hint(COMPARE_ODDBALL) == .NumberOrOddball && compare_operation_hint(COMPARE_BOOLEAN) == .NumberOrBoolean
+}
+
+// ---- with a heap
+
+fn bytecode_array_of(iso: Iso, bytes: [u8], constants: [Val]) -> Val needs { Rt } { new_bytecode_array(iso, bytes, 3, 1, 0, NO_REGISTER, fixed_array_of_values(iso, constants), iso.root(R_EMPTY_BYTE_ARRAY)) }
+fn reg8(i: i32) -> u8 { (register(i).to_operand() & 255).to_u8() }
+
+test "bytecodes: decoding" { provide { std.Unsafe } { provide { Sys } {
+    assert with_realm(3) { iso =>
+        let r5 = reg8(5)
+        let r0 = reg8(0)
+        let zeros: Vec<Val> = []
+        for _ in 0..600 { zeros.push(SMI_ZERO) }
+        let r136 = (register(136).to_operand() & 0xffff).to_u16()
+        let r134 = (register(134).to_operand() & 0xffff).to_u16()
+        let r135 = (register(135).to_operand() & 0xffff).to_u16()
+        let low = (RT_IS_SMI & 255).to_u8()
+        let high = (RT_IS_SMI >> 8).to_u8()
+        let cases: Vec<(Vec<u8>, str)> = []
+        cases.push(([BC_LDA_SMI, 1], "            LdaSmi [1]"))
+        cases.push(([BC_WIDE, BC_LDA_SMI, 0xe8, 3], "      LdaSmi.Wide [1000]"))
+        cases.push(([BC_EXTRA_WIDE, BC_LDA_SMI, 0xa0, 0x86, 1, 0], "LdaSmi.ExtraWide [100000]"))
+        cases.push(([BC_LDA_SMI, 255], "            LdaSmi [-1]"))
+        cases.push(([BC_WIDE, BC_LDA_SMI, 0x18, 0xfc], "      LdaSmi.Wide [-1000]"))
+        cases.push(([BC_EXTRA_WIDE, BC_LDA_SMI, 0x60, 0x79, 0xfe, 0xff], "LdaSmi.ExtraWide [-100000]"))
+        cases.push(([BC_STAR, r5], "            Star r5"))
+        cases.push(([BC_WIDE, BC_STAR, r136.to_u8(), (r136 >> 8).to_u8()], "      Star.Wide r136"))
+        cases.push(([BC_WIDE, BC_CALL_ANY_RECEIVER, r134.to_u8(), (r134 >> 8).to_u8(), r135.to_u8(), (r135 >> 8).to_u8(), 10, 0, 177, 0], "CallAnyReceiver.Wide r134, r135-r144, FBV[177]"))
+        cases.push(([BC_FOR_IN_PREPARE, reg8(10), 11], "         ForInPrepare r10-r12, FBV[11]"))
+        cases.push(([BC_CALL_RUNTIME, low, high, r0, 0], "   CallRuntime [IsSmi], r0-r0"))
+        cases.push(([BC_LDAR, Register.from_parameter(2).to_operand().to_u8()], "            Ldar a1"))
+        cases.push(([BC_WIDE, BC_CREATE_OBJECT_LITERAL, 1, 2, 3, 4, 165], "CreateObjectLiteral.Wide [513:0], FBV[1027], #a5"))
+        cases.push(([BC_EXTRA_WIDE, BC_JUMP_IF_NULL, 0x15, 0xcd, 0x5b, 7], "JumpIfNull.ExtraWide [123456789]"))
+        cases.push(([BC_CALL_JS_RUNTIME, NC_BOOLEAN_FUNCTION.to_u8(), r0, 0], "      CallJSRuntime [boolean_function], r0-r0"))
+        cases.push(([BC_TEST_EQUAL_STRICT, r0, 1], "         TestEqualStrict r0, EmbeddedFeedback[Boolean]"))
+        cases.push(([BC_ADD, r0, 1], "         Add r0, EmbeddedFeedback[SignedSmall]"))
+        cases.push(([BC_INC, 1], "            Inc EmbeddedFeedback[SignedSmall]"))
+        for c in cases {
+            let expected = ""
+            for b in c.0 { expected.push("${hex_digit(b >> 4)}${hex_digit(b & 15)} ") }
+            expected.push(c.1)
+            std.test.assert_eq("decoded", BytecodeArrayIterator.new(bytecode_array_of(iso, c.0, zeros)).text(iso), expected)
+        }
+        let a = bytecode_array_of(iso, [BC_LDA_CONSTANT, 0], [new_string(iso, "hello")])
+        std.test.assert_eq("a constant", decode_bytecode(iso, a.addr() + BYTECODE_ARRAY_SIZE, bytecode_constants(a), false), "LdaConstant [0:\"hello\"]")
+        std.test.assert_eq("without constants", decode_bytecode(iso, a.addr() + BYTECODE_ARRAY_SIZE, NO_VAL, false), "LdaConstant [0]")
+        keep_alive(a)
+    }
+} } }
+
+test "bytecodes: iterating" { provide { std.Unsafe } { provide { Sys } {
+    assert with_realm(3) { iso =>
+        // What V8's test makes with its bytecode builder.
+        let param = Register.from_parameter(2).to_operand().to_u8()
+        let code: Vec<u8> = [BC_LDA_CONSTANT, 0, BC_STAR0, BC_LDA_ZERO, BC_STAR0, BC_LDA_SMI, 64, BC_STAR0]
+        for b in [BC_EXTRA_WIDE, BC_LDA_SMI, 0, 0, 255, 255, BC_STAR, reg8(16), BC_LDAR, reg8(0), BC_ADD, reg8(0), BINARY_ANY, BC_GET_NAMED_PROPERTY, reg8(16), 1, 4, BC_STAR, param] { code.push(b) }
+        for b in [BC_CALL_RUNTIME_FOR_PAIR, RT_LOAD_LOOKUP_SLOT_FOR_CALL.to_u8(), 0, param, 1, reg8(0), BC_FOR_IN_PREPARE, reg8(0), 6, BC_CALL_RUNTIME, RT_LOAD_IC_MISS.to_u8(), 0, reg8(0), 1, BC_DEBUGGER, BC_RETURN] { code.push(b) }
+        let a = bytecode_array_of(iso, code, [new_number(iso, 2.718), str(iso, "abc")])
+        let it = BytecodeArrayIterator.new(a)
+        let seen: Vec<(u8, u64)> = []
+        while !it.done() {
+            seen.push((it.bytecode, it.offset()))
+            assert (it.bytecode == BC_LDA_SMI && it.scale == .Quadruple) == (it.offset() == 8)
+            match it.offset() {
+                0 => assert number_value(it.constant(0)) == 2.718,
+                5 => assert it.imm(0) == 64,
+                8 => assert it.imm(0) == -65536 && it.size() == 6 && it.next_offset() == 14,
+                14 => assert it.register(0) == register(16) && it.register_range(0) == 1 && it.star_target() == register(16),
+                16 => assert it.register(0) == register(0),
+                18 => assert it.binary_operation_hint() == .Any && it.embedded_feedback_offset(1) == 20 && it.next_bytecode() == BC_GET_NAMED_PROPERTY,
+                21 => assert it.constant_index(1) == 1 && it.constant(1) == str(iso, "abc") && it.feedback_slot(2) == 4,
+                25 => assert it.register(0) == Register.from_parameter(2),
+                27 => {
+                    assert it.runtime_id(0) == RT_LOAD_LOOKUP_SLOT_FOR_CALL && it.register(1) == Register.from_parameter(2)
+                    assert it.register_range(1) == 1 && it.register_count(2) == 1 && it.register_range(3) == 2
+                }
+                33 => assert it.register_range(0) == 3 && it.feedback_slot(1) == 6,
+                36 => assert it.runtime_id(0) == RT_LOAD_IC_MISS && it.register_list(1) == RegisterList { first: 0, count: 1 },
+                _ => (),
+            }
+            it.advance()
+        }
+        let expected = [(BC_LDA_CONSTANT, 0u64), (BC_STAR0, 2), (BC_LDA_ZERO, 3), (BC_STAR0, 4), (BC_LDA_SMI, 5), (BC_STAR0, 7), (BC_LDA_SMI, 8), (BC_STAR, 14), (BC_LDAR, 16), (BC_ADD, 18), (BC_GET_NAMED_PROPERTY, 21), (BC_STAR, 25), (BC_CALL_RUNTIME_FOR_PAIR, 27), (BC_FOR_IN_PREPARE, 33), (BC_CALL_RUNTIME, 36), (BC_DEBUGGER, 41), (BC_RETURN, 42)]
+        assert seen.len() == expected.len()
+        for i in 0..expected.len() { assert seen[i] == expected[i] }
+        it.set_offset(8)
+        assert it.bytecode == BC_LDA_SMI && it.scale == .Quadruple
+        assert is_valid_bytecode_offset(a, 14) && !is_valid_bytecode_offset(a, 9) && !is_valid_bytecode_offset(a, 43)
+        // Backwards
+        let r = BytecodeArrayRandomIterator.new(a)
+        assert r.len() == expected.len()
+        r.go_to_end()
+        while r.is_valid() {
+            assert r.it.bytecode == expected[r.index.to_u64()].0 && r.it.offset() == expected[r.index.to_u64()].1
+            r.go_to(r.index - 1)
+        }
+        r.go_to(r.len().to_i64())
+        assert !r.is_valid()
+        r.go_to(6)
+        assert r.is_valid() && r.it.imm(0) == -65536
+        r.it.apply_debug_break()
+        assert bytecode_at(a, 8) == BC_DEBUG_BREAK_EXTRA_WIDE
+    }
+} } }
+
+test "bytecodes: jumps and jump tables" { provide { std.Unsafe } { provide { Sys } {
+    assert with_realm(3) { iso =>
+        let code: Vec<u8> = [BC_SWITCH_ON_GENERATOR_STATE, reg8(0), 1, 2, BC_JUMP, 4, BC_LDA_ZERO, BC_LDA_ZERO, BC_WIDE, BC_JUMP_LOOP, 5, 0, 0, 0, 0, 0]
+        for b in [BC_JUMP_CONSTANT, 0, BC_SWITCH_ON_SMI_NO_FEEDBACK, 1, 2, 254, BC_RESUME_GENERATOR, reg8(0), reg8(1), 1, BC_RETURN] { code.push(b) }
+        let loop_size = bc_size(BC_JUMP_LOOP, .Double)
+        let a = bytecode_array_of(iso, code[..9 + loop_size], [])
+        let it = BytecodeArrayIterator.new_at(a, 4)
+        assert it.relative_jump_target() == 4 && it.jump_target() == 8
+        it.set_offset(8)
+        // A jump counts from the bytecode after its prefix.
+        assert it.is_valid_osr_entry() && it.relative_jump_target() == -5 && it.jump_target() == 4
+        let b = bytecode_array_of(iso, [BC_SWITCH_ON_GENERATOR_STATE, reg8(0), 1, 2, BC_JUMP_CONSTANT, 0, BC_SWITCH_ON_SMI_NO_FEEDBACK, 1, 2, 254, BC_RESUME_GENERATOR, reg8(0), reg8(1), 1, BC_RETURN], [smi(9), smi(14), smi(10)])
+        it = BytecodeArrayIterator.new_at(b, 4)
+        assert it.relative_jump_target() == 9
+        it.advance()
+        let t = it.jump_table()
+        assert t.size == 2 && t.case_value_base == -2 && it.jump_table_target(t, 0) == 20
+        assert generator_resume_offset(b, 1) == 10
+    }
+} } }

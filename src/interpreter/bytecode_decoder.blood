@@ -1,0 +1,95 @@
+/// Reads operands out of bytecode, and prints bytecode the way V8 does.
+/// Port of V8 src/interpreter/bytecode-decoder.h, src/interpreter/bytecode-decoder.cc
+namespace v8
+
+/// BytecodeDecoder::DecodeUnsignedOperand. `at` is the address of the operand.
+@inline(always)
+pub fn decode_unsigned_operand(at: u64, t: OperandType, scale: OperandScale) -> u32 needs { std.Unsafe } {
+    match t.size(scale) { 1 => ld8(at).to_u32(), 2 => ld16(at).to_u32(), _ => ld32(at) }
+}
+/// BytecodeDecoder::DecodeSignedOperand
+@inline(always)
+pub fn decode_signed_operand(at: u64, t: OperandType, scale: OperandScale) -> i32 needs { std.Unsafe } {
+    match t.size(scale) { 1 => ld8(at).to_i8().to_i32(), 2 => ld16(at).to_i16().to_i32(), _ => ld32(at).to_i32() }
+}
+/// BytecodeDecoder::DecodeRegisterOperand
+@inline(always)
+pub fn decode_register_operand(at: u64, t: OperandType, scale: OperandScale) -> Register needs { std.Unsafe } { Register.from_operand(decode_signed_operand(at, t, scale)) }
+
+/// BytecodeDecoder::Decode: the bytecode at address `at`, with its bytes in front if `with_hex`. `constants` is NO_VAL to leave them out.
+pub fn decode_bytecode(iso: Iso, at: u64, constants: Val, with_hex: bool) -> str needs { Rt } {
+    let b = ld8(at)
+    let prefix: u64 = 0
+    let scale = OperandScale.Single
+    if bc_is_prefix(b) {
+        prefix = 1
+        scale = bc_scale_of_prefix(b)
+        b = ld8(at + 1)
+    }
+    let out = ""
+    if with_hex {
+        let size = prefix + bc_size(b, scale)
+        for i in 0..size {
+            let x = ld8(at + i)
+            out.push("${hex_digit(x >> 4)}${hex_digit(x & 15)} ")
+        }
+        for _ in size..6 { out.push("   ") }
+    }
+    out.push(bc_name_scaled(b, scale))
+    // Operands for the debug break are from the original instruction.
+    if bc_is_debug_break(b) { return out }
+    let n = bc_operand_count(b)
+    if n > 0 { out.push(" ") }
+    let i: u64 = 0
+    while i < n {
+        out.push(operand_text(iso, at + prefix, b, i, scale, constants))
+        // The count is shown with its register list.
+        if bc_operand_type(b, i).is_register_list() { i += 1 }
+        if i < n - 1 { out.push(", ") }
+        i += 1
+    }
+    out
+}
+fn hex_digit(x: u8) -> str { "0123456789abcdef"[x.to_u64()..x.to_u64() + 1].clone() }
+
+fn operand_text(iso: Iso, at: u64, b: u8, i: u64, scale: OperandScale, constants: Val) -> str needs { Rt } {
+    let t = bc_operand_type(b, i)
+    let from = at + bc_operand_offset(b, i, scale)
+    if t.is_register() {
+        let r = decode_register_operand(from, t, scale)
+        let count = if t.is_register_list() {
+            check(bc_operand_type(b, i + 1) == .RegCount, "a register list is followed by its count")
+            decode_unsigned_operand(at + bc_operand_offset(b, i + 1, scale), .RegCount, scale).to_u64()
+        } else { t.register_count() }
+        return if count == 1 && !t.is_register_list() { r.text() } else { RegisterList { first: r.index, count: count }.text() }
+    }
+    if t == .Imm { return "[${decode_signed_operand(from, t, scale)}]" }
+    let v = decode_unsigned_operand(from, t, scale).to_u64()
+    match t {
+        .ConstantPoolIndex => if constants == NO_VAL { "[$v]" } else { "[$v:${constant_text(iso, fa_get(constants, v))}]" },
+        .FeedbackSlot => "FBV[$v]",
+        .EmbeddedFeedback => {
+            let name = if bc_is_binary_op_with_embedded_feedback(b) || bc_is_unary_op_with_embedded_feedback(b) { binary_feedback_name(v.to_u8()) } else if bc_is_compare_with_embedded_feedback(b) { compare_feedback_name(v.to_u8()) } else { "$v" }
+            "EmbeddedFeedback[$name]"
+        }
+        .ContextSlot | .CoverageSlot | .UImm => "[$v]",
+        .IntrinsicId => "[${RUNTIME_NAMES[intrinsic_to_runtime_id(v.to_u8())]}]",
+        .NativeContextIndex => "[${native_context_field_name(v)}]",
+        .RuntimeId => "[${RUNTIME_NAMES[v]}]",
+        .AbortReason => "[${v8.codegen.abort_message(v.to_i64())}]",
+        .Flag8 | .Flag16 => "#${v8.base.to_hex(v)}",
+        _ => fatal<str>("an operand without a type"),
+    }
+}
+/// String::kMaxShortPrintLength
+const MAX_SHORT_PRINT_LENGTH: u64 = 1024
+/// What Decode shows of a constant. V8 prints other objects with their addresses (Brief); here it is only what they are.
+fn constant_text(iso: Iso, v: Val) -> str needs { Rt } {
+    if v.is_smi() { return "${v.smi()}" }
+    if is_string(v) {
+        if str_len(v) <= MAX_SHORT_PRINT_LENGTH { return "\"${string_text(iso, v)}\"" }
+        return "\"${string_text(iso, substring(iso, v, 0, MAX_SHORT_PRINT_LENGTH - 3))}...\""
+    }
+    if is_heap_number(v) { return "<HeapNumber ${string_text(iso, number_to_string(iso, v))}>" }
+    "<${instance_type_name(instance_type(v))}>"
+}

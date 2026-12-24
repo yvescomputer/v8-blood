@@ -1,0 +1,240 @@
+/// Walks over the bytecodes of a BytecodeArray and reads their operands.
+/// Port of V8 src/interpreter/bytecode-array-iterator.h, src/interpreter/bytecode-array-iterator.cc,
+/// src/interpreter/bytecode-array-random-iterator.h, src/interpreter/bytecode-array-random-iterator.cc
+///
+/// Bytecode arrays never move, so the iterator holds on to the array itself. It must stay in a local, where the collector sees it.
+namespace v8
+
+/// interpreter::BytecodeArrayIterator
+@derive(Copy)
+pub struct BytecodeArrayIterator {
+    pub array: Val
+    end: u64
+    /// Offset of the bytecode itself, after its prefix. `end` once it is done.
+    cursor: u64
+    prefix_size: u64
+    pub bytecode: u8
+    pub scale: OperandScale
+}
+pub fn BytecodeArrayIterator.new(array: Val) -> BytecodeArrayIterator needs { std.Unsafe } {
+    let it = BytecodeArrayIterator { array: array, end: bytecode_len(array), cursor: 0, prefix_size: 0, bytecode: BC_ILLEGAL, scale: .Single }
+    it.update()
+    it
+}
+/// Starts at a bytecode that must begin at `offset`.
+pub fn BytecodeArrayIterator.new_at(array: Val, offset: u64) -> BytecodeArrayIterator needs { Rt } {
+    let it = BytecodeArrayIterator.new(array)
+    it.advance_to(offset)
+    it
+}
+@inline(always)
+pub fn BytecodeArrayIterator.done(it: BytecodeArrayIterator) -> bool { it.cursor >= it.end }
+/// BytecodeArrayIterator::UpdateCurrentBytecode
+@inline(always)
+fn BytecodeArrayIterator.update(mut it: BytecodeArrayIterator) needs { std.Unsafe } {
+    it.prefix_size = 0
+    it.scale = .Single
+    if it.cursor >= it.end {
+        it.cursor = it.end
+        it.bytecode = BC_ILLEGAL
+        return
+    }
+    it.bytecode = bytecode_at(it.array, it.cursor)
+    if bc_is_prefix(it.bytecode) {
+        it.scale = bc_scale_of_prefix(it.bytecode)
+        it.cursor += 1
+        it.prefix_size = 1
+        it.bytecode = bytecode_at(it.array, it.cursor)
+    }
+}
+@inline(always)
+pub fn BytecodeArrayIterator.advance(mut it: BytecodeArrayIterator) needs { std.Unsafe } {
+    it.cursor += bc_size(it.bytecode, it.scale)
+    it.update()
+}
+/// AdvanceTo: `offset` must be the start of a bytecode at or after this one.
+pub fn BytecodeArrayIterator.advance_to(mut it: BytecodeArrayIterator, offset: u64) needs { Rt } {
+    while !it.done() && it.offset() < offset { it.advance() }
+    check(!it.done() && it.offset() == offset, "current_offset() == offset")
+}
+/// SetOffset: goes there from the start if need be, so that the offset is always one of a bytecode.
+pub fn BytecodeArrayIterator.set_offset(mut it: BytecodeArrayIterator, offset: u64) needs { Rt } {
+    if it.done() || it.offset() > offset { it.reset() }
+    it.advance_to(offset)
+}
+pub fn BytecodeArrayIterator.reset(mut it: BytecodeArrayIterator) needs { std.Unsafe } { it.set_offset_unchecked(0) }
+fn BytecodeArrayIterator.set_offset_unchecked(mut it: BytecodeArrayIterator, offset: u64) needs { std.Unsafe } {
+    it.cursor = offset
+    it.update()
+}
+/// BytecodeArrayIterator::IsValidOffset
+pub fn is_valid_bytecode_offset(array: Val, offset: u64) -> bool needs { std.Unsafe } {
+    let it = BytecodeArrayIterator.new(array)
+    while !it.done() && it.offset() <= offset {
+        if it.offset() == offset { return true }
+        it.advance()
+    }
+    false
+}
+/// CurrentBytecodeIsValidOSREntry
+pub fn BytecodeArrayIterator.is_valid_osr_entry(it: BytecodeArrayIterator) -> bool { it.bytecode == BC_JUMP_LOOP }
+/// ApplyDebugBreak: replaces the bytecode, or its prefix, by the debug break of the same size.
+pub fn BytecodeArrayIterator.apply_debug_break(it: BytecodeArrayIterator) needs { std.Unsafe } {
+    let b = bytecode_at(it.array, it.offset())
+    if !bc_is_debug_break(b) { bytecode_set(it.array, it.offset(), bc_debug_break(b)) }
+}
+
+/// current_offset: where the bytecode starts, prefix included.
+@inline(always)
+pub fn BytecodeArrayIterator.offset(it: BytecodeArrayIterator) -> u64 { it.cursor - it.prefix_size }
+/// current_bytecode_size, prefix included.
+pub fn BytecodeArrayIterator.size(it: BytecodeArrayIterator) -> u64 { it.prefix_size + bc_size(it.bytecode, it.scale) }
+pub fn BytecodeArrayIterator.next_offset(it: BytecodeArrayIterator) -> u64 { it.offset() + it.size() }
+/// next_bytecode: without its prefix; Illegal at the end.
+pub fn BytecodeArrayIterator.next_bytecode(it: BytecodeArrayIterator) -> u8 needs { std.Unsafe } {
+    let next = it
+    next.advance()
+    next.bytecode
+}
+
+fn BytecodeArrayIterator.operand_address(it: BytecodeArrayIterator, i: u64) -> u64 { it.array.addr() + BYTECODE_ARRAY_SIZE + it.cursor + bc_operand_offset(it.bytecode, i, it.scale) }
+/// GetUnsignedOperand
+@inline(always)
+fn BytecodeArrayIterator.unsigned(it: BytecodeArrayIterator, i: u64, t: OperandType) -> u32 needs { std.Unsafe } {
+    v8.base.check(bc_operand_type(it.bytecode, i) == t, "operand_type == Bytecodes::GetOperandType(current_bytecode(), operand_index)")
+    decode_unsigned_operand(it.operand_address(i), t, it.scale)
+}
+pub fn BytecodeArrayIterator.flag8(it: BytecodeArrayIterator, i: u64) -> u32 needs { std.Unsafe } { it.unsigned(i, .Flag8) }
+pub fn BytecodeArrayIterator.flag16(it: BytecodeArrayIterator, i: u64) -> u32 needs { std.Unsafe } { it.unsigned(i, .Flag16) }
+/// GetUnsignedImmediateOperand
+pub fn BytecodeArrayIterator.uimm(it: BytecodeArrayIterator, i: u64) -> u32 needs { std.Unsafe } { it.unsigned(i, .UImm) }
+/// GetImmediateOperand
+pub fn BytecodeArrayIterator.imm(it: BytecodeArrayIterator, i: u64) -> i32 needs { std.Unsafe } {
+    v8.base.check(bc_operand_type(it.bytecode, i) == .Imm, "an immediate operand")
+    decode_signed_operand(it.operand_address(i), .Imm, it.scale)
+}
+pub fn BytecodeArrayIterator.register_count(it: BytecodeArrayIterator, i: u64) -> u64 needs { std.Unsafe } { it.unsigned(i, .RegCount).to_u64() }
+/// GetConstantPoolIndexOperand
+pub fn BytecodeArrayIterator.constant_index(it: BytecodeArrayIterator, i: u64) -> u64 needs { std.Unsafe } { it.unsigned(i, .ConstantPoolIndex).to_u64() }
+pub fn BytecodeArrayIterator.feedback_slot(it: BytecodeArrayIterator, i: u64) -> u64 needs { std.Unsafe } { it.unsigned(i, .FeedbackSlot).to_u64() }
+pub fn BytecodeArrayIterator.context_slot(it: BytecodeArrayIterator, i: u64) -> u64 needs { std.Unsafe } { it.unsigned(i, .ContextSlot).to_u64() }
+pub fn BytecodeArrayIterator.coverage_slot(it: BytecodeArrayIterator, i: u64) -> u64 needs { std.Unsafe } { it.unsigned(i, .CoverageSlot).to_u64() }
+pub fn BytecodeArrayIterator.runtime_id(it: BytecodeArrayIterator, i: u64) -> u64 needs { std.Unsafe } { it.unsigned(i, .RuntimeId).to_u64() }
+/// GetIntrinsicIdOperand: the runtime id of the inline version.
+pub fn BytecodeArrayIterator.intrinsic_id(it: BytecodeArrayIterator, i: u64) -> u64 needs { std.Unsafe } { intrinsic_to_runtime_id(it.unsigned(i, .IntrinsicId).to_u8()) }
+pub fn BytecodeArrayIterator.native_context_index(it: BytecodeArrayIterator, i: u64) -> u64 needs { std.Unsafe } { it.unsigned(i, .NativeContextIndex).to_u64() }
+/// GetAbortReasonOperand
+pub fn BytecodeArrayIterator.abort_reason(it: BytecodeArrayIterator, i: u64) -> u32 needs { std.Unsafe } { it.unsigned(i, .AbortReason) }
+/// GetEmbeddedFeedback: an index BINARY_* or COMPARE_*.
+pub fn BytecodeArrayIterator.embedded_feedback(it: BytecodeArrayIterator, i: u64) -> u8 needs { std.Unsafe } { it.unsigned(i, .EmbeddedFeedback).to_u8() }
+/// GetEmbeddedFeedbackOffset, from the first bytecode of the array.
+pub fn BytecodeArrayIterator.embedded_feedback_offset(it: BytecodeArrayIterator, i: u64) -> u64 {
+    v8.base.check(bc_operand_type(it.bytecode, i) == .EmbeddedFeedback, "an embedded feedback operand")
+    it.cursor + bc_operand_offset(it.bytecode, i, it.scale)
+}
+/// GetEmbeddedCompareOperationHint
+pub fn BytecodeArrayIterator.compare_operation_hint(it: BytecodeArrayIterator) -> CompareOperationHint needs { std.Unsafe } {
+    v8.base.check(bc_is_compare_with_embedded_feedback(it.bytecode), "IsCompareWithEmbeddedFeedback")
+    compare_operation_hint(it.embedded_feedback(1))
+}
+/// GetEmbeddedOperationHint<BinaryOperationFeedback>: of binary and unary operators.
+pub fn BytecodeArrayIterator.binary_operation_hint(it: BytecodeArrayIterator) -> BinaryOperationHint needs { std.Unsafe } {
+    let unary = bc_is_unary_op_with_embedded_feedback(it.bytecode)
+    v8.base.check(unary || bc_is_binary_op_with_embedded_feedback(it.bytecode), "IsBinaryOpWithEmbeddedFeedback")
+    binary_operation_hint(it.embedded_feedback(if unary { 0 } else { 1 }))
+}
+
+/// GetRegisterOperand
+pub fn BytecodeArrayIterator.register(it: BytecodeArrayIterator, i: u64) -> Register needs { std.Unsafe } {
+    let t = bc_operand_type(it.bytecode, i)
+    v8.base.check(t.is_register(), "IsRegisterOperandType")
+    decode_register_operand(it.operand_address(i), t, it.scale)
+}
+/// GetStarTargetRegister
+pub fn BytecodeArrayIterator.star_target(it: BytecodeArrayIterator) -> Register needs { std.Unsafe } { if bc_is_short_star(it.bytecode) { Register.from_short_star(it.bytecode) } else { it.register(0) } }
+/// GetRegisterListOperand
+pub fn BytecodeArrayIterator.register_list(it: BytecodeArrayIterator, i: u64) -> RegisterList needs { std.Unsafe } { RegisterList { first: it.register(i).index, count: it.register_count(i + 1) } }
+/// GetRegisterOperandRange: how many registers the operand stands for.
+pub fn BytecodeArrayIterator.register_range(it: BytecodeArrayIterator, i: u64) -> u64 needs { std.Unsafe } {
+    let t = bc_operand_type(it.bytecode, i)
+    v8.base.check(t.is_register(), "IsRegisterOperandType")
+    if t.is_register_list() { it.register_count(i + 1) } else { t.register_count() }
+}
+
+/// GetConstantAtIndex
+pub fn BytecodeArrayIterator.constant_at(it: BytecodeArrayIterator, index: u64) -> Val needs { Rt } {
+    let pool = bytecode_constants(it.array)
+    check(index < fa_len(pool), "Constant pool index out of bounds")
+    fa_get(pool, index)
+}
+fn BytecodeArrayIterator.smi_constant_at(it: BytecodeArrayIterator, index: u64) -> i64 needs { Rt } {
+    let v = it.constant_at(index)
+    check(v.is_smi(), "Constant pool entry is not a Smi")
+    v.smi().to_i64()
+}
+/// GetConstantForOperand
+pub fn BytecodeArrayIterator.constant(it: BytecodeArrayIterator, i: u64) -> Val needs { Rt } { it.constant_at(it.constant_index(i)) }
+
+/// GetRelativeJumpTargetOffset: negative for JumpLoop.
+pub fn BytecodeArrayIterator.relative_jump_target(it: BytecodeArrayIterator) -> i64 needs { Rt } {
+    if bc_is_jump_constant(it.bytecode) { return it.smi_constant_at(it.constant_index(0)) }
+    check(bc_is_jump_immediate(it.bytecode), "a jump")
+    let distance = it.uimm(0).to_i64()
+    if it.bytecode == BC_JUMP_LOOP { -distance } else { distance }
+}
+/// GetAbsoluteOffset: distances count from the bytecode after the prefix.
+fn BytecodeArrayIterator.absolute_offset(it: BytecodeArrayIterator, relative: i64) -> u64 { (it.cursor.to_i64() + relative).to_u64() }
+/// GetJumpTargetOffset
+pub fn BytecodeArrayIterator.jump_target(it: BytecodeArrayIterator) -> u64 needs { Rt } { it.absolute_offset(it.relative_jump_target()) }
+
+/// JumpTableTargetOffsets: the table of a switch. Its entries are relative offsets in the constant pool.
+@derive(Copy)
+pub struct JumpTable { pub start: u64, pub size: u64, pub case_value_base: i32 }
+/// GetJumpTableTargetOffsets
+pub fn BytecodeArrayIterator.jump_table(it: BytecodeArrayIterator) -> JumpTable needs { Rt } {
+    if it.bytecode == BC_SWITCH_ON_GENERATOR_STATE { return JumpTable { start: it.constant_index(1), size: it.uimm(2).to_u64(), case_value_base: 0 } }
+    check(it.bytecode == BC_SWITCH_ON_SMI_NO_FEEDBACK, "a switch")
+    JumpTable { start: it.constant_index(0), size: it.uimm(1).to_u64(), case_value_base: it.imm(2) }
+}
+/// Where entry `i` of the table goes; it is for the value `case_value_base + i`.
+pub fn BytecodeArrayIterator.jump_table_target(it: BytecodeArrayIterator, t: JumpTable, i: u64) -> u64 needs { Rt } {
+    check(i < t.size, "table_offset_ < table_end_")
+    it.absolute_offset(it.smi_constant_at(t.start + i))
+}
+/// GetGeneratorResumeOffset: the ResumeGenerator after the suspend point `suspend_id`. A resumable function starts with its jump table.
+pub fn generator_resume_offset(array: Val, suspend_id: u64) -> u64 needs { Rt } {
+    let it = BytecodeArrayIterator.new(array)
+    check(it.bytecode == BC_SWITCH_ON_GENERATOR_STATE, "it.current_bytecode() == Bytecode::kSwitchOnGeneratorState")
+    let target = it.jump_table_target(it.jump_table(), suspend_id)
+    check(bytecode_at(array, target) == BC_RESUME_GENERATOR || bc_is_prefix(bytecode_at(array, target)), "a suspend point is resumed by ResumeGenerator")
+    target
+}
+/// PrintCurrentBytecodeTo
+pub fn BytecodeArrayIterator.text(it: BytecodeArrayIterator, iso: Iso) -> str needs { Rt } { decode_bytecode(iso, it.array.addr() + BYTECODE_ARRAY_SIZE + it.offset(), bytecode_constants(it.array), true) }
+
+/// interpreter::BytecodeArrayRandomIterator: also goes backwards. Outside of the array it is not valid, but it can come back.
+pub struct BytecodeArrayRandomIterator {
+    pub it: BytecodeArrayIterator
+    offsets: Vec<u32>
+    pub index: i64
+}
+pub fn BytecodeArrayRandomIterator.new(array: Val) -> BytecodeArrayRandomIterator needs { std.Unsafe } {
+    let it = BytecodeArrayIterator.new(array)
+    let offsets: Vec<u32> = []
+    while !it.done() {
+        offsets.push(it.offset().to_u32())
+        it.advance()
+    }
+    let r = BytecodeArrayRandomIterator { it: it, offsets: offsets, index: 0 }
+    r.go_to(0)
+    r
+}
+/// The number of bytecodes.
+pub fn BytecodeArrayRandomIterator.len(r: BytecodeArrayRandomIterator) -> u64 { r.offsets.len() }
+pub fn BytecodeArrayRandomIterator.is_valid(r: BytecodeArrayRandomIterator) -> bool { r.index >= 0 && r.index < r.offsets.len().to_i64() }
+/// GoToIndex; the operators ++, --, += and -= of V8 are `r.go_to(r.index + n)`.
+pub fn BytecodeArrayRandomIterator.go_to(mut r: BytecodeArrayRandomIterator, index: i64) needs { std.Unsafe } {
+    r.index = index
+    if r.is_valid() { r.it.set_offset_unchecked(r.offsets[index.to_u64()].to_u64()) }
+}
+pub fn BytecodeArrayRandomIterator.go_to_end(mut r: BytecodeArrayRandomIterator) needs { std.Unsafe } { r.go_to(r.offsets.len().to_i64() - 1) }
