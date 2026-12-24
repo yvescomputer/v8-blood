@@ -1,0 +1,226 @@
+/// Port of V8 test/unittests/parser/parsing-unittest.cc: the tests of tokens, the scanner and single features, and of
+/// test/unittests/parser/ast-value-unittest.cc
+namespace v8.parsing
+
+test "token predicates" {
+    let rows = table_token_predicates()
+    assert rows.len() == 18
+    for row in rows {
+        for t in kAllTokens {
+            let found = match row.texts[0] {
+                "AutoSemicolon" => t.is_auto_semicolon()
+                "AnyIdentifier" => t.is_any_identifier()
+                "Callable" => t.is_callable()
+                "StrictReservedWord" => t.is_strict_reserved_word()
+                "Literal" => t.is_literal()
+                "AssignmentOp" => t.is_assignment_op()
+                "BinaryOp" => t.is_binary_op()
+                "CompareOp" => t.is_compare_op()
+                "OrderedRelationalCompareOp" => t.is_ordered_relational_compare_op()
+                "EqualityOp" => t.is_equality_op()
+                "BitOp" => t.is_bit_op()
+                "UnaryOp" => t.is_unary_op()
+                "PropertyOrCall" => t.is_property_or_call()
+                "Member" => t.is_member()
+                "Template" => t.is_template()
+                "Property" => t.is_property()
+                "CountOp" => t.is_count_op()
+                _ => t.is_shift_op()
+            }
+            assert found == row.names.contains(t.name())
+        }
+    }
+    for t in kAllTokens {
+        assert t.is_arrow_or_assignment_op() == (t == .Arrow || t.is_assignment_op())
+        assert t.is_unary_or_count_op() == (t.is_unary_op() || t.is_count_op())
+        for strict in [false, true] {
+            for is_generator in [false, true] {
+                for disallow_await in [false, true] {
+                    let expected = match t {
+                        .Identifier | .Get | .Set | .Using | .Of | .Accessor | .Async => true
+                        .Yield => !is_generator && !strict
+                        .Await => !disallow_await
+                        .Let | .Static | .FutureStrictReservedWord | .EscapedStrictReservedWord => !strict
+                        _ => false
+                    }
+                    assert t.is_valid_identifier(strict, is_generator, disallow_await) == expected
+                }
+            }
+        }
+    }
+}
+
+test "ScanKeywords" {
+    for t in kAllTokens {
+        if !t.is_keyword() { continue }
+        let word = t.string()
+        if word == "" { continue }
+        let short = word[0..word.len() - 1].clone()
+        assert tokens_of(word) == [t, Token.Eos]
+        assert tokens_of(short) == [Token.Identifier, Token.Eos]
+        for c in ["z", "0", "_"] { assert tokens_of("$word$c") == [Token.Identifier, Token.Eos] }
+        assert tokens_of("${short}_") == [Token.Identifier, Token.Eos]
+    }
+}
+
+test "ScanHTMLEndComments" {
+    for row in table_scan_htmlend_comments_tests() { assert parse_error(row.texts[0], script_flags()) == "" }
+    for row in table_scan_htmlend_comments_fail_tests() { assert parse_error(row.texts[0], script_flags()) != "" }
+}
+
+test "ScanHtmlComments" {
+    let s = Scanner.new(CharStream.of_utf8(b"a <!-- b --> c"), true)
+    s.initialize()
+    assert s.next() == .Identifier
+    assert s.next() == .Illegal
+    assert tokens_of("a <!-- b --> c") == [Token.Identifier, Token.Eos]
+}
+
+/// `TestStreamScanner`: with a `skip_pos` above 0, goes on at `skip_to` after a token that ends there.
+fn stream_tokens(text: str, skip_pos: i32, skip_to: i32) -> str {
+    let s = make_scanner(text)
+    let v: Vec<Token> = []
+    while true {
+        let t = s.next()
+        v.push(t)
+        if s.location().end_pos == skip_pos { s.seek_forward(skip_to) }
+        if t == .Eos { break }
+    }
+    names(v)
+}
+
+test "StreamScanner" {
+    assert stream_tokens("{ foo get for : */ <- \n\n /*foo*/ bib", 0, 0) == "kLeftBrace kIdentifier kGet kFor kColon kMul kDiv kLessThan kSub kIdentifier kEos "
+    assert stream_tokens("case default const {THIS\nPART\nSKIPPED} do", 20, 37) == "kCase kDefault kConst kLeftBrace kRightBrace kDo kEos "
+    for i in 0i32..5 {
+        let expected = "kLeftBrace "
+        for _ in i..4 { expected.push("kRightBrace ") }
+        assert stream_tokens("{}}}}", 1, 1 + i) == "${expected}kEos "
+    }
+}
+
+test "RegExpScanning" {
+    let cases = [("/b/flipperwald", "b"), ("/\\x/flipperwald", "\\x"), ("/\\u/flipperwald", "\\u"), ("/\\u1/flipperwald", "\\u1"), ("/\\u12/flipperwald", "\\u12"), ("/\\u123/flipperwald", "\\u123"),
+        ("/\\c/flipperwald", "\\c"), ("/\\c//flipperwald", "\\c"), ("/[/]/flipperwald", "[/]"), ("/[\\s-/]/flipperwald", "[\\s-/]"), ("/[\\c/]/flipperwald", "[\\c/]"), ("/[\\c]/flipperwald", "[\\c]"),
+        ("/[\\x]/flipperwald", "[\\x]"), ("/[\\x1]/flipperwald", "[\\x1]"), ("/[\\u]/flipperwald", "[\\u]"), ("/[\\u1]/flipperwald", "[\\u1]"), ("/[\\u12]/flipperwald", "[\\u12]"),
+        ("/[\\u123]/flipperwald", "[\\u123]"), ("/[\\]/]/flipperwald", "[\\]/]"), ("/\\//flipperwald", "\\/"), ("/=/", "="), ("/=?/", "=?")]
+    for (source, expected) in cases {
+        let s = make_scanner(source)
+        assert s.peek() == .Div || s.peek() == .AssignDiv
+        assert s.scan_regexp_pattern()
+        // The current token is now the regular expression.
+        let _ = s.next()
+        assert s.current_literal().equals(std.bytes.of_str(expected))
+    }
+}
+
+test "ParseNumbers" {
+    for text in ["1.", "1.34", "134", "134e44", "134.e44", "134.44e44", ".44", "-1.", "-1.0", "-1.34", "-134", "-134e44", "-134.e44", "-134.44e44", "-.44"] {
+        let p = parse_well("function f() { return $text; }", eager_flags())
+        let scope = p.result_scope().ix()
+        assert p.ast.scopes[scope].declarations.len() == 1
+        let is_number = false
+        if p.ast.kind(p.ast.scopes[scope].declarations[0]) is .FunctionDeclaration { fun, .. } {
+            let body = p.ast.function(fun).body
+            assert body.len == 1
+            if p.ast.kind(p.ast.node_at(body, 0)) is .ReturnStatement { expression, .. } {
+                if p.ast.literal(expression) is .Some(value) { is_number = value is .Smi { .. } || value is .HeapNumber { .. } }
+            }
+        }
+        assert is_number
+    }
+}
+
+test "StrictOctal" {
+    assert parse_error("\"use strict\";       \na = function() {      \n  b = function() {    \n    01;               \n  };                  \n};                    \n", script_flags()) == "Octal literals are not allowed in strict mode."
+}
+
+test "TooManyArguments and ObjectRestNegativeTestSlow" {
+    // `Code::kMaxArguments`.
+    let n: u64 = 65534
+    let arguments = "foo("
+    let pattern = "var { "
+    for i in 0..n {
+        arguments.push("0,")
+        pattern.push("$i : x, ")
+    }
+    arguments.push("0)")
+    pattern.push("...y } = { a: 1};")
+    for flags in [script_flags(), eager_flags()] {
+        assert parse_error(arguments, flags) != ""
+        assert parse_error(pattern, flags) != ""
+    }
+}
+
+test "UseCounts" {
+    let strict = parse_well("\"use strict\";\nfunction bar() { var baz = 1; }", script_flags())
+    assert strict.use_counts[UseCounterFeature.StrictMode.ix()] > 0
+    assert strict.use_counts[UseCounterFeature.SloppyMode.ix()] == 0
+    let flags = eager_flags()
+    flags.allow_lazy_compile = false
+    let sloppy = parse_well("function bar() { var baz = 1; }", flags)
+    assert sloppy.use_counts[UseCounterFeature.SloppyMode.ix()] > 0
+    assert sloppy.use_counts[UseCounterFeature.StrictMode.ix()] == 0
+    let both = parse_well("function bar() { 'use strict'; var baz = 1; }", flags)
+    assert both.use_counts[UseCounterFeature.SloppyMode.ix()] > 0
+    assert both.use_counts[UseCounterFeature.StrictMode.ix()] > 0
+}
+
+test "LanguageModeDirectives" {
+    for (source, strict) in [("\"use nothing\"", false), ("\"use strict\"", true), ("var x = 1; \"use strict\"", false), ("\"use some future directive\"; \"use strict\";", true)] {
+        let p = parse_well(source, script_flags())
+        assert p.ast.scopes[p.result_scope().ix()].is_strict() == strict
+    }
+}
+
+test "HashbangSyntaxErrors" {
+    let invalid: Vec<str> = []
+    for row in table_hashbang_syntax_errors_invalid_hashbang_data() { invalid.push(row.texts[0].clone()) }
+    let valid: Vec<str> = []
+    for row in table_hashbang_syntax_errors_hashbang_data() { valid.push(row.texts[0].clone()) }
+    let file: Vec<SyncContext> = [SyncContext { before: "", after: "" }]
+    let other: Vec<SyncContext> = []
+    for row in table_hashbang_syntax_errors_other_context_data() { other.push(SyncContext { before: row.texts[0].clone(), after: row.texts[1].clone() }) }
+    for is_module in [false, true] {
+        run_parser_sync(file, invalid, false, is_module, sync_flags())
+        run_parser_sync(other, invalid, false, is_module, sync_flags())
+        run_parser_sync(other, valid, false, is_module, sync_flags())
+        run_parser_sync(file, valid, true, is_module, sync_flags())
+    }
+}
+
+test "AstRawStringAsArrayIndex" {
+    let s = v8.ast.AstStrings.new(1)
+    for (text, index) in [("0", 0u32), ("1", 1), ("1234567", 1234567), ("12345678", 12345678), ("1000000000", 1000000000), ("4294967294", 4294967294)] {
+        let id = s.get_str(text)
+        assert s.is_one_byte(id)
+        assert s.as_array_index(id) == .Some(index)
+    }
+    for text in ["4294967295", "5000000000", "10000000000", "01", "foo"] {
+        let id = s.get_str(text)
+        assert s.as_array_index(id) is .None
+    }
+}
+
+test "GetStringNormalizesOneByteContent" {
+    let s = v8.ast.AstStrings.new(1)
+    let two_byte: Vec<u16> = []
+    for c in b"1000000000" { two_byte.push(c.to_u16()) }
+    let id = s.get_two_byte_string(two_byte)
+    assert s.is_one_byte(id)
+    assert s.as_array_index(id) == .Some(1000000000)
+    assert s.get_str("1000000000") == id
+    let other = s.get_two_byte_string([0x1234])
+    assert !s.is_one_byte(other)
+    assert s.as_array_index(other) is .None
+}
+
+test "BigIntToBooleanIsTrue" {
+    let a = v8.ast.Ast.new(1)
+    for (text, expected) in [("0", false), ("0b0", false), ("0o0", false), ("0x0", false), ("0b000", false), ("0o00000", false), ("0x000000000", false),
+        ("3", true), ("0b1", true), ("0o6", true), ("0xA", true), ("0b0000001", true), ("0o00005000", true), ("0x0000D00C0", true)] {
+        let digits = a.strings.get_str(text)
+        let n = a.add(0, .Literal { value: .BigInt { text: digits } })
+        assert a.to_boolean_is_true(n) == expected
+    }
+}

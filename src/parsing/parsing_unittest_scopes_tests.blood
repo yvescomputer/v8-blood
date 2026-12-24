@@ -1,0 +1,412 @@
+/// Port of V8 test/unittests/parser/parsing-unittest.cc: the tests that look at scopes and variables
+namespace v8.parsing
+
+/// A row of the generated tables.
+struct TableRow {
+    texts: Vec<str>
+    on: Vec<bool>
+    numbers: Vec<i32>
+    names: Vec<str>
+}
+
+/// The bytes of a text of the tables, where each character stands for one byte.
+fn table_bytes(text: str) -> Vec<u8> {
+    let v: Vec<u8> = []
+    for c in text.chars() { v.push(c.to_u8()) }
+    v
+}
+
+fn eager_flags() -> UnoptimizedCompileFlags {
+    let flags = script_flags()
+    flags.allow_lazy_parsing = false
+    flags
+}
+
+/// `CHECK_PARSE_PROGRAM`.
+fn parse_well(source: str, flags: UnoptimizedCompileFlags) -> Parser {
+    let p = Parser.new(v8.ast.Ast.new(0), CharStream.of_utf8(table_bytes(source)), flags)
+    p.parse_program([], 0)
+    if p.literal.is_none() { let _ = dbg("$source: ${p.pending_error_handler.format_error_message(p.ast.strings)}") }
+    assert p.literal.is_some()
+    assert !p.pending_error_handler.has_pending_error
+    p
+}
+
+/// Parses the first function of the source on its own, as when it is called for the first time.
+fn parse_first_function(source: str, flags: UnoptimizedCompileFlags) -> Parser {
+    let text = CharsOf.utf16(source)
+    let p = parse_well(source, script_flags())
+    for i in 0..p.ast.functions.len() {
+        if p.ast.functions[i].function_literal_id != 1 { continue }
+        let q = p.parse_function_again(text, i, flags, true)
+        if q.literal.is_none() { let _ = dbg("$source: ${q.pending_error_handler.format_error_message(q.ast.strings)}") }
+        assert q.literal.is_some()
+        return q
+    }
+    assert false
+    p
+}
+
+struct CharsOf {}
+fn CharsOf.utf16(source: str) -> Vec<u16> {
+    let v: Vec<u16> = []
+    for b in table_bytes(source) { v.push(b.to_u16()) }
+    v
+}
+
+fn Parser.result_scope(p: Parser) -> v8.ast.ScopeId { p.ast.function(p.literal).scope }
+
+/// `ScopeTestHelper::FindScope`: `path` says which inner scope to take, counted from the newest one.
+fn Parser.find_scope(p: Parser, start: v8.ast.ScopeId, path: [i32]) -> v8.ast.ScopeId {
+    let s = start
+    for n in path {
+        s = p.ast.scopes[s.ix()].inner
+        assert s.is_some()
+        for _ in 0..n {
+            s = p.ast.scopes[s.ix()].sibling
+            assert s.is_some()
+        }
+    }
+    s
+}
+
+/// `LookupForTesting`.
+fn Parser.lookup_for_testing(mut p: Parser, start: v8.ast.ScopeId, name: str) -> v8.ast.VarId {
+    let id = p.ast.strings.get_str(name)
+    let s = start
+    while s.is_some() {
+        let v = p.ast.lookup_in_scope_or_scope_info(s, id, s)
+        if v.is_some() { return v }
+        s = p.ast.scopes[s.ix()].outer
+    }
+    v8.ast.kNoVar
+}
+
+test "ScopeUsesArgumentsSuperThis" {
+    let surroundings = table_scope_uses_arguments_super_this_surroundings()
+    assert surroundings.len() == 3
+    for j in 0..surroundings.len() {
+        for row in table_scope_uses_arguments_super_this_source_data() {
+            let uses_arguments = row.names.contains("ARGUMENTS")
+            let uses_super = row.names.contains("SUPER_PROPERTY")
+            let uses_this = row.names.contains("THIS")
+            let uses_eval = row.names.contains("EVAL")
+            // Super property is only allowed in constructor and method.
+            if (uses_super || row.names.contains("NONE")) && j != 2 { continue }
+            let p = parse_well("${surroundings[j].texts[0]}${row.texts[0]}${surroundings[j].texts[1]}", eager_flags())
+            let script_scope = p.result_scope()
+            assert p.ast.scopes[script_scope.ix()].is_script()
+            let scope = p.find_scope(script_scope, [0])
+            assert p.ast.scopes[scope.ix()].sibling.is_none()
+            if j == 2 {
+                scope = p.find_scope(scope, [0])
+                assert p.ast.scopes[scope.ix()].sibling.is_none()
+            }
+            let i = scope.ix()
+            // Arrows themselves never get an arguments object.
+            if uses_arguments && !p.ast.scopes[i].is_arrow() { assert p.ast.scopes[i].arguments.is_some() }
+            if uses_super || (uses_eval && p.ast.scopes[i].function_kind.is_class_constructor()) {
+                assert p.ast.scopes[p.ast.home_object_scope(scope).ix()].needs_home_object
+            }
+            if uses_this { assert p.ast.vars[p.ast.scopes[p.ast.receiver_scope(scope).ix()].receiver.ix()].is_used }
+            if p.ast.scopes[i].is_sloppy() { assert p.ast.scopes[i].sloppy_eval_can_extend_vars == uses_eval }
+        }
+    }
+}
+
+/// `Utf8LengthHelper`: the length of the decoded text.
+fn decoded_length(text: str) -> i32 {
+    let bytes = table_bytes(text)
+    let decoder = v8.strings.Utf8Decoder.new(bytes, .Lossy)
+    decoder.decode_utf16(bytes).len().to_i32()
+}
+
+test "ScopePositions" {
+    let rows = table_scope_positions_source_data()
+    assert rows.len() == 51
+    for row in rows {
+        let prefix = decoded_length(row.texts[0])
+        let inner = decoded_length(row.texts[1])
+        let suffix = decoded_length(row.texts[2])
+        let flags = script_flags()
+        flags.outer_language_mode = if row.names.contains("kStrict") { .Strict } else { .Sloppy }
+        let p = parse_well("${row.texts[0]}${row.texts[1]}${row.texts[2]}", flags)
+        let scope = p.result_scope()
+        assert p.ast.scopes[scope.ix()].is_script()
+        assert p.ast.scopes[scope.ix()].start_position == 0
+        assert p.ast.scopes[scope.ix()].end_position == prefix + inner + suffix
+        let s = p.find_scope(scope, [0]).ix()
+        assert p.ast.scopes[s].sibling.is_none()
+        let expected: v8.common.ScopeType = match row.names[1] {
+            "WITH_SCOPE" => .With
+            "CATCH_SCOPE" => .Catch
+            "BLOCK_SCOPE" => .Block
+            "FUNCTION_SCOPE" => .Function
+            _ => .Eval
+        }
+        assert p.ast.scopes[s].scope_type == expected
+        assert p.ast.scopes[s].start_position == prefix
+        assert p.ast.scopes[s].end_position == prefix + inner
+    }
+}
+
+test "DiscardFunctionBody" {
+    for source in ["(function f() { function g() { var a; } })();", "(function f() { function g() { { function h() { } } } })();"] {
+        let p = parse_well(source, script_flags())
+        let body = p.ast.function(p.literal).body
+        // `.result = (function f(){...})(); return .result;`
+        assert body.len == 2
+        let found = false
+        if p.ast.kind(p.ast.node_at(body, 0)) is .ExpressionStatement { expression } {
+            if p.ast.kind(expression) is .Assignment { value, .. } {
+                if p.ast.kind(value) is .Call { expression: callee, .. } {
+                    let s = p.ast.function(callee).scope.ix()
+                    if p.ast.kind(p.ast.scopes[s].declarations[0]) is .FunctionDeclaration { fun, .. } {
+                        assert !p.ast.scopes[p.ast.function(fun).scope.ix()].should_eager_compile_now()
+                        found = true
+                    }
+                }
+            }
+        }
+        assert found
+    }
+}
+
+test "SerializationOfMaybeAssignmentFlag" {
+    let source = "function h() {  var result = [];  function f() {    result.push(2);  }  function assertResult(r) {    f();    result = [];  }  assertResult([2]);  assertResult([2]);  return f;};h();"
+    let h = parse_first_function(source, script_flags())
+    let name = h.ast.strings.get_str("f")
+    for i in 0..h.ast.functions.len() {
+        let list = h.ast.functions[i].name
+        if list.len != 1 || h.ast.lists[list.start.to_u64()] != name.raw { continue }
+        let q = h.parse_function_again(CharsOf.utf16(source), i, script_flags(), true)
+        let outer = q.ast.scopes[q.result_scope().ix()].outer
+        assert q.ast.scopes[outer.ix()].from_scope_info()
+        let v = q.lookup_for_testing(outer, "result")
+        assert v.is_some()
+        assert q.ast.vars[v.ix()].maybe_assigned
+        return
+    }
+    assert false
+}
+
+test "IfArgumentsArrayAccessedThenParametersMaybeAssigned" {
+    let source = "function f(x) {    var a = arguments;    function g(i) {      ++a[0];    };    return g;  }f(0);"
+    let f = parse_first_function(source, script_flags())
+    let g = f.ast.strings.get_str("g")
+    for i in 0..f.ast.functions.len() {
+        let list = f.ast.functions[i].name
+        if list.len != 1 || f.ast.lists[list.start.to_u64()] != g.raw { continue }
+        let q = f.parse_function_again(CharsOf.utf16(source), i, script_flags(), true)
+        let outer = q.ast.scopes[q.result_scope().ix()].outer
+        assert q.ast.scopes[outer.ix()].from_scope_info()
+        let v = q.lookup_for_testing(outer, "x")
+        assert v.is_some()
+        assert q.ast.vars[v.ix()].maybe_assigned
+        return
+    }
+    assert false
+}
+
+test "InnerAssignment" {
+    let inners = table_inner_assignment_inners()
+    let wrong: u64 = 0
+    for outer in table_inner_assignment_outers() {
+        for inner in inners {
+            if outer.on[1] && inner.on[1] { continue }
+            let source = "function f() {${outer.texts[0]} function g() {${inner.texts[0]}}}; f"
+            for lazy in [false, true] {
+                let p = if lazy { parse_first_function(source, script_flags()) } else { parse_well(source, eager_flags()) }
+                let scope = p.result_scope()
+                if !lazy { scope = p.find_scope(scope, [0]) }
+                assert p.ast.scopes[scope.ix()].sibling.is_none()
+                assert p.ast.scopes[scope.ix()].is_function()
+                let v = p.lookup_for_testing(scope, "x")
+                assert v.is_some()
+                let expected = outer.on[0] || inner.on[0]
+                let found = p.ast.vars[v.ix()].maybe_assigned
+                if found != expected && !(found && inner.on[2]) {
+                    wrong += 1
+                    let _ = dbg("$source lazy $lazy: $found")
+                }
+            }
+        }
+    }
+    assert wrong == 0
+}
+
+test "ArrowParameterInitializerPositionIsStable" {
+    for row in table_arrow_parameter_initializer_position_is_stable_sources() {
+        let source = row.texts[0].clone()
+        let expected = (source.find("/") ?? 0).to_i32()
+        let p = parse_well(source, eager_flags())
+        let v = p.lookup_for_testing(p.find_scope(p.result_scope(), [0]), "x")
+        assert p.ast.vars[v.ix()].initializer_position == expected
+        let q = parse_first_function(source, script_flags())
+        let w = q.lookup_for_testing(q.result_scope(), "x")
+        assert q.ast.vars[w.ix()].initializer_position == expected
+    }
+}
+
+test "MaybeAssignedParameters" {
+    for row in table_maybe_assigned_parameters_tests() {
+        for lazy in [false, true] {
+            let flags = script_flags()
+            flags.allow_lazy_parsing = lazy
+            let p = parse_first_function("${row.texts[0]}; f", flags)
+            let scope = p.result_scope()
+            assert !p.ast.scopes[scope.ix()].was_lazily_parsed
+            assert p.ast.scopes[scope.ix()].is_function()
+            let v = p.lookup_for_testing(scope, "arg")
+            assert p.ast.vars[v.ix()].is_used || !row.on[0]
+            assert p.ast.vars[v.ix()].maybe_assigned == row.on[0]
+        }
+    }
+}
+
+/// `TestMaybeAssigned`.
+fn test_maybe_assigned(assigned: bool, source: str, path: [i32], variable: str, is_module: bool, allow_lazy_parsing: bool) -> () {
+    let flags = script_flags()
+    flags.is_module = is_module
+    flags.allow_lazy_parsing = allow_lazy_parsing
+    let p = parse_well(source, flags)
+    let scope = p.result_scope()
+    assert !p.ast.scopes[scope.ix()].was_lazily_parsed
+    assert p.ast.scopes[scope.ix()].sibling.is_none()
+    assert if is_module { p.ast.scopes[scope.ix()].is_module() } else { p.ast.scopes[scope.ix()].is_script() }
+    let v = p.lookup_for_testing(p.find_scope(scope, path), variable)
+    assert v.is_some()
+    if assigned { assert p.ast.vars[v.ix()].is_used }
+    if p.ast.vars[v.ix()].maybe_assigned != assigned { let _ = dbg(source.clone()) }
+    assert p.ast.vars[v.ix()].maybe_assigned == assigned
+}
+
+/// The test's `wrap`: the same in a function, and the path to it.
+fn wrap_input(row: TableRow, mut path: Vec<i32>) -> str {
+    path.push(0)
+    for n in row.numbers { path.push(n) }
+    "function WRAPPED() { ${row.texts[0]} }"
+}
+
+test "MaybeAssignedInsideLoop" {
+    for row in table_maybe_assigned_inside_loop_module_and_script_tests() {
+        let path: Vec<i32> = []
+        let wrapped = wrap_input(row, mut path)
+        for is_module in [false, true] {
+            for lazy in [false, true] { test_maybe_assigned(row.on[0], row.texts[0], row.numbers, "foo", is_module, lazy) }
+            test_maybe_assigned(row.on[0], wrapped, path, "foo", is_module, false)
+        }
+    }
+    for row in table_maybe_assigned_inside_loop_script_only_tests() {
+        let path: Vec<i32> = []
+        let wrapped = wrap_input(row, mut path)
+        for lazy in [false, true] { test_maybe_assigned(row.on[0], row.texts[0], row.numbers, "foo", false, lazy) }
+        test_maybe_assigned(row.on[0], wrapped, path, "foo", false, false)
+    }
+}
+
+test "MaybeAssignedTopLevel" {
+    for prefix in table_maybe_assigned_top_level_prefixes() {
+        for lazy in [false, true] {
+            for row in table_maybe_assigned_top_level_module_and_script_tests() {
+                for is_module in [false, true] { test_maybe_assigned(true, "${prefix.texts[0]}${row.texts[0]}", [], "foo", is_module, lazy) }
+            }
+            for row in table_maybe_assigned_top_level_script_only_tests() {
+                test_maybe_assigned(true, "${prefix.texts[0]}${row.texts[0]}", [], "foo", false, lazy)
+            }
+        }
+    }
+}
+
+test "NoPessimisticContextAllocation" {
+    for row in table_no_pessimistic_context_allocation_inners() {
+        for arrow in [false, true] {
+            let inner = if arrow { "(${row.texts[0]}) => { ${row.texts[1]} }" } else { "function inner(${row.texts[0]}) { ${row.texts[1]} }" }
+            let source = "(function outer() { var my_var; $inner })();"
+            let p = parse_well(source, script_flags())
+            let scope = p.find_scope(p.result_scope(), [0])
+            assert p.ast.scopes[scope.ix()].sibling.is_none()
+            assert p.ast.scopes[scope.ix()].is_function()
+            let v = p.lookup_for_testing(scope, "my_var")
+            let in_context = p.ast.must_allocate_in_context(p.ast.vars[v.ix()].scope, v)
+            if in_context != row.on[0] { let _ = dbg(source.clone()) }
+            assert in_context == row.on[0]
+        }
+    }
+}
+
+/// For a loop in a function: whether the loop variable is in the context in the scope of the loop and, if there is
+/// one, in the scope of the body.
+fn loop_variables(source: str) -> str {
+    let p = parse_well(source, eager_flags())
+    let name = p.ast.strings.get_str("loop_var")
+    let f = p.find_scope(p.result_scope(), [0])
+    assert p.ast.scopes[f.ix()].is_function()
+    let block = p.find_scope(f, [0])
+    if p.ast.scopes[block.ix()].is_function() { block = p.ast.scopes[block.ix()].sibling }
+    let result = ""
+    while block.is_some() && p.ast.scopes[block.ix()].is_block() {
+        let v = p.ast.lookup_local(block, name)
+        assert v.is_some()
+        result.push("${if p.ast.vars[v.ix()].is_context_slot() { "context" } else if p.ast.vars[v.ix()].is_stack_local() { "local" } else { "?" }} ${p.ast.context_local_count(block)} ")
+        block = p.ast.scopes[block.ix()].inner
+    }
+    result
+}
+
+test "LexicalLoopVariable" {
+    // A stack local when not captured by an eval or closure within the area of the loop body.
+    for row in table_lexical_loop_variable_local_bindings() { assert loop_variables(row.texts[0]) == "local 0 " }
+    // Not a stack local, and duplicated in the loop body to ensure capturing can work correctly.
+    for row in table_lexical_loop_variable_context_bindings1() { assert loop_variables(row.texts[0]) == "context 1 local 0 " }
+    for row in table_lexical_loop_variable_context_bindings2() { assert loop_variables(row.texts[0]) == "context 1 context 1 " }
+    // The first block scope's variables are not captured as the closure occurs in a nested scope.
+    for row in table_lexical_loop_variable_context_bindings3() { assert loop_variables(row.texts[0]) == "local 0 context 1 " }
+}
+
+test "SkipFunctionPendingErrorResetsPrivateNameTail" {
+    let deep = "class C { m(a) { this.#x; ${"(".repeat(4096)}0${")".repeat(4096)}; } #x; }"
+    for source in ["class C {  m(a) { this.#x; break; }  #x;}", deep] {
+        let p = Parser.new(v8.ast.Ast.new(0), CharStream.of_utf8(table_bytes(source)), script_flags())
+        p.parse_program([], 0)
+        assert p.literal.is_none()
+        assert p.pending_error_handler.stack_overflow == (source.len() > 1000)
+        assert p.pending_error_handler.has_pending_error || p.pending_error_handler.stack_overflow
+        let c = p.find_scope(p.script_scope, [0])
+        assert p.ast.scopes[c.ix()].is_class()
+        assert p.ast.resolve_private_names_partially(c).is_none()
+        let m = p.find_scope(c, [0])
+        assert p.ast.scopes[m.ix()].num_parameters == 0
+    }
+}
+
+test "ReparseClassInitializerKeepsOuterEvalScopeSloppy" {
+    // A function that evals text with a class whose initializer is parsed again.
+    let outer = parse_first_function("function f() {  return eval('');}", script_flags())
+    let a = v8.ast.Ast.new(3)
+    // The scopes around the text are those that a function in `f` would have.
+    let s = outer.ast.new_declaration_scope(outer.result_scope(), .Function, .NormalFunction)
+    let infos = outer.ast.outer_scope_infos(s, mut a.strings)
+    let text = "(() => { 'use strict'; return class {    a = 1;    b = (function() { return this; })();  }; })()"
+    let flags = script_flags()
+    flags.is_eval = true
+    let p = Parser.new(move a, CharStream.of_utf8(table_bytes(text)), flags)
+    p.parse_program(move infos, 24)
+    assert p.literal.is_some()
+    for i in 0..p.ast.functions.len() {
+        let f = p.ast.functions[i].scope.ix()
+        if !p.ast.scopes[f].function_kind.is_class_initializer_function() { continue }
+        let q = p.parse_function_again(CharsOf.utf16(text), i, flags, false)
+        assert q.literal.is_some()
+        let scope = q.result_scope().ix()
+        assert q.ast.scopes[scope].is_strict()
+        let e = q.ast.scopes[scope].outer
+        while e.is_some() && !q.ast.scopes[e.ix()].is_eval() { e = q.ast.scopes[e.ix()].outer }
+        assert e.is_some()
+        assert q.ast.scopes[e.ix()].is_sloppy()
+        assert q.ast.scopes[e.ix()].start_position == q.ast.scopes[e.ix()].end_position
+        assert !q.ast.scopes[e.ix()].needs_context()
+        return
+    }
+    assert false
+}

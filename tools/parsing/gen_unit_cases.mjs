@@ -154,3 +154,116 @@ const flush = () => {
 for (const t of tests) { if (lines.length + t.length > 1400) flush(); lines.push(...t); }
 flush();
 console.log(`${tests.length} tests in ${part} files; not generated (${skipped.length}):\n${skipped.join('\n')}`);
+
+// ---------------------------------------------------------------------------
+// Tables of tests that are translated by hand: parsing_unittest_tables_<n>_tests.blood. A row has its strings, truth
+// values, numbers and other words in lists of their own. Strings that are not UTF-8 have a character for each byte.
+function row(tokens) {
+  const r = {texts: [], on: [], numbers: [], names: []};
+  for (let i = 0; i < tokens.length;) {
+    const t = tokens[i];
+    if (/^R?"/.test(t)) {
+      const all = [];
+      for (; /^R?"/.test(tokens[i]); i++) all.push(...(tokens[i][0] === 'R' ? Buffer.from(/^R"(\w*)\(([^]*)\)\1"$/.exec(tokens[i])[2]) : bytes(tokens[i])));
+      r.texts.push(Buffer.from(all).toString('latin1'));
+      continue;
+    }
+    if (t === 'true' || t === 'false') r.on.push(t);
+    else if (/^\d+$/.test(t)) r.numbers.push(t);
+    else if (/^[A-Za-z_]\w*$/.test(t)) r.names.push(t);
+    i++;
+  }
+  return r;
+}
+function rowsOf(tokens) {
+  // The elements of a braced list.
+  const rows = [];
+  let level = 0, current = [];
+  for (const t of tokens.slice(1, -1)) {
+    if (t === ',' && level === 0) { rows.push(row(current)); current = []; continue; }
+    if (/^[{(]$/.test(t)) level++;
+    if (/^[})]$/.test(t)) level--;
+    current.push(t);
+  }
+  if (current.length) rows.push(row(current));
+  return rows.filter((r) => r.texts.length);
+}
+function testBody(text, name) {
+  const at = text.search(new RegExp(`^TEST_F\\(\\w+, ${name}\\)`, 'm'));
+  const rest = text.slice(at);
+  return rest.slice(0, /^\}/m.exec(rest).index).replace(/^[ ]*#.*$/gm, '');
+}
+function table(text, test, array) {
+  const tokens = expand(tokenize(testBody(text, test)));
+  for (let i = 0; i < tokens.length; i++) {
+    if (tokens[i] !== array) continue;
+    let j = i + 1;
+    while (tokens[j] === '[') { while (tokens[j] !== ']') j++; j++; }
+    if (tokens[j] === '=') j++;
+    if (tokens[j] !== '{') continue;
+    let level = 0, k = j;
+    do { if (tokens[k] === '{') level++; if (tokens[k] === '}') level--; k++; } while (level);
+    return rowsOf(tokens.slice(j, k));
+  }
+  throw new Error(`${test} ${array}`);
+}
+const read = (f) => fs.readFileSync(`${v8}/test/unittests/parser/${f}`, 'utf8').replace(/\\\n/g, ' ');
+const parsing = read('parsing-unittest.cc'), preparser = read('preparser-unittest.cc'), inference = read('func-name-inference-unittest.cc');
+const list = [];
+const add = (text, test, ...arrays) => { for (const a of arrays) list.push([`${test}_${a}`, table(text, test, a)]); };
+add(parsing, 'ScanHTMLEndComments', 'tests', 'fail_tests');
+add(parsing, 'ScopeUsesArgumentsSuperThis', 'surroundings', 'source_data');
+add(parsing, 'ScopePositions', 'source_data');
+add(parsing, 'MaybeAssignedParameters', 'tests');
+add(parsing, 'InnerAssignment', 'outers', 'inners');
+add(parsing, 'MaybeAssignedInsideLoop', 'module_and_script_tests', 'script_only_tests');
+add(parsing, 'MaybeAssignedTopLevel', 'prefixes', 'module_and_script_tests', 'script_only_tests');
+add(parsing, 'NoPessimisticContextAllocation', 'inners');
+add(parsing, 'LexicalLoopVariable', 'local_bindings', 'context_bindings1', 'context_bindings2', 'context_bindings3');
+add(parsing, 'ArrowParameterInitializerPositionIsStable', 'sources');
+add(parsing, 'HashbangSyntaxErrors', 'other_context_data', 'invalid_hashbang_data', 'hashbang_data');
+add(preparser, 'PreParserScopeAnalysis', 'outers', 'inners');
+add(preparser, 'SkipPropertyNameInternalization', 'invalid_classes');
+// The source, then a text in a function and the name inferred for it, and so on.
+const names = [];
+for (const m of inference.matchAll(/^TEST_F\(\w+, (\w+)\)/gm)) {
+  const tokens = tokenize(testBody(inference, m[1]));
+  const r = {texts: [], on: [], numbers: [], names: [m[1]]};
+  for (let i = 0; i < tokens.length; i++) {
+    if (tokens[i] !== 'Compile' && tokens[i] !== 'CheckFunctionName') continue;
+    let j = i;
+    while (!/^"/.test(tokens[j])) j++;
+    let k = j;
+    while (tokens[k] !== ')' || tokens[k + 1] !== ';') k++;
+    r.texts.push(...row(tokens.slice(j, k)).texts);
+    i = k;
+  }
+  names.push(r);
+}
+list.push(['FuncNameInferenceTest', names]);
+// The tokens that each predicate of the token tests lists.
+const tokenHeader = fs.readFileSync(`${v8}/src/parsing/token.h`, 'utf8');
+const binaryOps = [...tokenHeader.slice(tokenHeader.indexOf('#define BINARY_OP_TOKEN_LIST'), tokenHeader.indexOf('#define EXPAND_BINOP_ASSIGN_TOKEN')).matchAll(/E\(T, (\w+),/g)].map((m) => m[1]);
+const predicates = [];
+for (const m of parsing.matchAll(/^bool TokenIs(\w+)\(Token::Value token\) \{\n  switch([^]*?)return true;/gm)) {
+  const found = [...m[2].matchAll(/case Token::k(\w+):/g)].map((t) => 'k' + t[1]);
+  if (m[2].includes('EXPAND_BINOP_ASSIGN_TOKEN')) found.push(...binaryOps.map((b) => 'kAssign' + b));
+  else if (m[2].includes('EXPAND_BINOP_TOKEN')) found.push(...binaryOps.map((b) => 'k' + b));
+  predicates.push({texts: [m[1]], on: [], numbers: [], names: found});
+}
+list.push(['TokenPredicates', predicates]);
+part = 0; lines = [];
+const snake = (s) => s.replace(/([a-z])([A-Z])/g, '$1_$2').toLowerCase();
+const flushTables = () => {
+  fs.writeFileSync(`${out}/src/parsing/parsing_unittest_tables_${++part}_tests.blood`,
+    `/// Tables of V8 test/unittests/parser/parsing-unittest.cc, preparser-unittest.cc and func-name-inference-unittest.cc\n///\n/// Generated by tools/parsing/gen_unit_cases.mjs.\nnamespace v8.parsing\n${lines.join('\n')}`);
+  lines = [];
+};
+for (const [name, rows] of list) {
+  lines.push('', `fn table_${snake(name)}() -> Vec<TableRow> {`, '    [');
+  for (const r of rows) lines.push(`        TableRow { texts: [${r.texts.map(quote).join(', ')}], on: [${r.on.join(', ')}], numbers: [${r.numbers.join(', ')}], names: [${r.names.map(quote).join(', ')}] },`);
+  lines.push('    ]', '}', '');
+  if (lines.length > 1100) flushTables();
+}
+if (lines.length) flushTables();
+console.log(`${list.length} tables in ${part} files, ${list.map(([n, r]) => `${n} ${r.length}`).join(', ')}`);
