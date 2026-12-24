@@ -1,0 +1,594 @@
+/// The calendars other than that of ISO 8601: their years and months, eras, and arithmetic with dates in them.
+/// V8 has them from the Rust library ICU4X through temporal_rs. The rules here are those of the calendars; where ICU4X approximates (the Chinese and the
+/// Korean calendar outside its tables) the constants were found from what Node says and give the same dates. The operations are those of
+/// https://tc39.es/proposal-intl-era-monthcode/.
+namespace v8.temporal
+
+@derive(Copy, Eq)
+pub enum Calendar {
+    Iso, Buddhist, Chinese, Coptic, Dangi, EthioAa, Ethiopic, Gregory, Hebrew, Indian, IslamicCivil, IslamicTbla, IslamicUmalqura, Japanese, Persian, Roc
+}
+pub const CALENDARS: [(Calendar, str); 16] = [
+    (.Iso, "iso8601"), (.Buddhist, "buddhist"), (.Chinese, "chinese"), (.Coptic, "coptic"), (.Dangi, "dangi"), (.EthioAa, "ethioaa"), (.Ethiopic, "ethiopic")
+    (.Gregory, "gregory"), (.Hebrew, "hebrew"), (.Indian, "indian"), (.IslamicCivil, "islamic-civil"), (.IslamicTbla, "islamic-tbla")
+    (.IslamicUmalqura, "islamic-umalqura"), (.Japanese, "japanese"), (.Persian, "persian"), (.Roc, "roc")
+]
+pub fn Calendar.id(c: Calendar) -> str {
+    for (x, name) in CALENDARS { if x == c { return name.clone() } }
+    ""
+}
+/// The place in the list, as objects keep it
+pub fn Calendar.index(c: Calendar) -> u64 {
+    let r: u64 = 0
+    while CALENDARS[r].0 != c { r += 1 }
+    r
+}
+pub fn calendar_at(index: u64) -> Calendar { CALENDARS[index].0 }
+/// AvailableCalendars with the aliases that CanonicalizeUValue knows
+fn calendar_of_id(lower: str) -> Option<Calendar> {
+    if lower == "ethiopic-amete-alem" { return .Some(.EthioAa) }
+    if lower == "islamicc" { return .Some(.IslamicCivil) }
+    for (c, name) in CALENDARS { if name == lower { return .Some(c) } }
+    .None
+}
+
+/// A date in a calendar: the arithmetic year, the number of the month in the year, and the day
+@derive(Copy, Eq)
+pub struct CalendarDate { year: i64, month: i64, day: i64 }
+
+/// A year of a calendar
+@derive(Copy)
+struct CalendarYear {
+    /// The first day, from 1970
+    start: i64
+    months: i64
+    /// The number of the leap month, 0 if there is none
+    leap: i64
+    /// Of the months
+    lengths: [u8; 13]
+}
+
+fn Calendar.is_gregorian(c: Calendar) -> bool { c is .Buddhist | .Gregory | .Japanese | .Roc | .Iso }
+/// How far the years of a calendar with the same months are ahead of ISO 8601
+fn Calendar.years_ahead(c: Calendar) -> i64 {
+    match c {
+        .Buddhist => 543,
+        .Roc => -1911,
+        _ => 0,
+    }
+}
+fn Calendar.iso_year(c: Calendar, y: i64) -> i64 { y - c.years_ahead() }
+fn first_day(year: i64, month: i64, day: i64) -> i64 { IsoDate { year, month, day }.epoch_days() }
+
+// ---- calendars of the moon and the sun
+
+fn hebrew_elapsed(y: i64) -> i64 {
+    let months = floor_div(235 * y - 234, 19)
+    let parts = 12084 + 13753 * months
+    let day = 29 * months + floor_div(parts, 25920)
+    if floor_mod(3 * (day + 1), 7) < 3 { day + 1 } else { day }
+}
+fn hebrew_start(y: i64) -> i64 {
+    let day = hebrew_elapsed(y)
+    let correction = if hebrew_elapsed(y + 1) - day == 356 { 2 } else if day - hebrew_elapsed(y - 1) == 382 { 1 } else { 0 }
+    day + correction - 2_092_590
+}
+fn hebrew_year(y: i64) -> CalendarYear {
+    let start = hebrew_start(y)
+    let length = (hebrew_start(y + 1) - start) % 10
+    let is_leap = floor_mod(7 * y + 1, 19) < 7
+    let long_heshvan: u8 = if length == 5 { 30 } else { 29 }
+    let short_kislev: u8 = if length == 3 { 29 } else { 30 }
+    if is_leap { return CalendarYear { start, months: 13, leap: 6, lengths: [30, long_heshvan, short_kislev, 29, 30, 30, 29, 30, 29, 30, 29, 30, 29] } }
+    CalendarYear { start, months: 12, leap: 0, lengths: [30, long_heshvan, short_kislev, 29, 30, 29, 30, 29, 30, 29, 30, 29, 0] }
+}
+
+const MS_PER_DAY: i64 = 86_400_000
+/// The mean time from one new moon to the next
+const MEAN_MONTH: i64 = 2_551_442_876
+/// The mean time from one major solar term to the next: a twelfth of the Gregorian year
+const MEAN_TERM: i64 = 2_629_746_000
+/// January 6, 2000, 18:14
+const A_NEW_MOON: i64 = 10_962 * MS_PER_DAY + 65_640_000
+/// December 22, 1999, 7:44
+const A_SOLSTICE: i64 = 10_947 * MS_PER_DAY + 27_840_000
+
+fn year_of_table(entry: u32, start: i64) -> CalendarYear {
+    let leap = (entry >> 13 & 15).to_i64()
+    let r = CalendarYear { start: start + (entry >> 17).to_i64(), months: if leap > 0 { 13 } else { 12 }, leap, lengths: [0; 13] }
+    for i in 0..r.months.to_u64() { r.lengths[i] = if entry >> i.to_u32() & 1 != 0 { 30 } else { 29 } }
+    r
+}
+/// The Chinese and the Korean calendar: from the tables, and from the mean moon and sun for years that aren't there. The month with the winter solstice is
+/// the eleventh, and a month in which the sun doesn't reach a major term is a leap month.
+fn chinese_year(y: i64, is_dangi: bool) -> CalendarYear {
+    let at = y - CHINESE_YEARS_FIRST
+    if at >= 0 && at < CHINESE_YEARS.len().to_i64() { return year_of_table(if is_dangi { DANGI_YEARS[at.to_u64()] } else { CHINESE_YEARS[at.to_u64()] }, first_day(y, 1, 1)) }
+    // The time of Beijing, which was not that of a zone before 1929, or of Seoul
+    let local = if at < 0 { 27_940_000 } else if is_dangi { 32_400_000 } else { 28_800_000 }
+    let new_moon = A_NEW_MOON + local
+    let solstice = A_SOLSTICE + local + (y - 2000) * 12 * MEAN_TERM
+    let month = floor_div((floor_div(solstice, MS_PER_DAY) + 1) * MS_PER_DAY - 1 - new_moon, MEAN_MONTH)
+    let start = floor_div(new_moon + month * MEAN_MONTH, MS_PER_DAY)
+    let r = CalendarYear { start: 0, months: 0, leap: 0, lengths: [0; 13] }
+    // The terms since the solstice; the second one makes the first month.
+    let term: i64 = 0
+    loop {
+        month += 1
+        let next = floor_div(new_moon + month * MEAN_MONTH, MS_PER_DAY)
+        let has_term = floor_div(solstice + term * MEAN_TERM, MS_PER_DAY) < next
+        if has_term {
+            if term == 14 { return r }
+            if term == 2 { r.start = start }
+            term += 1
+        }
+        if term > 2 {
+            r.lengths[r.months.to_u64()] = (next - start).to_u8()
+            r.months += 1
+            if !has_term { r.leap = r.months }
+        }
+        start = next
+    }
+}
+
+// ---- the other calendars
+
+const PERSIAN_EPOCH: i64 = -492_268
+/// The years that start a day before what the rule of 33 years says
+const PERSIAN_EARLY: [i64; 78] = [
+    1503, 1602, 1635, 1668, 1701, 1734, 1767, 1800, 1833, 1866, 1899, 1932, 1965, 1998, 2031, 2060, 2064, 2097, 2130, 2159, 2163, 2192, 2196, 2225, 2229, 2258
+    2262, 2291, 2295, 2324, 2328, 2357, 2361, 2390, 2394, 2423, 2427, 2456, 2460, 2489, 2493, 2522, 2526, 2555, 2559, 2588, 2592, 2621, 2625, 2654, 2658, 2687
+    2691, 2720, 2724, 2749, 2753, 2757, 2782, 2786, 2790, 2819, 2823, 2848, 2852, 2856, 2881, 2885, 2889, 2914, 2918, 2922, 2947, 2951, 2955, 2980, 2984, 2988
+]
+fn persian_start(y: i64) -> i64 {
+    let r = PERSIAN_EPOCH + 365 * (y - 1) + floor_div(8 * y + 21, 33)
+    if y >= 1503 && y <= 2988 { for early in PERSIAN_EARLY { if early == y { return r - 1 } } }
+    r
+}
+/// The start of a year of the tabular Islamic calendar of the civil epoch
+fn islamic_start(y: i64) -> i64 { -492_148 + 354 * (y - 1) + floor_div(3 + 11 * y, 30) }
+/// Coptic and Ethiopian years start on August 29 or 30 of the Julian calendar.
+fn coptic_start(y: i64) -> i64 { -615_558 + 365 * (y - 1) + floor_div(y, 4) }
+/// The year of the Coptic calendar for a year of an Ethiopian one
+fn Calendar.coptic_year(c: Calendar, y: i64) -> i64 {
+    match c {
+        .Ethiopic => y - 276,
+        .EthioAa => y - 5776,
+        _ => y,
+    }
+}
+
+fn Calendar.year_start(c: Calendar, y: i64) -> i64 {
+    match c {
+        .Chinese => chinese_year(y, false).start,
+        .Dangi => chinese_year(y, true).start,
+        .Coptic | .EthioAa | .Ethiopic => coptic_start(c.coptic_year(y)),
+        .Hebrew => hebrew_start(y),
+        .Indian => first_day(y + 78, 3, if is_leap_year(y + 78) { 21 } else { 22 }),
+        .IslamicCivil => islamic_start(y),
+        .IslamicTbla => islamic_start(y) - 1,
+        .IslamicUmalqura => {
+            let at = y - UMALQURA_YEARS_FIRST
+            if at < 0 || at >= UMALQURA_YEARS.len().to_i64() { return islamic_start(y) }
+            islamic_start(y) - 1 + (UMALQURA_YEARS[at.to_u64()] >> 17).to_i64()
+        }
+        .Persian => persian_start(y),
+        _ => first_day(c.iso_year(y), 1, 1),
+    }
+}
+fn Calendar.year(c: Calendar, y: i64) -> CalendarYear {
+    match c {
+        .Chinese => return chinese_year(y, false),
+        .Dangi => return chinese_year(y, true),
+        .Hebrew => return hebrew_year(y),
+        _ => {}
+    }
+    let start = c.year_start(y)
+    let length = c.year_start(y + 1) - start
+    let r = CalendarYear { start, months: 12, leap: 0, lengths: [30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 0] }
+    match c {
+        .Coptic | .EthioAa | .Ethiopic => {
+            r.months = 13
+            r.lengths[12] = (length - 360).to_u8()
+        }
+        .Indian => {
+            r.lengths[0] = (length - 335).to_u8()
+            for i in 1..6u64 { r.lengths[i] = 31 }
+        }
+        .Persian => {
+            for i in 0..6u64 { r.lengths[i] = 31 }
+            r.lengths[11] = (length - 336).to_u8()
+        }
+        .IslamicCivil | .IslamicTbla | .IslamicUmalqura => {
+            let at = y - UMALQURA_YEARS_FIRST
+            if c is .IslamicUmalqura && at >= 0 && at < UMALQURA_YEARS.len().to_i64() { return year_of_table(UMALQURA_YEARS[at.to_u64()], islamic_start(y) - 1) }
+            for i in 0..5u64 { r.lengths[2 * i + 1] = 29 }
+            r.lengths[11] = (length - 325).to_u8()
+        }
+        _ => { for i in 0..12u64 { r.lengths[i] = days_in_month(c.iso_year(y), i.to_i64() + 1).to_u8() } }
+    }
+    r
+}
+/// The year that a day is in. A guess from the mean length of years is right or next to it.
+fn Calendar.year_of(c: Calendar, day: i64) -> i64 {
+    let y = match c {
+        .IslamicCivil | .IslamicTbla | .IslamicUmalqura => floor_div((day - islamic_start(1)) * 30, 10631) + 1,
+        _ => floor_div((day - c.year_start(1)) * 400, 146_097) + 1,
+    }
+    while c.year_start(y) > day { y -= 1 }
+    while c.year_start(y + 1) <= day { y += 1 }
+    y
+}
+
+fn CalendarYear.length(y: CalendarYear, month: i64) -> i64 { y.lengths[(month - 1).to_u64()].to_i64() }
+fn CalendarYear.days(y: CalendarYear) -> i64 {
+    let r: i64 = 0
+    for i in 0..13u64 { r += y.lengths[i].to_i64() }
+    r
+}
+/// The day before the first of a month
+fn CalendarYear.before(y: CalendarYear, month: i64) -> i64 {
+    let r = y.start - 1
+    for i in 0..(month - 1).to_u64() { r += y.lengths[i].to_i64() }
+    r
+}
+
+/// CalendarISOToDate, the numbers
+pub fn IsoDate.in_calendar(d: IsoDate) -> CalendarDate {
+    if d.calendar.is_gregorian() { return CalendarDate { year: d.year + d.calendar.years_ahead(), month: d.month, day: d.day } }
+    let day = d.epoch_days()
+    let y = d.calendar.year_of(day)
+    let info = d.calendar.year(y)
+    let rest = day - info.start + 1
+    let m: i64 = 1
+    while rest > info.length(m) {
+        rest -= info.length(m)
+        m += 1
+    }
+    CalendarDate { year: y, month: m, day: rest }
+}
+/// The date of a number of days since 1970, in this calendar
+pub fn Calendar.date_at(c: Calendar, day: i64) -> IsoDate {
+    let r = date_of_epoch_days(day)
+    r.calendar = c
+    r
+}
+/// CalendarIntegersToISO for a date that exists
+fn Calendar.date(c: Calendar, y: i64, m: i64, d: i64) -> IsoDate {
+    if c.is_gregorian() { return IsoDate { year: c.iso_year(y), month: m, day: d, calendar: c } }
+    c.date_at(c.year(y).before(m) + d)
+}
+
+// ---- month codes
+
+/// A month by its code
+@derive(Copy, Eq)
+pub struct MonthCode { number: i64, is_leap: bool }
+
+pub fn MonthCode.to_text(m: MonthCode) -> str {
+    let r = month_code_text(m.number)
+    if m.is_leap { r.push("L") }
+    r
+}
+/// MonthNumberToMonthCode
+fn CalendarYear.code(y: CalendarYear, month: i64) -> MonthCode {
+    if y.leap == 0 || month < y.leap { return MonthCode { number: month, is_leap: false } }
+    MonthCode { number: month - 1, is_leap: month == y.leap }
+}
+/// MonthCodeToOrdinal. None if the year doesn't have the month.
+fn CalendarYear.month_of(y: CalendarYear, m: MonthCode) -> Option<i64> {
+    if m.is_leap { return if y.leap > 0 && y.leap == m.number + 1 { .Some(y.leap) } else { .None } }
+    .Some(if y.leap > 0 && m.number >= y.leap { m.number + 1 } else { m.number })
+}
+/// ConstrainMonthCode: a leap month that the year doesn't have is the month of the same number, and in the Hebrew calendar the next one.
+fn Calendar.month_or_nearest(c: Calendar, y: CalendarYear, m: MonthCode) -> i64 {
+    y.month_of(m) ?? y.month_of(MonthCode { number: if c is .Hebrew { m.number + 1 } else { m.number }, is_leap: false }) ?? 1
+}
+/// IsValidMonthCodeForCalendar
+fn Calendar.has_month(c: Calendar, m: MonthCode) -> bool {
+    if m.is_leap { return if c is .Hebrew { m.number == 5 } else { c is .Chinese | .Dangi && m.number >= 1 && m.number <= 12 } }
+    m.number >= 1 && m.number <= (if c is .Coptic | .Ethiopic | .EthioAa { 13 } else { 12 })
+}
+pub fn IsoDate.month_code(d: IsoDate) -> MonthCode {
+    if d.calendar.is_gregorian() { return MonthCode { number: d.month, is_leap: false } }
+    let c = d.in_calendar()
+    d.calendar.year(c.year).code(c.month)
+}
+/// What the getters say about the year and the month of a date
+pub fn IsoDate.days_in_calendar_month(d: IsoDate) -> i64 {
+    let c = d.in_calendar()
+    d.calendar.year(c.year).length(c.month)
+}
+pub fn IsoDate.days_in_calendar_year(d: IsoDate) -> i64 { d.calendar.year(d.in_calendar().year).days() }
+pub fn IsoDate.months_in_calendar_year(d: IsoDate) -> i64 { d.calendar.year(d.in_calendar().year).months }
+pub fn IsoDate.day_of_calendar_year(d: IsoDate) -> i64 { d.epoch_days() - d.calendar.year_start(d.in_calendar().year) + 1 }
+pub fn IsoDate.is_in_leap_year(d: IsoDate) -> bool {
+    let y = d.calendar.year(d.in_calendar().year)
+    match d.calendar {
+        .Chinese | .Dangi | .Hebrew => y.leap > 0,
+        .IslamicCivil | .IslamicTbla | .IslamicUmalqura => y.days() > 354,
+        _ => y.days() > 365,
+    }
+}
+/// The first day of the month
+pub fn IsoDate.first_of_month(d: IsoDate) -> IsoDate { d.add_days(1 - d.in_calendar().day) }
+
+// ---- eras
+
+/// CalendarSupportsEra
+pub fn Calendar.has_eras(c: Calendar) -> bool { !(c is .Iso | .Chinese | .Dangi) }
+
+/// The Japanese eras with their first years and days. Before 1873 the calendar was not the Gregorian one, so there are no dates in earlier years of Meiji.
+const JAPANESE_ERAS: [(str, i64, IsoDate); 5] = [
+    ("reiwa", 2019, IsoDate { year: 2019, month: 5, day: 1 }), ("heisei", 1989, IsoDate { year: 1989, month: 1, day: 8 })
+    ("showa", 1926, IsoDate { year: 1926, month: 12, day: 25 }), ("taisho", 1912, IsoDate { year: 1912, month: 7, day: 30 })
+    ("meiji", 1868, IsoDate { year: 1873, month: 1, day: 1 })
+]
+/// The era of a date and its year there
+pub fn IsoDate.era(d: IsoDate) -> Option<(str, i64)> {
+    let y = d.in_calendar().year
+    let common: (str, i64) = if y > 0 { ("ce", y) } else { ("bce", 1 - y) }
+    .Some(match d.calendar {
+        .Iso | .Chinese | .Dangi => return .None,
+        .Buddhist => ("be", y),
+        .Coptic | .Hebrew => ("am", y),
+        .EthioAa => ("aa", y),
+        .Ethiopic => if y > 0 { ("am", y) } else { ("aa", y + 5500) },
+        .Gregory => common,
+        .Indian => ("shaka", y),
+        .IslamicCivil | .IslamicTbla | .IslamicUmalqura => if y > 0 { ("ah", y) } else { ("bh", 1 - y) },
+        .Persian => ("ap", y),
+        .Roc => if y > 0 { ("roc", y) } else { ("broc", 1 - y) },
+        .Japanese => {
+            for (name, first, from) in JAPANESE_ERAS { if d.compare(from) >= 0 { return .Some((name.clone(), y - first + 1)) } }
+            common
+        }
+    })
+}
+/// CalendarDateArithmeticYearForEraYear with CanonicalizeEraInCalendar. None if there is no such era.
+fn Calendar.year_of_era(c: Calendar, era: str, n: i64) -> Option<i64> {
+    let forward = match c {
+        .Buddhist => era == "be",
+        .Coptic | .Hebrew => era == "am",
+        .EthioAa => era == "aa",
+        .Ethiopic => {
+            if era == "aa" { return .Some(n - 5500) }
+            era == "am"
+        }
+        .Indian => era == "shaka",
+        .Persian => era == "ap",
+        .IslamicCivil | .IslamicTbla | .IslamicUmalqura => {
+            if era == "bh" { return .Some(1 - n) }
+            era == "ah"
+        }
+        .Roc => {
+            if era == "broc" { return .Some(1 - n) }
+            era == "roc"
+        }
+        .Gregory | .Japanese => {
+            if era == "bce" || era == "bc" { return .Some(1 - n) }
+            if c is .Japanese { for (name, first, _) in JAPANESE_ERAS { if era == name { return .Some(first - 1 + n) } } }
+            era == "ce" || era == "ad"
+        }
+        _ => false,
+    }
+    if forward { .Some(n) } else { .None }
+}
+
+// ---- arithmetic
+
+/// No calendar has a date in range with a year or a number of years beyond this.
+const MOST_YEARS: i64 = 400_000
+
+/// NonISOMonthDate, NonISODateAdd: years keep the month by its code, months count what the years have.
+fn add_in_calendar(d: IsoDate, by: DateDuration, overflow: Overflow) -> IsoDate fails { TemporalError } {
+    if by.years.abs() > MOST_YEARS || by.months.abs() > 13 * MOST_YEARS { fail range_failure(NOT_IN_DATE_LIMITS) }
+    let c = d.calendar
+    let from = d.in_calendar()
+    let (y, month) = move_months(c, from, by.years, by.months, overflow)?
+    let length = c.year(y).length(month)
+    if from.day > length && overflow is .Reject { fail range_failure("Day out of range.") }
+    let r = c.date(y, month, std.num.min(from.day, length)).add_days(by.days + 7 * by.weeks)
+    r.check_limits()?
+    r
+}
+/// The year and month after a number of years and then months
+fn move_months(c: Calendar, from: CalendarDate, years: i64, months: i64, overflow: Overflow) -> (i64, i64) fails { TemporalError } {
+    let y = from.year + years
+    let info = c.year(y)
+    let month = from.month
+    if years != 0 {
+        let code = c.year(from.year).code(from.month)
+        if overflow is .Reject && info.month_of(code) is .None { fail range_failure("Month code not in year.") }
+        month = c.month_or_nearest(info, code)
+    }
+    month += months
+    while month < 1 {
+        y -= 1
+        info = c.year(y)
+        month += info.months
+    }
+    while month > info.months {
+        month -= info.months
+        y += 1
+        info = c.year(y)
+    }
+    (y, month)
+}
+/// CompareSurpasses
+fn compare_parts(y: i64, month: i64, day: i64, to: CalendarDate) -> i64 { if y != to.year { y - to.year } else if month != to.month { month - to.month } else { day - to.day } }
+
+/// NonISODateUntil
+fn until_in_calendar(a: IsoDate, b: IsoDate, largest: Unit) -> DateDuration {
+    let sign = b.compare(a)
+    let r = DateDuration {}
+    let c = a.calendar
+    let from = a.in_calendar()
+    let to = b.in_calendar()
+    let from_code = c.year(from.year).code(from.month)
+    let to_code = c.year(to.year).code(to.month)
+    if largest is .Year {
+        let years = to.year - from.year
+        if years != 0 { years -= sign }
+        loop {
+            let y = from.year + years
+            // First by the code of the month, then by where it is in that year.
+            let by_code = if from_code.number != to_code.number { from_code.number - to_code.number } else { leap_order(from_code) - leap_order(to_code) }
+            let first = if y != to.year { y - to.year } else if by_code != 0 { by_code } else { from.day - to.day }
+            if sign * first > 0 { break }
+            if years != 0 && sign * compare_parts(y, c.month_or_nearest(c.year(y), from_code), from.day, to) > 0 { break }
+            r.years = years
+            years += sign
+        }
+    }
+    let at = (from.year + r.years, if r.years == 0 { from.month } else { c.month_or_nearest(c.year(from.year + r.years), from_code) })
+    if largest is .Year | .Month {
+        // No month is longer than 31 days, so this many are never too many but for the last ones.
+        let days = (b.epoch_days() - (c.year(at.0).before(at.1) + from.day)).abs()
+        let months = std.num.max(days / 31 - 1, 0) * sign
+        let info = c.year(at.0)
+        let y = at.0
+        let month = at.1 + months
+        while month < 1 {
+            y -= 1
+            info = c.year(y)
+            month += info.months
+        }
+        while month > info.months {
+            month -= info.months
+            y += 1
+            info = c.year(y)
+        }
+        at = (y, month)
+        r.months = months
+        loop {
+            month += sign
+            if month < 1 {
+                y -= 1
+                info = c.year(y)
+                month = info.months
+            } else if month > info.months {
+                y += 1
+                info = c.year(y)
+                month = 1
+            }
+            if sign * compare_parts(y, month, from.day, to) > 0 { break }
+            at = (y, month)
+            r.months += sign
+        }
+    }
+    let info = c.year(at.0)
+    r.days = b.epoch_days() - (info.before(at.1) + std.num.min(from.day, info.length(at.1)))
+    if largest is .Week {
+        r.weeks = r.days / 7
+        r.days = r.days % 7
+    }
+    r
+}
+fn leap_order(m: MonthCode) -> i64 { if m.is_leap { 1 } else { 0 } }
+
+// ---- fields
+
+/// The PlainMonthDay of a date
+pub fn IsoDate.month_day_reference(d: IsoDate) -> IsoDate fails { TemporalError } {
+    if d.calendar is .Iso { return IsoDate { year: 1972, month: d.month, day: d.day } }
+    d.calendar.month_day(d.month_code(), d.in_calendar().day, .Constrain)?
+}
+
+/// CalendarMonthDayToISOReferenceDate: the latest day in ISO 8601 until the end of 1972 with this month and day. The rare leap months of the Chinese
+/// calendar that aren't there are in a later year. None if no year has the day.
+fn Calendar.reference_day(c: Calendar, code: MonthCode, day: i64) -> Option<IsoDate> {
+    let last = first_day(1972, 12, 31)
+    let y = c.year_of(last)
+    // ICU4X doesn't look further back than its tables.
+    let stop = if c is .Chinese | .Dangi { CHINESE_YEARS_FIRST } else { y - 75 }
+    while y >= stop {
+        let info = c.year(y)
+        if info.month_of(code) is .Some(m) {
+            if day <= info.length(m) && info.before(m) + day <= last { return .Some(c.date_at(info.before(m) + day)) }
+        }
+        y -= 1
+    }
+    if !(c is .Chinese | .Dangi) { return .None }
+    for later in 1973..2036i64 {
+        let info = c.year(later)
+        if info.month_of(code) is .Some(m) { if day <= info.length(m) { return .Some(c.date_at(info.before(m) + day)) } }
+    }
+    .None
+}
+/// NonISOMonthDayToISOReferenceDate for a month and a day that may not exist
+fn Calendar.month_day(c: Calendar, code: MonthCode, day0: i64, overflow: Overflow) -> IsoDate fails { TemporalError } {
+    let day = day0
+    if c.reference_day(code, day) is .Some(d) { return d }
+    if overflow is .Reject { fail range_failure(if c.reference_day(code, 1) is .Some(_) && !(code.is_leap && day == 30) { "Day out of range." } else { "Month code not in year." }) }
+    let most: i64 = if c is .Chinese | .Dangi { 30 } else { 31 }
+    day = std.num.min(day, most)
+    while day > 0 && !(code.is_leap && c is .Chinese | .Dangi) {
+        if c.reference_day(code, day) is .Some(d) { return d }
+        day -= 1
+    }
+    if c.reference_day(code, day) is .Some(d) { return d }
+    c.month_day(MonthCode { number: code.number, is_leap: false }, day, overflow)?
+}
+
+/// CalendarResolveFields, CalendarDateFromFields, CalendarYearMonthFromFields and CalendarMonthDayFromFields for the other calendars
+fn PartialDate.resolve_in_calendar(p: PartialDate, kind: DateKind, overflow: Overflow) -> IsoDate fails { TemporalError } {
+    let c = p.calendar
+    let year = p.resolve_year(kind)?
+    let day: i64 = 1
+    if !(kind is .YearMonth) {
+        match p.day {
+            .Some(d) => { day = d }
+            .None => fail type_failure("Required day field is empty."),
+        }
+    }
+    if p.month is .None && p.month_code is .None { fail type_failure("Required month/monthCode field is empty.") }
+    let code: Option<MonthCode> = match p.month_code {
+        .Some(s) => {
+            let m = MonthCode { number: (s.byte(1) - '0').to_i64() * 10 + (s.byte(2) - '0').to_i64(), is_leap: s.len() == 4 }
+            if !c.has_month(m) { fail range_failure("Month code not in calendar.") }
+            .Some(m)
+        }
+        .None => .None,
+    }
+    let .Some(y) = year else {
+        // The number of a month says nothing without a year.
+        if p.month is .Some(_) { fail type_failure("Required year field is empty.") }
+        let .Some(m) = code else { fail type_failure("Required month/monthCode field is empty.") }
+        return c.month_day(m, day, overflow)?
+    }
+    if y.abs() > MOST_YEARS { fail range_failure(NOT_IN_DATE_LIMITS) }
+    let info = c.year(y)
+    let month = p.month ?? 0
+    match code {
+        .Some(m) => {
+            if overflow is .Reject && info.month_of(m) is .None { fail range_failure("Month code not in year.") }
+            month = c.month_or_nearest(info, m)
+            if p.month is .Some(n) { if n != month { fail range_failure("Month does not match monthCode.") } }
+        }
+        .None => {
+            if overflow is .Reject && (month < 1 || month > info.months) { fail range_failure("Month out of range.") }
+            month = std.num.clamp(month, 1, info.months)
+        }
+    }
+    if overflow is .Reject && (day < 1 || day > info.length(month)) { fail range_failure("Day out of range.") }
+    day = std.num.clamp(day, 1, info.length(month))
+    let r = c.date(y, month, day)
+    if kind is .MonthDay {
+        r.check_limits()?
+        return c.month_day(info.code(month), day, overflow)?
+    }
+    r
+}
+fn PartialDate.resolve_year(p: PartialDate, kind: DateKind) -> Option<i64> fails { TemporalError } {
+    let year = p.year
+    if p.era is .Some(_) || p.era_year is .Some(_) {
+        let .Some(era) = p.era else { fail type_failure("Required era field is empty.") }
+        let .Some(n) = p.era_year else { fail type_failure("Required eraYear field is empty.") }
+        let .Some(y) = p.calendar.year_of_era(era, n) else { fail range_failure("Era is not valid for the calendar.") }
+        if year is .Some(given) { if given != y { fail range_failure("Year does not match era and eraYear.") } }
+        year = .Some(y)
+    }
+    if year is .None && !(kind is .MonthDay) { fail type_failure("Required year field is empty.") }
+    year
+}

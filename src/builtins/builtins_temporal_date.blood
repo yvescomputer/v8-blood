@@ -94,10 +94,10 @@ fn install_temporal_month_day(iso: Iso, temporal: Val) needs { Rt } {
 }
 
 /// The numbers of a date in a constructor call, before they are checked
-fn check_iso_date(iso: Iso, y: f64, m: f64, d: f64) -> v8.temporal.IsoDate needs { Rt } fails { JsThrow } {
+fn check_iso_date(iso: Iso, y: f64, m: f64, d: f64, calendar: v8.temporal.Calendar) -> v8.temporal.IsoDate needs { Rt } fails { JsThrow } {
     let fits = y.abs() <= 2147483647.0 && m >= 1.0 && m <= 12.0 && d >= 1.0 && d <= 31.0
     if !fits || !v8.temporal.is_valid_date(small_int(y), small_int(m), small_int(d)) { temporal_range_error<u64>(iso, "Invalid ISO date.")? }
-    v8.temporal.IsoDate { year: small_int(y), month: small_int(m), day: small_int(d) }
+    v8.temporal.IsoDate { year: small_int(y), month: small_int(m), day: small_int(d), calendar }
 }
 
 // ---- Temporal.PlainDate
@@ -107,8 +107,8 @@ fn plain_date_constructor(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow
     let year = to_integer_with_truncation(iso, a.arg(iso, 0))?
     let month = to_integer_with_truncation(iso, a.arg(iso, 1))?
     let day = to_integer_with_truncation(iso, a.arg(iso, 2))?
-    constructor_calendar(iso, a.arg(iso, 3))?
-    make_date(iso, m, check_iso_date(iso, year, month, day)?)?
+    let calendar = constructor_calendar(iso, a.arg(iso, 3))?
+    make_date(iso, m, check_iso_date(iso, year, month, day, calendar)?)?
 }
 fn plain_date_from(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } { new_plain_date(iso, to_plain_date(iso, a.arg(iso, 0), a.arg(iso, 1), "Temporal.PlainDate.from")?)? }
 fn plain_date_compare(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
@@ -118,11 +118,11 @@ fn plain_date_compare(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
 fn this_plain_date(iso: Iso, a: Args, method: str) -> v8.temporal.IsoDate needs { Rt } fails { JsThrow } { date_of(temporal_receiver(iso, a, JS_TEMPORAL_PLAIN_DATE_TYPE, method)?) }
 fn plain_date_to_plain_year_month(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
     let d = this_plain_date(iso, a, "Temporal.PlainDate.prototype.toPlainYearMonth")?
-    new_year_month(iso, v8.temporal.IsoDate { year: d.year, month: d.month, day: 1 })?
+    new_year_month(iso, d.first_of_month())?
 }
 fn plain_date_to_plain_month_day(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
     let d = this_plain_date(iso, a, "Temporal.PlainDate.prototype.toPlainMonthDay")?
-    new_month_day(iso, v8.temporal.IsoDate { year: 1972, month: d.month, day: d.day })?
+    new_month_day(iso, temporal_result<v8.temporal.IsoDate>(iso, try d.month_day_reference())?)?
 }
 /// AddDurationToDate
 fn plain_date_add(iso: Iso, a: Args, subtract: bool) -> Val needs { Rt } fails { JsThrow } {
@@ -137,7 +137,7 @@ fn plain_date_with(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
     let method = "Temporal.PlainDate.prototype.with"
     let d = this_plain_date(iso, a, method)?
     check_partial(iso, a.arg(iso, 0))?
-    let fields = prepare_calendar_fields(iso, a.arg(iso, 0), FIELD_DATE, .Partial)?
+    let fields = prepare_calendar_fields(iso, a.arg(iso, 0), d.calendar, FIELD_DATE, .Partial)?
     let overflow = get_overflow(iso, a.arg(iso, 1), method)?
     new_plain_date(iso, temporal_result<v8.temporal.IsoDate>(iso, try fields.partial_date(iso, overflow)?.over(d).resolve(.Date, overflow))?)?
 }
@@ -146,6 +146,7 @@ fn plain_date_difference(iso: Iso, a: Args, is_since: bool) -> Val needs { Rt } 
     let method = if is_since { "Temporal.PlainDate.prototype.since" } else { "Temporal.PlainDate.prototype.until" }
     let d = this_plain_date(iso, a, method)?
     let other = to_plain_date(iso, a.arg(iso, 0), NO_VAL, method)?
+    check_same_calendar(iso, d.calendar, other.calendar)?
     let how = get_difference_settings(iso, a.arg(iso, 1), true, false, .Day, .Day, is_since, method)?
     finish_duration(iso, temporal_result<v8.temporal.InternalDuration>(iso, try v8.temporal.difference_dates(d, other, how, false))?, .Day, is_since)?
 }
@@ -167,7 +168,7 @@ fn plain_date_to_zoned_date_time(iso: Iso, a: Args) -> Val needs { Rt } fails { 
         let z = get_named(iso, item, intern(iso, "timeZone"))?
         if z != iso.undefined() { like = z }
     }
-    let zone = to_time_zone(iso, like)?
+    let zone = to_time_zone(iso, like)?.with_calendar(date.calendar)
     if like != item { time0 = get_named(iso, item, intern(iso, "plainTime"))? }
     if time0 == iso.undefined() { return new_zoned(iso, temporal_result<v8.temporal.Wide>(iso, try zone.start_of_day(date))?, zone)? }
     let time = to_plain_time(iso, time0, NO_VAL, "Temporal.PlainDate.toZonedDateTime")?
@@ -188,9 +189,9 @@ fn year_month_constructor(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow
     let m = constructor_maker(iso, a, "Temporal.PlainYearMonth")?
     let year = to_integer_with_truncation(iso, a.arg(iso, 0))?
     let month = to_integer_with_truncation(iso, a.arg(iso, 1))?
-    constructor_calendar(iso, a.arg(iso, 2))?
+    let calendar = constructor_calendar(iso, a.arg(iso, 2))?
     let day = if a.arg(iso, 3) == iso.undefined() { 1.0 } else { to_integer_with_truncation(iso, a.arg(iso, 3))? }
-    make_year_month(iso, m, check_iso_date(iso, year, month, day)?)?
+    make_year_month(iso, m, check_iso_date(iso, year, month, day, calendar)?)?
 }
 fn year_month_from(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } { new_year_month(iso, to_year_month(iso, a.arg(iso, 0), a.arg(iso, 1), "Temporal.PlainYearMonth.from")?)? }
 fn year_month_compare(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
@@ -204,7 +205,7 @@ fn year_month_with(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
     let method = "Temporal.PlainYearMonth.prototype.with"
     let d = this_year_month(iso, a, method)?
     check_partial(iso, a.arg(iso, 0))?
-    let fields = prepare_calendar_fields(iso, a.arg(iso, 0), FIELD_YEAR | FIELD_MONTH, .Partial)?
+    let fields = prepare_calendar_fields(iso, a.arg(iso, 0), d.calendar, FIELD_YEAR | FIELD_MONTH, .Partial)?
     let overflow = get_overflow(iso, a.arg(iso, 1), method)?
     new_year_month(iso, temporal_result<v8.temporal.IsoDate>(iso, try fields.partial_date(iso, overflow)?.over(d).resolve(.YearMonth, overflow))?)?
 }
@@ -216,7 +217,7 @@ fn year_month_add(iso: Iso, a: Args, subtract: bool) -> Val needs { Rt } fails {
     let overflow = get_overflow(iso, a.arg(iso, 1), method)?
     for i in 2..10u64 { if by.values[i] != 0.0 { temporal_range_error<u64>(iso, "Can only add years or months to PlainYearMonth.")? } }
     if subtract { by = by.negated() }
-    let first = check_date(iso, v8.temporal.IsoDate { year: d.year, month: d.month, day: 1 })?
+    let first = check_date(iso, d.first_of_month())?
     let r = temporal_result<v8.temporal.IsoDate>(iso, try first.add(by.internal().date, overflow))?
     new_year_month(iso, r)?
 }
@@ -225,10 +226,9 @@ fn year_month_difference(iso: Iso, a: Args, is_since: bool) -> Val needs { Rt } 
     let method = if is_since { "Temporal.PlainYearMonth.prototype.since" } else { "Temporal.PlainYearMonth.prototype.until" }
     let d = this_year_month(iso, a, method)?
     let other = to_year_month(iso, a.arg(iso, 0), NO_VAL, method)?
+    check_same_calendar(iso, d.calendar, other.calendar)?
     let how = get_difference_settings(iso, a.arg(iso, 1), true, false, .Month, .Year, is_since, method)?
-    let from = v8.temporal.IsoDate { year: d.year, month: d.month, day: 1 }
-    let to = v8.temporal.IsoDate { year: other.year, month: other.month, day: 1 }
-    finish_duration(iso, temporal_result<v8.temporal.InternalDuration>(iso, try v8.temporal.difference_dates(from, to, how, true))?, .Day, is_since)?
+    finish_duration(iso, temporal_result<v8.temporal.InternalDuration>(iso, try v8.temporal.difference_dates(d.first_of_month(), other.first_of_month(), how, true))?, .Day, is_since)?
 }
 fn year_month_equals(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
     let method = "Temporal.PlainYearMonth.prototype.equals"
@@ -244,10 +244,10 @@ fn year_month_text(iso: Iso, a: Args, method: str) -> Val needs { Rt } fails { J
 fn year_month_to_plain_date(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
     let d = this_year_month(iso, a, "Temporal.PlainYearMonth.prototype.toPlainDate")?
     if !is_js_receiver(a.arg(iso, 0)) { temporal_type_error<u64>(iso, "year argument must be an object.")? }
-    let partial = prepare_calendar_fields(iso, a.arg(iso, 0), FIELD_DAY, .Nothing)?.partial_date(iso, .Constrain)?
+    let partial = prepare_calendar_fields(iso, a.arg(iso, 0), d.calendar, FIELD_DAY, .Nothing)?.partial_date(iso, .Constrain)?
     if partial.day is .None { temporal_type_error<u64>(iso, "CalendarFields must contain a day field")? }
-    partial.year = .Some(d.year)
-    partial.month = .Some(d.month)
+    partial.year = .Some(d.in_calendar().year)
+    partial.month_code = .Some(d.month_code().to_text())
     new_plain_date(iso, temporal_result<v8.temporal.IsoDate>(iso, try partial.resolve(.Date, .Constrain))?)?
 }
 
@@ -258,9 +258,9 @@ fn month_day_constructor(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow 
     let m = constructor_maker(iso, a, "Temporal.PlainYearMonth")?
     let month = to_integer_with_truncation(iso, a.arg(iso, 0))?
     let day = to_integer_with_truncation(iso, a.arg(iso, 1))?
-    constructor_calendar(iso, a.arg(iso, 2))?
+    let calendar = constructor_calendar(iso, a.arg(iso, 2))?
     let year = if a.arg(iso, 3) == iso.undefined() { 1972.0 } else { to_integer_with_truncation(iso, a.arg(iso, 3))? }
-    make_month_day(iso, m, check_iso_date(iso, year, month, day)?)?
+    make_month_day(iso, m, check_iso_date(iso, year, month, day, calendar)?)?
 }
 fn month_day_from(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } { new_month_day(iso, to_month_day(iso, a.arg(iso, 0), a.arg(iso, 1), "Temporal.PlainMonthDay.from")?)? }
 fn this_month_day(iso: Iso, a: Args, method: str) -> v8.temporal.IsoDate needs { Rt } fails { JsThrow } {
@@ -269,10 +269,10 @@ fn this_month_day(iso: Iso, a: Args, method: str) -> v8.temporal.IsoDate needs {
 fn month_day_with(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
     let d = this_month_day(iso, a, "Temporal.PlainMonthDay.prototype.with")?
     check_partial(iso, a.arg(iso, 0))?
-    let fields = prepare_calendar_fields(iso, a.arg(iso, 0), FIELD_DATE, .Partial)?
+    let fields = prepare_calendar_fields(iso, a.arg(iso, 0), d.calendar, FIELD_DATE, .Partial)?
     let overflow = get_overflow(iso, a.arg(iso, 1), "Temporal.PlainYearMonth.prototype.with")?
     fields.reduce_year()
-    let partial = fields.partial_date(iso, overflow)?.over(v8.temporal.IsoDate { year: 1972, month: d.month, day: d.day })
+    let partial = fields.partial_date(iso, overflow)?.over_month_day(d)
     new_month_day(iso, temporal_result<v8.temporal.IsoDate>(iso, try partial.resolve(.MonthDay, overflow))?)?
 }
 fn month_day_equals(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
@@ -289,9 +289,9 @@ fn month_day_text(iso: Iso, a: Args, method: str) -> Val needs { Rt } fails { Js
 fn month_day_to_plain_date(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
     let d = this_month_day(iso, a, "Temporal.PlainMonthDay.prototype.toPlainDate")?
     if !is_js_receiver(a.arg(iso, 0)) { temporal_type_error<u64>(iso, "year argument must be an object.")? }
-    let partial = prepare_calendar_fields(iso, a.arg(iso, 0), FIELD_YEAR, .Nothing)?.partial_date(iso, .Constrain)?
-    if partial.year is .None { temporal_type_error<u64>(iso, "PartialDate must contain a year or era/era_year fields")? }
-    partial.month = .Some(d.month)
-    partial.day = .Some(d.day)
+    let partial = prepare_calendar_fields(iso, a.arg(iso, 0), d.calendar, FIELD_YEAR, .Nothing)?.partial_date(iso, .Constrain)?
+    if partial.year is .None && partial.era is .None && partial.era_year is .None { temporal_type_error<u64>(iso, "PartialDate must contain a year or era/era_year fields")? }
+    partial.month_code = .Some(d.month_code().to_text())
+    partial.day = .Some(d.in_calendar().day)
     new_plain_date(iso, temporal_result<v8.temporal.IsoDate>(iso, try partial.resolve(.Date, .Constrain))?)?
 }

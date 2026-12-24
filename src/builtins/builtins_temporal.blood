@@ -102,6 +102,10 @@ fn constructor_maker(iso: Iso, a: Args, name: str) -> Maker needs { Rt } fails {
 fn temporal_value_of(iso: Iso, class: str) -> Val needs { Rt } fails { JsThrow } {
     type_error<Val>(iso, .DoNotUse, [new_string(iso, "Temporal.${class}.prototype.valueOf"), new_string(iso, "use Temporal.${class}.prototype.compare for comparison.")])?
 }
+/// A difference needs dates in the same calendar.
+fn check_same_calendar(iso: Iso, a: v8.temporal.Calendar, b: v8.temporal.Calendar) needs { Rt } fails { JsThrow } {
+    if a != b { let _ = range_error<u64>(iso, .MismatchedCalendars, [])? }
+}
 fn compared(c: i64) -> Val { smi(c.to_i32()) }
 
 /// The getters that say something about a date
@@ -112,24 +116,32 @@ enum DatePart {
 fn temporal_date_part(iso: Iso, a: Args, t: u16, method: str, part: DatePart) -> Val needs { Rt } fails { JsThrow } {
     let o = temporal_receiver(iso, a, t, method)?
     let d = if t == JS_TEMPORAL_ZONED_DATE_TIME_TYPE { zoned_date_time_of(iso, o).date } else { date_of(o) }
+    // Only ISO 8601 says how weeks are numbered.
+    if part is .WeekOfYear | .YearOfWeek && !(d.calendar is .Iso) { return iso.undefined() }
+    let (week, week_year) = d.week_of_year()
     let n: i64 = match part {
-        .CalendarId => return intern(iso, "iso8601"),
-        .Era | .EraYear => return iso.undefined(),
-        .MonthCode => return new_string(iso, v8.temporal.month_code_text(d.month)),
-        .InLeapYear => return iso.boolean(v8.temporal.is_leap_year(d.year)),
-        .Year => d.year,
-        .Month => d.month,
-        .Day => d.day,
+        .CalendarId => return intern(iso, d.calendar.id()),
+        .Era => return match d.era() {
+            .Some((name, _)) => intern(iso, name),
+            .None => iso.undefined(),
+        },
+        .EraYear => match d.era() {
+            .Some((_, year)) => year,
+            .None => return iso.undefined(),
+        },
+        .MonthCode => return new_string(iso, d.month_code().to_text()),
+        .InLeapYear => return iso.boolean(d.is_in_leap_year()),
+        .Year => d.in_calendar().year,
+        .Month => d.in_calendar().month,
+        .Day => d.in_calendar().day,
         .DayOfWeek => d.day_of_week(),
-        .DayOfYear => d.day_of_year(),
-        .WeekOfYear => { let (week, _) = d.week_of_year()
-            week }
-        .YearOfWeek => { let (_, year) = d.week_of_year()
-            year }
+        .DayOfYear => d.day_of_calendar_year(),
+        .WeekOfYear => week,
+        .YearOfWeek => week_year,
         .DaysInWeek => 7,
-        .DaysInMonth => v8.temporal.days_in_month(d.year, d.month),
-        .DaysInYear => if v8.temporal.is_leap_year(d.year) { 366 } else { 365 },
-        .MonthsInYear => 12,
+        .DaysInMonth => d.days_in_calendar_month(),
+        .DaysInYear => d.days_in_calendar_year(),
+        .MonthsInYear => d.months_in_calendar_year(),
     }
     smi(n.to_i32())
 }
@@ -152,15 +164,15 @@ fn temporal_time_part(iso: Iso, a: Args, t: u16, method: str, part: TimePart) ->
     }
     smi(n.to_i32())
 }
-/// withCalendar: with only one calendar, that is a copy.
+/// withCalendar
 fn temporal_with_calendar(iso: Iso, a: Args, t: u16, method: str) -> Val needs { Rt } fails { JsThrow } {
     let o = temporal_receiver(iso, a, t, method)?
-    to_calendar(iso, a.arg(iso, 0))?
-    match t {
-        JS_TEMPORAL_ZONED_DATE_TIME_TYPE => new_zoned(iso, instant_of(o), zone_of(iso, o))?,
-        JS_TEMPORAL_PLAIN_DATE_TIME_TYPE => new_plain_date_time(iso, date_time_of(o))?,
-        _ => new_plain_date(iso, date_of(o))?,
-    }
+    let calendar = to_calendar(iso, a.arg(iso, 0))?
+    if t == JS_TEMPORAL_ZONED_DATE_TIME_TYPE { return new_zoned(iso, instant_of(o), zone_of(iso, o).with_calendar(calendar))? }
+    let date = date_of(o)
+    date.calendar = calendar
+    if t == JS_TEMPORAL_PLAIN_DATE_TYPE { return new_plain_date(iso, date)? }
+    new_plain_date_time(iso, v8.temporal.IsoDateTime { date, time: date_time_of(o).time })?
 }
 /// The options of toString for times, in their order. `is_zoned` also has the options between them, which the caller reads.
 fn read_time_text(iso: Iso, options: Val, method: str) -> TimeText needs { Rt } fails { JsThrow } {
