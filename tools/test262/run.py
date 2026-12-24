@@ -6,11 +6,36 @@
 A PATH is a file or a folder below test262/test. Prints the tests that fail and the totals; -v prints how each one failed.
 The program: blood build v8.test262.main -o PROGRAM. test262 is $TEST262, or ~/Projects/v8-blood-refs/test262.
 """
-import argparse, concurrent.futures, os, re, resource, subprocess, sys, tempfile
+import argparse, concurrent.futures, fnmatch, os, re, resource, subprocess, sys, tempfile
 
 ROOT = os.environ.get('TEST262') or os.path.expanduser('~/Projects/v8-blood-refs/test262')
 # What the engine does not have: other specifications, and what V8 itself leaves behind flags.
-SKIP = {'Temporal', 'ShadowRealm', 'Intl', 'tail-call-optimization', 'IsHTMLDDA', 'import-defer', 'source-phase-imports'}
+SKIP = {'Temporal', 'Intl', 'tail-call-optimization', 'IsHTMLDDA', 'source-phase-imports'}
+
+# FEATURE_FLAGS of V8's test/test262/testcfg.py, as far as the engine has the features
+FEATURE_FLAGS = {
+    'array-find-from-last': '--harmony-array-find-last',
+    'iterator-sequencing': '--js-iterator-sequencing',
+    'regexp-modifiers': '--js-regexp-modifiers',
+    'decorators': '--js-decorators',
+    'nonextensible-applies-to-private': '--js-nonextensible-applies-to-private',
+    'immutable-arraybuffer': '--js-immutable-arraybuffer',
+    'Iterator.prototype.join': '--js-iterator-join',
+    'joint-iteration': '--js-joint-iteration',
+    'iterator-includes': '--js-iterator-includes',
+    'iterator-chunking': '--js-iterator-chunking',
+    'await-dictionary': '--js-await-dictionary',
+    'import-defer': '--js-defer-import-eval',
+    'import-text': '--js-import-text',
+    'import-bytes': '--js-import-bytes',
+    'ShadowRealm': '--harmony-shadow-realm',
+}
+
+
+def known_failures(path):
+    """The rules of V8's test262.status that say FAIL or SKIP, without looking at their conditions."""
+    text = open(path).read()
+    return [m[1] for m in re.finditer(r"^\s*'([^']+)'\s*:\s*\[[^\n\]]*(?:FAIL|SKIP)", text, re.M) if m[1] not in ('*', 'built-ins/*', 'language/*')]
 
 
 def meta(text):
@@ -36,21 +61,21 @@ def tests(paths):
                 continue
             flags, features, includes, negative, phase = meta(open(f, encoding='utf-8', errors='replace').read())
             name = os.path.relpath(f, os.path.join(ROOT, 'test'))
-            if 'module' in flags or SKIP & set(features):
-                yield name, None, None, None, None, None
+            if SKIP & set(features):
+                yield name, None, None, None, None, None, None
                 continue
             harness = [] if 'raw' in flags else ['assert.js', 'sta.js'] + (['doneprintHandle.js'] if 'async' in flags else []) + includes
             scripts = [os.path.join(ROOT, 'harness', h) for h in harness] + [f]
-            modes = ['raw'] if 'raw' in flags else ['strict'] if 'onlyStrict' in flags else ['sloppy'] if 'noStrict' in flags else ['sloppy', 'strict']
+            modes = ['module'] if 'module' in flags else ['raw'] if 'raw' in flags else ['strict'] if 'onlyStrict' in flags else ['sloppy'] if 'noStrict' in flags else ['sloppy', 'strict']
             for mode in modes:
-                yield name, mode, scripts, negative, phase, 'async' in flags
+                yield name, mode, scripts, negative, phase, 'async' in flags, ' '.join([FEATURE_FLAGS[x] for x in features if x in FEATURE_FLAGS] + (['--no-can-block'] if 'CanBlockIsFalse' in flags else []))
 
 
 def judge(t, result):
-    name, mode, scripts, negative, phase, is_async = t
+    name, mode, scripts, negative, phase, is_async, _ = t
     kind, _, text = result.partition('\t')
     if negative:
-        want = 'early' if phase in ('parse', 'early') else 'throw'
+        want = 'early' if phase in ('parse', 'early') else 'resolution' if phase == 'resolution' else 'throw'
         return kind == want and text.startswith(negative)
     if kind != 'ok':
         return False
@@ -64,7 +89,7 @@ def run_part(program, flags, part, seconds):
         rest = part[len(results):]
         with tempfile.NamedTemporaryFile('w', suffix='.manifest') as m:
             for i, t in enumerate(rest):
-                m.write('\t'.join([str(i), t[1]] + t[2]) + '\n')
+                m.write('\t'.join([str(i), t[1], t[6]] + t[2]) + '\n')
             m.flush()
             process = subprocess.Popen([program, m.name] + flags, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors='replace')
             try:
@@ -91,6 +116,7 @@ def main():
     a.add_argument('-v', action='store_true')
     a.add_argument('--runner', default='/tmp/v8-test262')
     a.add_argument('--flags', default='')
+    a.add_argument('--status', help="V8's test262.status: failures that V8 has too are counted, not printed")
     o = a.parse_args()
     # The heap's address space makes core files slow.
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
@@ -106,12 +132,16 @@ def main():
                     good += 1
                 else:
                     failed.setdefault(t[0], []).append((t[1], r))
+    known = known_failures(o.status) if o.status else []
+    shared = {n for n in failed if any(fnmatch.fnmatch(n[:-3], k) for k in known)}
     for name, results in failed.items():
+        if name in shared:
+            continue
         print(name)
         if o.v:
             for mode, r in results:
                 print(f'    {mode}: {r[:300]}')
-    print(f'{good} of {len(todo)} runs pass, {len(failed)} tests fail, {len(all_tests) - len(todo)} are skipped')
+    print(f'{good} of {len(todo)} runs pass, {len(failed)} tests fail, {len(all_tests) - len(todo)} are skipped' + (f', {len(shared)} of the failures are V8\'s too' if o.status else ''))
     return 1 if failed else 0
 
 

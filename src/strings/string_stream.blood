@@ -1,0 +1,280 @@
+/// Text that describes heap objects for people who debug the engine, as in a stack trace of a crash.
+/// Port of V8 src/strings/string-stream.cc, and of the short forms of objects that it prints: ShortPrint (src/diagnostics/objects-printer.cc),
+/// String::StringShortPrint and JSObject::JSObjectShortPrint. Blood's interpolation stands in for V8's format strings.
+/// Nothing here runs JavaScript or changes an object.
+namespace v8
+
+const MENTIONED_OBJECT_CACHE_MAX_SIZE: u64 = 256
+
+/// With `verbose` every object that is printed gets a number, and `print_mentioned_objects` says more about them.
+/// There is room for `capacity` characters; what is beyond is left out, and the text ends in "...".
+struct StringStream { iso: Iso, out: Vec<u8>, capacity: u64, full: bool, verbose: bool, mentioned: ValueList }
+
+fn StringStream.new(iso: Iso, capacity: u64, verbose: bool) -> StringStream needs { Rt } { StringStream { iso: iso, out: [], capacity: capacity, full: false, verbose: verbose, mentioned: new_value_list(iso) } }
+
+/// Put: false if there is no more room.
+fn StringStream.put(mut s: StringStream, c: u8) -> bool {
+    if s.full { return false }
+    if s.out.len() == s.capacity {
+        s.full = true
+        let n = s.out.len()
+        if n >= 4 {
+            s.out.truncate(n - 4)
+            for x in b"...\n" { s.out.push(x) }
+        }
+        return false
+    }
+    s.out.push(c)
+    true
+}
+fn StringStream.add(mut s: StringStream, text: str) { for c in std.bytes.of_str(text) { if !s.put(c) { return } } }
+fn StringStream.text(s: StringStream) -> str { std.text.from_utf8_lossy(s.out) }
+
+/// The characters of a string, with ? for those that aren't printable ASCII
+fn StringStream.put_string(mut s: StringStream, v: Val) needs { std.Unsafe } {
+    for i in 0..str_len(v) {
+        let c = char_at(v, i)
+        if !s.put(if c >= 127 || c < 32 { '?' } else { c.to_u8() }) { return }
+    }
+}
+/// String::PrintUC16: the characters, with escapes for those that aren't printable ASCII
+fn StringStream.put_escaped(mut s: StringStream, v: Val) needs { std.Unsafe } {
+    for i in 0..str_len(v) {
+        let c = char_at(v, i)
+        if c == '\n' { s.add("\\n") } else if c == '\r' { s.add("\\r") } else if c == '\\' { s.add("\\\\") } else if c >= 127 || c < 32 {
+            s.add("\\x")
+            s.add(hex_text(c.to_u64(), 2))
+        } else { let _ = s.put(c.to_u8()) }
+        if s.full { return }
+    }
+}
+/// `x` in lower-case hexadecimal, of at least `width` digits
+fn hex_text(x0: u64, width: u64) -> str {
+    let digits: Vec<u8> = []
+    let x = x0
+    while x != 0 || digits.len() < width {
+        digits.push(b"0123456789abcdef"[x & 15])
+        x >>= 4
+    }
+    digits.reverse()
+    std.text.from_utf8_lossy(digits)
+}
+fn address_text(v: Val) -> str { "0x${hex_text(v.bits, 1)}" }
+
+/// PrintObject
+fn StringStream.print_object(mut s: StringStream, v: Val) needs { Rt } {
+    s.short_print(v)
+    if is_string(v) { if str_len(v) <= MAX_SHORT_PRINT_LENGTH { return } } else if is_number(v) || has_type(v, ODDBALL_TYPE) || has_type(v, HOLE_TYPE) { return }
+    if !s.verbose { return }
+    for i in 0..s.mentioned.len {
+        if fa_get(s.mentioned.array, i) == v {
+            s.add("#$i#")
+            return
+        }
+    }
+    if s.mentioned.len < MENTIONED_OBJECT_CACHE_MAX_SIZE {
+        s.add("#${s.mentioned.len}#")
+        s.mentioned.add(s.iso, v)
+    } else {
+        s.add("@${address_text(v)}")
+    }
+}
+fn StringStream.print_name(mut s: StringStream, name: Val) needs { Rt } {
+    if !is_string(name) { s.print_object(name) } else if str_len(name) > 0 { s.put_string(name) } else { s.add("/* anonymous */") }
+}
+/// PrintUsingMap: the fields of an object
+fn StringStream.print_using_map(mut s: StringStream, o: Val) needs { Rt } {
+    let m = o.map()
+    if map_is_dictionary(m) { return }
+    let d = map_descriptors(m)
+    for i in 0..map_own_descriptors(m) {
+        let details = da_details(d, i)
+        let key = da_key(d, i)
+        if details.location() != LOCATION_FIELD || !is_string(key) { continue }
+        for _ in str_len(key)..std.num.max(str_len(key), 18) { let _ = s.put(' ') }
+        s.put_string(key)
+        s.add(": ")
+        s.print_object(raw_field(s.iso, o, details))
+        s.add("\n")
+    }
+}
+fn StringStream.print_fixed_array(mut s: StringStream, a: Val, limit: u64) needs { Rt } {
+    for i in 0..std.num.min(limit, 10) {
+        let v = fa_get(a, i)
+        if v == s.iso.the_hole() { continue }
+        s.add("                 $i: ")
+        s.print_object(v)
+        s.add("\n")
+    }
+    if limit >= 10 { s.add("                  ...\n") }
+}
+/// PrintMentionedObjectCache
+fn StringStream.print_mentioned_objects(mut s: StringStream) needs { Rt } {
+    if !s.verbose { return }
+    s.add("-- ObjectCacheKey --\n\n")
+    let i: u64 = 0
+    while i < s.mentioned.len {
+        let v = fa_get(s.mentioned.array, i)
+        s.add(" #$i# ${address_text(v)}: ")
+        s.short_print(v)
+        s.add("\n")
+        if is_js_object(v) {
+            if has_type(v, JS_PRIMITIVE_WRAPPER_TYPE) {
+                s.add("           value(): ")
+                s.print_object(v.f(JS_PRIMITIVE_WRAPPER_VALUE))
+                s.add("\n")
+            }
+            s.print_using_map(v)
+            if is_js_array(v) && is_object_kind(js_elements_kind(v)) { s.print_fixed_array(js_elements(v), std.num.min(js_array_len(v), fa_len(js_elements(v)))) }
+        } else if has_type(v, FIXED_ARRAY_TYPE) {
+            s.print_fixed_array(v, fa_len(v))
+        }
+        i += 1
+    }
+}
+/// PrintFunction: the name under which a function is found on the receiver, and its own name if that is another
+fn StringStream.print_function(mut s: StringStream, f: Val, receiver: Val) needs { Rt } {
+    let iso = s.iso
+    let own = sfi_name(iso, function_shared(f))
+    let name = own
+    let print_own = !is_js_object(receiver)
+    let h = receiver
+    while is_js_object(h) {
+        let key = slow_reverse_lookup(iso, h, f)
+        if key != iso.undefined() {
+            print_own = str_len(own) != 0 && !(is_string(key) && string_equals_no_gc(own, key))
+            name = key
+            break
+        }
+        h = map_prototype(h.map())
+    }
+    s.print_name(name)
+    if print_own {
+        s.add("(aka ")
+        s.print_name(own)
+        s.add(")")
+    }
+}
+/// JSReceiver::SlowReverseLookup: the name of a property with this value, or undefined
+fn slow_reverse_lookup(iso: Iso, o: Val, value: Val) -> Val needs { Rt } {
+    let m = o.map()
+    if map_is_dictionary(m) { return iso.undefined() }
+    let d = map_descriptors(m)
+    for i in 0..map_own_descriptors(m) {
+        let details = da_details(d, i)
+        if details.kind() == KIND_DATA && (if details.location() == LOCATION_FIELD { raw_field(iso, o, details) == value } else { da_value(d, i) == value.strong() }) { return da_key(d, i) }
+    }
+    iso.undefined()
+}
+
+/// ShortPrint
+fn StringStream.short_print(mut s: StringStream, v: Val) needs { Rt } {
+    let iso = s.iso
+    if v.is_smi() { return s.add("${v.smi()}") }
+    s.add("${address_text(v)} ")
+    let t = instance_type(v)
+    if is_string(v) { return s.string_short_print(v) }
+    if is_js_object(v) { return s.js_object_short_print(v) }
+    if is_context(v) || is_native_context(v) || is_array_like_type(t) { return s.add("<${camel_name(t)}[${fa_len(v)}]>") }
+    match t {
+        MAP_TYPE => {
+            s.add("<Map")
+            if map_instance_size(v) != 0 { s.add("[${map_instance_size(v)}]") }
+            s.add("(${if map_type(v) >= FIRST_JS_OBJECT_TYPE { elements_kind_name(map_elements_kind(v)) } else { instance_type_name(map_type(v)) }})>")
+        }
+        ODDBALL_TYPE => {
+            s.add("<")
+            s.put_string(v.f(ODDBALL_TO_STRING))
+            s.add(">")
+        }
+        HOLE_TYPE => s.add(if v == iso.the_hole() { "<the_hole_value>" } else { "<hole>" }),
+        SYMBOL_TYPE => {
+            s.add("<Symbol: ")
+            if is_string(v.f(SYMBOL_DESCRIPTION)) { s.put_escaped(v.f(SYMBOL_DESCRIPTION)) }
+            s.add(">")
+        }
+        HEAP_NUMBER_TYPE => s.add("<HeapNumber ${string_text(iso, number_to_string(iso, v))}>"),
+        BIG_INT_TYPE => s.add("<BigInt>"),
+        SHARED_FUNCTION_INFO_TYPE => {
+            s.add("<SharedFunctionInfo")
+            if str_len(sfi_name(iso, v)) > 0 {
+                s.add(" ")
+                s.put_string(sfi_name(iso, v))
+            }
+            s.add(">")
+        }
+        JS_PROXY_TYPE => s.add("<JSProxy>"),
+        _ => s.add("<Other heap object (${instance_type_name(t)})>"),
+    }
+}
+fn string_to_utf8_text(iso: Iso, v: Val) -> str needs { Rt } { std.text.from_utf8_lossy(string_to_utf8(iso, v, true)) }
+/// Types with their length where a FixedArray has it
+fn is_array_like_type(t: u16) -> bool {
+    t == FIXED_ARRAY_TYPE || t == HASH_TABLE_TYPE || t == NAME_DICTIONARY_TYPE || t == NUMBER_DICTIONARY_TYPE || t == GLOBAL_DICTIONARY_TYPE || t == ORDERED_HASH_MAP_TYPE || t == ORDERED_HASH_SET_TYPE || t == FIXED_DOUBLE_ARRAY_TYPE
+}
+/// "FixedArray" for FIXED_ARRAY_TYPE
+fn camel_name(t: u16) -> str {
+    let name = std.bytes.of_str(instance_type_name(t))
+    let r: Vec<u8> = []
+    let upper = true
+    for i in 0..name.len() - 5 {
+        if name[i] == '_' { upper = true } else {
+            r.push(if upper || name[i] < 'A' { name[i] } else { name[i] + 32 })
+            upper = false
+        }
+    }
+    std.text.from_utf8_lossy(r)
+}
+/// String::StringShortPrint
+fn StringStream.string_short_print(mut s: StringStream, v: Val) needs { Rt } {
+    s.add("<String[${str_len(v)}]: ")
+    if !str_is_one_byte(v) { s.add("u") }
+    let rep = str_rep(v)
+    s.add(if is_internalized(v) { "#" } else if rep == CONS_STRING_TAG { "c\"" } else if rep == THIN_STRING_TAG { ">\"" } else { "\"" })
+    if str_len(v) > MAX_SHORT_PRINT_LENGTH { s.add("...<truncated>>") } else { s.put_escaped(v) }
+    s.add(if is_internalized(v) { ">" } else { "\">" })
+}
+/// JSObject::JSObjectShortPrint
+fn StringStream.js_object_short_print(mut s: StringStream, v: Val) needs { Rt } {
+    let iso = s.iso
+    if is_js_array(v) { return s.add("<JSArray[${js_array_len(v)}]>") }
+    if is_js_function(v) {
+        s.add("<JSFunction")
+        let name = sfi_name(iso, function_shared(v))
+        if str_len(name) > 0 {
+            s.add(" ")
+            s.put_string(name)
+        }
+        return s.add(" (sfi = ${address_text(function_shared(v))})>")
+    }
+    match instance_type(v) {
+        JS_BOUND_FUNCTION_TYPE => return s.add("<JSBoundFunction (BoundTargetFunction ${address_text(v.f(JS_BOUND_FUNCTION_BOUND_TARGET_FUNCTION))})>"),
+        JS_WEAK_MAP_TYPE => return s.add("<JSWeakMap>"),
+        JS_WEAK_SET_TYPE => return s.add("<JSWeakSet>"),
+        JS_REG_EXP_TYPE => {
+            s.add("<JSRegExp ")
+            if is_string(v.f(JS_REG_EXP_SOURCE)) { s.string_short_print(v.f(JS_REG_EXP_SOURCE)) }
+            return s.add(">")
+        }
+        JS_GENERATOR_OBJECT_TYPE => return s.add("<JSGenerator>"),
+        JS_ASYNC_FUNCTION_OBJECT_TYPE => return s.add("<JSAsyncFunctionObject>"),
+        JS_ASYNC_GENERATOR_OBJECT_TYPE => return s.add("<JS AsyncGenerator>"),
+        JS_MESSAGE_OBJECT_TYPE => return s.add("<JSMessageObject>"),
+        JS_EXTERNAL_OBJECT_TYPE => return s.add("<JSExternalObject>"),
+        _ => {}
+    }
+    let c = map_constructor(v.map())
+    let name = if is_js_function(c) { sfi_name(iso, function_shared(c)) } else { iso.root(R_EMPTY_STRING) }
+    if str_len(name) > 0 {
+        s.add(if is_js_global_proxy(v) { "<GlobalObject " } else { "<" })
+        s.put_string(name)
+        s.add(" ${if map_is_deprecated(v.map()) { "deprecated-" } else { "" }}map = ${address_text(v.map())}")
+    } else {
+        s.add(if is_js_global_proxy(v) { "<JSGlobalProxy" } else if is_js_global_object(v) { "<JSGlobalObject" } else { "<JSObject" })
+    }
+    if has_type(v, JS_PRIMITIVE_WRAPPER_TYPE) {
+        s.add(" value = ")
+        s.short_print(v.f(JS_PRIMITIVE_WRAPPER_VALUE))
+    }
+    s.add(">")
+}
