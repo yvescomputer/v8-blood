@@ -1,8 +1,9 @@
 /// Port of V8 src/regexp/regexp-compiler.cc (Analysis, AssertionPropagator, EatsAtLeastPropagator, atomic loops)
 namespace v8.regexp
 
-/// Depth of the graph walk at which analysis reports a stack overflow; V8 checks the native stack.
-priv const MAX_ANALYSIS_DEPTH: u32 = 20000
+/// Depth of the graph walk at which analysis reports a stack overflow, about where Node does. V8 checks the native
+/// stack.
+priv const MAX_ANALYSIS_DEPTH: u64 = 25000
 
 /// `NodeInfo::AddFromFollowing`: a node has to know what the node after it needs to know.
 priv fn Compiler.add_interests(mut c: Compiler, n: u32, following: u32) {
@@ -18,30 +19,46 @@ priv fn saturated_eats(x: i32) -> EatsAtLeastInfo {
     EatsAtLeastInfo { from_possibly_start: e, from_not_start: e }
 }
 
-/// `AnalyzeRegExp`: propagates assertions and computes the eats_at_least values.
-pub fn Compiler.analyze(mut c: Compiler, n: u32) fails { Error } { c.ensure_analyzed(n, 0)? }
-
-priv fn Compiler.ensure_analyzed(mut c: Compiler, n: u32, depth: u32) fails { Error } {
-    if depth > MAX_ANALYSIS_DEPTH { fail .AnalysisStackOverflow }
-    let i = n.to_u64()
-    if c.nodes[i].been_analyzed || c.nodes[i].being_analyzed { return }
-    c.nodes[i].being_analyzed = true
-    c.analyze_node(n, depth + 1)?
-    c.nodes[i].being_analyzed = false
-    c.nodes[i].been_analyzed = true
+/// `AnalyzeRegExp`: propagates assertions and computes the eats_at_least values. V8 recurses into the successors; here
+/// the walk keeps its own stack of nodes and the steps they are at.
+pub fn Compiler.analyze(mut c: Compiler, start: u32) fails { Error } {
+    let work: Vec<(u32, u64)> = []
+    let next = start
+    loop {
+        // `EnsureAnalyzed`
+        if next != NONE && !c.node(next).been_analyzed && !c.node(next).being_analyzed {
+            if work.len() > MAX_ANALYSIS_DEPTH { fail .AnalysisStackOverflow }
+            c.nodes[next.to_u64()].being_analyzed = true
+            work.push((next, 0u64))
+        }
+        if work.len() == 0 { return }
+        let top = work.len() - 1
+        let (n, step) = work[top]
+        work[top] = (n, step + 1)
+        next = c.analysis_step(n, step)
+        if next == NONE {
+            c.nodes[n.to_u64()].being_analyzed = false
+            c.nodes[n.to_u64()].been_analyzed = true
+            work.truncate(top)
+        }
+    }
 }
 
 priv fn Compiler.eats(c: Compiler, n: u32) -> EatsAtLeastInfo { c.nodes[n.to_u64()].eats_at_least }
 
-priv fn Compiler.analyze_node(mut c: Compiler, n: u32, depth: u32) fails { Error } {
+/// `Analysis::Visit*`, cut at the calls of `EnsureAnalyzed`: finishes the work for the successor that step `step` - 1
+/// returned, and returns the next one to analyze, or `NONE` when the node is done.
+priv fn Compiler.analysis_step(mut c: Compiler, n: u32, step: u64) -> u32 {
     let i = n.to_u64()
     let kind = c.nodes[i].kind
     let next = c.nodes[i].on_success
+    if kind.is_seq() && step == 0 {
+        if kind is .Text { c.make_case_independent(n) }
+        return next
+    }
     match kind {
         .End | .NegativeSubmatchSuccess => {}
         .Text => {
-            c.make_case_independent(n)
-            c.ensure_analyzed(next, depth)?
             c.calculate_offsets(n)
             // The eats_at_least value is not used if reading backward.
             if !c.nodes[i].read_backward {
@@ -49,7 +66,6 @@ priv fn Compiler.analyze_node(mut c: Compiler, n: u32, depth: u32) fails { Error
             }
         }
         .Action => {
-            c.ensure_analyzed(next, depth)?
             c.add_interests(n, next)
             match c.nodes[i].action {
                 // Take the data from the successor of the success node, ignoring the body of the lookahead.
@@ -67,46 +83,45 @@ priv fn Compiler.analyze_node(mut c: Compiler, n: u32, depth: u32) fails { Error
             }
         }
         .UnanchoredAdvance => {
-            c.ensure_analyzed(next, depth)?
             c.add_interests(n, next)
             c.nodes[i].eats_at_least = saturated_eats(1 + c.eats(next).from_not_start)
         }
         .Choice => {
-            for k in 0..c.alternative_count(n) {
-                let alt = c.alternative(n, k).node
-                c.ensure_analyzed(alt, depth)?
+            if step > 0 {
+                let alt = c.alternative(n, step - 1).node
                 c.add_interests(n, alt)
                 // The minimum possible match from a choice node is the minimum of its successors.
-                let eats = if k == 0 { saturated_eats(K_MAX_EATS_AT_LEAST) } else { c.eats(n) }
+                let eats = if step == 1 { saturated_eats(K_MAX_EATS_AT_LEAST) } else { c.eats(n) }
                 eats.set_min(c.eats(alt))
                 c.nodes[i].eats_at_least = eats
             }
+            if step < c.alternative_count(n) { return c.alternative(n, step).node }
         }
         .LoopChoice => {
             let continue_node = c.nodes[i].continue_node
             let loop_node = c.nodes[i].loop_node
-            c.ensure_analyzed(continue_node, depth)?
-            c.add_interests(n, continue_node)
-            if !c.nodes[i].read_backward { c.nodes[i].eats_at_least = c.eats(continue_node) }
-            // The loop comes last since it may need the value of this node to get a correct result.
-            c.ensure_analyzed(loop_node, depth)?
+            if step == 0 { return continue_node }
+            if step == 1 {
+                c.add_interests(n, continue_node)
+                if !c.nodes[i].read_backward { c.nodes[i].eats_at_least = c.eats(continue_node) }
+                // The loop comes last since it may need the value of this node to get a correct result.
+                return loop_node
+            }
             c.add_interests(n, loop_node)
         }
         .NegativeLookaroundChoice => {
             let lookaround = c.alternative(n, 0).node
             let continue_node = c.alternative(n, 1).node
-            c.ensure_analyzed(lookaround, depth)?
-            c.add_interests(n, lookaround)
-            c.ensure_analyzed(continue_node, depth)?
+            if step == 0 { return lookaround }
+            if step == 1 {
+                c.add_interests(n, lookaround)
+                return continue_node
+            }
             c.add_interests(n, continue_node)
             c.nodes[i].eats_at_least = c.eats(continue_node)
         }
-        .BackReference => {
-            c.ensure_analyzed(next, depth)?
-            if !c.nodes[i].read_backward { c.nodes[i].eats_at_least = c.eats(next) }
-        }
+        .BackReference => { if !c.nodes[i].read_backward { c.nodes[i].eats_at_least = c.eats(next) } }
         .Assertion => {
-            c.ensure_analyzed(next, depth)?
             let eats = c.eats(next)
             // If we know we are not at the start, "how many characters will you match if you succeed?" can be answered
             // with anything, since false implies false.
@@ -114,6 +129,7 @@ priv fn Compiler.analyze_node(mut c: Compiler, n: u32, depth: u32) fails { Error
             c.nodes[i].eats_at_least = eats
         }
     }
+    NONE
 }
 
 /// `FixedLengthLoopLengthForAlternative`: the fixed match length of the nodes that go from this alternative back to the
@@ -153,7 +169,9 @@ pub fn ranges_subset_of_special_class(ranges: [CharacterRange], special_class: [
 
 /// `AppendTextElementMatchSet`: false if the match set is not statically known. Atoms only get their case equivalents
 /// at emission time.
-pub fn Compiler.append_element_match_set(mut c: Compiler, elm: TextElement, flags: Flags, mut out: Vec<CharacterRange>) -> bool {
+pub fn Compiler.append_element_match_set(
+    mut c: Compiler, elm: TextElement, flags: Flags, mut out: Vec<CharacterRange>
+) -> bool {
     if !elm.is_atom {
         c.append_class_match_set(elm.tree, mut out)
         return true
@@ -165,7 +183,9 @@ pub fn Compiler.append_element_match_set(mut c: Compiler, elm: TextElement, flag
 }
 
 /// `AnalyzeAtomicLoopBody`: (the body is a fixed-length chain back to the loop, the set of its characters is known).
-priv fn Compiler.analyze_atomic_loop_body(mut c: Compiler, loop_choice: u32, mut body_set: Vec<CharacterRange>) -> (bool, bool) {
+priv fn Compiler.analyze_atomic_loop_body(
+    mut c: Compiler, loop_choice: u32, mut body_set: Vec<CharacterRange>) -> (bool, bool
+) {
     let set_known = true
     let n = c.alternative(loop_choice, 0).node
     for _ in 0..K_MAX_RECURSION + 1 {

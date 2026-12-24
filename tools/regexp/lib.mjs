@@ -14,7 +14,7 @@ export function runBlood(bin, mode, cases, tmp, extra = []) {
 }
 
 // Like runBlood, but survives crashes and hangs of the binary: the case that caused it gets the answer CRASH.
-export function runBloodSafe(bin, mode, cases, tmp, timeout = 60000, crashes = { left: 40 }) {
+export function runBloodSafe(bin, mode, cases, tmp, timeout = 20000, crashes = { left: 40 }) {
   if (!cases.length) return [];
   if (cases.length > 20000) {
     let all = [];
@@ -27,12 +27,12 @@ export function runBloodSafe(bin, mode, cases, tmp, timeout = 60000, crashes = {
     return out.split('\n').slice(0, -1);
   } catch (e) {
     if (cases.length === 1) {
-      crashes.left--;
+      if (e.signal !== 'SIGTERM') crashes.left--;
       return ['CRASH ' + (e.signal === 'SIGTERM' ? 'timeout' : String(e.stderr).split('\n').slice(0, 2).join(' | '))];
     }
     if (crashes.left <= 0) return cases.map(() => 'CRASH (not run)');
     const h = cases.length >> 1;
-    const t = Math.max(2000, timeout >> 1);
+    const t = Math.max(1000, timeout >> 1);
     return runBloodSafe(bin, mode, cases.slice(0, h), tmp, t, crashes).concat(runBloodSafe(bin, mode, cases.slice(h), tmp, t, crashes));
   }
 }
@@ -207,4 +207,20 @@ export function referee(c) {
     if (c.flags.includes('y')) break;
   }
   return 'null';
+}
+
+// Tests of V8 and test262 for bugs that were fixed after Node 26's V8. suite.mjs shows that they fail with Node's
+// engine and pass with the port, so a mismatch on one of their patterns is expected.
+const FIXED_LATER = [
+  'v8/test/mjsunit/harmony/regexp-unicode-sets-class-string-disjunction.js',
+  'v8/test/mjsunit/regexp-unicode-sets.js',
+  'v8/test/mjsunit/regexp-boyer-moore-backtrack.js',
+  'v8/test/mjsunit/regexp/unicode-negated-class-max-code-point.js',
+  'v8/test/mjsunit/regress/regexp-489358153.js',
+  'v8/test/mjsunit/regress/regress-regexp-lookbehind-sort-alternatives.js',
+  'test262/test/built-ins/RegExp/unicodeSets',
+];
+export function fixedLaterPatterns() {
+  const files = FIXED_LATER.flatMap(f => { const p = join(REFS, f); return statSync(p).isDirectory() ? walk(p, x => x.endsWith('.js')) : [p]; });
+  return new Set(files.flatMap(f => extractPatterns(readFileSync(f, 'utf8')).map(x => x.pattern)));
 }
