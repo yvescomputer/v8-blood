@@ -1,0 +1,105 @@
+/// The interpreter on bytecode that is written by hand. What JavaScript compiles to is tested with whole scripts.
+namespace v8
+
+fn code_function(iso: Iso, bytes: [u8], constants: [Val], registers: u64, parameters: u64, kinds: [u32], ranges: [HandlerRange], kind: u32) -> Val needs { Rt } {
+    let pool = fixed_array_of(iso, constants)
+    let handlers = new_handler_table(iso, ranges)
+    let b = new_bytecode_array(iso, bytes, registers, (parameters + 1).to_u16(), 0, NO_REGISTER, pool, handlers)
+    let spec = new_feedback_spec()
+    for k in kinds { let _ = spec.add(k) }
+    let m = new_feedback_metadata(iso, spec)
+    let s = new_shared_function_info(iso, iso.root(R_EMPTY_STRING), b, parameters, true, kind)
+    store_field(iso, s, SHARED_FUNCTION_INFO_OUTER_SCOPE_INFO_OR_FEEDBACK_METADATA, m)
+    let context = iso.root(R_CURRENT_CONTEXT)
+    let f = new_js_function(iso, s, context)
+    let _ = ensure_feedback_vector(iso, f)
+    f
+}
+fn simple_code(iso: Iso, bytes: [u8], constants: [Val], registers: u64, parameters: u64, kinds: [u32]) -> Val needs { Rt } { code_function(iso, bytes, constants, registers, parameters, kinds, [], FK_NORMAL) }
+fn local(i: i32) -> u8 { (Register { index: i }.to_operand() & 0xff).to_u8() }
+
+test "constants, registers and arithmetic" {
+    provide { std.Unsafe } { provide { Sys } {
+        assert with_realm(1) { iso =>
+            // LdaSmi 5; Star r0; LdaSmi 37; Add r0; Return
+            let f = simple_code(iso, [BC_LDA_SMI, 5, BC_STAR, local(0), BC_LDA_SMI, 37, BC_ADD, local(0), 0, BC_RETURN], [], 1, 0, [])
+            assert no_throw(iso, try call(iso, f, iso.undefined(), [])) == smi(42)
+        }
+    } }
+}
+fn par(i: u64) -> u8 { (Register.from_parameter(i).to_operand() & 0xff).to_u8() }
+
+/// function(n) { let s = 0; for (let i = 0; i < n; i++) s = s + i; return s }
+fn sum_function(iso: Iso) -> Val needs { Rt } {
+    simple_code(iso, [
+        BC_LDA_ZERO, BC_STAR, local(0),                        // 0: s
+        BC_LDA_ZERO, BC_STAR, local(1),                        // 3: i
+        BC_LDAR, par(1),                                  // 6
+        BC_STAR, local(2),                                     // 8
+        BC_LDAR, local(2), BC_TEST_LESS_THAN, local(1), 0,     // 10
+        BC_JUMP_IF_FALSE, 19,                                  // 15 -> 34
+        BC_LDAR, local(0), BC_ADD, local(1), 0,                // 17
+        BC_STAR, local(0),                                     // 22
+        BC_LDAR, local(1), BC_INC, 0,                          // 24
+        BC_STAR, local(1),                                     // 28 (two bytes, then the loop)
+        BC_JUMP_LOOP, 20, 0, 0,                                // 30 -> 10
+        BC_LDAR, local(0), BC_RETURN
+    ], [], 3, 1, [SLOT_JUMP_LOOP])
+}
+test "a loop" {
+    provide { std.Unsafe } { provide { Sys } {
+        assert with_realm(7) { iso =>
+            let f = sum_function(iso)
+            assert no_throw(iso, try call(iso, f, iso.undefined(), [smi(100)])) == smi(4950)
+            // Past the Smi range
+            assert number_value(no_throw(iso, try call(iso, f, iso.undefined(), [smi(100000)]))) == 4999950000.0
+        }
+    } }
+}
+test "a named load goes from miss to monomorphic to polymorphic" {
+    provide { std.Unsafe } { provide { Sys } {
+        assert with_realm(1) { iso =>
+            let x = intern(iso, "x")
+            let f = simple_code(iso, [BC_GET_NAMED_PROPERTY, par(1), 0, 0, BC_RETURN], [x], 0, 1, [SLOT_LOAD_PROPERTY])
+            let v = function_feedback_vector(f)
+            assert feedback_ic_state(iso, v, 0, SLOT_LOAD_PROPERTY) == IC_UNINITIALIZED
+            let a = new_js_object(iso, nc(iso, NC_OBJECT_FUNCTION))
+            put(iso, a, "x", smi(1))
+            assert no_throw(iso, try call(iso, f, iso.undefined(), [a])) == smi(1)
+            assert feedback_ic_state(iso, v, 0, SLOT_LOAD_PROPERTY) == IC_MONOMORPHIC
+            put(iso, a, "x", smi(2))
+            assert no_throw(iso, try call(iso, f, iso.undefined(), [a])) == smi(2)
+            // Keeps the map of `a` alive, which changes when `a` becomes a prototype.
+            let c = new_js_object(iso, nc(iso, NC_OBJECT_FUNCTION))
+            put(iso, c, "x", smi(3))
+            // The same property one step up the prototype chain
+            let b = object_create(iso, a)
+            assert no_throw(iso, try call(iso, f, iso.undefined(), [b])) == smi(2)
+            assert no_throw(iso, try call(iso, f, iso.undefined(), [b])) == smi(2)
+            assert feedback_ic_state(iso, v, 0, SLOT_LOAD_PROPERTY) == IC_POLYMORPHIC
+            assert no_throw(iso, try call(iso, f, iso.undefined(), [c])) == smi(3)
+            // The prototype's property goes away: the handler of b is no longer valid.
+            erase(iso, a, "x")
+            assert no_throw(iso, try call(iso, f, iso.undefined(), [b])) == iso.undefined()
+            assert thrown(iso, try call(iso, f, iso.undefined(), [iso.null()])) == "TypeError: Cannot read properties of null (reading 'x')"
+        }
+    } }
+}
+test "throw and catch between frames" {
+    provide { std.Unsafe } { provide { Sys } {
+        assert with_realm(1) { iso =>
+            let thrower = simple_code(iso, [BC_LDAR, par(1), BC_THROW], [], 0, 1, [])
+            // try { f(x); return 1 } catch (e) { return e + 1 }
+            let catcher = code_function(iso, [
+                BC_MOV, (Register.current_context().to_operand() & 0xff).to_u8(), local(0),
+                BC_CALL_UNDEFINED_RECEIVER1, par(1), par(2), 0,
+                BC_LDA_SMI, 1, BC_RETURN,
+                BC_ADD_SMI, 1, 0, BC_RETURN
+            ], [], 1, 2, [SLOT_CALL], [HandlerRange { start: 3, end: 10, offset: 10, prediction: .Caught, data: 0 }], FK_NORMAL)
+            assert no_throw(iso, try call(iso, catcher, iso.undefined(), [thrower, smi(41)])) == smi(42)
+            assert !has_exception(iso)
+            // The feedback of the call is the function.
+            assert feedback_get(function_feedback_vector(catcher), 0).val() == thrower
+        }
+    } }
+}
