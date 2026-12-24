@@ -1,0 +1,124 @@
+/// Port of V8 src/ast/ast-source-ranges.h
+///
+/// One struct stands for V8's class per node type; the ranges of a node are found by its id.
+namespace v8.ast
+
+/// The part of the source that a block coverage counter stands for.
+@derive(Copy, Eq, Show) pub struct SourceRange {
+    pub start: i32
+    pub end: i32
+}
+
+pub fn SourceRange.new(start: i32, end: i32) -> SourceRange { SourceRange { start, end } }
+pub fn SourceRange.empty() -> SourceRange { SourceRange { start: -1, end: -1 } }
+pub fn SourceRange.is_empty(r: SourceRange) -> bool { r.start == -1 }
+pub fn SourceRange.open_ended(start: i32) -> SourceRange { SourceRange { start, end: -1 } }
+/// What comes after the range.
+pub fn SourceRange.continuation(r: SourceRange) -> SourceRange { if r.is_empty() { SourceRange.empty() } else { SourceRange { start: r.end, end: -1 } } }
+
+/// The start and end that mark the range of a whole function.
+pub const kFunctionLiteralSourcePosition: i32 = -2
+
+@derive(Copy, Eq) @repr(u8) pub enum SourceRangeKind { Body, Catch, Continuation, Else, Finally, Right, Then }
+
+/// The ranges of one node.
+pub enum SourceRanges {
+    /// Binary operations and other expressions with one range, of their right side.
+    Right { range: SourceRange }
+    /// Blocks, jumps, suspends, switches and throws.
+    Continuation { position: i32 }
+    CaseClause { body: SourceRange }
+    ConditionalChain { then_ranges: Vec<SourceRange>, else_ranges: Vec<SourceRange> }
+    Conditional { then_range: SourceRange, else_range: SourceRange }
+    FunctionLiteral
+    IfStatement { then_range: SourceRange, else_range: SourceRange }
+    IterationStatement { body: SourceRange }
+    NaryOperation { ranges: Vec<SourceRange> }
+    TryCatchStatement { catch_range: SourceRange }
+    TryFinallyStatement { finally_range: SourceRange }
+}
+
+pub fn SourceRanges.has_range(r: SourceRanges, kind: SourceRangeKind) -> bool {
+    match r {
+        .Right { .. } => kind == .Right
+        .Continuation { .. } => kind == .Continuation
+        .CaseClause { .. } | .FunctionLiteral => kind == .Body
+        .ConditionalChain { .. } | .NaryOperation { .. } => false
+        .Conditional { .. } => kind == .Then || kind == .Else
+        .IfStatement { .. } => kind == .Then || kind == .Else || kind == .Continuation
+        .IterationStatement { .. } => kind == .Body || kind == .Continuation
+        .TryCatchStatement { .. } => kind == .Catch || kind == .Continuation
+        .TryFinallyStatement { .. } => kind == .Finally || kind == .Continuation
+    }
+}
+
+/// The ranges of a node, with or without the continuation.
+pub struct NodeSourceRanges {
+    pub ranges: SourceRanges
+    pub has_continuation: bool = true
+}
+
+pub fn NodeSourceRanges.has_range(r: NodeSourceRanges, kind: SourceRangeKind) -> bool { r.ranges.has_range(kind) }
+
+pub fn NodeSourceRanges.range(r: NodeSourceRanges, kind: SourceRangeKind) -> SourceRange {
+    assert r.has_range(kind)
+    if kind == .Continuation && !r.has_continuation { return SourceRange.empty() }
+    match r.ranges {
+        .Right { range } => range
+        .Continuation { position } => SourceRange.open_ended(position)
+        .CaseClause { body } => body
+        .FunctionLiteral => SourceRange { start: kFunctionLiteralSourcePosition, end: kFunctionLiteralSourcePosition }
+        .Conditional { then_range, else_range } => if kind == .Then { then_range } else { else_range }
+        .IfStatement { then_range, else_range } => {
+            if kind == .Then { then_range }
+            else if kind == .Else { else_range }
+            else if else_range.is_empty() { then_range.continuation() }
+            else { else_range.continuation() }
+        }
+        .IterationStatement { body: main } | .TryCatchStatement { catch_range: main } | .TryFinallyStatement { finally_range: main } => {
+            if kind == .Continuation { main.continuation() } else { main }
+        }
+        .ConditionalChain { .. } | .NaryOperation { .. } => SourceRange.empty()
+    }
+}
+
+/// The range of the `index`th part of a conditional chain or of an operation with many operands.
+pub fn SourceRanges.range_at(r: SourceRanges, kind: SourceRangeKind, index: u64) -> SourceRange {
+    match r {
+        .ConditionalChain { then_ranges, else_ranges } => if kind == .Then { then_ranges[index] } else { else_ranges[index] }
+        .NaryOperation { ranges } => ranges[index]
+        _ => SourceRange.empty()
+    }
+}
+
+/// Drops the continuation, because another node already counts it.
+pub fn NodeSourceRanges.remove_continuation_range(mut r: NodeSourceRanges) -> () {
+    assert r.has_range(.Continuation)
+    r.has_continuation = false
+}
+
+/// Case clauses are no nodes; their keys have this bit.
+const kCaseClauseKey: u32 = 0x80000000
+
+pub struct SourceRangeMap {
+    index: Map<u32, u32>
+    pub ranges: Vec<NodeSourceRanges> = []
+}
+
+pub fn SourceRangeMap.new() -> SourceRangeMap { SourceRangeMap { index: Map.new() } }
+
+pub fn SourceRangeMap.insert(mut m: SourceRangeMap, node: NodeId, move ranges: SourceRanges) -> () {
+    m.index.insert(node.raw, m.ranges.len().to_u32())
+    m.ranges.push(NodeSourceRanges { ranges: move ranges })
+}
+/// `case_clause` is an index into the tree's `cases`.
+pub fn SourceRangeMap.insert_case_clause(mut m: SourceRangeMap, case_clause: u32, move ranges: SourceRanges) -> () {
+    m.index.insert(case_clause | kCaseClauseKey, m.ranges.len().to_u32())
+    m.ranges.push(NodeSourceRanges { ranges: move ranges })
+}
+
+/// Where the ranges of the node are in `ranges`.
+pub fn SourceRangeMap.find(m: SourceRangeMap, node: NodeId) -> Option<u64> { if m.index.lookup(node.raw) is .Some(i) { .Some(i.to_u64()) } else { .None } }
+pub fn SourceRangeMap.find_case_clause(m: SourceRangeMap, case_clause: u32) -> Option<u64> {
+    if m.index.lookup(case_clause | kCaseClauseKey) is .Some(i) { .Some(i.to_u64()) } else { .None }
+}

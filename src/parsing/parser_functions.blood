@@ -1,0 +1,665 @@
+/// Port of V8 src/parsing/parser-base.h, src/parsing/parser.cc: functions
+namespace v8.parsing
+
+// ---------------------------------------------------------------------------
+// Parameters
+
+/// `AddFormalParameter`.
+fn Parser.add_formal_parameter(mut p: Parser, mut parameters: FormalParameters, pattern: v8.ast.NodeId, initializer: v8.ast.NodeId, initializer_end_position: i32, is_rest: bool) -> () {
+    parameters.update_arity_and_function_length(initializer.is_some(), is_rest)
+    if p.preparsing {
+        p.ast.record_parameter(parameters.scope, is_rest)
+        return
+    }
+    parameters.params.push(Parameter { pattern, initializer, position: p.position(), initializer_end_position, is_rest })
+}
+
+/// `DeclareFormalParameters`. Parameters that are not simple are temporaries; the names in their patterns are declared
+/// by the initialization block.
+fn Parser.declare_formal_parameters(mut p: Parser, parameters: FormalParameters) -> () {
+    if !parameters.is_simple { p.ast.make_parameters_non_simple(parameters.scope) }
+    for i in 0..parameters.params.len() {
+        let x = parameters.params[i]
+        if parameters.is_simple {
+            let _ = p.ast.declare_parameter(parameters.scope, p.ast.proxy_name(x.pattern), .Var, x.is_rest, x.position)
+        } else {
+            let _ = p.ast.declare_parameter(parameters.scope, v8.ast.kEmptyString, .Temporary, x.is_rest, x.position)
+        }
+    }
+}
+
+/// Sets where the variables declared since `from` are initialized.
+fn Parser.set_initializer_positions(mut p: Parser, scope: v8.ast.ScopeId, from: u64, position: i32) -> () {
+    for i in from..p.ast.scopes[scope.ix()].declarations.len() {
+        let var = p.ast.declaration_var(p.ast.scopes[scope.ix()].declarations[i])
+        if var.is_some() { p.ast.vars[var.ix()].initializer_position = position }
+    }
+}
+
+fn Parser.parse_formal_parameter(mut p: Parser, mut parameters: FormalParameters) -> () {
+    let names = p.fni.enter()
+    defer p.fni.leave(names)
+    let pos = p.peek_position()
+    let scope = p.scope
+    let first_declaration = p.ast.scopes[scope.ix()].declarations.len()
+    let pattern = p.parse_binding_pattern()
+    if p.is_identifier(pattern) { p.classify_parameter(p.ast.proxy_name(pattern), pos, p.end_position()) } else { parameters.is_simple = false }
+    let initializer = v8.ast.kNoNode
+    if p.check(.Assign) {
+        parameters.is_simple = false
+        if parameters.has_rest {
+            p.report_message(.RestDefaultInitializer)
+            return
+        }
+        let accept = p.enter_accept_in(true)
+        initializer = p.parse_assignment_expression()
+        p.set_function_name_from_identifier_ref(initializer, pattern)
+        p.leave_accept_in(accept)
+    }
+    p.set_initializer_positions(scope, first_declaration, p.end_position())
+    p.add_formal_parameter(mut parameters, pattern, initializer, p.end_position(), parameters.has_rest)
+}
+
+fn Parser.leave_parameter_list(mut p: Parser, previous: RecordedError) -> () { p.strict_parameter_error = previous }
+
+/// `ParseFormalParameterList`, without the parentheses.
+fn Parser.parse_formal_parameter_list(mut p: Parser, mut parameters: FormalParameters) -> () {
+    let previous = p.strict_parameter_error
+    p.strict_parameter_error = RecordedError {}
+    defer p.leave_parameter_list(previous)
+    if p.peek() != .RightParen {
+        while true {
+            parameters.has_rest = p.check(.Ellipsis)
+            p.parse_formal_parameter(mut parameters)
+            if parameters.has_rest {
+                parameters.is_simple = false
+                if p.peek() == .Comma {
+                    p.report_message_at(p.scanner.peek_location(), .ParamAfterRest)
+                    return
+                }
+                break
+            }
+            if !p.check(.Comma) { break }
+            // A trailing comma.
+            if p.peek() == .RightParen { break }
+        }
+    }
+    parameters.strict_error = p.strict_parameter_error
+    if parameters.arity + 1 > kMaxArguments {
+        p.report_message(.TooManyParameters)
+        return
+    }
+    p.declare_formal_parameters(parameters)
+}
+
+fn Parser.check_arity_restrictions(mut p: Parser, param_count: i32, kind: v8.objects.FunctionKind, has_rest: bool, formals_start_pos: i32, formals_end_pos: i32) -> () {
+    if p.has_checked_syntax() { return }
+    let loc = Location.new(formals_start_pos, formals_end_pos)
+    if kind.is_getter_function() {
+        if param_count != 0 { p.report_message_at(loc, .BadGetterArity) }
+    } else if kind.is_setter_function() {
+        if param_count != 1 { p.report_message_at(loc, .BadSetterArity) }
+        if has_rest { p.report_message_at(loc, .BadSetterRestParameter) }
+    }
+}
+
+/// `HasCheckedSyntax`: the function was parsed before, so that some early errors cannot come any more.
+fn Parser.has_checked_syntax(p: Parser) -> bool { !p.preparsing && p.ast.scopes[p.ast.declaration_scope(p.current_scope()).ix()].has_checked_syntax }
+
+// The parameters of an arrow function are parsed as an expression.
+
+/// `AddArrowFunctionFormalParameters`.
+fn Parser.add_arrow_function_formal_parameters(mut p: Parser, mut parameters: FormalParameters, expression: v8.ast.NodeId, end_pos: i32) -> () {
+    let expr = expression
+    match p.ast.kind(expr) {
+        .NaryOperation { first, rest, .. } => {
+            // The position of each operator is where the parameter before it ends.
+            let next = first
+            let i: u64 = 0
+            while i < rest.len.to_u64() {
+                let comma = p.ast.list(rest)[i + 1].to_i32()
+                p.add_arrow_function_formal_parameters(mut parameters, next, comma)
+                next = p.ast.node_at(rest, i)
+                i += 2
+            }
+            p.add_arrow_function_formal_parameters(mut parameters, next, end_pos)
+            return
+        }
+        .BinaryOperation { left, right, .. } => {
+            p.add_arrow_function_formal_parameters(mut parameters, left, p.ast.pos(expr))
+            expr = right
+        }
+        _ => {}
+    }
+    let is_rest = false
+    if p.ast.kind(expr) is .Spread { expression: inner, .. } {
+        is_rest = true
+        expr = inner
+        parameters.has_rest = true
+    }
+    let initializer = v8.ast.kNoNode
+    if p.ast.kind(expr) is .Assignment { target, value, .. } {
+        initializer = value
+        expr = target
+    }
+    p.add_formal_parameter(mut parameters, expr, initializer, end_pos, is_rest)
+}
+
+fn Parser.declare_arrow_function_formal_parameters(mut p: Parser, mut parameters: FormalParameters, expr: v8.ast.NodeId, params_loc: Location) -> () {
+    if p.preparsing {
+        // The preparser does not look at the parameters any more; only the full parser counts them.
+        return
+    }
+    if p.has_error() || p.ast.kind(expr) is .EmptyParentheses { return }
+    p.add_arrow_function_formal_parameters(mut parameters, expr, params_loc.end_pos)
+    if parameters.arity + 1 > kMaxArguments {
+        p.report_message_at(params_loc, .MalformedArrowFunParamList)
+        return
+    }
+    p.declare_formal_parameters(parameters)
+}
+
+/// `ReindexArrowFunctionFormalParameters`: makes room for the id of the arrow function before those in its parameters.
+fn Parser.reindex_arrow_function_formal_parameters(mut p: Parser, parameters: FormalParameters) -> () {
+    if p.preparsing { return }
+    for i in 0..parameters.params.len() {
+        let x = parameters.params[i]
+        if x.pattern.is_some() { p.ast.reindex_function_literals(x.pattern, 1) }
+        if x.initializer.is_some() { p.ast.reindex_function_literals(x.initializer, 1) }
+    }
+}
+
+/// `BuildParameterInitializationBlock`: `let {pattern} = parameter === undefined ? initializer : parameter` for each.
+fn Parser.build_parameter_initialization_block(mut p: Parser, parameters: FormalParameters) -> v8.ast.NodeId {
+    if p.preparsing { return v8.ast.kNoNode }
+    let start = p.pointer_buffer.len()
+    defer p.pop_pointers(start)
+    for index in 0..parameters.params.len() {
+        let parameter = parameters.params[index]
+        let var = p.ast.scopes[parameters.scope.ix()].params[index]
+        let initial_value = p.ast.new_bound_proxy(var, v8.ast.kNoSourcePosition)
+        if parameter.initializer.is_some() {
+            let left = p.ast.new_bound_proxy(var, v8.ast.kNoSourcePosition)
+            let right = p.ast.new_undefined_literal(v8.ast.kNoSourcePosition)
+            let condition = p.ast.add(v8.ast.kNoSourcePosition, .CompareOperation { op: .EqStrict, left, right })
+            initial_value = p.ast.add(v8.ast.kNoSourcePosition, .Conditional { condition, then_expression: parameter.initializer, else_expression: initial_value })
+        }
+        p.initialize_variables(ParsedDeclaration { pattern: parameter.pattern, initializer: initial_value })
+    }
+    let statements = p.make_list(start)
+    let block = p.ast.new_block(true, statements)
+    p.ast.set_flag(block, v8.ast.kNodeIsInitializationBlockForParameters)
+    block
+}
+
+/// `InitializeVariables`: pushes the statement that assigns the value of a declaration.
+fn Parser.initialize_variables(mut p: Parser, declaration: ParsedDeclaration) -> () {
+    if p.has_error() || p.preparsing { return }
+    let pos = declaration.value_beg_pos
+    if pos == v8.ast.kNoSourcePosition { pos = p.ast.pos(declaration.initializer) }
+    let assignment = p.ast.new_assignment(.Init, declaration.pattern, declaration.initializer, pos)
+    let statement = p.ast.add(pos, .ExpressionStatement { expression: assignment })
+    p.pointer_buffer.push(statement.raw)
+}
+
+/// `InsertShadowingVarBindingInitializers`: a `var` in the body that has the name of a parameter starts with its value.
+fn Parser.insert_shadowing_var_binding_initializers(mut p: Parser, inner_block: v8.ast.NodeId, inner_scope: v8.ast.ScopeId) -> () {
+    if p.preparsing { return }
+    let function_scope = p.ast.scopes[inner_scope.ix()].outer
+    let outer = p.enter_block(inner_scope)
+    defer p.leave_block(outer)
+    // Functions win over parameters.
+    let hoisted_func_vars: Vec<u32> = []
+    let bindings: Vec<(v8.ast.VarId, v8.ast.VarId)> = []
+    for i in 0..p.ast.scopes[inner_scope.ix()].declarations.len() {
+        let decl = p.ast.scopes[inner_scope.ix()].declarations[i]
+        let var = p.ast.declaration_var(decl)
+        if p.ast.kind(decl) is .FunctionDeclaration { .. } {
+            hoisted_func_vars.push(var.raw)
+            continue
+        }
+        if p.ast.vars[var.ix()].mode != .Var { continue }
+        let parameter = p.ast.lookup_local(function_scope, p.ast.vars[var.ix()].name)
+        if parameter.is_some() { bindings.push((var, parameter)) }
+    }
+    let first: Vec<u32> = []
+    for i in 0..bindings.len() {
+        // V8 inserts each one at the front.
+        let (var, parameter) = bindings[bindings.len() - 1 - i]
+        if hoisted_func_vars.contains(var.raw) { continue }
+        let to = p.new_unresolved(p.ast.vars[var.ix()].name)
+        p.ast.set_is_assigned(to)
+        let from = p.ast.new_bound_proxy(parameter, v8.ast.kNoSourcePosition)
+        let assignment = p.ast.new_assignment(.Assign, to, from, v8.ast.kNoSourcePosition)
+        first.push(p.ast.add(v8.ast.kNoSourcePosition, .ExpressionStatement { expression: assignment }).raw)
+    }
+    if first.len() == 0 { return }
+    let .Block { statements, .. } = p.ast.kind(inner_block) else { return }
+    for x in p.ast.list(statements) { first.push(x) }
+    let list = p.ast.add_list(first)
+    p.ast.set_block_statements(inner_block, list)
+}
+
+/// `InsertSloppyBlockFunctionVarBindings`.
+fn Parser.insert_sloppy_block_function_var_bindings(mut p: Parser, scope: v8.ast.ScopeId) -> () {
+    if p.preparsing && p.has_error() { return }
+    // For an eval this is done when its scope is analyzed, once the scopes around are known.
+    if !p.preparsing && p.ast.scopes[scope.ix()].is_eval() && p.ast.scopes[scope.ix()].outer == p.original_scope { return }
+    p.ast.hoist_sloppy_block_functions(scope)
+}
+
+// ---------------------------------------------------------------------------
+// Bodies
+
+/// `BuildReturnStatement`; `expr` may be `kNoNode`.
+fn Parser.build_return_statement(mut p: Parser, expr: v8.ast.NodeId, pos: i32, end_position: i32) -> v8.ast.NodeId {
+    let expression = expr
+    if expression.is_none() {
+        expression = p.ast.new_undefined_literal(v8.ast.kNoSourcePosition)
+    } else if p.is_async_generator() {
+        // `return x` in an async generator awaits `x`.
+        expression = p.ast.add(v8.ast.kNoSourcePosition, .Await { expression })
+        p.add_suspend()
+    }
+    p.ast.add(pos, .ReturnStatement { expression, kind: if p.is_async_function() { .AsyncReturn } else { .Normal }, end_position })
+}
+
+/// `PrepareGeneratorVariables`: the generator object is kept in a temporary for `yield`.
+fn Parser.prepare_generator_variables(mut p: Parser) -> () { let _ = p.ast.declare_generator_object_var(p.function_state().scope) }
+
+fn Parser.build_initial_yield(mut p: Parser) -> v8.ast.NodeId {
+    let var = p.ast.scopes[p.function_state().scope.ix()].generator_object
+    let expression = p.ast.new_bound_proxy(var, v8.ast.kNoSourcePosition)
+    // The position is that of an exception by `throw` before the generator has started.
+    p.add_suspend()
+    p.ast.add(p.ast.scopes[p.scope.ix()].start_position, .Yield { expression, on_abrupt_resume: .OnExceptionThrow })
+}
+
+/// `ParseFunctionBody`, up to and with the closing brace. Returns the statements.
+fn Parser.parse_function_body(mut p: Parser, function_name: v8.ast.StringId, pos: i32, parameters: FormalParameters, kind: v8.objects.FunctionKind,
+    syntax_kind: v8.objects.FunctionSyntaxKind, is_expression_body: bool) -> v8.ast.NodeList {
+    p.enter_level()
+    defer p.leave_level()
+    if kind.is_resumable_function() { p.prepare_generator_variables() }
+    let function_scope = parameters.scope
+    let f = function_scope.ix()
+    let inner_scope = function_scope
+    let init_block = v8.ast.kNoNode
+    if !parameters.is_simple {
+        if p.has_error() { return v8.ast.kEmptyList }
+        init_block = p.build_parameter_initialization_block(parameters)
+        if p.has_error() { return v8.ast.kEmptyList }
+        inner_scope = p.new_varblock_scope()
+        p.ast.scopes[inner_scope.ix()].start_position = p.position()
+    }
+    let start = p.pointer_buffer.len()
+    defer p.pop_pointers(start)
+    let outer = p.enter_block(inner_scope)
+    if is_expression_body {
+        let expression = p.parse_assignment_expression()
+        let statement = p.build_return_statement(expression, p.ast.pos(expression), v8.ast.kFunctionLiteralReturnPosition)
+        p.pointer_buffer.push(statement.raw)
+    } else {
+        let accept = p.enter_accept_in(true)
+        let closing_token: Token = if syntax_kind == .Wrapped { .Eos } else { .RightBrace }
+        if kind.is_generator_function() && !p.preparsing {
+            let initial_yield = p.build_initial_yield()
+            let statement = p.ast.add(v8.ast.kNoSourcePosition, .ExpressionStatement { expression: initial_yield })
+            p.pointer_buffer.push(statement.raw)
+        }
+        p.parse_statement_list(closing_token)
+        if kind.is_async_function() && !kind.is_generator_function() { p.ast.scopes[inner_scope.ix()].end_position = p.end_position() }
+        if kind.is_derived_constructor() {
+            // The return value of a derived constructor may be `this`.
+            let e = p.enter_expression_parsing_scope()
+            p.use_this()
+            p.validate_expression(e)
+            p.leave_expression_scope(e)
+        }
+        if p.is_strict() { p.check_strict_octal_literal(p.ast.scopes[f].start_position, p.peek_end_position()) }
+        p.expect(closing_token)
+        p.leave_accept_in(accept)
+    }
+    p.leave_block(outer)
+    p.ast.scopes[p.scope.ix()].end_position = p.end_position()
+    let allow_duplicate_parameters = false
+    p.check_conflicting_var_declarations(inner_scope)
+    if parameters.is_simple {
+        let sloppy = p.ast.scopes[f].is_sloppy()
+        if sloppy { p.insert_sloppy_block_function_var_bindings(function_scope) }
+        allow_duplicate_parameters = sloppy && !kind.is_concise_method()
+    } else {
+        let mode = p.ast.scopes[inner_scope.ix()].language_mode
+        p.set_language_mode(function_scope, mode)
+        if mode == .Sloppy { p.insert_sloppy_block_function_var_bindings(inner_scope) }
+        p.ast.scopes[inner_scope.ix()].end_position = p.end_position()
+        if p.ast.finalize_block_scope(inner_scope).is_some() {
+            let statements = p.make_list(start)
+            let inner_block = p.ast.new_block(true, statements)
+            p.pop_pointers(start)
+            p.pointer_buffer.push(inner_block.raw)
+            p.ast.set_block_scope(inner_block, inner_scope)
+            p.record_continuation_range(inner_block, p.ast.scopes[p.scope.ix()].end_position)
+            if !p.has_checked_syntax() {
+                let conflict = p.ast.find_variable_declared_in(inner_scope, function_scope, .AwaitUsing)
+                if conflict.is_some() { p.report_var_redeclaration_in(conflict, inner_scope) }
+            }
+            // `var arguments` in the body gets the value of the function's own `arguments`.
+            if !kind.is_arrow_function() { p.ast.declare_arguments(function_scope) }
+            p.insert_shadowing_var_binding_initializers(inner_block, inner_scope)
+        }
+    }
+    p.validate_formal_parameters(p.language_mode(), parameters, allow_duplicate_parameters)
+    if !kind.is_arrow_function() { p.ast.declare_arguments(function_scope) }
+    p.declare_function_name_var(function_name, syntax_kind, function_scope)
+    if init_block.is_none() { return p.make_list(start) }
+    let list: Vec<u32> = [init_block.raw]
+    for i in start..p.pointer_buffer.len() { list.push(p.pointer_buffer[i]) }
+    p.ast.add_list(list)
+}
+
+/// `DeclareFunctionNameVar`: a named function expression sees its own name.
+fn Parser.declare_function_name_var(mut p: Parser, function_name: v8.ast.StringId, syntax_kind: v8.objects.FunctionSyntaxKind, function_scope: v8.ast.ScopeId) -> () {
+    if syntax_kind == .NamedExpression && p.ast.lookup_local(function_scope, function_name).is_none() {
+        let _ = p.ast.declare_function_var(function_scope, function_name, v8.ast.kNoScope)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Function literals
+
+/// What `Parser::ParseFunction` finds out.
+@derive(Copy) struct ParsedFunction {
+    body: v8.ast.NodeList = v8.ast.NodeList { start: 0, len: 0 }
+    num_parameters: i32 = -1
+    function_length: i32 = -1
+    has_duplicate_parameters: bool = false
+    expected_property_count: i32 = 0
+    suspend_count: i32 = -1
+}
+
+/// Whether the magic comments ask for eager compilation of the function at this position.
+fn Parser.has_compile_hint(mut p: Parser, position: i32) -> bool {
+    (p.flags.compile_hints_magic_enabled && p.scanner.saw_magic_comment_compile_hints_all())
+        || (p.flags.compile_hints_per_function_magic_enabled && p.scanner.has_per_function_compile_hint(position))
+}
+
+/// `ParseFunctionLiteral`, from the opening parenthesis on. `kNoNode` after some errors. A `kNoString` for the name asks
+/// for one to be inferred. `is_wrapped` takes the parameters from `wrapped_arguments`.
+fn Parser.parse_function_literal(mut p: Parser, name: v8.ast.StringId, function_name_location: Location, function_name_validity: FunctionNameValidity,
+    kind: v8.objects.FunctionKind, function_token_pos: i32, syntax_kind: v8.objects.FunctionSyntaxKind, outer_language_mode: v8.common.LanguageMode, is_wrapped: bool) -> v8.ast.NodeId {
+    if p.preparsing {
+        return p.preparse_function_literal(name, function_name_location, function_name_validity, kind, function_token_pos, syntax_kind, outer_language_mode)
+    }
+    let pos = if function_token_pos == v8.ast.kNoSourcePosition { p.peek_position() } else { function_token_pos }
+    let should_infer_name = name.is_none()
+    let function_name = if should_infer_name { v8.ast.kEmptyString } else { name }
+    let is_eager = p.function_state().next_function_is_likely_called || is_wrapped || p.parsing_dynamic_function_declaration
+        || p.has_compile_hint(p.peek_position()) || p.default_should_eager_compile
+    let should_preparse = p.parse_lazily && !is_eager
+    let function_literal_id = p.get_next_info_id()
+    let scope = p.new_function_scope(kind)
+    let s = scope.ix()
+    p.set_language_mode(scope, outer_language_mode)
+    if syntax_kind == .Declaration {
+        p.ast.scopes[s].is_hoisted_in_context = if p.flags.is_reparse && !p.flags.is_toplevel && p.ast.scopes[s].outer == p.original_scope { p.flags.is_hoisted_in_context } else { true }
+    }
+    if is_wrapped { p.ast.scopes[s].is_wrapped_function = true }
+    if !is_wrapped && !p.check(.LeftParen) {
+        p.report_unexpected_token(p.next())
+        return v8.ast.kNoNode
+    }
+    p.ast.scopes[s].start_position = p.position()
+    let skipped = SkippedFunction {}
+    let parsed = ParsedFunction {}
+    if should_preparse && p.skip_function(function_literal_id, function_name, kind, syntax_kind, scope, mut skipped) {
+        parsed.num_parameters = skipped.num_parameters
+        parsed.function_length = skipped.function_length
+    } else {
+        // Skipping gave up and went back to the parenthesis, to find out what the error is.
+        if should_preparse { p.consume(.LeftParen) }
+        parsed = p.parse_function(function_name, pos, kind, syntax_kind, scope, is_wrapped)
+        if should_preparse {
+            assert p.has_error()
+            return v8.ast.kNoNode
+        }
+    }
+    // The function may have become strict.
+    let mode = p.ast.scopes[s].language_mode
+    p.check_function_name(mode, function_name, function_name_validity, function_name_location)
+    if mode == .Strict { p.check_strict_octal_literal(p.ast.scopes[s].start_position, p.ast.scopes[s].end_position) }
+    if is_eager { p.ast.scopes[s].should_eager_compile = true }
+    let result = p.new_function_literal(function_name, scope, parsed.body, parsed.expected_property_count, parsed.num_parameters, parsed.function_length,
+        parsed.has_duplicate_parameters, syntax_kind, pos, true, function_literal_id, skipped.produced_preparse_data)
+    let i = p.ast.function_index(result)
+    p.ast.functions[i].function_token_position = function_token_pos
+    p.ast.functions[i].suspend_count = parsed.suspend_count
+    p.record_function_literal_range(result)
+    if should_infer_name { p.add_function_for_name_inference(result) }
+    result
+}
+
+fn Parser.leave_lazy_parsing_scope(mut p: Parser, previous: bool) -> () { p.parse_lazily = previous }
+
+/// `Parser::ParseFunction`: parameters and body, after the opening parenthesis.
+fn Parser.parse_function(mut p: Parser, function_name: v8.ast.StringId, pos: i32, kind: v8.objects.FunctionKind, syntax_kind: v8.objects.FunctionSyntaxKind,
+    function_scope: v8.ast.ScopeId, is_wrapped: bool) -> ParsedFunction {
+    let expressions = p.enter_function_parsing_scope()
+    defer p.leave_function_parsing_scope(expressions)
+    let mode = p.parse_lazily
+    p.parse_lazily = p.allow_lazy
+    defer p.leave_lazy_parsing_scope(mode)
+    p.enter_function_state(function_scope)
+    defer p.leave_function_state()
+    let result = ParsedFunction {}
+    let expected_parameters_end_pos = p.parameters_end_pos
+    if p.parsing_dynamic_function_declaration {
+        // The first function in the source of `new Function`.
+        p.parameters_end_pos = v8.ast.kNoSourcePosition
+        p.parsing_dynamic_function_declaration = false
+    }
+    let formals = FormalParameters { scope: function_scope }
+    let e = p.enter_parameter_declaration_parsing_scope()
+    if is_wrapped {
+        for i in 0..p.wrapped_arguments.len() {
+            let argument = p.expression_from_identifier(p.wrapped_arguments[i], v8.ast.kNoSourcePosition, true)
+            p.add_formal_parameter(mut formals, argument, v8.ast.kNoNode, v8.ast.kNoSourcePosition, false)
+        }
+        p.declare_formal_parameters(formals)
+    } else {
+        p.parse_formal_parameter_list(mut formals)
+        if expected_parameters_end_pos != v8.ast.kNoSourcePosition {
+            // `new Function("a) { }, function (b", "")` must not work.
+            let position = p.peek_position()
+            if position != expected_parameters_end_pos {
+                if position < expected_parameters_end_pos {
+                    p.report_message_at(Location.new(position, position + 1), .ArgStringTerminatesParametersEarly)
+                } else {
+                    p.report_message_at(Location.new(expected_parameters_end_pos - 2, expected_parameters_end_pos), .UnexpectedEndOfArgString)
+                }
+                p.leave_expression_scope(e)
+                return result
+            }
+        }
+        p.expect(.RightParen)
+        p.check_arity_restrictions(formals.arity, kind, formals.has_rest, p.ast.scopes[function_scope.ix()].start_position, p.end_position())
+        p.expect(.LeftBrace)
+    }
+    formals.duplicate_loc = p.expression_scopes[e].duplicate_loc
+    p.leave_expression_scope(e)
+    result.num_parameters = formals.num_parameters()
+    result.function_length = formals.function_length
+    result.body = p.parse_function_body(function_name, pos, formals, kind, syntax_kind, false)
+    result.has_duplicate_parameters = formals.has_duplicate()
+    let state = p.function_state()
+    result.expected_property_count = state.expected_property_count
+    result.suspend_count = state.suspend_count
+    result
+}
+
+/// `ParseFunctionExpression`.
+fn Parser.parse_function_expression(mut p: Parser) -> v8.ast.NodeId {
+    p.consume(.Function)
+    let function_token_position = p.position()
+    p.parse_function_expression_rest(if p.check(.Mul) { .GeneratorFunction } else { .NormalFunction }, function_token_position)
+}
+
+/// `ParseAsyncFunctionLiteral`, after `async`.
+fn Parser.parse_async_function_literal(mut p: Parser) -> v8.ast.NodeId {
+    let pos = p.position()
+    p.consume(.Function)
+    p.parse_function_expression_rest(if p.check(.Mul) { .AsyncGeneratorFunction } else { .AsyncFunction }, pos)
+}
+
+fn Parser.parse_function_expression_rest(mut p: Parser, kind: v8.objects.FunctionKind, pos: i32) -> v8.ast.NodeId {
+    let name = v8.ast.kNoString
+    let is_strict_reserved = p.peek().is_strict_reserved_word()
+    let syntax_kind: v8.objects.FunctionSyntaxKind = .AnonymousExpression
+    if !p.preparsing && p.parsing_dynamic_function_declaration {
+        // `anonymous` is there for `toString` only and names nothing.
+        p.consume(.Identifier)
+    } else if p.peek_any_identifier() {
+        name = p.parse_identifier(kind)
+        syntax_kind = .NamedExpression
+    }
+    let result = p.parse_function_literal(name, p.scanner.location(), if is_strict_reserved { .FunctionNameIsStrictReserved } else { .FunctionNameValidityUnknown }, kind, pos, syntax_kind, p.language_mode(), false)
+    if result.is_none() { p.failure_expression() } else { result }
+}
+
+/// `ParseArrowFunctionLiteral`, from the arrow on.
+fn Parser.parse_arrow_function_literal(mut p: Parser, formals: FormalParameters, function_literal_id: i32, could_be_immediately_invoked: bool) -> v8.ast.NodeId {
+    if !p.has_checked_syntax() && p.scanner.has_line_terminator_before_next() {
+        // No line terminator may stand before the arrow.
+        p.report_unexpected_token_at(p.scanner.peek_location(), .Arrow)
+        return p.failure_expression()
+    }
+    let scope = formals.scope
+    let s = scope.ix()
+    let kind = p.ast.scopes[s].function_kind
+    let is_eager = could_be_immediately_invoked || p.has_compile_hint(p.ast.scopes[s].start_position) || p.default_should_eager_compile
+    let can_preparse = !p.preparsing && p.parse_lazily && !is_eager
+    // The parameters are parsed already, so that patterns in them cannot be done again at will.
+    let should_preparse = can_preparse && (formals.is_simple || p.ast.allows_lazy_parsing_without_unresolved_variables(p.current_scope(), p.outer_original_scope()))
+    let has_braces = true
+    let skipped = SkippedFunction {}
+    let body = v8.ast.kEmptyList
+    p.enter_function_state(scope)
+    defer p.leave_function_state()
+    p.consume(.Arrow)
+    if p.peek() == .LeftBrace && should_preparse {
+        if !formals.is_simple {
+            let _ = p.build_parameter_initialization_block(formals)
+            if p.has_error() { return p.failure_expression() }
+        }
+        if p.skip_function(function_literal_id, v8.ast.kNoString, kind, .AnonymousExpression, scope, mut skipped) {
+            p.validate_formal_parameters(p.language_mode(), formals, false)
+        } else {
+            return p.reparse_arrow_function_for_error(formals, kind)
+        }
+    } else {
+        has_braces = p.peek() == .LeftBrace
+        let builder: i32 = -1
+        let skippable = p.preparsing && has_braces && !is_eager && formals.is_simple && p.preparse_data_builder >= 0
+        if has_braces {
+            p.consume(.LeftBrace)
+            if skippable { builder = p.start_data_gathering(scope) }
+        }
+        let expressions = p.enter_function_parsing_scope()
+        let mode = p.parse_lazily
+        p.parse_lazily = p.allow_lazy
+        body = p.parse_function_body(v8.ast.kNoString, v8.ast.kNoSourcePosition, formals, kind, .AnonymousExpression, !has_braces)
+        if skippable {
+            p.set_skippable_function(builder, scope, 0, p.info_id - function_literal_id)
+            p.close_data_gathering(builder)
+        }
+        p.parse_lazily = mode
+        p.leave_function_parsing_scope(expressions)
+    }
+    p.ast.scopes[s].end_position = p.end_position()
+    let start_position = p.ast.scopes[s].start_position
+    if p.is_strict() { p.check_strict_octal_literal(start_position, p.end_position()) }
+    let state = p.function_state()
+    if is_eager { p.ast.scopes[s].should_eager_compile = true }
+    let result = p.new_function_literal(v8.ast.kEmptyString, scope, body, state.expected_property_count, formals.num_parameters(), formals.function_length, false,
+        .AnonymousExpression, start_position, has_braces, function_literal_id, skipped.produced_preparse_data)
+    let i = p.ast.function_index(result)
+    p.ast.functions[i].suspend_count = state.suspend_count
+    p.ast.functions[i].function_token_position = start_position
+    p.record_function_literal_range(result)
+    p.add_function_for_name_inference(result)
+    result
+}
+
+/// The preparser found an error that it cannot tell, and went back to the parameters of the arrow function.
+fn Parser.reparse_arrow_function_for_error(mut p: Parser, formals: FormalParameters, kind: v8.objects.FunctionKind) -> v8.ast.NodeId {
+    let outer = p.enter_block(p.ast.scopes[p.scope.ix()].outer)
+    defer p.leave_block(outer)
+    let expression = p.parse_conditional_expression()
+    if p.has_error() { return p.failure_expression() }
+    let info = p.next_arrow_function_info
+    let function_scope = info.scope
+    let start_position = p.ast.scopes[formals.scope.ix()].start_position
+    p.ast.scopes[function_scope.ix()].start_position = start_position
+    p.enter_function_state(function_scope)
+    defer p.leave_function_state()
+    let parameters = FormalParameters { scope: function_scope, strict_error: info.strict_parameter_error, is_simple: p.ast.has_simple_parameters(function_scope) }
+    p.declare_arrow_function_formal_parameters(mut parameters, expression, Location.new(start_position, p.end_position()))
+    p.next_arrow_function_info = NextArrowFunctionInfo {}
+    p.consume(.Arrow)
+    p.consume(.LeftBrace)
+    let expressions = p.enter_function_parsing_scope()
+    let _ = p.parse_function_body(v8.ast.kNoString, v8.ast.kNoSourcePosition, parameters, kind, .AnonymousExpression, false)
+    p.leave_function_parsing_scope(expressions)
+    assert p.has_error()
+    p.failure_expression()
+}
+
+// ---------------------------------------------------------------------------
+// Functions that are not in the source
+
+/// `DefaultConstructor`.
+fn Parser.default_constructor(mut p: Parser, name: v8.ast.StringId, call_super: bool, pos: i32) -> v8.ast.NodeId {
+    let scope = p.new_function_scope(if call_super { .DefaultDerivedConstructor } else { .DefaultBaseConstructor })
+    p.set_language_mode(scope, .Strict)
+    p.ast.scopes[scope.ix()].start_position = pos
+    p.ast.scopes[scope.ix()].end_position = pos
+    let body = v8.ast.kEmptyList
+    p.enter_function_state(scope)
+    if call_super {
+        // Like `super(...args)`, but without the iterator of `Array.prototype`.
+        let super_call_ref = p.new_super_call_reference(pos)
+        let call = p.ast.add(pos, .SuperCallForwardArgs { expression: super_call_ref })
+        let statement = p.ast.add(pos, .ReturnStatement { expression: call, kind: .Normal, end_position: v8.ast.kFunctionLiteralReturnPosition })
+        body = p.ast.add_list([statement.raw])
+    }
+    let expected_property_count = p.function_state().expected_property_count
+    p.leave_function_state()
+    if p.default_should_eager_compile { p.ast.scopes[scope.ix()].should_eager_compile = true }
+    let id = p.get_next_info_id()
+    p.new_function_literal(name, scope, body, expected_property_count, 0, 0, false, .AnonymousExpression, pos, true, id, -1)
+}
+
+/// `MakeAutoAccessorGetter` and `MakeAutoAccessorSetter`: the functions of `accessor x` read or write its storage.
+fn Parser.make_auto_accessor(mut p: Parser, is_getter: bool, name_proxy: v8.ast.NodeId, name: v8.ast.StringId, is_static: bool, pos: i32) -> v8.ast.NodeId {
+    let kind: v8.objects.FunctionKind = if is_getter {
+        if is_static { .StaticGetterFunction } else { .GetterFunction }
+    } else if is_static { .StaticSetterFunction } else { .SetterFunction }
+    let scope = p.new_function_scope(kind)
+    let s = scope.ix()
+    p.set_language_mode(scope, .Strict)
+    p.ast.scopes[s].start_position = pos
+    p.ast.scopes[s].end_position = pos
+    if !is_getter { let _ = p.ast.declare_parameter(scope, v8.ast.kEmptyString, .Temporary, false, v8.ast.kNoSourcePosition) }
+    p.enter_function_state(scope)
+    let statement = p.ast.add(pos, if is_getter { .AutoAccessorGetterBody { name_proxy } } else { .AutoAccessorSetterBody { name_proxy } })
+    p.leave_function_state()
+    // Lazy compilation would need a way to find the function again.
+    p.ast.scopes[s].force_eager_compilation = true
+    p.ast.scopes[s].should_eager_compile = true
+    let body = p.ast.add_list([statement.raw])
+    let id = p.get_next_info_id()
+    let function = p.new_function_literal(v8.ast.kNoString, scope, body, 0, if is_getter { 0 } else { 1 }, 0, false, .AccessorOrMethod, pos, true, id, -1)
+    let prefix = if name.is_none() { v8.ast.kNoString } else if is_getter { v8.ast.kGetSpaceString } else { v8.ast.kSetSpaceString }
+    p.set_function_name(function, name, prefix)
+    function
+}

@@ -1,0 +1,775 @@
+/// Port of V8 src/ast/scopes.cc: variable lookup, private names, scope analysis and slot allocation
+///
+/// Creating heap `ScopeInfo`s (`AllocateScopeInfos`) belongs to the stage that has a heap.
+namespace v8.ast
+
+/// Looks a name up in the scope info of a scope around the parsed source, and keeps what it finds in `cache`.
+fn Ast.lookup_in_scope_info(mut a: Ast, s: ScopeId, name: StringId, cache: ScopeId) -> VarId {
+    let info = a.scopes[s.ix()].scope_info.to_u64()
+    let location: v8.common.VariableLocation = .Context
+    let index: i32 = 0
+    let mode: v8.common.VariableMode = .Var
+    let needs_initialization = false
+    let maybe_assigned = false
+    let initializer_position = kNoSourcePosition
+    if a.scope_infos[info].context_local(name) is .Some(l) {
+        index = l.index
+        mode = l.mode
+        needs_initialization = l.needs_initialization
+        maybe_assigned = l.maybe_assigned
+        initializer_position = l.initializer_position
+    } else if a.scopes[s.ix()].is_module() && a.scope_infos[info].module_local(name) is .Some(m) {
+        location = .Module
+        index = m.cell_index
+        mode = m.mode
+        needs_initialization = m.needs_initialization
+        maybe_assigned = m.maybe_assigned
+        initializer_position = m.initializer_position
+    } else {
+        if a.scope_infos[info].function_name != name || a.scope_infos[info].function_context_slot_index < 0 { return kNoVar }
+        index = a.scope_infos[info].function_context_slot_index
+        let var = a.declare_function_var(s, name, cache)
+        a.allocate_to(var, .Context, index)
+        return a.scopes[cache.ix()].variables.lookup(name)
+    }
+    if a.scopes[s.ix()].is_class() && a.scope_infos[info].saved_class_variable_name == name {
+        let var = a.scopes[s.ix()].class_variable
+        a.scopes[cache.ix()].variables.add(name, var)
+        return var
+    }
+    let was_added = false
+    let var = a.map_declare(cache, s, name, mode, .Normal, needs_initialization, maybe_assigned, mut was_added)
+    a.allocate_to(var, location, index)
+    a.vars[var.ix()].initializer_position = initializer_position
+    var
+}
+
+pub fn Ast.lookup_in_scope_or_scope_info(mut a: Ast, s: ScopeId, name: StringId, cache: ScopeId) -> VarId {
+    let v = a.lookup_local(s, name)
+    if v.is_some() || a.scopes[s.ix()].scope_info < 0 { return v }
+    a.lookup_in_scope_info(s, name, cache)
+}
+
+/// Walks outwards to where the name is declared, `Scope::Lookup`. In V8 the kinds of scopes, parsed and
+/// deserialized, are a template parameter; here `deserialized` tells them apart. `outer_scope_end` ends the walk;
+/// if it is no script scope, a name that is not found gives `kNoVar`.
+///
+/// `access_position` becomes the place in the innermost function around the variable where the use counts to be.
+fn Ast.lookup(mut a: Ast, proxy: NodeId, name: StringId, start: ScopeId, outer_scope_end: ScopeId, deserialized: bool, track_access_position: bool, mut access_position: i32, cache_scope: ScopeId, move force_context_allocation: bool) -> VarId {
+    if deserialized {
+        let v = a.lookup_local(cache_scope, name)
+        if v.is_some() { return v }
+    }
+    let s = start
+    while true {
+        // Names can be found in every scope but `with`.
+        let v = if deserialized { a.lookup_in_scope_info(s, name, cache_scope) } else { a.lookup_local(s, name) }
+        if v.is_some() {
+            if !deserialized && force_context_allocation && !a.vars[v.ix()].is_dynamic() { a.force_context_allocation(v) }
+            return v
+        }
+        let outer = a.scopes[s.ix()].outer
+        if outer == outer_scope_end { break }
+        if track_access_position {
+            if a.scopes[s.ix()].is_hoisted_in_context {
+                access_position = a.scopes[outer.ix()].start_position
+            } else if a.scopes[s.ix()].is_eval() {
+                access_position = a.scopes[s.ix()].eval_position
+            }
+        }
+        if a.scopes[s.ix()].is_dynamic_scope {
+            if a.scopes[s.ix()].is_declaration_scope && a.scopes[s.ix()].sloppy_eval_can_extend_vars {
+                return a.lookup_sloppy_eval(proxy, name, s, outer_scope_end, track_access_position, mut access_position, cache_scope, force_context_allocation)
+            }
+            if a.scopes[s.ix()].is_with() {
+                return a.lookup_with(proxy, name, s, outer_scope_end, track_access_position, mut access_position, cache_scope, force_context_allocation)
+            }
+            // A debug-evaluate scope.
+            assert deserialized
+            return a.non_local(cache_scope, name, .Dynamic)
+        }
+        force_context_allocation = force_context_allocation || a.scopes[s.ix()].is_function()
+        s = outer
+        if !deserialized && track_access_position && a.scopes[s.ix()].scope_info >= 0 {
+            return a.lookup(proxy, name, s, outer_scope_end, true, true, mut access_position, s, false)
+        }
+    }
+    // The end of the chain. If it is not a script, this was a partial analysis.
+    if !deserialized && !a.scopes[s.ix()].is_script() { return kNoVar }
+    a.declare_dynamic_global(s, name, .Normal, if deserialized { cache_scope } else { s })
+}
+
+fn Ast.lookup_outside(mut a: Ast, proxy: NodeId, name: StringId, s: ScopeId, outer_scope_end: ScopeId, track_access_position: bool, mut access_position: i32, cache: ScopeId, force_context_allocation: bool) -> VarId {
+    let outer = a.scopes[s.ix()].outer
+    if track_access_position && a.scopes[outer.ix()].scope_info >= 0 {
+        return a.lookup(proxy, name, outer, outer_scope_end, true, true, mut access_position, cache, false)
+    }
+    a.lookup(proxy, name, outer, outer_scope_end, false, track_access_position, mut access_position, kNoScope, force_context_allocation)
+}
+
+fn Ast.lookup_with(mut a: Ast, proxy: NodeId, name: StringId, s: ScopeId, outer_scope_end: ScopeId, track_access_position: bool, mut access_position: i32, cache_scope: ScopeId, force_context_allocation: bool) -> VarId {
+    // V8 hands the scope outside of `with` in as the cache if there is none.
+    let cache = if cache_scope.is_none() { a.scopes[s.ix()].outer } else { cache_scope }
+    let v = a.lookup_outside(proxy, name, s, outer_scope_end, track_access_position, mut access_position, cache, force_context_allocation)
+    if v.is_none() { return v }
+    // The object may have a property of the name, so the variable must be found at run time.
+    if !a.vars[v.ix()].is_dynamic() && a.vars[v.ix()].is_unallocated() {
+        a.vars[v.ix()].is_used = true
+        a.force_context_allocation(v)
+        if a.has_flag(proxy, kNodeIsAssigned) { a.set_maybe_assigned(v) }
+    }
+    if cache_scope.is_some() { a.scopes[cache_scope.ix()].variables.remove(name) }
+    let target = if cache_scope.is_none() { s } else { cache_scope }
+    let dynamic = a.non_local(target, name, .Dynamic)
+    a.vars[dynamic.ix()].local_if_not_shadowed = v
+    dynamic
+}
+
+fn Ast.lookup_sloppy_eval(mut a: Ast, proxy: NodeId, name: StringId, s: ScopeId, outer_scope_end: ScopeId, track_access_position: bool, mut access_position: i32, cache_scope: ScopeId, force_context_allocation: bool) -> VarId {
+    // An eval in `s` can declare a variable of the name, so the lookup is dynamic, with what it finds outside as
+    // the likely answer.
+    let entry_cache = if cache_scope.is_none() { a.scopes[s.ix()].outer } else { cache_scope }
+    let v = a.lookup_outside(proxy, name, s, outer_scope_end, track_access_position, mut access_position, entry_cache, force_context_allocation)
+    if v.is_none() { return v }
+    let target = if cache_scope.is_none() { s } else { cache_scope }
+    // A property of the global object. V8 replaces the variable, then finds it dynamic.
+    if a.is_global_object_property(v) { return a.non_local(target, name, .DynamicGlobal) }
+    if a.vars[v.ix()].is_dynamic() { return v }
+    if cache_scope.is_some() { a.scopes[cache_scope.ix()].variables.remove(name) }
+    if a.is_repl_global(v) { return a.non_local(target, name, .DynamicGlobal) }
+    let dynamic = a.non_local(target, name, .DynamicLocal)
+    a.vars[dynamic.ix()].local_if_not_shadowed = v
+    dynamic
+}
+
+/// Looks up a private name's proxy at run time, for debug-evaluate.
+fn Ast.force_dynamic_lookup(mut a: Ast, s: ScopeId, proxy: NodeId) -> () {
+    let v = a.non_local(s, a.proxy_name(proxy), .Dynamic)
+    a.bind_to(proxy, v)
+}
+
+fn Ast.resolve_variable(mut a: Ast, s: ScopeId, proxy: NodeId) -> () {
+    let access_position = a.pos(proxy)
+    let name = a.proxy_name(proxy)
+    let v = kNoVar
+    if a.has_flag(proxy, kNodeIsHomeObject) {
+        // The home object scope may hold a variable of the name that `Lookup` from here would not find.
+        let h = a.home_object_scope(s)
+        if a.scopes[h.ix()].scope_info < 0 {
+            v = a.lookup(proxy, name, h, kNoScope, false, true, mut access_position, kNoScope, false)
+        } else {
+            v = a.lookup(proxy, name, h, kNoScope, true, true, mut access_position, h, false)
+        }
+    } else {
+        v = a.lookup(proxy, name, s, kNoScope, false, true, mut access_position, kNoScope, false)
+    }
+    a.resolve_to(s, proxy, v, access_position)
+}
+
+fn Ast.resolve_to(mut a: Ast, s: ScopeId, proxy: NodeId, v: VarId, access_position: i32) -> () {
+    let _ = a.update_needs_hole_check(v, proxy, s, access_position)
+    // The only assignment of `let x; ... x = value` counts as its initialization.
+    if a.try_record_single_assignment(s, proxy, v) { a.clear_flag(proxy, kNodeIsAssigned) }
+    a.bind_to(proxy, v)
+}
+
+fn Ast.set_needs_hole_check(mut a: Ast, v: VarId, proxy: NodeId, flag: u8) -> () {
+    a.set_flag(proxy, kNodeNeedsHoleCheck)
+    if a.scopes[a.vars[v.ix()].scope.ix()].from_scope_info() { a.vars[v.ix()].hole_check_state = .Force }
+    a.force_hole_initialization(v, flag)
+}
+
+/// Decides whether the use has to test the variable for the hole.
+fn Ast.update_needs_hole_check(mut a: Ast, v: VarId, proxy: NodeId, s: ScopeId, access_position: i32) -> bool {
+    let var = a.vars[v.ix()]
+    match var.hole_check_state {
+        .Skip => { return false }
+        .Force => {
+            let target = if var.mode == .DynamicLocal { var.local_if_not_shadowed } else { v }
+            a.set_needs_hole_check(target, proxy, kHasHoleCheckUseInDifferentClosureScope)
+            return true
+        }
+        .Uncached => {}
+    }
+    if var.mode == .DynamicLocal {
+        // Dynamically introduced variables never need a hole check, but the variable they may shadow can.
+        let target = var.local_if_not_shadowed
+        if a.is_outer_scope_up_to_closure_scope_of(a.vars[target.ix()].scope, var.scope) {
+            return a.update_needs_hole_check(target, proxy, s, access_position)
+        }
+        // The variable is in another closure, so the answer is the same for every use.
+        let needs_check = a.update_needs_hole_check(target, proxy, s, access_position)
+        a.vars[v.ix()].hole_check_state = if needs_check { .Force } else { .Skip }
+        return needs_check
+    }
+    if var.mode == .Dynamic {
+        if var.local_if_not_shadowed.is_some() {
+            // The runtime does the check, but the variable must still be set to the hole.
+            if a.update_needs_hole_check(var.local_if_not_shadowed, proxy, s, access_position) { a.clear_flag(proxy, kNodeNeedsHoleCheck) }
+        }
+        return false
+    }
+    if !var.needs_initialization { return false }
+    // Imports can be used before the module that exports them ran.
+    if var.location == .Module && !var.is_export() {
+        a.set_needs_hole_check(v, proxy, kHasHoleCheckUseInUnknownScope)
+        return true
+    }
+    let same_closure_scope = a.is_outer_scope_up_to_closure_scope_of(var.scope, s)
+    if var.initializer_position >= access_position {
+        a.set_needs_hole_check(v, proxy, if same_closure_scope { kHasHoleCheckUseInSameClosureScope } else { kHasHoleCheckUseInDifferentClosureScope })
+        return true
+    }
+    if !same_closure_scope {
+        // A scope info keeps the initializer position only up to a distance; beyond it the lazily compiled function
+        // could not tell, so both have to check.
+        if var.initializer_position - a.scopes[var.scope.ix()].start_position >= kMaxVariablePositionDistance {
+            a.set_needs_hole_check(v, proxy, kHasHoleCheckUseInDifferentClosureScope)
+            return true
+        }
+    }
+    if a.scopes[var.scope.ix()].from_scope_info() { a.vars[v.ix()].hole_check_state = .Skip }
+    false
+}
+
+/// `ScopeInfo::kMaxVariablePositionDistance`.
+pub const kMaxVariablePositionDistance: i32 = 0xFFFF
+
+fn Ast.try_record_single_assignment(mut a: Ast, s: ScopeId, proxy: NodeId, v: VarId) -> bool {
+    if !a.has_flag(proxy, kNodeSingleAssignmentCandidate) || !a.has_flag(proxy, kNodeIsAssigned) { return false }
+    if a.vars[v.ix()].single_assignment_state != .NotAssigned { return false }
+    let vs = a.vars[v.ix()].scope
+    if !a.scopes[vs.ix()].is_function() || !a.is_outer_scope_up_to_closure_scope_of(vs, s) { return false }
+    a.vars[v.ix()].single_assignment_state = .AssignedOnce
+    true
+}
+
+/// Remembers the variables that names led to within one scope.
+struct ScopeLookupCache {
+    names: [u32; 64]
+    vars: [u32; 64]
+    valid: u64 = 0
+}
+
+fn ScopeLookupCache.new() -> ScopeLookupCache { ScopeLookupCache { names: [0u32; 64], vars: [0u32; 64] } }
+fn ScopeLookupCache.get(c: ScopeLookupCache, name: StringId, mut v: VarId) -> bool {
+    let i = name.raw & 63
+    if (c.valid >> i) & 1 == 0 || c.names[i.to_u64()] != name.raw { return false }
+    v = VarId { raw: c.vars[i.to_u64()] }
+    true
+}
+fn ScopeLookupCache.put(mut c: ScopeLookupCache, name: StringId, v: VarId) -> () {
+    let i = name.raw & 63
+    c.names[i.to_u64()] = name.raw
+    c.vars[i.to_u64()] = v.raw
+    c.valid = c.valid | (1u64 << i)
+}
+
+/// For a function that was only preparsed: keeps the variables around it that it uses, in contexts.
+fn Ast.resolve_preparsed_variables(mut a: Ast, s: ScopeId, scope_end: ScopeId, mut cache: ScopeLookupCache) -> () {
+    let end = if a.scopes[scope_end.ix()].is_script() { scope_end } else { a.scopes[scope_end.ix()].outer }
+    let outer = a.scopes[s.ix()].outer
+    if outer == end { return }
+    cache.valid = 0
+    for i in 0..a.scopes[s.ix()].unresolved.len() {
+        let proxy = a.scopes[s.ix()].unresolved[i]
+        if a.has_flag(proxy, kNodeRemovedFromUnresolved) { continue }
+        let name = a.proxy_name(proxy)
+        let v = kNoVar
+        if !cache.get(name, mut v) {
+            let x = outer
+            while x != end {
+                let found = a.lookup_local(x, name)
+                if found.is_some() {
+                    a.vars[found.ix()].is_used = true
+                    if !a.vars[found.ix()].is_dynamic() {
+                        a.force_context_allocation(found)
+                        v = found
+                        break
+                    }
+                }
+                x = a.scopes[x.ix()].outer
+            }
+            cache.put(name, v)
+        }
+        if v.is_some() && a.has_flag(proxy, kNodeIsAssigned) { a.set_maybe_assigned(v) }
+    }
+}
+
+fn Ast.resolve_variables_recursively(mut a: Ast, s: ScopeId, end: ScopeId, mut cache: ScopeLookupCache) -> () {
+    let x = s
+    while x.is_some() {
+        let lazily = a.scopes[x.ix()].is_declaration_scope && a.scopes[x.ix()].was_lazily_parsed
+        if lazily {
+            if a.scopes[x.ix()].unresolved.len() != 0 { a.resolve_preparsed_variables(x, end, mut cache) }
+        } else {
+            for i in 0..a.scopes[x.ix()].unresolved.len() {
+                let proxy = a.scopes[x.ix()].unresolved[i]
+                if !a.has_flag(proxy, kNodeRemovedFromUnresolved) { a.resolve_variable(x, proxy) }
+            }
+        }
+        x = a.next_scope(s, x, !lazily)
+    }
+}
+
+/// A proxy that a preparsed function leaves behind for the scopes around it.
+@derive(Copy) pub struct FreeProxy {
+    pub name: StringId
+    pub pos: i32
+    pub flags: u32
+}
+
+/// Resolves what it can within a preparsed function, and returns the uses that lead out of it
+/// (`Scope::AnalyzePartially`). Everything in the function is still there after that.
+pub fn Ast.analyze_partially(mut a: Ast, s: ScopeId, maybe_in_arrowhead: bool) -> Vec<FreeProxy> {
+    let free: Vec<FreeProxy> = []
+    let end = a.scopes[s.ix()].outer
+    let end_is_script = a.scopes[end.ix()].is_script()
+    let cache = ScopeLookupCache.new()
+    let x = s
+    while x.is_some() {
+        // Functions within arrow function heads may have been preparsed already. What they left behind is looked up
+        // from the scope around them.
+        let lazily = a.scopes[x.ix()].is_declaration_scope && a.scopes[x.ix()].was_lazily_parsed
+        let from = if lazily { a.scopes[x.ix()].outer } else { x }
+        cache.valid = 0
+        for i in 0..a.scopes[x.ix()].unresolved.len() {
+            let proxy = a.scopes[x.ix()].unresolved[i]
+            if a.has_flag(proxy, kNodeRemovedFromUnresolved) { continue }
+            let name = a.proxy_name(proxy)
+            let v = kNoVar
+            if !cache.get(name, mut v) {
+                let position: i32 = 0
+                v = a.lookup(proxy, name, from, end, false, false, mut position, kNoScope, false)
+                if v.is_some() { a.vars[v.ix()].is_used = true }
+                cache.put(name, v)
+            }
+            if v.is_none() {
+                // Nothing to keep if only the script is around, unless this may be an arrow function's parameter.
+                if !end_is_script || maybe_in_arrowhead {
+                    free.push(FreeProxy { name, pos: a.pos(proxy), flags: a.nodes[proxy.ix()].flags & ~kNodeSingleAssignmentCandidate })
+                }
+            } else if a.has_flag(proxy, kNodeIsAssigned) && !a.try_record_single_assignment(x, proxy, v) {
+                a.set_maybe_assigned(v)
+            }
+        }
+        a.scopes[x.ix()].unresolved.clear()
+        x = a.next_scope(s, x, !lazily)
+    }
+    free
+}
+
+/// Empties a function scope after its function was preparsed. `aborted` means that it will be parsed right away.
+pub fn Ast.reset_after_preparsing(mut a: Ast, s: ScopeId, aborted: bool) -> () {
+    let i = s.ix()
+    a.scopes[i].params.clear()
+    a.scopes[i].num_parameters = 0
+    a.scopes[i].declarations.clear()
+    a.scopes[i].locals.clear()
+    a.scopes[i].inner = kNoScope
+    a.scopes[i].unresolved.clear()
+    a.scopes[i].sloppy_block_functions.clear()
+    a.scopes[i].this_function = kNoVar
+    a.scopes[i].generator_object = kNoVar
+    a.scopes[i].has_rest = false
+    a.scopes[i].has_using_declaration = false
+    a.scopes[i].has_await_using_declaration = false
+    a.scopes[i].function_var = kNoVar
+    a.scopes[i].variables.clear()
+    if aborted && !a.scopes[i].function_kind.is_arrow_function() {
+        a.scopes[i].has_simple_parameters = true
+        a.declare_default_function_variables(s)
+    }
+    a.scopes[i].was_lazily_parsed = !aborted
+}
+
+// ---------------------------------------------------------------------------
+// Private names
+
+/// The class scopes around a scope (`PrivateNameScopeIterator`).
+@derive(Copy) pub struct PrivateNameScopes {
+    pub current: ScopeId
+    start: ScopeId
+    skipped_any_scopes: bool = false
+}
+
+pub fn Ast.private_name_scopes(a: Ast, start: ScopeId) -> PrivateNameScopes {
+    let it = PrivateNameScopes { current: start, start }
+    if !a.scopes[start.ix()].is_class() || a.scopes[start.ix()].is_parsing_heritage { a.next_private_name_scope(mut it) }
+    it
+}
+
+pub fn PrivateNameScopes.done(it: PrivateNameScopes) -> bool { it.current.is_none() }
+
+pub fn Ast.next_private_name_scope(a: Ast, mut it: PrivateNameScopes) -> () {
+    let inner = it.current
+    let s = a.scopes[inner.ix()].outer
+    while s.is_some() {
+        if a.scopes[s.ix()].is_class() {
+            if !a.scopes[inner.ix()].private_name_lookup_skips_outer_class {
+                it.current = s
+                return
+            }
+            it.skipped_any_scopes = true
+        }
+        inner = s
+        s = a.scopes[s.ix()].outer
+    }
+    it.current = kNoScope
+}
+
+pub fn Ast.add_unresolved_private_name(mut a: Ast, it: PrivateNameScopes, proxy: NodeId) -> () {
+    // In a debug-evaluate scope there may be no class around.
+    if it.done() {
+        a.force_dynamic_lookup(it.start, proxy)
+        return
+    }
+    a.scopes[it.current.ix()].unresolved_private_names.push(proxy)
+    if it.skipped_any_scopes { a.record_needs_private_name_context_chain_recalc(a.closure_scope(it.start)) }
+}
+
+fn is_complementary_accessor_pair(x: v8.common.VariableMode, y: v8.common.VariableMode) -> bool {
+    (x == .PrivateGetterOnly && y == .PrivateSetterOnly) || (x == .PrivateSetterOnly && y == .PrivateGetterOnly)
+}
+
+pub fn Ast.declare_private_name(mut a: Ast, s: ScopeId, name: StringId, mode: v8.common.VariableMode, is_static: bool, mut was_added: bool) -> VarId {
+    let v = a.scopes[s.ix()].private_names.lookup(name)
+    was_added = v.is_none()
+    if was_added {
+        v = a.push_var(Variable { scope: s, name, mode, kind: .Normal, needs_initialization: true, is_static })
+        a.scopes[s.ix()].private_names.add(name, v)
+        a.scopes[s.ix()].locals.push(v)
+        if is_static && mode.is_private_method_or_accessor() { a.scopes[s.ix()].has_static_private_methods = true }
+    } else if is_complementary_accessor_pair(a.vars[v.ix()].mode, mode) && a.vars[v.ix()].is_static == is_static {
+        was_added = true
+        a.vars[v.ix()].mode = .PrivateGetterAndSetter
+    }
+    a.force_context_allocation(v)
+    v
+}
+
+fn Ast.lookup_private_name_in_scope_info(mut a: Ast, s: ScopeId, name: StringId) -> VarId {
+    let info = a.scopes[s.ix()].scope_info.to_u64()
+    if a.scope_infos[info].context_local(name) is .Some(l) {
+        let was_added = false
+        let v = a.declare_private_name(s, name, l.mode, l.is_static, mut was_added)
+        a.allocate_to(v, .Context, l.index)
+        return v
+    }
+    kNoVar
+}
+
+fn Ast.lookup_private_name(mut a: Ast, s: ScopeId, name: StringId) -> VarId {
+    let it = a.private_name_scopes(s)
+    while !it.done() {
+        let c = it.current
+        let v = a.scopes[c.ix()].private_names.lookup(name)
+        if v.is_none() && a.scopes[c.ix()].scope_info >= 0 { v = a.lookup_private_name_in_scope_info(c, name) }
+        if v.is_some() { return v }
+        a.next_private_name_scope(mut it)
+    }
+    kNoVar
+}
+
+/// Resolves the private names that are left at the end. Returns the first one that no class declares.
+fn Ast.resolve_private_names(mut a: Ast, s: ScopeId) -> NodeId {
+    for i in 0..a.scopes[s.ix()].unresolved_private_names.len() {
+        let proxy = a.scopes[s.ix()].unresolved_private_names[i]
+        let v = a.lookup_private_name(s, a.proxy_name(proxy))
+        if v.is_none() { return proxy }
+        a.bind_to(proxy, v)
+    }
+    a.scopes[s.ix()].unresolved_private_names.clear()
+    kNoNode
+}
+
+/// At the end of a class: resolves the private names used in it and hands the rest to the class around it. Returns
+/// a name that can not be resolved because there is none.
+pub fn Ast.resolve_private_names_partially(mut a: Ast, s: ScopeId) -> NodeId {
+    let i = s.ix()
+    if a.scopes[i].unresolved_private_names.len() == 0 { return kNoNode }
+    let it = a.private_name_scopes(s)
+    a.next_private_name_scope(mut it)
+    let has_private_names = a.scopes[i].private_names.occupancy() > 0
+    if !has_private_names && it.done() { return a.scopes[i].unresolved_private_names[0] }
+    let names: Vec<NodeId> = []
+    for p in a.scopes[i].unresolved_private_names { names.push(p) }
+    a.scopes[i].unresolved_private_names.clear()
+    for proxy in names {
+        let v = a.scopes[i].private_names.lookup(a.proxy_name(proxy))
+        if v.is_some() {
+            a.bind_to(proxy, v)
+            if a.vars[v.ix()].is_static && a.vars[v.ix()].mode.is_private_method_or_accessor() {
+                a.scopes[i].has_explicit_static_private_methods_access = true
+            }
+        } else {
+            if it.done() { return proxy }
+            a.add_unresolved_private_name(it, proxy)
+        }
+    }
+    kNoNode
+}
+
+pub fn Ast.declare_brand_variable(mut a: Ast, s: ScopeId, is_static: bool, class_token_pos: i32) -> VarId {
+    let was_added = false
+    let v = a.declare(s, kDotBrandString, .Const, .Normal, true, false, mut was_added)
+    a.vars[v.ix()].is_static = is_static
+    a.force_context_allocation(v)
+    a.vars[v.ix()].is_used = true
+    a.scopes[s.ix()].brand = v
+    a.vars[v.ix()].initializer_position = class_token_pos
+    v
+}
+
+pub fn Ast.declare_class_variable(mut a: Ast, s: ScopeId, name: StringId, class_token_pos: i32) -> VarId {
+    let was_added = false
+    // `.` for anonymous classes.
+    let v = a.declare(s, if name.is_none() || name.is_empty() { StringId { raw: '.' } } else { name }, .Const, .Normal, true, false, mut was_added)
+    a.scopes[s.ix()].class_variable = v
+    a.vars[v.ix()].initializer_position = class_token_pos
+    v
+}
+
+// ---------------------------------------------------------------------------
+// Analysis
+
+/// `DeclarationScope::Analyze` for the scope of the parsed function: resolves variables and allocates slots.
+/// Returns a private name that no class declares, which is an early error, or `kNoNode`.
+///
+/// Preparse data, if there is any, has to be restored between the two steps that V8 takes: call
+/// [[Ast.prepare_analysis]] first, then restore, then this.
+pub fn Ast.analyze(mut a: Ast, s: ScopeId) -> NodeId {
+    if a.scopes[s.ix()].is_module() { a.allocate_module_variables(s) }
+    let it = a.private_name_scopes(s)
+    if !it.done() {
+        let failed = a.resolve_private_names(it.current)
+        if failed.is_some() { return failed }
+    }
+    let cache = ScopeLookupCache.new()
+    a.resolve_variables_recursively(s, s, mut cache)
+    // Functions that were only preparsed get no slots.
+    if !a.scopes[s.ix()].was_lazily_parsed {
+        a.allocate_variables_recursively(s)
+        if a.scopes[s.ix()].needs_private_name_context_chain_recalc { a.recalc_private_name_context_chain(s) }
+    }
+    a.rewrite_repl_global_variables(s)
+    kNoNode
+}
+
+/// What `Analyze` does before it looks at preparse data.
+pub fn Ast.prepare_analysis(mut a: Ast, s: ScopeId) -> () {
+    if a.scopes[s.ix()].is_eval() && a.scopes[s.ix()].is_sloppy() {
+        // Evals hoist only here, because the scopes around them have to be complete.
+        a.hoist_sloppy_block_functions(s)
+        a.remove_dynamic(s)
+    }
+    // The outermost function is always compiled.
+    a.scopes[s.ix()].should_eager_compile = !a.scopes[s.ix()].was_lazily_parsed
+}
+
+/// The `var`s of a sloppy eval go to a scope around it; without this, lookups would end at their place holders.
+fn Ast.remove_dynamic(mut a: Ast, s: ScopeId) -> () {
+    let dynamic: Vec<StringId> = []
+    for raw in a.scopes[s.ix()].variables.ids { if a.vars[raw.to_u64()].is_dynamic() { dynamic.push(a.vars[raw.to_u64()].name) } }
+    for name in dynamic { a.scopes[s.ix()].variables.remove(name) }
+}
+
+fn Ast.rewrite_repl_global_variables(mut a: Ast, s: ScopeId) -> () {
+    if !a.scopes[a.script_scope(s).ix()].is_repl_mode() { return }
+    let x = s
+    while x.is_some() {
+        for i in 0..a.scopes[x.ix()].variables.ids.len() {
+            let v = VarId { raw: a.scopes[x.ix()].variables.ids[i] }
+            if a.scopes[a.vars[v.ix()].scope.ix()].is_repl_mode() { a.rewrite_location_for_repl(v) }
+        }
+        x = a.scopes[x.ix()].outer
+    }
+}
+
+fn Ast.mark_maybe_assigned_if_eval(mut a: Ast, s: ScopeId, v: VarId) -> () {
+    if a.vars[v.ix()].name.is_empty() || !a.scopes[s.ix()].inner_scope_calls_eval { return }
+    a.vars[v.ix()].is_used = true
+    if !a.vars[v.ix()].is_this() { a.set_maybe_assigned(v) }
+}
+
+fn Ast.must_allocate(a: Ast, v: VarId) -> bool {
+    assert !a.vars[v.ix()].force_context_allocation || a.vars[v.ix()].is_used
+    // Global variables do not need to be allocated.
+    !a.is_global_object_property(v) && a.vars[v.ix()].is_used
+}
+
+/// Whether the variable can outlive its stack frame or is visible to code that is not known.
+pub fn Ast.must_allocate_in_context(a: Ast, s: ScopeId, v: VarId) -> bool {
+    let mode = a.vars[v.ix()].mode
+    if mode == .Temporary { return false }
+    let x = a.scopes[s.ix()]
+    if x.is_catch() { return true }
+    if (x.is_script() || x.is_eval()) && mode.is_lexical() { return true }
+    a.vars[v.ix()].force_context_allocation || x.inner_scope_calls_eval
+}
+
+fn Ast.allocate_stack_slot(mut a: Ast, s: ScopeId, v: VarId) -> () {
+    let x = s
+    while a.scopes[x.ix()].is_block() { x = a.declaration_scope(a.scopes[x.ix()].outer) }
+    a.allocate_to(v, .Local, a.scopes[x.ix()].num_stack_slots)
+    a.scopes[x.ix()].num_stack_slots += 1
+}
+
+fn Ast.allocate_heap_slot(mut a: Ast, s: ScopeId, v: VarId) -> () {
+    a.allocate_to(v, .Context, a.scopes[s.ix()].context_header_length() + a.scopes[s.ix()].num_heap_slots)
+    a.scopes[s.ix()].num_heap_slots += 1
+}
+
+fn Ast.allocate_parameter(mut a: Ast, s: ScopeId, v: VarId, index: i32) -> () {
+    a.mark_maybe_assigned_if_eval(s, v)
+    let in_context = a.scopes[s.ix()].force_context_allocation_for_parameters || a.must_allocate_in_context(s, v)
+    if !a.vars[v.ix()].is_unallocated() { return }
+    if in_context { a.allocate_heap_slot(s, v) } else { a.allocate_to(v, .Parameter, index) }
+}
+
+fn Ast.allocate_parameter_locals(mut a: Ast, s: ScopeId) -> () {
+    let i = s.ix()
+    let has_mapped_arguments = false
+    let arguments = a.scopes[i].arguments
+    if arguments.is_some() {
+        a.mark_maybe_assigned_if_eval(s, arguments)
+        if a.must_allocate(arguments) {
+            has_mapped_arguments = a.scopes[i].arguments_type() == .Mapped
+        } else {
+            // Not used after all.
+            a.scopes[i].arguments = kNoVar
+        }
+    }
+    // The last parameter of a name wins, so go backwards.
+    for k in 0..a.scopes[i].num_parameters.to_u64() {
+        let index = a.scopes[i].num_parameters.to_u64() - 1 - k
+        let v = a.scopes[i].params[index]
+        if a.scopes[i].arguments.is_some() {
+            a.vars[v.ix()].is_used = true
+            if has_mapped_arguments {
+                a.set_maybe_assigned(v)
+                a.force_context_allocation(v)
+            }
+        }
+        a.allocate_parameter(s, v, index.to_i32())
+    }
+    // Mapped arguments cannot deal with context cells.
+    if has_mapped_arguments { a.scopes[i].has_context_cells = false }
+}
+
+fn Ast.allocate_non_parameter_local(mut a: Ast, s: ScopeId, v: VarId) -> () {
+    if !a.vars[v.ix()].is_unallocated() { return }
+    a.mark_maybe_assigned_if_eval(s, v)
+    if !a.must_allocate(v) { return }
+    if a.must_allocate_in_context(s, v) { a.allocate_heap_slot(s, v) } else { a.allocate_stack_slot(s, v) }
+}
+
+fn Ast.allocate_locals(mut a: Ast, s: ScopeId) -> () {
+    let i = s.ix()
+    let n = a.scopes[i].locals.len()
+    if a.scopes[i].is_declaration_scope && a.scopes[i].is_arrow() {
+        // The arrow function's temporaries may have been declared before its parameters were known, so that
+        // preparser and parser would disagree on the order: locals first.
+        for k in 0..n { if a.vars[a.scopes[i].locals[k].ix()].mode != .Temporary { a.allocate_non_parameter_local(s, a.scopes[i].locals[k]) } }
+        for k in 0..n { if a.vars[a.scopes[i].locals[k].ix()].mode == .Temporary { a.allocate_non_parameter_local(s, a.scopes[i].locals[k]) } }
+    } else {
+        for k in 0..n { a.allocate_non_parameter_local(s, a.scopes[i].locals[k]) }
+    }
+    if !a.scopes[i].is_declaration_scope { return }
+    // The function's own name last, so that it is at the end of the context.
+    let f = a.scopes[i].function_var
+    if f.is_some() {
+        a.mark_maybe_assigned_if_eval(s, f)
+        if a.must_allocate(f) { a.allocate_non_parameter_local(s, f) } else { a.scopes[i].function_var = kNoVar }
+    }
+    let t = a.scopes[i].new_target
+    if t.is_some() {
+        a.mark_maybe_assigned_if_eval(s, t)
+        if !a.must_allocate(t) { a.scopes[i].new_target = kNoVar }
+    }
+    let u = a.scopes[i].this_function
+    if u.is_some() {
+        a.mark_maybe_assigned_if_eval(s, u)
+        if !a.must_allocate(u) { a.scopes[i].this_function = kNoVar }
+    }
+}
+
+fn Ast.allocate_module_variables(mut a: Ast, s: ScopeId) -> () {
+    let m = a.scopes[s.ix()].module.to_u64()
+    for i in 0..a.modules[m].regular_imports.len() {
+        let e = a.modules[m].entries[a.modules[m].regular_imports[i].to_u64()]
+        a.allocate_to(a.lookup_local(s, e.local_name), .Module, e.cell_index)
+    }
+    for i in 0..a.modules[m].regular_exports.len() {
+        let e = a.modules[m].entries[a.modules[m].regular_exports[i].to_u64()]
+        a.allocate_to(a.lookup_local(s, e.local_name), .Module, e.cell_index)
+    }
+}
+
+/// `ContextLocalCount`: the context slots besides the header and the function's own name.
+pub fn Ast.context_local_count(a: Ast, s: ScopeId) -> i32 {
+    let x = a.scopes[s.ix()]
+    if x.num_heap_slots == 0 { return 0 }
+    let f = if x.is_function() { x.function_var } else { kNoVar }
+    x.num_heap_slots - x.context_header_length() - (if f.is_some() && a.vars[f.ix()].is_context_slot() { 1 } else { 0 })
+}
+
+fn Ast.allocate_variables_recursively(mut a: Ast, root: ScopeId) -> () {
+    let s = root
+    while s.is_some() {
+        let i = s.ix()
+        // Preparsed functions get their slots when they are parsed in full.
+        if a.scopes[i].is_declaration_scope && a.scopes[i].was_lazily_parsed {
+            s = a.next_scope(root, s, false)
+            continue
+        }
+        if a.scopes[i].is_declaration_scope {
+            if a.scopes[i].has_this_declaration { a.allocate_parameter(s, a.scopes[i].receiver, -1) }
+            if a.scopes[i].is_function() { a.allocate_parameter_locals(s) }
+        }
+        a.allocate_locals(s)
+        // A context is needed if something is in it, for `with`, for evals that add variables, and where strict
+        // code begins without a function, because the language mode is in the scope info.
+        let force_for_language_mode = !a.scopes[i].is_function() && !a.scopes[i].is_script()
+            && a.scopes[i].language_mode > a.scopes[a.scopes[i].outer.ix()].language_mode
+        if a.scopes[i].num_heap_slots > 0 || a.scopes[i].has_context_extension_slot() || force_for_language_mode {
+            a.scopes[i].num_heap_slots += a.scopes[i].context_header_length()
+        }
+        if a.scopes[i].is_function() && a.context_local_count(s) > a.flags.function_context_cells_max_size { a.scopes[i].has_context_cells = false }
+        s = a.next_scope(root, s, true)
+    }
+}
+
+/// What `AllocateScopeInfosRecursively` changes in the scopes: a function in a scope that has no context cannot see
+/// from its scope infos that the scope belongs to a hoisted function, so it is told.
+pub fn Ast.pass_on_hoisting(mut a: Ast, root: ScopeId) -> () {
+    let s = root
+    while s.is_some() {
+        let i = s.ix()
+        let descend = s == root || !a.scopes[i].is_function() || a.scopes[i].should_eager_compile_now()
+        if descend && !a.scopes[i].needs_context() {
+            let inner = a.scopes[i].inner
+            while inner.is_some() {
+                a.scopes[inner.ix()].is_hoisted_in_context = a.scopes[i].is_hoisted_in_context
+                inner = a.scopes[inner.ix()].sibling
+            }
+        }
+        s = a.next_scope(root, s, descend)
+    }
+}
+
+fn Ast.recalc_private_name_context_chain(mut a: Ast, root: ScopeId) -> () {
+    let s = root
+    while s.is_some() {
+        let i = s.ix()
+        let outer = a.scopes[i].outer
+        let descend = true
+        if outer.is_some() {
+            if !a.scopes[outer.ix()].needs_context() {
+                a.scopes[i].private_name_lookup_skips_outer_class = a.scopes[outer.ix()].private_name_lookup_skips_outer_class
+            }
+            descend = !a.scopes[i].is_function() || a.scopes[i].should_eager_compile_now()
+        }
+        s = a.next_scope(root, s, descend)
+    }
+}

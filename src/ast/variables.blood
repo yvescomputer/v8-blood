@@ -1,0 +1,240 @@
+/// Port of V8 src/ast/variables.h, src/ast/variables.cc
+namespace v8.ast
+
+/// Whether a use needs to test for the hole, where that is the same for all uses.
+@derive(Copy, Eq) @repr(u8) pub enum HoleCheckState { Uncached, Force, Skip }
+
+/// `Variable::SingleAssignmentState`.
+@derive(Copy, Eq) @repr(u8) pub enum SingleAssignmentState { Ineligible, NotAssigned, AssignedOnce }
+
+/// Bits of `force_hole_initialization`.
+pub const kHasHoleCheckUseInDifferentClosureScope: u8 = 1
+pub const kHasHoleCheckUseInSameClosureScope: u8 = 2
+pub const kHasHoleCheckUseInUnknownScope: u8 = 3
+
+/// The bits of a bitmap that tells which variables were checked for the hole already.
+pub const kHoleCheckBitmapBits: u32 = 64
+
+/// A declared variable.
+@derive(Copy) pub struct Variable {
+    /// `kNoScope` once the scope is gone.
+    pub scope: ScopeId
+    pub name: StringId
+    /// For dynamic variables, the local one that counts if no eval shadows it.
+    pub local_if_not_shadowed: VarId = VarId { raw: 0xFFFFFFFF }
+    /// The slot, by `location`.
+    pub index: i32 = -1
+    pub initializer_position: i32 = -1
+    pub mode: v8.common.VariableMode
+    pub kind: v8.common.VariableKind
+    pub location: v8.common.VariableLocation = .Unallocated
+    pub needs_initialization: bool
+    pub maybe_assigned: bool = false
+    pub is_used: bool = false
+    pub force_context_allocation: bool = false
+    pub is_static: bool = false
+    pub force_hole_initialization: u8 = 0
+    pub hole_check_state: HoleCheckState = .Uncached
+    /// 0: not in the bitmap.
+    pub hole_check_bitmap_index: u8 = 0
+    pub single_assignment_state: SingleAssignmentState = .Ineligible
+}
+
+@inline pub fn Ast.variable(a: Ast, v: VarId) -> view Variable from { a } { a.vars[v.ix()] }
+
+@inline pub fn Variable.is_unallocated(v: Variable) -> bool { v.location == .Unallocated }
+@inline pub fn Variable.is_parameter_location(v: Variable) -> bool { v.location == .Parameter }
+@inline pub fn Variable.is_stack_local(v: Variable) -> bool { v.location == .Local }
+@inline pub fn Variable.is_stack_allocated(v: Variable) -> bool { v.location == .Parameter || v.location == .Local }
+@inline pub fn Variable.is_context_slot(v: Variable) -> bool { v.location == .Context }
+@inline pub fn Variable.is_lookup_slot(v: Variable) -> bool { v.location == .Lookup }
+@inline pub fn Variable.is_dynamic(v: Variable) -> bool { v.mode.is_dynamic() }
+@inline pub fn Variable.is_this(v: Variable) -> bool { v.kind == .This }
+@inline pub fn Variable.is_parameter(v: Variable) -> bool { v.kind == .Parameter }
+@inline pub fn Variable.is_sloppy_function_name(v: Variable) -> bool { v.kind == .SloppyFunctionName }
+@inline pub fn Variable.is_sloppy_block_function(v: Variable) -> bool { v.kind == .SloppyBlockFunction }
+@inline pub fn Variable.requires_brand_check(v: Variable) -> bool { v.mode.is_private_method_or_accessor() }
+/// For parameters: whether this is the receiver.
+@inline pub fn Variable.is_receiver(v: Variable) -> bool { v.index == -1 }
+/// For module variables.
+@inline pub fn Variable.is_export(v: Variable) -> bool { v.index > 0 }
+
+/// Where the variable is, in words.
+pub fn Variable.place(v: Variable) -> str {
+    match v.location {
+        .Unallocated => "unallocated"
+        .Parameter => "parameter[${v.index}]"
+        .Local => "local[${v.index}]"
+        .Context => "context[${v.index}]"
+        .Lookup => "lookup"
+        .Module => "module"
+        .ReplGlobal => "repl global[${v.index}]"
+    }
+}
+
+/// Whether a new binding of this mode starts out holding the hole (`DefaultInitializationFlag`).
+@inline pub fn default_needs_initialization(mode: v8.common.VariableMode) -> bool { mode != .Var }
+
+/// Whether the binding must be set to the hole when its scope is entered.
+pub fn Variable.binding_needs_init(v: Variable) -> bool {
+    if v.force_hole_initialization != 0 { return true }
+    if v.is_stack_allocated() { return false }
+    v.needs_initialization
+}
+
+pub fn Variable.throw_on_const_assignment(v: Variable, language_mode: v8.common.LanguageMode) -> bool {
+    v.kind != .SloppyFunctionName || language_mode == .Strict
+}
+
+pub fn Variable.has_remembered_hole_check(v: Variable, bitmap: u64) -> bool { (bitmap >> v.hole_check_bitmap_index.to_u32()) & 1 != 0 }
+
+/// Notes in `bitmap` that the variable was checked for the hole. `list` holds the variables that have a bit.
+pub fn Ast.remember_hole_check_in_bitmap(mut a: Ast, v: VarId, mut bitmap: u64, mut list: Vec<VarId>) -> () {
+    let index = a.vars[v.ix()].hole_check_bitmap_index
+    if index == 0 {
+        if list.len() + 1 == kHoleCheckBitmapBits.to_u64() { return }
+        index = (list.len() + 1).to_u8()
+        a.vars[v.ix()].hole_check_bitmap_index = index
+        list.push(v)
+    }
+    bitmap = bitmap | (1u64 << index.to_u32())
+}
+
+pub fn Ast.is_global_object_property(a: Ast, v: VarId) -> bool {
+    let var = a.vars[v.ix()]
+    (var.mode.is_dynamic() || var.mode == .Var) && var.scope.is_some() && a.is_script_scope(var.scope)
+}
+
+pub fn Ast.is_repl_global(a: Ast, v: VarId) -> bool {
+    let var = a.vars[v.ix()]
+    a.scopes[var.scope.ix()].scope_type == .ReplMode && var.mode.is_lexical()
+}
+
+/// Notes an assignment (`SetMaybeAssigned`). Immutable bindings and private names stay as they are.
+pub fn Ast.set_maybe_assigned(mut a: Ast, v: VarId) -> () {
+    if a.vars[v.ix()].mode.is_immutable_lexical() { return }
+    if a.strings.is_private_name(a.vars[v.ix()].name) { return }
+    let local = a.vars[v.ix()].local_if_not_shadowed
+    if local.is_some() && !a.vars[v.ix()].maybe_assigned { a.set_maybe_assigned(local) }
+    a.vars[v.ix()].maybe_assigned = true
+}
+
+pub fn Ast.force_context_allocation(mut a: Ast, v: VarId) -> () { a.vars[v.ix()].force_context_allocation = true }
+
+pub fn Ast.force_hole_initialization(mut a: Ast, v: VarId, flag: u8) -> () {
+    a.vars[v.ix()].force_hole_initialization = a.vars[v.ix()].force_hole_initialization | flag
+}
+
+pub fn Ast.set_is_declared_without_initializer(mut a: Ast, v: VarId) -> () {
+    if a.vars[v.ix()].single_assignment_state == .Ineligible { a.vars[v.ix()].single_assignment_state = .NotAssigned }
+}
+
+pub fn Ast.allocate_to(mut a: Ast, v: VarId, location: v8.common.VariableLocation, index: i32) -> () {
+    let old = a.vars[v.ix()]
+    assert old.location == .Unallocated || (old.location == location && old.index == index)
+    a.vars[v.ix()].location = location
+    a.vars[v.ix()].index = index
+}
+
+/// Parameters of a function with destructuring, defaults or a rest parameter behave like `let` bindings.
+pub fn Ast.make_parameter_non_simple(mut a: Ast, v: VarId) -> () {
+    a.vars[v.ix()].mode = .Let
+    a.vars[v.ix()].needs_initialization = true
+    a.vars[v.ix()].is_used = true
+}
+
+fn Ast.rewrite_location_for_repl(mut a: Ast, v: VarId) -> () {
+    if a.vars[v.ix()].mode.is_lexical() { a.vars[v.ix()].location = .ReplGlobal }
+}
+
+/// The variables of a scope by name (`VariableMap`), in the order they were declared.
+pub struct VariableMap {
+    pub names: Vec<u32> = []
+    pub ids: Vec<u32> = []
+    /// Two bits per name: a cheap way to see that a name is not here.
+    filter: u64 = 0
+    /// Open addressing over the entries (index + 1), once there are more than eight.
+    index: Vec<u32> = []
+}
+
+@inline fn name_filter(name: StringId) -> u64 { (1u64 << (name.raw & 63)) | (1u64 << ((name.raw >> 6) & 63)) }
+@inline @overflow(wrap) fn name_hash(name: u32) -> u64 { ((name * 0x9E3779B1) >> 7).to_u64() }
+
+pub fn VariableMap.occupancy(m: VariableMap) -> u64 { m.ids.len() }
+
+@inline pub fn VariableMap.lookup(m: VariableMap, name: StringId) -> VarId {
+    let f = name_filter(name)
+    if m.filter & f != f { return kNoVar }
+    m.lookup_without_filter(name)
+}
+
+fn VariableMap.lookup_without_filter(m: VariableMap, name: StringId) -> VarId {
+    if m.index.len() == 0 {
+        for i in 0..m.names.len() { if m.names[i] == name.raw { return VarId { raw: m.ids[i] } } }
+        return kNoVar
+    }
+    let mask = m.index.len() - 1
+    let i = name_hash(name.raw) & mask
+    while m.index[i] != 0 {
+        let e = (m.index[i] - 1).to_u64()
+        if m.names[e] == name.raw { return VarId { raw: m.ids[e] } }
+        i = (i + 1) & mask
+    }
+    kNoVar
+}
+
+/// Adds the variable, or puts it in the place of the one that has the name.
+pub fn VariableMap.add(mut m: VariableMap, name: StringId, var: VarId) -> () {
+    for i in 0..(if m.lookup(name).is_none() { 0 } else { m.names.len() }) {
+        if m.names[i] == name.raw {
+            m.ids[i] = var.raw
+            return
+        }
+    }
+    m.names.push(name.raw)
+    m.ids.push(var.raw)
+    m.filter = m.filter | name_filter(name)
+    if m.names.len() * 2 > m.index.len() && m.names.len() > 8 {
+        m.rebuild_index()
+    } else if m.index.len() != 0 {
+        m.index_entry(m.names.len() - 1)
+    }
+}
+
+fn VariableMap.index_entry(mut m: VariableMap, e: u64) -> () {
+    let mask = m.index.len() - 1
+    let i = name_hash(m.names[e]) & mask
+    while m.index[i] != 0 { i = (i + 1) & mask }
+    m.index[i] = e.to_u32() + 1
+}
+
+fn VariableMap.rebuild_index(mut m: VariableMap) -> () {
+    m.index.clear()
+    if m.names.len() <= 8 { return }
+    let size: u64 = 32
+    while size < m.names.len() * 4 { size = size * 2 }
+    for _ in 0..size { m.index.push(0) }
+    for e in 0..m.names.len() { m.index_entry(e) }
+}
+
+pub fn VariableMap.remove(mut m: VariableMap, name: StringId) -> () {
+    for i in 0..m.names.len() {
+        if m.names[i] == name.raw {
+            for k in i + 1..m.names.len() {
+                m.names[k - 1] = m.names[k]
+                m.ids[k - 1] = m.ids[k]
+            }
+            m.names.truncate(m.names.len() - 1)
+            m.ids.truncate(m.names.len())
+            m.rebuild_index()
+            return
+        }
+    }
+}
+
+pub fn VariableMap.clear(mut m: VariableMap) -> () {
+    m.names.clear()
+    m.ids.clear()
+    m.index.clear()
+    m.filter = 0
+}

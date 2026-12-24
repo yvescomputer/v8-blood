@@ -1,0 +1,179 @@
+/// Port of V8 test/unittests/parser/scanner-streams-unittest.cc
+namespace v8.parsing
+
+fn unicode_utf8() -> Vec<u8> { b"abc\xc3\xa4\xe2\xa8\xa0\xf0\x9f\x92\xa9def".to_vec() }
+fn unicode_ucs2() -> Vec<u16> { [97, 98, 99, 228, 10784, 55357, 56489, 100, 101, 102] }
+
+fn one_byte_chunks(parts: Vec<Vec<u8>>) -> Vec<SourceChunk> {
+    let v: Vec<SourceChunk> = []
+    for p in parts { v.push(SourceChunk.One { data: p.clone() }) }
+    v
+}
+
+fn utf8_stream(parts: Vec<Vec<u8>>) -> CharStream { CharStream.of_chunks(one_byte_chunks(parts), .Utf8) }
+
+fn expect_unicode(mut s: CharStream) -> () {
+    for c in unicode_ucs2() { assert s.advance() == c.to_u32() }
+    assert s.advance() == kEndOfInput
+}
+
+test "Utf8StreamAsciiOnly and MaxNonSurrogateCharCode" {
+    let s = utf8_stream([b"abc".to_vec(), b"def".to_vec(), b"ghi".to_vec()])
+    for c in b"abcdefghi" { assert s.advance() == c.to_u32() }
+    assert s.advance() == kEndOfInput
+    let t = utf8_stream([b"\xef\xbf\xbf\xef\xbf\xbf".to_vec()])
+    assert t.advance() == 0xFFFF
+    assert t.advance() == 0xFFFF
+    assert t.advance() == kEndOfInput
+}
+
+test "Utf8StreamBOM" {
+    let data = b"\xef\xbb\xbf".to_vec()
+    for c in unicode_utf8() { data.push(c) }
+    let s = utf8_stream([data])
+    expect_unicode(mut s)
+    s.seek(0)
+    assert s.advance() == 97
+    s.seek(5)
+    assert s.advance() == 55357
+    while s.advance() != kEndOfInput {}
+    s.seek(5)
+    assert s.advance() == 55357
+}
+
+test "Utf8SplitBOM" {
+    let data = b"\xbf".to_vec()
+    for c in unicode_utf8() { data.push(c) }
+    let s = utf8_stream([b"\xef\xbb".to_vec(), data.clone()])
+    expect_unicode(mut s)
+    let t = utf8_stream([b"\xef".to_vec(), b"\xbb".to_vec(), data])
+    expect_unicode(mut t)
+    let u = utf8_stream([b"\xef\xbb".to_vec(), b"\xbf\xef\xbb".to_vec(), b"\xbf".to_vec()])
+    assert u.advance() == 0xFEFF
+    assert u.advance() == kEndOfInput
+}
+
+test "Utf8AdvanceUntil and chunk boundaries" {
+    let text = unicode_utf8()
+    let n = text.len()
+    for i in 1..n {
+        let s = utf8_stream([text[0..i].to_vec(), text[i..n].to_vec()])
+        expect_unicode(mut s)
+        let t = utf8_stream([text[0..i].to_vec(), text[i..n].to_vec(), b"\nx".to_vec()])
+        assert t.advance_until { c => v8.strings.is_line_terminator(c) } == '\n'
+        assert t.advance() == 'x'
+        if i < n - 1 {
+            let u = utf8_stream([text[0..i].to_vec(), text[i..i + 1].to_vec(), text[i + 1..n].to_vec()])
+            expect_unicode(mut u)
+        }
+    }
+}
+
+/// `TestCharacterStream`.
+fn test_character_stream(reference: [u8], mut s: CharStream, start: u64, end: u64) -> () {
+    let i = start
+    while i < end {
+        assert s.pos() == i
+        assert s.advance() == reference[i].to_u32()
+        i += 1
+    }
+    assert s.pos() == end
+    assert s.advance() == kEndOfInput
+    assert s.pos() == end + 1
+    s.back()
+    while i > end / 4 && i > start {
+        assert s.pos() == i
+        s.back()
+        i -= 1
+        assert s.pos() == i
+        assert s.advance() == reference[i].to_u32()
+        assert s.pos() == i + 1
+        s.back()
+    }
+    let halfway = end / 2
+    if halfway >= start {
+        s.seek(halfway)
+        for k in halfway..end {
+            assert s.pos() == k
+            assert s.advance() == reference[k].to_u32()
+        }
+        assert s.pos() == end
+        assert s.advance() == kEndOfInput
+    }
+    s.seek(start)
+    if start < end { assert s.advance() == reference[start].to_u32() } else { assert s.advance() == kEndOfInput }
+    s.seek(reference.len() + 5)
+    assert s.advance() == kEndOfInput
+}
+
+fn widen(text: [u8]) -> Vec<u16> {
+    let v: Vec<u16> = []
+    for c in text { v.push(c.to_u16()) }
+    v
+}
+
+/// Chunks that grow by one character each, or one chunk; `kind` 0 is one-byte, 1 two-byte, 2 alternating.
+fn cut(text: [u8], many: bool, kind: u32) -> Vec<SourceChunk> {
+    let v: Vec<SourceChunk> = []
+    let i: u64 = 0
+    let size: u64 = if many { 1 } else { std.num.max(text.len(), 1) }
+    while i < text.len() {
+        let end = std.num.min(text.len(), i + size)
+        if kind == 1 || (kind == 2 && v.len() % 2 == 1) {
+            v.push(SourceChunk.Two { data: widen(text[i..end]) })
+        } else {
+            v.push(SourceChunk.One { data: text[i..end].to_vec() })
+        }
+        i = end
+        size += 1
+    }
+    v
+}
+
+fn test_character_streams(text: [u8], start: u64, end: u64) -> () {
+    let wide = widen(text)
+    let two = CharStream.of_two_byte_range(wide, start, end)
+    test_character_stream(text, mut two, start, end)
+    let one = CharStream.of_one_byte_range(text, start, end)
+    test_character_stream(text, mut one, start, end)
+    if start != 0 || end != text.len() { return }
+    for many in [false, true] {
+        for encoding in [StreamEncoding.OneByte, .Utf8, .Windows1252, .FlexibleUtf16] {
+            let s = CharStream.of_chunks(cut(text, many, 0), encoding)
+            test_character_stream(text, mut s, start, end)
+        }
+        for encoding in [StreamEncoding.TwoByte, .FlexibleUtf16] {
+            let s = CharStream.of_chunks(cut(text, many, 1), encoding)
+            test_character_stream(text, mut s, start, end)
+        }
+        let s = CharStream.of_chunks(cut(text, many, 2), .FlexibleUtf16)
+        test_character_stream(text, mut s, start, end)
+    }
+}
+
+test "CharacterStreams" {
+    test_character_streams(b"abcdefghi", 0, 9)
+    test_character_streams(b"abc\0\n\r\x7f", 0, 7)
+    test_character_streams(b"\0", 0, 1)
+    test_character_streams(b"", 0, 0)
+    let big: Vec<u8> = []
+    for i in 0..4096 { big.push((i & 0x7F).to_u8()) }
+    test_character_streams(big, 0, 4096)
+    test_character_streams(big, 576, 3298)
+}
+
+test "invalid UTF-8 and Windows-1252" {
+    // Regress651333: every invalid sequence reads as U+FFFD.
+    let s = utf8_stream([b"A\xf1ad".to_vec(), b"\xc3".to_vec()])
+    let got: Vec<u32> = []
+    while true {
+        let c = s.advance()
+        if c == kEndOfInput { break }
+        got.push(c)
+    }
+    assert got == [0x41, 0xFFFD, 0x61, 0x64, 0xFFFD]
+    let w = CharStream.of_chunks(one_byte_chunks([b"\x80\x41\x9f".to_vec()]), .Windows1252)
+    assert w.advance() == 0x20AC
+    assert w.advance() == 0x41
+    assert w.advance() == 0x178
+}

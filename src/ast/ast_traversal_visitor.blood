@@ -1,0 +1,233 @@
+/// Port of V8 src/ast/ast-traversal-visitor.h, src/ast/ast-function-literal-id-reindexer.h,
+/// src/ast/ast-function-literal-id-reindexer.cc, src/ast/source-range-ast-visitor.h, src/ast/source-range-ast-visitor.cc
+///
+/// V8's traversal is a class template with a method for each node type. Here [[Ast.push_children]] knows the order
+/// of the children and the walks keep their own stack, so that deep trees do no harm.
+namespace v8.ast
+
+fn Ast.push_list(a: Ast, l: NodeList, mut out: Vec<NodeId>) -> () { for x in a.list(l) { out.push(NodeId { raw: x }) } }
+
+fn push_some(mut out: Vec<NodeId>, n: NodeId) -> () { if n.is_some() { out.push(n) } }
+
+fn Ast.push_class_property(a: Ast, index: u32, mut out: Vec<NodeId>) -> () {
+    let p = a.class_properties[index.to_u64()]
+    if !a.is_literal(p.key) { out.push(p.key) }
+    out.push(p.value)
+    if p.kind == .AutoAccessor {
+        out.push(p.generated_getter)
+        out.push(p.generated_setter)
+    }
+}
+
+/// Appends the children of a node in the order in which `AstTraversalVisitor` visits them.
+///
+/// The fields of a class are children of both the class literal and its initializer function. `skip_fields` leaves
+/// out the first, as `AstFunctionLiteralIdReindexer` does.
+pub fn Ast.push_children(a: Ast, n: NodeId, skip_fields: bool, mut out: Vec<NodeId>) -> () {
+    match a.nodes[n.ix()].kind {
+        .FunctionDeclaration { fun, .. } => { out.push(fun) }
+        .Block { statements, scope } => {
+            if scope.is_some() { for d in a.scopes[scope.ix()].declarations { out.push(d) } }
+            a.push_list(statements, mut out)
+        }
+        .ExpressionStatement { expression } | .ReturnStatement { expression, .. } | .Await { expression } | .Yield { expression, .. }
+        | .YieldStar { expression } | .Throw { exception: expression } | .OptionalChain { expression } | .UnaryOperation { expression, .. }
+        | .CountOperation { expression, .. } | .Spread { expression, .. } | .SuperCallForwardArgs { expression } => { out.push(expression) }
+        .SloppyBlockFunctionStatement { statement, .. } => { out.push(statement) }
+        .IfStatement { condition: x, then_statement: y, else_statement: z } | .Conditional { condition: x, then_expression: y, else_expression: z } => {
+            out.push(x)
+            out.push(y)
+            out.push(z)
+        }
+        .WithStatement { expression, statement, .. } => {
+            out.push(expression)
+            out.push(statement)
+        }
+        .SwitchStatement { tag, cases } => {
+            out.push(tag)
+            for c in a.list(cases) {
+                push_some(mut out, a.cases[c.to_u64()].label)
+                a.push_list(a.cases[c.to_u64()].statements, mut out)
+            }
+        }
+        .DoWhileStatement { cond, body } => {
+            out.push(body)
+            out.push(cond)
+        }
+        .WhileStatement { cond, body } => {
+            out.push(cond)
+            out.push(body)
+        }
+        .ForStatement { init, cond, next, body } => {
+            push_some(mut out, init)
+            push_some(mut out, cond)
+            push_some(mut out, next)
+            out.push(body)
+        }
+        .ForInStatement { each, subject, body, .. } | .ForOfStatement { each, subject, body, .. } => {
+            out.push(each)
+            out.push(subject)
+            out.push(body)
+        }
+        .TryCatchStatement { try_block, catch_block: handler, .. } | .TryFinallyStatement { try_block, finally_block: handler } => {
+            out.push(try_block)
+            out.push(handler)
+        }
+        .FunctionLiteral { index } => {
+            let f = a.functions[index.to_u64()]
+            for d in a.scopes[f.scope.ix()].declarations { out.push(d) }
+            if !a.scopes[f.scope.ix()].was_lazily_parsed { a.push_list(f.body, mut out) }
+        }
+        .ConditionalChain { entries, else_expression } => {
+            for i in 0..entries.len.to_u64() / 3 {
+                out.push(a.node_at(entries, i * 3))
+                out.push(a.node_at(entries, i * 3 + 1))
+            }
+            out.push(else_expression)
+        }
+        .ObjectLiteral { index } => {
+            for i in a.list(a.object_literals[index.to_u64()].properties) {
+                out.push(a.object_properties[i.to_u64()].key)
+                out.push(a.object_properties[i.to_u64()].value)
+            }
+        }
+        .ArrayLiteral { index } => a.push_list(a.array_literals[index.to_u64()].values, mut out)
+        .Assignment { target: x, value: y, .. } | .CompoundAssignment { target: x, value: y, .. } | .Property { obj: x, key: y }
+        | .BinaryOperation { left: x, right: y, .. } | .CompareOperation { left: x, right: y, .. }
+        | .SuperCallReference { new_target_var: x, this_function_var: y } => {
+            out.push(x)
+            out.push(y)
+        }
+        .Call { expression, arguments } | .CallNew { expression, arguments } => {
+            out.push(expression)
+            a.push_list(arguments, mut out)
+        }
+        .CallRuntime { arguments, .. } => a.push_list(arguments, mut out)
+        .NaryOperation { first, rest, .. } => {
+            out.push(first)
+            for i in 0..rest.len.to_u64() / 2 { out.push(a.node_at(rest, i * 2)) }
+        }
+        .ClassLiteral { index } => {
+            let c = a.classes[index.to_u64()]
+            push_some(mut out, c.extends)
+            out.push(c.constructor)
+            push_some(mut out, c.static_initializer)
+            push_some(mut out, c.instance_members_initializer_function)
+            for i in a.list(c.private_members) {
+                let p = a.class_properties[i.to_u64()]
+                if skip_fields && (p.kind == .Field || p.kind == .AutoAccessor) { continue }
+                out.push(p.value)
+            }
+            for i in a.list(c.public_members) {
+                let p = a.class_properties[i.to_u64()]
+                if skip_fields && ((p.is_computed_name && p.kind == .Field) || p.kind == .AutoAccessor) { continue }
+                if !a.is_literal(p.key) { out.push(p.key) }
+                out.push(p.value)
+            }
+        }
+        .InitializeClassMembersStatement { fields } => { for i in a.list(fields) { a.push_class_property(i, mut out) } }
+        .InitializeClassStaticElementsStatement { elements } => {
+            for i in a.list(elements) {
+                match a.static_elements[i.to_u64()] {
+                    .Property { index } => a.push_class_property(index, mut out)
+                    .StaticBlock { block } => { out.push(block) }
+                }
+            }
+        }
+        .TemplateLiteral { substitutions, .. } => a.push_list(substitutions, mut out)
+        .ImportCallExpression { specifier, options, .. } => {
+            out.push(specifier)
+            push_some(mut out, options)
+        }
+        _ => {}
+    }
+}
+
+/// The nodes below `root`, itself included, parents before children (V8's order of visits).
+pub fn Ast.preorder(a: Ast, root: NodeId, skip_fields: bool) -> Vec<NodeId> {
+    let order: Vec<NodeId> = []
+    let stack: Vec<NodeId> = [root]
+    let children: Vec<NodeId> = []
+    while stack.len() != 0 {
+        let n = stack[stack.len() - 1]
+        stack.truncate(stack.len() - 1)
+        order.push(n)
+        children.clear()
+        a.push_children(n, skip_fields, mut children)
+        for i in 0..children.len() { stack.push(children[children.len() - 1 - i]) }
+    }
+    order
+}
+
+/// `AstFunctionLiteralIdReindexer::Reindex`: adds `delta` to the ids of the functions in an expression that the
+/// parser moved into another function, and to the scope infos its evals refer to.
+pub fn Ast.reindex_function_literals(mut a: Ast, root: NodeId, delta: i32) -> () {
+    if delta == 0 { return }
+    for n in a.preorder(root, true) {
+        match a.nodes[n.ix()].kind {
+            .FunctionLiteral { index } => { a.functions[index.to_u64()].function_literal_id += delta }
+            .Call { .. } => { if a.is_possibly_eval(n) { a.adjust_eval_scope_info_index(n, delta) } }
+            _ => {}
+        }
+    }
+}
+
+/// `SourceRangeAstVisitor`: removes the continuation ranges that say nothing new, because another node starts at the
+/// same position or because nothing follows in the enclosing block.
+pub fn Ast.simplify_source_ranges(mut a: Ast, root: NodeId) -> () {
+    let positions: Map<i32, bool> = Map.new()
+    // A node is on the stack twice: before and after its children.
+    let stack: Vec<(NodeId, bool)> = [(root, false)]
+    let children: Vec<NodeId> = []
+    while stack.len() != 0 {
+        let (n, done) = stack[stack.len() - 1]
+        stack.truncate(stack.len() - 1)
+        if done {
+            a.simplify_after_children(n)
+            continue
+        }
+        if a.source_ranges.find(n) is .Some(r) && a.source_ranges.ranges[r].has_range(.Continuation) {
+            let start = a.source_ranges.ranges[r].range(.Continuation).start
+            if positions.contains(start) { a.source_ranges.ranges[r].remove_continuation_range() } else { positions.insert(start, true) }
+        }
+        stack.push((n, true))
+        children.clear()
+        a.push_children(n, false, mut children)
+        for i in 0..children.len() { stack.push((children[children.len() - 1 - i], false)) }
+    }
+}
+
+fn Ast.simplify_after_children(mut a: Ast, n: NodeId) -> () {
+    match a.nodes[n.ix()].kind {
+        .Block { statements, .. } => { if a.source_ranges.find(n) is .Some(_) { a.remove_last_continuation(statements) } }
+        .SwitchStatement { cases, .. } => {
+            for i in 0..cases.len.to_u64() { a.remove_last_continuation(a.cases[a.list_at(cases, i).to_u64()].statements) }
+        }
+        .FunctionLiteral { index } => a.remove_last_continuation(a.functions[index.to_u64()].body)
+        .TryCatchStatement { try_block, prediction, .. } => {
+            a.remove_continuation(try_block)
+            if prediction == .AsyncAwait {
+                // The last statement before the `return` that the parser added.
+                let .Block { statements, .. } = a.nodes[try_block.ix()].kind else { return }
+                let i = statements.len.to_u64()
+                while i > 0 {
+                    i -= 1
+                    let s = a.node_at(statements, i)
+                    if a.nodes[s.ix()].kind is .ReturnStatement { kind: .SyntheticAsyncReturn, .. } { continue }
+                    a.remove_continuation(s)
+                    return
+                }
+            }
+        }
+        .TryFinallyStatement { try_block, .. } => a.remove_continuation(try_block)
+        _ => {}
+    }
+}
+
+fn Ast.remove_last_continuation(mut a: Ast, l: NodeList) -> () { if l.len != 0 { a.remove_continuation(a.node_at(l, l.len.to_u64() - 1)) } }
+
+fn Ast.remove_continuation(mut a: Ast, statement: NodeId) -> () {
+    let n = statement
+    if a.nodes[n.ix()].kind is .ExpressionStatement { expression } && a.nodes[expression.ix()].kind is .Throw { .. } { n = expression }
+    if a.source_ranges.find(n) is .Some(r) && a.source_ranges.ranges[r].has_range(.Continuation) { a.source_ranges.ranges[r].remove_continuation_range() }
+}

@@ -1,0 +1,286 @@
+/// Port of V8 src/parsing/parser.h, src/parsing/parser.cc, src/parsing/parsing.h, src/parsing/parsing.cc: the entry points
+///
+/// What a caller does:
+///
+/// 1. makes a [[Parser]] with a stream and flags, and sets `wrapped_arguments`, `collect_source_ranges` and the like,
+/// 2. calls [[Parser.parse_program]] or [[Parser.parse_lazy_function]],
+/// 3. looks at `literal`. If it is `kNoNode`, `pending_error_handler` tells what is wrong. Otherwise the tree in `ast`
+///    is rewritten and analyzed, ready for the bytecode generator.
+namespace v8.parsing
+
+/// `DeserializeScopeChain`; without scope infos the outer scope is a new script scope.
+fn Parser.deserialize_scope_chain(mut p: Parser, move outer_scope_infos: Vec<v8.ast.ScopeInfoData>) -> () {
+    p.script_scope = p.ast.new_script_scope(p.flags.is_repl_mode)
+    p.original_scope = p.script_scope
+    if outer_scope_infos.len() != 0 {
+        let has_module = false
+        p.original_scope = p.ast.deserialize_scope_chain(move outer_scope_infos, p.script_scope, false, mut has_module)
+        p.ast.deserialize_receiver(p.outer_original_scope())
+        if has_module { p.has_module_in_scope_chain = true }
+    }
+}
+
+/// `HeritageParsingScope`, if the source stands in the heritage of the class around it.
+fn Parser.set_heritage(mut p: Parser, value: bool) -> () {
+    let s = p.original_scope.ix()
+    if p.flags.private_name_lookup_skips_outer_class && p.ast.scopes[s].is_class() { p.ast.scopes[s].is_parsing_heritage = value }
+}
+
+/// `Parser::ParseProgram`: a script, module or eval. For an eval `outer_scope_infos` are the scopes around the call,
+/// the innermost first.
+pub fn Parser.parse_program(mut p: Parser, move outer_scope_infos: Vec<v8.ast.ScopeInfoData>, eval_from_position: i32) -> () {
+    p.deserialize_scope_chain(move outer_scope_infos)
+    p.scanner.initialize()
+    p.set_heritage(true)
+    let result = p.do_parse_program(eval_from_position)
+    p.set_heritage(false)
+    p.finish(result)
+}
+
+/// What is left to do for a parsed function: ranges, rewriting and scope analysis.
+fn Parser.finish(mut p: Parser, result: v8.ast.NodeId) -> () {
+    if result.is_none() { return }
+    let scope = p.ast.function(result).scope
+    if p.flags.private_name_lookup_skips_outer_class { p.ast.record_needs_private_name_context_chain_recalc(scope) }
+    p.ast.scopes[scope.ix()].is_hoisted_in_context = p.flags.is_hoisted_in_context
+    if p.collect_source_ranges { p.ast.simplify_source_ranges(result) }
+    p.post_process_parse_result(result)
+}
+
+/// `DoParseProgram`.
+fn Parser.do_parse_program(mut p: Parser, eval_from_position: i32) -> v8.ast.NodeId {
+    p.parse_lazily = p.allow_lazy
+    p.info_id = v8.ast.kFunctionLiteralIdTopLevel
+    let scope = p.original_scope
+    if p.flags.is_eval {
+        scope = p.ast.new_declaration_scope(scope, .Eval, .NormalFunction)
+        p.ast.scopes[scope.ix()].eval_position = std.num.max(0, eval_from_position)
+    } else if p.flags.is_module {
+        scope = p.ast.new_module_scope(p.script_scope)
+    }
+    let s = scope.ix()
+    p.ast.scopes[s].start_position = 0
+    p.enter_function_state(scope)
+    let start = p.pointer_buffer.len()
+    let beg_pos = p.position()
+    if p.flags.is_module {
+        p.prepare_generator_variables()
+        let initial_yield = p.build_initial_yield()
+        let statement = p.new_expression_statement(initial_yield, v8.ast.kNoSourcePosition)
+        p.pointer_buffer.push(statement.raw)
+        p.parse_module_item_list()
+        // The initial yield is one suspend point; more come from `await`.
+        if p.function_state().suspend_count > 1 { p.ast.scopes[s].function_kind = .ModuleWithTopLevelAwait }
+        if !p.has_error() && p.ast.validate_module(scope, p.flags.js_esm_ns_reexport) is .Some(e) { p.report_message_at_with(e.location, e.message, e.name) }
+    } else if p.is_wrapped_as_function {
+        p.parse_wrapped(scope)
+    } else if p.flags.is_repl_mode {
+        p.parse_repl_program(scope)
+    } else {
+        // Not counted yet, as the program can still turn strict.
+        p.ast.scopes[s].language_mode = p.flags.outer_language_mode
+        p.parse_statement_list(.Eos)
+    }
+    p.ast.scopes[s].end_position = p.peek_position()
+    if p.is_strict() { p.check_strict_octal_literal(beg_pos, p.end_position()) } else { p.insert_sloppy_block_function_var_bindings(scope) }
+    if p.flags.allow_heap_allocation { p.check_conflicting_var_declarations(scope) }
+    if p.flags.is_eval { p.ast.remove_dynamic(scope) }
+    let body = p.make_list(start)
+    p.pop_pointers(start)
+    if p.flags.parse_restriction == .OnlySingleFunctionLiteral {
+        let is_single = body.len == 1 && p.ast.kind(p.ast.node_at(body, 0)) is .ExpressionStatement { expression } && p.ast.is_function_literal(expression)
+        if !is_single { p.report_message(.SingleFunctionLiteral) }
+    }
+    let state = p.function_state()
+    let result = p.new_function_literal(v8.ast.kEmptyString, scope, body, state.expected_property_count, 0, 0, false, .AnonymousExpression, 0, true, v8.ast.kFunctionLiteralIdTopLevel, -1)
+    let i = p.ast.function_index(result)
+    p.ast.functions[i].suspend_count = state.suspend_count
+    p.leave_function_state()
+    p.max_info_id = p.info_id
+    if p.has_error() { return v8.ast.kNoNode }
+    p.record_function_literal_range(result)
+    result
+}
+
+/// `PostProcessParseResult`.
+fn Parser.post_process_parse_result(mut p: Parser, result: v8.ast.NodeId) -> () {
+    p.literal = result
+    let scope = p.ast.function(result).scope
+    let s = scope.ix()
+    p.language_mode_of_result = p.ast.scopes[s].language_mode
+    if p.ast.scopes[s].is_script() {
+        // Other scripts can see these.
+        for i in 0..p.ast.scopes[s].locals.len() {
+            let var = p.ast.scopes[s].locals[i]
+            p.ast.vars[var.ix()].is_used = true
+            if p.ast.vars[var.ix()].mode != .Const || p.flags.is_repl_mode { p.ast.set_maybe_assigned(var) }
+        }
+    }
+    rewrite(mut p.ast, result, p.flags.is_repl_mode)
+    // `DeclarationScope::Analyze`.
+    p.ast.prepare_analysis(scope)
+    if p.ast.scopes[s].must_use_preparsed_scope_data { p.restore_scope_allocation_data(scope) }
+    let failed = p.ast.analyze(scope)
+    if failed.is_some() {
+        let pos = p.ast.pos(failed)
+        p.report_message_at_with(Location.new(pos, pos + 1), .InvalidPrivateFieldResolution, p.ast.proxy_name(failed))
+        p.literal = v8.ast.kNoNode
+        return
+    }
+    p.ast.pass_on_hoisting(scope)
+}
+
+/// `ParseWrapped`: the source is the body of a function whose parameters are given separately.
+fn Parser.parse_wrapped(mut p: Parser, outer_scope: v8.ast.ScopeId) -> () {
+    let previous = p.parse_lazily
+    p.parse_lazily = false
+    p.enter_function_state(outer_scope)
+    let function = p.parse_function_literal(v8.ast.kNoString, Location.new(0, 0), .SkipFunctionNameCheck, .NormalFunction, v8.ast.kNoSourcePosition, .Wrapped, .Sloppy, true)
+    p.leave_function_state()
+    p.parse_lazily = previous
+    if function.is_none() { return }
+    let statement = p.ast.add(v8.ast.kNoSourcePosition, .ReturnStatement { expression: function, kind: .Normal, end_position: v8.ast.kFunctionLiteralReturnPosition })
+    p.pointer_buffer.push(statement.raw)
+}
+
+/// `ParseREPLProgram`: like the body of an async function, whose result is the value of the last statement.
+fn Parser.parse_repl_program(mut p: Parser, scope: v8.ast.ScopeId) -> () {
+    p.ast.scopes[scope.ix()].language_mode = p.flags.outer_language_mode
+    p.prepare_generator_variables()
+    let start = p.pointer_buffer.len()
+    p.parse_statement_list(.Eos)
+    let statements = p.make_list(start)
+    p.pop_pointers(start)
+    if p.has_error() { return }
+    let value = rewrite_body(mut p.ast, scope, mut statements, true)
+    if value.is_none() { value = p.ast.new_undefined_literal(v8.ast.kNoSourcePosition) }
+    // The value goes into an object, so that a promise as the result is not awaited: `{ __proto__: null, .repl_result: v }`.
+    let property_name = p.ast.new_string_literal(v8.ast.kDotReplResultString, v8.ast.kNoSourcePosition)
+    let property = p.new_object_property(property_name, value, .None, true)
+    let proto_name = p.ast.new_string_literal(v8.ast.kProtoString, v8.ast.kNoSourcePosition)
+    let null_literal = p.ast.new_null_literal(v8.ast.kNoSourcePosition)
+    let prototype = p.new_object_property(proto_name, null_literal, .None, false)
+    let properties = p.ast.add_list([property.to_u32(), prototype.to_u32()])
+    p.ast.object_literals.push(v8.ast.ObjectLiteralData { properties, boilerplate_properties: 0, home_object: v8.ast.kNoVar, has_rest_property: false })
+    let wrapped = p.ast.add(v8.ast.kNoSourcePosition, .ObjectLiteral { index: p.ast.object_literals.len().to_u32() - 1 })
+    let statement = p.ast.add(v8.ast.kNoSourcePosition, .ReturnStatement { expression: wrapped, kind: .AsyncReturn, end_position: v8.ast.kFunctionLiteralReturnPosition })
+    statements = p.ast.list_push(statements, statement.raw)
+    let block = p.ast.new_block(true, statements)
+    p.pointer_buffer.push(block.raw)
+}
+
+/// `Parser::ParseFunction`: a function that was skipped before. The stream has the range of the function alone; the
+/// positions, the id and the name are those that the literal had, and the flags tell its kind.
+pub fn Parser.parse_lazy_function(mut p: Parser, move outer_scope_infos: Vec<v8.ast.ScopeInfoData>, start_position: i32, end_position: i32, function_literal_id: i32,
+    name: v8.ast.StringId) -> () {
+    p.deserialize_scope_chain(move outer_scope_infos)
+    p.scanner.initialize()
+    p.set_heritage(true)
+    let result = if p.flags.function_kind.is_class_initializer_function() {
+        p.parse_class_for_member_initialization(p.flags.function_kind, function_literal_id, name)
+    } else {
+        p.do_parse_function(start_position, end_position, function_literal_id, name)
+    }
+    p.max_info_id = p.info_id
+    p.set_heritage(false)
+    p.finish(result)
+}
+
+/// `DoParseFunction`.
+fn Parser.do_parse_function(mut p: Parser, start_position: i32, end_position: i32, function_literal_id: i32, raw_name: v8.ast.StringId) -> v8.ast.NodeId {
+    p.push_enclosing_name(raw_name)
+    p.info_id = function_literal_id - 1
+    p.parse_lazily = false
+    let outer = p.original_scope
+    p.enter_function_state(p.ast.closure_scope(outer))
+    defer p.leave_function_state()
+    let block = p.enter_block(outer)
+    defer p.leave_block(block)
+    let kind = p.flags.function_kind
+    let result = v8.ast.kNoNode
+    if kind.is_arrow_function() {
+        result = p.do_parse_arrow_function(kind, start_position, end_position, function_literal_id)
+    } else if kind.is_default_constructor() {
+        result = p.default_constructor(raw_name, kind.is_derived_constructor(), start_position)
+    } else {
+        result = p.parse_function_literal(raw_name, Location.invalid(), .SkipFunctionNameCheck, kind, v8.ast.kNoSourcePosition, p.flags.function_syntax_kind, p.outer_language_mode(), p.is_wrapped_as_function)
+    }
+    if p.has_error() || result.is_none() { return v8.ast.kNoNode }
+    let i = p.ast.function_index(result)
+    p.ast.functions[i].requires_instance_members_initializer = p.flags.requires_instance_members_initializer
+    p.ast.functions[i].has_static_private_methods_or_accessors = p.flags.has_static_private_methods_or_accessors
+    p.ast.scopes[p.ast.functions[i].scope.ix()].class_scope_has_private_brand = p.flags.class_scope_has_private_brand
+    result
+}
+
+fn Parser.do_parse_arrow_function(mut p: Parser, kind: v8.objects.FunctionKind, start_position: i32, end_position: i32, function_literal_id: i32) -> v8.ast.NodeId {
+    if kind.is_async_function() && !p.check(.Async) { return v8.ast.kNoNode }
+    let id = p.get_next_info_id()
+    assert id == function_literal_id
+    let scope = p.new_function_scope(kind)
+    p.ast.scopes[scope.ix()].has_checked_syntax = true
+    p.set_language_mode(scope, p.outer_language_mode())
+    p.ast.scopes[scope.ix()].start_position = start_position
+    let formals = FormalParameters { scope }
+    let mode = p.parse_lazily
+    p.parse_lazily = p.allow_lazy
+    let e = p.enter_parameter_declaration_parsing_scope()
+    p.enter_function_state(scope)
+    if p.check(.LeftParen) {
+        // `(...) => { }`
+        p.parse_formal_parameter_list(mut formals)
+        p.expect(.RightParen)
+    } else {
+        // `x => { }`
+        let previous = p.strict_parameter_error
+        p.strict_parameter_error = RecordedError {}
+        p.parse_formal_parameter(mut formals)
+        p.declare_formal_parameters(formals)
+        formals.strict_error = p.strict_parameter_error
+        p.strict_parameter_error = previous
+    }
+    formals.duplicate_loc = p.expression_scopes[e].duplicate_loc
+    p.leave_function_state()
+    p.leave_expression_scope(e)
+    p.parse_lazily = mode
+    let expression = p.parse_arrow_function_literal(formals, function_literal_id, false)
+    // The scanner has to be at the end of the function. If it is not, the stack was too deep.
+    if p.end_position() == end_position && p.ast.is_function_literal(expression) { expression } else { v8.ast.kNoNode }
+}
+
+/// `ParseClassForMemberInitialization`: goes over the class body from the first member on and makes the function that
+/// initializes the members again.
+fn Parser.parse_class_for_member_initialization(mut p: Parser, initializer_kind: v8.objects.FunctionKind, initializer_id: i32, class_name: v8.ast.StringId) -> v8.ast.NodeId {
+    // `yield` and `await` in computed names belong to the function around the class.
+    p.enter_function_state(p.ast.declaration_scope(p.outer_original_scope()))
+    p.function_states[p.fs()].kind = if p.flags.class_initializer_allows_await { .AsyncGeneratorFunction } else { .GeneratorFunction }
+    defer p.leave_function_state()
+    p.parse_lazily = p.allow_lazy
+    let e = p.enter_expression_parsing_scope()
+    defer p.leave_expression_scope(e)
+    let outer = p.enter_block(p.outer_original_scope())
+    defer p.leave_block(outer)
+    let s = p.original_scope.ix()
+    let outer_language_mode = p.ast.scopes[s].language_mode
+    let outer_end_position = p.ast.scopes[s].end_position
+    p.raise_language_mode(.Strict)
+    p.object_literal_scope = v8.ast.kNoScope
+    let class_info = ClassInfo { is_anonymous: class_name.is_empty() }
+    // The constructor is not made again, so it does not matter whether there is a heritage; `super` was checked before.
+    class_info.extends = p.ast.new_null_literal(v8.ast.kNoSourcePosition)
+    // Static and other members can be mixed. If the function for the other kind came first, it has to have its scope
+    // before, or it would take an id later that belongs to another function.
+    if initializer_kind == .ClassMembersInitializerFunctionPrecededByStatic {
+        let _ = p.ensure_initializer_scope(mut class_info, true, v8.ast.kNoSourcePosition, -1)
+    } else if initializer_kind == .ClassStaticInitializerFunctionPrecededByMember {
+        let _ = p.ensure_initializer_scope(mut class_info, false, v8.ast.kNoSourcePosition, -1)
+    }
+    p.info_id = initializer_id - 1
+    p.parse_class_literal_body(mut class_info, class_name, v8.ast.kNoSourcePosition, .Eos)
+    p.ast.scopes[s].language_mode = outer_language_mode
+    p.ast.scopes[s].end_position = outer_end_position
+    if p.has_error() { return v8.ast.kNoNode }
+    let result = if initializer_kind.is_class_instance_initializer_function() { p.create_instance_members_initializer(class_name, class_info) } else { p.create_static_elements_initializer(class_name, class_info) }
+    p.validate_expression(e)
+    result
+}

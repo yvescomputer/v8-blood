@@ -1,0 +1,374 @@
+/// Port of V8 src/parsing/parser.cc: imports and exports
+namespace v8.parsing
+
+/// `ExportClauseData`.
+@derive(Copy) struct ExportSpecifier {
+    export_name: v8.ast.StringId
+    local_name: v8.ast.StringId
+    location: Location
+}
+
+/// `NamedImport`.
+@derive(Copy) struct NamedImport {
+    import_name: v8.ast.StringId
+    local_name: v8.ast.StringId
+    location: Location
+}
+
+/// Which descriptor the current module has.
+fn Parser.module_index(p: Parser) -> u64 { p.ast.scopes[p.scope.ix()].module.to_u64() }
+
+fn module_request(specifier: v8.ast.StringId, phase: v8.common.ModuleImportPhase, location: Location) -> v8.ast.ModuleRequestSite {
+    v8.ast.ModuleRequestSite { specifier, phase, specifier_position: location.beg_pos }
+}
+
+/// `ParseModuleItemList`: pushes the statements.
+fn Parser.parse_module_item_list(mut p: Parser) -> () {
+    while p.peek() != .Eos {
+        let stat = p.parse_module_item()
+        if stat.is_none() { return }
+        if !p.is_empty_statement(stat) { p.pointer_buffer.push(stat.raw) }
+    }
+}
+
+fn Parser.parse_module_item(mut p: Parser) -> v8.ast.NodeId {
+    let next = p.peek()
+    if next == .Export { return p.parse_export_declaration() }
+    if next == .Import {
+        // `import(...)` and `import.meta` are expressions.
+        let peek_ahead = p.scanner.peek_ahead()
+        if peek_ahead != .LeftParen && peek_ahead != .Period {
+            p.parse_import_declaration()
+            return p.empty_statement()
+        }
+    }
+    p.parse_statement_list_item()
+}
+
+fn Parser.parse_module_specifier(mut p: Parser) -> v8.ast.StringId {
+    p.expect(.String)
+    p.get_symbol()
+}
+
+/// `ParseExportSpecifierName`: a name, or a string without lone surrogates.
+fn Parser.parse_export_specifier_name(mut p: Parser) -> v8.ast.StringId {
+    let next = p.next()
+    if next.is_property_name() { return p.get_symbol() }
+    if next == .String {
+        let name = p.get_symbol()
+        if !p.has_unpaired_surrogate(name) { return name }
+        p.report_message(.InvalidModuleExportName)
+        return v8.ast.kEmptyString
+    }
+    p.report_unexpected_token(next)
+    v8.ast.kEmptyString
+}
+
+fn Parser.has_unpaired_surrogate(p: Parser, name: v8.ast.StringId) -> bool {
+    if p.ast.strings.is_one_byte(name) { return false }
+    let n = p.ast.strings.length(name)
+    let i: u64 = 0
+    while i < n {
+        let c = p.ast.strings.char_at(name, i)
+        if c >= 0xD800 && c <= 0xDFFF {
+            if c >= 0xDC00 || i + 1 == n { return true }
+            let d = p.ast.strings.char_at(name, i + 1)
+            if d < 0xDC00 || d > 0xDFFF { return true }
+            i += 1
+        }
+        i += 1
+    }
+    false
+}
+
+/// `ParseExportClause`: `{ a, b as c, "d" as e }`. Notes where the first reserved word and the first string are, which
+/// are only fine with a `from` after them.
+fn Parser.parse_export_clause(mut p: Parser, mut reserved_loc: Location, mut string_literal_local_name_loc: Location) -> Vec<ExportSpecifier> {
+    let result: Vec<ExportSpecifier> = []
+    p.expect(.LeftBrace)
+    while p.peek() != .RightBrace {
+        let name_tok = p.peek()
+        let local_name = p.parse_export_specifier_name()
+        if !string_literal_local_name_loc.is_valid() && name_tok == .String {
+            string_literal_local_name_loc = p.scanner.location()
+        } else if !reserved_loc.is_valid() && !name_tok.is_valid_identifier(true, false, p.flags.is_module) {
+            reserved_loc = p.scanner.location()
+        }
+        let export_name = local_name
+        let location = p.scanner.location()
+        if p.check_contextual_keyword(v8.ast.kAsString) {
+            export_name = p.parse_export_specifier_name()
+            // The whole of `a as b`.
+            location.end_pos = p.end_position()
+        }
+        result.push(ExportSpecifier { export_name, local_name, location })
+        if p.peek() == .RightBrace { break }
+        if !p.check(.Comma) {
+            p.report_unexpected_token(p.next())
+            break
+        }
+    }
+    p.expect(.RightBrace)
+    result
+}
+
+/// `ParseNamedImports`.
+fn Parser.parse_named_imports(mut p: Parser) -> Vec<NamedImport> {
+    let result: Vec<NamedImport> = []
+    p.expect(.LeftBrace)
+    while p.peek() != .RightBrace {
+        let import_name = p.parse_export_specifier_name()
+        let local_name = import_name
+        let location = p.scanner.location()
+        // Without `as`, the import name has to be a name for a variable.
+        if p.check_contextual_keyword(v8.ast.kAsString) { local_name = p.parse_property_name() }
+        if !p.scanner.current_token().is_valid_identifier(true, false, p.flags.is_module) {
+            p.report_message(.UnexpectedReserved)
+            return result
+        }
+        if is_eval_or_arguments(local_name) {
+            p.report_message(.StrictEvalArguments)
+            return result
+        }
+        p.declare_unbound_variable(local_name, .Const, true, p.position())
+        result.push(NamedImport { import_name, local_name, location })
+        if p.peek() == .RightBrace { break }
+        p.expect(.Comma)
+    }
+    p.expect(.RightBrace)
+    result
+}
+
+/// `ParseImportWithOrAssertClause`: `with { key: "value" }`, in the order of the keys.
+fn Parser.parse_import_attributes(mut p: Parser) -> Vec<v8.ast.ImportAttribute> {
+    let result: Vec<v8.ast.ImportAttribute> = []
+    if !p.flags.harmony_import_attributes || !p.check(.With) { return result }
+    p.expect(.LeftBrace)
+    while p.peek() != .RightBrace {
+        let key = if p.check(.String) { p.get_symbol() } else { p.parse_property_name() }
+        let location = p.scanner.location()
+        p.expect(.Colon)
+        p.expect(.String)
+        let value = p.get_symbol()
+        location.end_pos = p.end_position()
+        if !p.ast.strings.insert_import_attribute(mut result, v8.ast.ImportAttribute { key, value, location }) {
+            p.report_message_at_with(location, .ImportAttributesDuplicateKey, key)
+            break
+        }
+        if p.peek() == .RightBrace { break }
+        if !p.check(.Comma) {
+            p.report_unexpected_token(p.next())
+            break
+        }
+    }
+    p.expect(.RightBrace)
+    result
+}
+
+fn Parser.parse_import_declaration(mut p: Parser) -> () {
+    let pos = p.peek_position()
+    p.expect(.Import)
+    let tok = p.peek()
+    let m = p.module_index()
+    // `import "module";`
+    if tok == .String {
+        let specifier_loc = p.scanner.peek_location()
+        let specifier = p.parse_module_specifier()
+        let attributes = p.parse_import_attributes()
+        p.expect_semicolon()
+        p.ast.modules[m].add_empty_import(p.ast.strings, module_request(specifier, .Evaluation, specifier_loc), attributes)
+        return
+    }
+    let default_binding = v8.ast.kNoString
+    let default_binding_loc = Location.invalid()
+    let phase: v8.common.ModuleImportPhase = .Evaluation
+    if tok != .Mul && tok != .LeftBrace {
+        if p.flags.js_source_phase_imports && p.peek_contextual_keyword(v8.ast.kSourceString) && p.scanner.peek_ahead().is_any_identifier() && p.scanner.peek_ahead_ahead() == .Identifier {
+            p.consume(.Identifier)
+            phase = .Source
+        } else if p.flags.js_defer_import_eval && p.peek_contextual_keyword(v8.ast.kDeferString) && p.scanner.peek_ahead() == .Mul && p.scanner.peek_ahead_ahead() == .Identifier {
+            p.consume(.Identifier)
+            phase = .Defer
+        }
+        if phase != .Defer {
+            default_binding = p.parse_non_restricted_identifier()
+            default_binding_loc = p.scanner.location()
+            p.declare_unbound_variable(default_binding, .Const, true, pos)
+        }
+    }
+    let namespace_binding = v8.ast.kNoString
+    let namespace_binding_loc = Location.invalid()
+    let has_named_imports = false
+    let named_imports: Vec<NamedImport> = []
+    if phase != .Source && (default_binding.is_none() || p.check(.Comma)) {
+        match p.peek() {
+            .Mul => {
+                p.consume(.Mul)
+                p.expect_contextual_keyword(v8.ast.kAsString, "", -1)
+                namespace_binding = p.parse_non_restricted_identifier()
+                namespace_binding_loc = p.scanner.location()
+                p.declare_unbound_variable(namespace_binding, .Const, false, pos)
+            }
+            .LeftBrace => {
+                if phase == .Defer {
+                    p.report_unexpected_token(p.scanner.current_token())
+                    return
+                }
+                has_named_imports = true
+                named_imports = p.parse_named_imports()
+            }
+            _ => {
+                p.report_unexpected_token(p.scanner.current_token())
+                return
+            }
+        }
+    }
+    p.expect_contextual_keyword(v8.ast.kFromString, "", -1)
+    let specifier_loc = p.scanner.peek_location()
+    let specifier = p.parse_module_specifier()
+    let attributes: Vec<v8.ast.ImportAttribute> = []
+    if phase != .Source { attributes = p.parse_import_attributes() }
+    p.expect_semicolon()
+    let request = module_request(specifier, phase, specifier_loc)
+    // The bindings were declared above, so a name that comes twice has been reported by now.
+    if namespace_binding.is_some() { let _ = p.ast.modules[m].add_star_import(p.ast.strings, namespace_binding, request, attributes, namespace_binding_loc) }
+    if default_binding.is_some() { let _ = p.ast.modules[m].add_import(p.ast.strings, v8.ast.kDefaultString, default_binding, request, attributes, default_binding_loc) }
+    if !has_named_imports { return }
+    if named_imports.len() == 0 { p.ast.modules[m].add_empty_import(p.ast.strings, request, attributes) }
+    for i in 0..named_imports.len() {
+        let x = named_imports[i]
+        let _ = p.ast.modules[m].add_import(p.ast.strings, x.import_name, x.local_name, request, attributes, x.location)
+    }
+}
+
+fn Parser.parse_export_default(mut p: Parser) -> v8.ast.NodeId {
+    p.expect(.Default)
+    let default_loc = p.scanner.location()
+    let names: Vec<v8.ast.StringId> = []
+    let result = v8.ast.kNoNode
+    if p.peek() == .Function {
+        result = p.parse_hoistable_declaration(mut names, true)
+    } else if p.peek() == .Class {
+        p.consume(.Class)
+        result = p.parse_class_declaration(mut names, true)
+    } else if p.peek() == .Async && p.scanner.peek_ahead() == .Function && !p.scanner.has_line_terminator_after_next() {
+        p.consume(.Async)
+        result = p.parse_async_function_declaration(mut names, true)
+    } else {
+        let pos = p.position()
+        let value = p.parse_assignment_expression()
+        p.set_function_name(value, v8.ast.kDefaultString, v8.ast.kNoString)
+        names.push(v8.ast.kDotDefaultString)
+        // It is `const` for the binding cannot be assigned to.
+        let proxy = p.declare_bound_variable(v8.ast.kDotDefaultString, .Const, pos)
+        p.ast.vars[p.ast.proxy_var(proxy).ix()].initializer_position = p.position()
+        let assignment = p.ast.new_assignment(.Init, proxy, value, v8.ast.kNoSourcePosition)
+        let statement = p.new_expression_statement(assignment, v8.ast.kNoSourcePosition)
+        result = p.ignore_completion(statement)
+        p.expect_semicolon()
+    }
+    if result.is_some() {
+        let m = p.module_index()
+        p.ast.modules[m].add_export(p.ast.strings, names[0], v8.ast.kDefaultString, default_loc)
+    }
+    result
+}
+
+/// `export * from`, `export * as x from`.
+fn Parser.parse_export_star(mut p: Parser) -> () {
+    let pos = p.position()
+    let m = p.module_index()
+    p.consume(.Mul)
+    if !p.peek_contextual_keyword(v8.ast.kAsString) {
+        let loc = p.scanner.location()
+        p.expect_contextual_keyword(v8.ast.kFromString, "", -1)
+        let specifier_loc = p.scanner.peek_location()
+        let specifier = p.parse_module_specifier()
+        let attributes = p.parse_import_attributes()
+        p.expect_semicolon()
+        p.ast.modules[m].add_star_export(p.ast.strings, module_request(specifier, .Evaluation, specifier_loc), attributes, loc)
+        return
+    }
+    // `export * as x from "m"` is `import * as .x from "m"; export { .x as x }`.
+    p.expect_contextual_keyword(v8.ast.kAsString, "", -1)
+    let export_name = p.parse_export_specifier_name()
+    let export_name_loc = p.scanner.location()
+    let local_name = p.ast.strings.get_str(".ns-export${p.number_of_named_namespace_exports}")
+    p.number_of_named_namespace_exports += 1
+    p.declare_unbound_variable(local_name, .Const, false, pos)
+    p.expect_contextual_keyword(v8.ast.kFromString, "", -1)
+    let specifier_loc = p.scanner.peek_location()
+    let specifier = p.parse_module_specifier()
+    let attributes = p.parse_import_attributes()
+    p.expect_semicolon()
+    let _ = p.ast.modules[m].add_star_import(p.ast.strings, local_name, module_request(specifier, .Evaluation, specifier_loc), attributes, Location.invalid())
+    p.ast.modules[m].add_export(p.ast.strings, local_name, export_name, export_name_loc)
+}
+
+fn Parser.parse_export_declaration(mut p: Parser) -> v8.ast.NodeId {
+    p.expect(.Export)
+    let result = v8.ast.kNoNode
+    let names: Vec<v8.ast.StringId> = []
+    let loc = p.scanner.peek_location()
+    let m = p.module_index()
+    match p.peek() {
+        .Default => { return p.parse_export_default() }
+        .Mul => {
+            p.parse_export_star()
+            return p.empty_statement()
+        }
+        .LeftBrace => { return p.parse_export_list() }
+        .Function => { result = p.parse_hoistable_declaration(mut names, false) }
+        .Class => {
+            p.consume(.Class)
+            result = p.parse_class_declaration(mut names, false)
+        }
+        .Var | .Let | .Const => { result = p.parse_variable_statement(.StatementListItem, mut names) }
+        _ => {
+            if p.check(.Async) && p.peek() == .Function && !p.scanner.has_line_terminator_before_next() {
+                result = p.parse_async_function_declaration(mut names, false)
+            } else {
+                p.report_unexpected_token(p.scanner.current_token())
+                return v8.ast.kNoNode
+            }
+        }
+    }
+    loc.end_pos = p.end_position()
+    for name in names { p.ast.modules[m].add_export(p.ast.strings, name, name, loc) }
+    result
+}
+
+/// `export { a, b as c }`, with or without `from`.
+fn Parser.parse_export_list(mut p: Parser) -> v8.ast.NodeId {
+    let m = p.module_index()
+    let reserved_loc = Location.invalid()
+    let string_literal_local_name_loc = Location.invalid()
+    let specifiers = p.parse_export_clause(mut reserved_loc, mut string_literal_local_name_loc)
+    if p.check_contextual_keyword(v8.ast.kFromString) {
+        let specifier_loc = p.scanner.peek_location()
+        let specifier = p.parse_module_specifier()
+        let attributes = p.parse_import_attributes()
+        p.expect_semicolon()
+        let request = module_request(specifier, .Evaluation, specifier_loc)
+        if specifiers.len() == 0 { p.ast.modules[m].add_empty_import(p.ast.strings, request, attributes) }
+        for i in 0..specifiers.len() {
+            let x = specifiers[i]
+            p.ast.modules[m].add_indirect_export(p.ast.strings, x.local_name, x.export_name, request, attributes, x.location)
+        }
+        return p.empty_statement()
+    }
+    if reserved_loc.is_valid() {
+        p.report_message_at(reserved_loc, .UnexpectedReserved)
+        return v8.ast.kNoNode
+    }
+    if string_literal_local_name_loc.is_valid() {
+        p.report_message_at(string_literal_local_name_loc, .ModuleExportNameWithoutFromClause)
+        return v8.ast.kNoNode
+    }
+    p.expect_semicolon()
+    for i in 0..specifiers.len() {
+        let x = specifiers[i]
+        p.ast.modules[m].add_export(p.ast.strings, x.local_name, x.export_name, x.location)
+    }
+    p.empty_statement()
+}

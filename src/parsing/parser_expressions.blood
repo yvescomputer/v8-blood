@@ -1,0 +1,1141 @@
+/// Port of V8 src/parsing/parser-base.h: expressions
+namespace v8.parsing
+
+fn Parser.failure_expression(mut p: Parser) -> v8.ast.NodeId { p.ast.add(v8.ast.kNoSourcePosition, .FailureExpression) }
+
+/// A name; `new.target` is no name.
+@inline fn Parser.is_identifier(p: Parser, n: v8.ast.NodeId) -> bool { p.ast.is_variable_proxy(n) && !p.ast.has_flag(n, v8.ast.kNodeIsNewTarget) }
+
+/// What an assignment may lead to without a throw.
+pub fn Parser.is_assignable_identifier(p: Parser, n: v8.ast.NodeId) -> bool { p.is_identifier(n) && !(p.is_strict() && is_eval_or_arguments(p.ast.proxy_name(n))) }
+fn Parser.is_valid_reference_expression(p: Parser, n: v8.ast.NodeId) -> bool { p.is_assignable_identifier(n) || p.ast.is_property(n) }
+
+fn Parser.is_assignment(p: Parser, n: v8.ast.NodeId) -> bool { p.ast.kind(n) is .Assignment { .. } | .CompoundAssignment { .. } }
+fn Parser.is_call(p: Parser, n: v8.ast.NodeId) -> bool { p.ast.kind(n) is .Call { .. } | .SuperCallForwardArgs { .. } }
+fn Parser.is_call_or_call_new(p: Parser, n: v8.ast.NodeId) -> bool { p.is_call(n) || p.ast.kind(n) is .CallNew { .. } }
+
+/// `ExpressionFromIdentifier`.
+fn Parser.expression_from_identifier(mut p: Parser, name: v8.ast.StringId, start_position: i32, infer: bool) -> v8.ast.NodeId {
+    if infer { p.push_variable_name(name) }
+    p.new_variable(name, start_position)
+}
+
+/// `ParseAndClassifyIdentifier`, after `next` was taken.
+fn Parser.parse_and_classify_identifier(mut p: Parser, next: Token) -> v8.ast.StringId {
+    if next >= .Identifier && next <= .Async {
+        let name = p.get_symbol()
+        if name == v8.ast.kArgumentsString && p.ast.should_ban_arguments(p.current_scope()) {
+            p.report_message(.ArgumentsDisallowedInInitializerAndStaticBlock)
+            return v8.ast.kEmptyString
+        }
+        return name
+    }
+    if !next.is_valid_identifier(p.is_strict(), p.is_generator(), p.is_await_as_identifier_disallowed()) {
+        p.report_unexpected_token(next)
+        return v8.ast.kEmptyString
+    }
+    if next == .Await {
+        p.record_async_arrow_parameters_error(p.scanner.location(), .AwaitBindingIdentifier)
+        return p.get_symbol()
+    }
+    p.record_strict_mode_parameter_error(p.scanner.location(), .UnexpectedStrictReserved)
+    p.get_symbol()
+}
+
+/// `ParseIdentifier`: the name of a function of kind `function_kind`, or of a class or label.
+fn Parser.parse_identifier(mut p: Parser, function_kind: v8.objects.FunctionKind) -> v8.ast.StringId {
+    let next = p.next()
+    if !next.is_valid_identifier(p.is_strict(), function_kind.is_generator_function(), p.flags.is_module || p.is_await_as_identifier_disallowed_in(function_kind)) {
+        p.report_unexpected_token(next)
+        return v8.ast.kEmptyString
+    }
+    p.get_symbol()
+}
+
+/// `ParseNonRestrictedIdentifier`.
+fn Parser.parse_non_restricted_identifier(mut p: Parser) -> v8.ast.StringId {
+    let result = p.parse_identifier(p.function_state().kind)
+    if p.is_strict() && is_eval_or_arguments(result) { p.report_message(.StrictEvalArguments) }
+    result
+}
+
+/// A property name in a module's import or export list.
+fn Parser.parse_property_name(mut p: Parser) -> v8.ast.StringId {
+    let next = p.next()
+    if next.is_property_name() { return p.get_symbol() }
+    p.report_unexpected_token(next)
+    v8.ast.kEmptyString
+}
+
+/// `IsExtraordinaryPrivateNameAccessAllowed`: the console may look at private names from outside the class.
+fn Parser.is_extraordinary_private_name_access_allowed(p: Parser) -> bool {
+    if !p.flags.parsing_while_debugging && !p.flags.is_repl_mode { return false }
+    let s = p.scope
+    while s.is_some() {
+        match p.ast.scopes[s.ix()].scope_type {
+            .ReplMode | .Script | .Module => { return true }
+            .Function => { return p.info_id == v8.ast.kFunctionLiteralIdTopLevel }
+            .Eval => { s = p.ast.scopes[s.ix()].outer }
+            _ => { return false }
+        }
+    }
+    false
+}
+
+/// The name after a `.` or `?.`, or before `in`.
+fn Parser.parse_property_or_private_property_name(mut p: Parser, is_property_access: bool) -> v8.ast.NodeId {
+    let pos = p.position()
+    let next = p.next()
+    if !is_property_access { pos = p.position() }
+    let name = v8.ast.kNoString
+    let key = v8.ast.kNoNode
+    if next.is_property_name() {
+        name = p.get_symbol()
+        key = p.ast.new_string_literal(name, pos)
+    } else if next == .PrivateName {
+        // The class is not known yet, which may declare the name further down.
+        let private_name_scopes = p.ast.private_name_scopes(p.current_scope())
+        name = p.get_symbol()
+        if private_name_scopes.done() && !p.is_extraordinary_private_name_access_allowed() {
+            p.report_message_at_with(Location.new(pos, pos + 1), .InvalidPrivateFieldResolution, name)
+            return p.failure_expression()
+        }
+        key = p.expression_from_private_name(private_name_scopes, name, pos)
+    } else {
+        p.report_unexpected_token(next)
+        return p.failure_expression()
+    }
+    if is_property_access { p.push_literal_name(name) }
+    key
+}
+
+fn Parser.expression_from_private_name(mut p: Parser, scopes: v8.ast.PrivateNameScopes, name: v8.ast.StringId, pos: i32) -> v8.ast.NodeId {
+    let proxy = p.ast.new_variable_proxy(name, pos)
+    p.ast.add_unresolved_private_name(scopes, proxy)
+    proxy
+}
+
+/// `ParseBindingPattern`.
+fn Parser.parse_binding_pattern(mut p: Parser) -> v8.ast.NodeId {
+    let beg_pos = p.peek_position()
+    let token = p.peek()
+    if token.is_any_identifier() {
+        let name = p.parse_and_classify_identifier(p.next())
+        return p.expression_from_identifier(name, beg_pos, true)
+    }
+    p.enter_level()
+    defer p.leave_level()
+    if token == .LeftBracket { return p.parse_array_literal() }
+    if token == .LeftBrace { return p.parse_object_literal() }
+    p.report_unexpected_token(p.next())
+    p.failure_expression()
+}
+
+fn Parser.this_expression(mut p: Parser, pos: i32) -> v8.ast.NodeId {
+    p.use_this()
+    p.ast.add(pos, .ThisExpression)
+}
+
+/// Hands the scope of an arrow function on to [[Parser.parse_arrow_function_literal]].
+fn Parser.set_next_arrow_function(mut p: Parser, scope: v8.ast.ScopeId, function_literal_id: i32, could_be_immediately_invoked: bool) -> () {
+    p.next_arrow_function_info.scope = scope
+    p.next_arrow_function_info.function_literal_id = function_literal_id
+    p.next_arrow_function_info.could_be_immediately_invoked = could_be_immediately_invoked
+}
+
+fn Parser.parse_primary_expression(mut p: Parser) -> v8.ast.NodeId {
+    p.enter_level()
+    defer p.leave_level()
+    let beg_pos = p.peek_position()
+    let token = p.peek()
+    if token.is_any_identifier() { return p.parse_identifier_expression(token, beg_pos) }
+    if token.is_literal() { return p.expression_from_literal(p.next(), beg_pos) }
+    match token {
+        .New => { return p.parse_member_with_present_new_prefixes_expression() }
+        .This => {
+            p.consume(.This)
+            // V8 shares one node without a position for `this.x`.
+            return p.this_expression(if p.peek() == .Period || p.peek() == .QuestionPeriod { v8.ast.kNoSourcePosition } else { beg_pos })
+        }
+        .AssignDiv | .Div => { return p.parse_regexp_literal() }
+        .Function => { return p.parse_function_expression() }
+        .Super => { return p.parse_super_expression() }
+        .Import => { return p.parse_import_expressions() }
+        .LeftBracket => { return p.parse_array_literal() }
+        .LeftBrace => { return p.parse_object_literal() }
+        .LeftParen => { return p.parse_parenthesized(beg_pos) }
+        .Class => { return p.parse_class_expression(p.current_scope()) }
+        .TemplateSpan | .TemplateTail => { return p.parse_template_literal(v8.ast.kNoNode, false) }
+        .Mod => { if p.flags.allow_natives_syntax { return p.parse_v8_intrinsic() } }
+        _ => {}
+    }
+    p.report_unexpected_token(p.next())
+    p.failure_expression()
+}
+
+/// A name, `async function`, or an arrow function with one parameter without parentheses.
+fn Parser.parse_identifier_expression(mut p: Parser, first: Token, first_pos: i32) -> v8.ast.NodeId {
+    let token = first
+    let beg_pos = first_pos
+    p.consume(token)
+    let is_async = false
+    if token == .Async && !p.scanner.has_line_terminator_before_next() {
+        if p.peek() == .Function { return p.parse_async_function_literal() }
+        // `async Identifier =>`
+        if p.peek_any_identifier() && p.scanner.peek_ahead() == .Arrow {
+            token = p.next()
+            beg_pos = p.position()
+            is_async = true
+        }
+    }
+    if p.peek() == .Arrow {
+        let e = p.enter_arrow_head_parsing_scope(is_async, p.peek_next_info_id())
+        defer p.leave_expression_scope(e)
+        let name = p.parse_and_classify_identifier(token)
+        p.classify_parameter(name, beg_pos, p.end_position())
+        let result = p.expression_from_identifier(name, beg_pos, false)
+        let _ = p.set_initializers(0)
+        let scope = p.validate_and_create_scope(e)
+        p.set_next_arrow_function(scope, p.expression_scopes[e].function_literal_id, p.position_after_last_primary_expression_open_parenthesis == first_pos)
+        return result
+    }
+    let name = p.parse_and_classify_identifier(token)
+    p.expression_from_identifier(name, beg_pos, true)
+}
+
+/// `NewEmptyParentheses`, the head of an arrow function without parameters.
+fn Parser.empty_parentheses(mut p: Parser, pos: i32) -> v8.ast.NodeId {
+    let result = p.ast.add(pos, .EmptyParentheses)
+    p.ast.set_flag(result, v8.ast.kNodeParenthesized)
+    result
+}
+
+/// `(...)`: an expression or the head of an arrow function.
+fn Parser.parse_parenthesized(mut p: Parser, beg_pos: i32) -> v8.ast.NodeId {
+    p.consume(.LeftParen)
+    let could_be_immediately_invoked = p.position_after_last_primary_expression_open_parenthesis == beg_pos
+    if p.check(.RightParen) {
+        // Only an arrow function has empty parentheses.
+        p.next_arrow_function_info.clear_strict_parameter_error()
+        if p.peek() != .Arrow { p.report_unexpected_token(.RightParen) }
+        let scope = p.new_function_scope(.ArrowFunction)
+        p.set_next_arrow_function(scope, p.peek_next_info_id(), could_be_immediately_invoked)
+        return p.empty_parentheses(beg_pos)
+    }
+    let snapshot = p.ast.take_snapshot(p.current_scope())
+    defer p.ast.release_snapshot(snapshot)
+    let e = p.enter_arrow_head_parsing_scope(false, p.peek_next_info_id())
+    defer p.leave_expression_scope(e)
+    // Heuristically: a function in parentheses is called right away.
+    p.position_after_last_primary_expression_open_parenthesis = p.peek_position()
+    if p.peek() == .Function || (p.peek() == .Async && p.scanner.peek_ahead() == .Function) { p.set_next_function_is_likely_called() }
+    let accept = p.enter_accept_in(true)
+    defer p.leave_accept_in(accept)
+    let expr = p.parse_expression_cover_grammar()
+    p.ast.set_flag(expr, v8.ast.kNodeParenthesized)
+    p.expect(.RightParen)
+    if p.peek() == .Arrow {
+        let scope = p.validate_and_create_scope(e)
+        p.set_next_arrow_function(scope, p.expression_scopes[e].function_literal_id, could_be_immediately_invoked)
+        p.ast.reparent(snapshot, scope)
+    } else {
+        p.validate_expression(e)
+    }
+    expr
+}
+
+fn Parser.parse_expression(mut p: Parser) -> v8.ast.NodeId {
+    let e = p.enter_expression_parsing_scope()
+    defer p.leave_expression_scope(e)
+    let accept = p.enter_accept_in(true)
+    defer p.leave_accept_in(accept)
+    let result = p.parse_expression_cover_grammar()
+    p.validate_expression(e)
+    result
+}
+
+fn Parser.parse_assignment_expression(mut p: Parser) -> v8.ast.NodeId {
+    let e = p.enter_expression_parsing_scope()
+    defer p.leave_expression_scope(e)
+    let result = p.parse_assignment_expression_cover_grammar()
+    p.validate_expression(e)
+    result
+}
+
+fn Parser.parse_conditional_chain_assignment_expression(mut p: Parser, mut else_found: bool) -> v8.ast.NodeId {
+    let e = p.enter_expression_parsing_scope()
+    defer p.leave_expression_scope(e)
+    let result = p.parse_conditional_chain_assignment_expression_cover_grammar(mut else_found)
+    p.validate_expression(e)
+    result
+}
+
+/// `ParseExpressionCoverGrammar`: assignment expressions with commas between, or the parameters of an arrow function.
+fn Parser.parse_expression_cover_grammar(mut p: Parser) -> v8.ast.NodeId {
+    let start = p.pointer_buffer.len()
+    defer p.pop_pointers(start)
+    let acc = p.enter_accumulation_scope()
+    defer p.leave_accumulation_scope(acc)
+    let variable_index: u64 = 0
+    let expression = v8.ast.kNoNode
+    while true {
+        if p.peek() == .Ellipsis && p.can_be_arrow_parameter_declaration() { return p.parse_arrow_parameters_with_rest(start, acc, variable_index) }
+        let expr_pos = p.peek_position()
+        expression = p.parse_assignment_expression_cover_grammar()
+        p.classify_arrow_parameter(acc, expr_pos, expression)
+        if p.can_be_arrow_parameter_declaration() { variable_index = p.set_initializers(variable_index) }
+        p.pointer_buffer.push(expression.raw)
+        if !p.check(.Comma) { break }
+        // A trailing comma is allowed after the parameters of an arrow function.
+        if p.can_be_arrow_parameter_declaration() && p.peek() == .RightParen && p.scanner.peek_ahead() == .Arrow { break }
+        // `(function() {}, function() {})()`: if the first was likely called, so is the next.
+        if p.peek() == .Function && p.function_state().previous_function_was_likely_called { p.set_next_function_is_likely_called() }
+    }
+    if p.pointer_buffer.len() == start + 1 { return expression }
+    p.expression_list_to_expression(start)
+}
+
+fn Parser.parse_arrow_parameters_with_rest(mut p: Parser, list_start: u64, acc: i32, seen_variables: u64) -> v8.ast.NodeId {
+    p.consume(.Ellipsis)
+    let ellipsis = p.scanner.location()
+    let pattern_pos = p.peek_position()
+    let pattern = p.parse_binding_pattern()
+    if !p.ast.is_failure(pattern) { p.classify_arrow_parameter(acc, pattern_pos, pattern) }
+    p.record_non_simple_parameter()
+    if p.peek() == .Assign {
+        p.report_message(.RestDefaultInitializer)
+    } else if p.peek() == .Comma {
+        p.report_message(.ParamAfterRest)
+    }
+    if p.has_error() {
+        p.accumulation_validate_declaration(acc)
+        return p.failure_expression()
+    }
+    let spread = p.ast.add(ellipsis.beg_pos, .Spread { expression: pattern, expr_pos: pattern_pos })
+    let _ = p.set_initializers(seen_variables)
+    // `(...x)` without an arrow is an error at the dots.
+    if p.peek() != .RightParen || p.scanner.peek_ahead() != .Arrow {
+        p.report_unexpected_token_at(ellipsis, .Ellipsis)
+        return p.failure_expression()
+    }
+    p.pointer_buffer.push(spread.raw)
+    p.expression_list_to_expression(list_start)
+}
+
+/// `ExpressionListToExpression`: joins the expressions in the buffer with commas.
+fn Parser.expression_list_to_expression(mut p: Parser, start: u64) -> v8.ast.NodeId {
+    let first = v8.ast.NodeId { raw: p.pointer_buffer[start] }
+    let count = p.pointer_buffer.len() - start
+    if count == 1 { return first }
+    if count == 2 {
+        let right = v8.ast.NodeId { raw: p.pointer_buffer[start + 1] }
+        return p.ast.add(p.ast.pos(right), .BinaryOperation { op: .Comma, left: first, right })
+    }
+    let rest: Vec<u32> = []
+    for i in start + 1..p.pointer_buffer.len() {
+        let n = v8.ast.NodeId { raw: p.pointer_buffer[i] }
+        rest.push(n.raw)
+        rest.push(p.ast.pos(n).to_u32())
+    }
+    let list = p.ast.add_list(rest)
+    p.ast.add(p.ast.pos(first), .NaryOperation { op: .Comma, first, rest: list })
+}
+
+// ---------------------------------------------------------------------------
+// Assignment
+
+fn Parser.parse_conditional_chain_assignment_expression_cover_grammar(mut p: Parser, mut else_found: bool) -> v8.ast.NodeId {
+    let lhs_beg_pos = p.peek_position()
+    if p.peek() == .Yield && p.is_generator() {
+        else_found = true
+        return p.parse_yield_expression()
+    }
+    let names = p.fni.enter()
+    defer p.fni.leave(names)
+    let lhs_variable_index = p.variable_list_length()
+    let expression = p.parse_logical_expression()
+    let op = p.peek()
+    if !op.is_arrow_or_assignment_op() {
+        else_found = op != .Conditional
+        return expression
+    }
+    // Assignments and arrow functions end a chain.
+    else_found = true
+    p.parse_assignment_continuation(lhs_beg_pos, lhs_variable_index, expression)
+}
+
+fn Parser.parse_assignment_expression_cover_grammar(mut p: Parser) -> v8.ast.NodeId {
+    let lhs_beg_pos = p.peek_position()
+    if p.peek() == .Yield && p.is_generator() { return p.parse_yield_expression() }
+    let names = p.fni.enter()
+    defer p.fni.leave(names)
+    let lhs_variable_index = p.variable_list_length()
+    let expression = p.parse_conditional_expression()
+    if !p.peek().is_arrow_or_assignment_op() { return expression }
+    p.parse_assignment_continuation(lhs_beg_pos, lhs_variable_index, expression)
+}
+
+/// `ParseAssignmentExpressionCoverGrammarContinuation`: the arrow or the operator, and what follows.
+fn Parser.parse_assignment_continuation(mut p: Parser, lhs_beg_pos: i32, lhs_variable_index: u64, left: v8.ast.NodeId) -> v8.ast.NodeId {
+    p.enter_level()
+    defer p.leave_level()
+    let expression = left
+    let op = p.peek()
+    if op == .Arrow { return p.parse_arrow_function_after_head(lhs_beg_pos, expression) }
+    if p.is_assignable_identifier(expression) {
+        if p.ast.is_parenthesized(expression) {
+            p.record_declaration_error(Location.new(lhs_beg_pos, p.end_position()), .InvalidDestructuringTarget)
+        }
+        p.mark_identifier_as_assigned()
+        if p.flags.single_assignment_var_is_initializer && op == .Assign && p.loop_nesting_depth() == 0 { p.mark_identifier_as_single_assignment_candidate() }
+    } else if p.ast.is_property(expression) {
+        p.record_declaration_error(Location.new(lhs_beg_pos, p.end_position()), .InvalidPropertyBindingPattern)
+        p.validate_as_expression()
+        p.discard_variables_since(lhs_variable_index)
+    } else if p.ast.is_pattern(expression) && op == .Assign {
+        // Destructuring assignment.
+        if p.ast.is_parenthesized(expression) {
+            p.report_message_at(Location.new(lhs_beg_pos, p.end_position()), if p.is_certainly_declaration() { .InvalidDestructuringTarget } else { .InvalidLhsInAssignment })
+        }
+        p.validate_as_pattern(expression, lhs_beg_pos, p.end_position(), lhs_variable_index)
+    } else {
+        p.validate_as_expression()
+        // Logical assignment to something else is an early error, without a web-compatible throw.
+        expression = p.rewrite_invalid_reference_expression(expression, lhs_beg_pos, p.end_position(), .InvalidLhsInAssignment, op.is_logical_assignment_op())
+    }
+    p.consume(op)
+    let op_position = p.position()
+    let right = p.parse_assignment_expression()
+    if op == .Assign || op.is_logical_assignment_op() {
+        // The result of a call gets no name: `x = function() {...}()`.
+        if p.is_call_or_call_new(right) { p.remove_last_function() } else { p.infer_function_name() }
+        p.set_function_name_from_identifier_ref(right, expression)
+    } else {
+        p.remove_last_function()
+    }
+    if op == .Assign {
+        // Properties of `this` make the constructor's objects larger from the start.
+        if p.ast.kind(expression) is .Property { obj, .. } && p.ast.kind(obj) is .ThisExpression { p.add_property() }
+    } else {
+        // Only `=` makes a default value in a pattern.
+        if op.is_logical_assignment_op() { p.count_usage(.LogicalAssignment) }
+        p.record_pattern_error(Location.new(lhs_beg_pos, p.end_position()), .InvalidDestructuringTarget)
+    }
+    p.ast.new_assignment(op, expression, right, op_position)
+}
+
+fn Parser.parse_arrow_function_after_head(mut p: Parser, lhs_beg_pos: i32, expression: v8.ast.NodeId) -> v8.ast.NodeId {
+    let loc = Location.new(lhs_beg_pos, p.end_position())
+    if !p.is_identifier(expression) && !p.ast.is_parenthesized(expression) {
+        let pos = p.ast.pos(expression)
+        p.report_message_at(Location.new(if pos == v8.ast.kNoSourcePosition { lhs_beg_pos } else { pos }, p.position()), .MalformedArrowFunParamList)
+        return p.failure_expression()
+    }
+    let info = p.next_arrow_function_info
+    p.next_arrow_function_info = NextArrowFunctionInfo {}
+    let scope = info.scope
+    // After an error there may be no scope.
+    if scope.is_none() { return p.failure_expression() }
+    // The start position goes with the function's text, `Function.prototype.toString`.
+    p.ast.scopes[scope.ix()].start_position = lhs_beg_pos
+    let parameters = FormalParameters { scope, strict_error: info.strict_parameter_error, is_simple: p.ast.has_simple_parameters(scope) }
+    p.declare_arrow_function_formal_parameters(mut parameters, expression, loc)
+    // Functions in the parameters got their ids before this one, which is around them.
+    if info.function_literal_id != p.get_next_info_id() { p.reindex_arrow_function_formal_parameters(parameters) }
+    p.parse_arrow_function_literal(parameters, info.function_literal_id, info.could_be_immediately_invoked)
+}
+
+fn Parser.parse_yield_expression(mut p: Parser) -> v8.ast.NodeId {
+    let pos = p.peek_position()
+    p.record_parameter_initializer_error(p.scanner.peek_location(), .YieldInParameter)
+    p.consume(.Yield)
+    if p.scanner.literal_contains_escapes() { p.report_unexpected_token(.EscapedKeyword) }
+    p.enter_level()
+    defer p.leave_level()
+    let expression = v8.ast.kNoNode
+    let delegating = false
+    if !p.scanner.has_line_terminator_before_next() {
+        if p.check(.Mul) { delegating = true }
+        match p.peek() {
+            .Eos | .Semicolon | .RightBrace | .RightBracket | .RightParen | .Colon | .Comma | .In => {
+                // No operand. `yield* in` and the like get their error from the parse.
+                if delegating { expression = p.parse_assignment_expression() }
+            }
+            _ => { expression = p.parse_assignment_expression() }
+        }
+    }
+    if delegating {
+        let yieldstar = p.ast.add(pos, .YieldStar { expression })
+        p.record_continuation_range(yieldstar, p.position_after_semicolon())
+        p.add_suspend()
+        if p.is_async_generator() {
+            // `yield*` in async generators awaits three times besides.
+            p.add_suspend()
+            p.add_suspend()
+            p.add_suspend()
+        }
+        return yieldstar
+    }
+    // The generator's `yield` hands the operand out as it is; the code for async generators awaits it.
+    if expression.is_none() { expression = p.ast.new_undefined_literal(pos) }
+    let result = p.ast.add(pos, .Yield { expression, on_abrupt_resume: .OnExceptionThrow })
+    p.record_continuation_range(result, p.position_after_semicolon())
+    p.add_suspend()
+    result
+}
+
+// ---------------------------------------------------------------------------
+// Operators
+
+fn Parser.parse_conditional_expression(mut p: Parser) -> v8.ast.NodeId {
+    let pos = p.peek_position()
+    let expression = p.parse_logical_expression()
+    if p.peek() == .Conditional { p.parse_conditional_chain_expression(expression, pos) } else { expression }
+}
+
+fn Parser.parse_logical_expression(mut p: Parser) -> v8.ast.NodeId {
+    // `||` and `&&` cannot be mixed with `??` without parentheses.
+    let expression = p.parse_binary_expression(6)
+    if p.peek() == .And || p.peek() == .Or {
+        expression = p.parse_binary_continuation(expression, 4, p.peek().precedence(p.accept_in))
+    } else if p.peek() == .Nullish {
+        expression = p.parse_coalesce_expression(expression)
+    }
+    expression
+}
+
+fn Parser.parse_coalesce_expression(mut p: Parser, left: v8.ast.NodeId) -> v8.ast.NodeId {
+    let expression = left
+    let first_nullish = true
+    while p.peek() == .Nullish {
+        let range_start = p.peek_position()
+        p.consume(.Nullish)
+        let pos = p.peek_position()
+        let y = p.parse_binary_expression(6)
+        let right_range = v8.ast.SourceRange.new(range_start, p.end_position())
+        if first_nullish {
+            p.count_usage(.NullishCoalescing)
+            expression = p.ast.add(pos, .BinaryOperation { op: .Nullish, left: expression, right: y })
+            p.record_right_range(expression, right_range)
+            first_nullish = false
+        } else {
+            let _ = p.collapse_nary_expression(mut expression, y, .Nullish, pos, right_range)
+        }
+    }
+    expression
+}
+
+/// `a ? b : c ? d : e`, without recursion for the `else` branches.
+fn Parser.parse_conditional_chain_expression(mut p: Parser, first_condition: v8.ast.NodeId, first_condition_pos: i32) -> v8.ast.NodeId {
+    p.enter_level()
+    defer p.leave_level()
+    let condition = first_condition
+    let condition_pos = first_condition_pos
+    let entries: Vec<u32> = []
+    let then_ranges: Vec<v8.ast.SourceRange> = []
+    let else_ranges_beg_pos: Vec<i32> = []
+    let else_expression = v8.ast.kNoNode
+    let else_found = false
+    while !else_found {
+        let then_start = p.peek_position()
+        p.consume(.Conditional)
+        let accept = p.enter_accept_in(true)
+        let then_expression = p.parse_assignment_expression()
+        p.leave_accept_in(accept)
+        let then_range = v8.ast.SourceRange.new(then_start, p.end_position())
+        else_ranges_beg_pos.push(p.peek_position())
+        let condition_or_else_pos = p.peek_position()
+        p.expect(.Colon)
+        let condition_or_else = p.parse_conditional_chain_assignment_expression(mut else_found)
+        if else_found {
+            else_expression = condition_or_else
+            if entries.len() == 0 {
+                // A single conditional.
+                let expr = p.ast.add(first_condition_pos, .Conditional { condition, then_expression, else_expression })
+                p.record_conditional_range(expr, then_range, v8.ast.SourceRange.new(condition_or_else_pos, p.end_position()))
+                return expr
+            }
+        }
+        entries.push(condition.raw)
+        entries.push(then_expression.raw)
+        entries.push(condition_pos.to_u32())
+        then_ranges.push(then_range)
+        if !else_found {
+            condition = condition_or_else
+            condition_pos = condition_or_else_pos
+        }
+    }
+    let list = p.ast.add_list(entries)
+    let expr = p.ast.add(first_condition_pos, .ConditionalChain { entries: list, else_expression })
+    let end_pos = p.end_position()
+    let else_ranges: Vec<v8.ast.SourceRange> = []
+    for beg in else_ranges_beg_pos { else_ranges.push(v8.ast.SourceRange.new(beg, end_pos)) }
+    if p.collects_ranges() { p.ast.source_ranges.insert(expr, .ConditionalChain { then_ranges: move then_ranges, else_ranges: move else_ranges }) }
+    expr
+}
+
+/// `ParseBinaryContinuation`: the operators of precedence `prec1` down to `prec`.
+fn Parser.parse_binary_continuation(mut p: Parser, left: v8.ast.NodeId, prec: i32, first_prec: i32) -> v8.ast.NodeId {
+    p.enter_level()
+    defer p.leave_level()
+    let x = left
+    let prec1 = first_prec
+    while prec1 >= prec {
+        while p.peek().precedence(p.accept_in) == prec1 {
+            let pos = p.peek_position()
+            let op = p.next()
+            // `**` is right associative.
+            let y = p.parse_binary_expression(if op == .Exp { prec1 } else { prec1 + 1 })
+            let right_range = v8.ast.SourceRange.new(pos, p.end_position())
+            if op.is_compare_op() {
+                // `!=` is `!(==)`.
+                let cmp: Token = if op == .NotEq { .Eq } else if op == .NotEqStrict { .EqStrict } else { op }
+                x = p.ast.add(pos, .CompareOperation { op: cmp, left: x, right: y })
+                if cmp != op { x = p.ast.add(pos, .UnaryOperation { op: .Not, expression: x }) }
+            } else if !p.shortcut_literal_binary_expression(mut x, y, op, pos) && !p.collapse_nary_expression(mut x, y, op, pos, right_range) {
+                x = p.ast.add(pos, .BinaryOperation { op, left: x, right: y })
+                if op == .Or || op == .And { p.record_right_range(x, right_range) }
+            }
+        }
+        prec1 -= 1
+    }
+    x
+}
+
+fn Parser.parse_binary_expression(mut p: Parser, prec: i32) -> v8.ast.NodeId {
+    if p.peek() == .PrivateName {
+        // `#name in object`
+        let x = p.parse_property_or_private_property_name(false)
+        let prec1 = p.peek().precedence(p.accept_in)
+        if p.peek() != .In || prec1 < prec {
+            p.report_unexpected_token(.PrivateName)
+            return p.failure_expression()
+        }
+        return p.parse_binary_continuation(x, prec, prec1)
+    }
+    let x = p.parse_unary_expression()
+    let prec1 = p.peek().precedence(p.accept_in)
+    if prec1 >= prec { p.parse_binary_continuation(x, prec, prec1) } else { x }
+}
+
+fn Parser.parse_unary_or_prefix_expression(mut p: Parser) -> v8.ast.NodeId {
+    let op = p.next()
+    let pos = p.position()
+    // `!function() {...}()`
+    if op == .Not && p.peek() == .Function { p.set_next_function_is_likely_called() }
+    p.enter_level()
+    defer p.leave_level()
+    let expression_position = p.peek_position()
+    let expression = p.parse_unary_expression()
+    if op.is_unary_op() {
+        if op == .Delete {
+            if p.is_identifier(expression) && p.is_strict() {
+                p.report_message(.StrictDelete)
+                return p.failure_expression()
+            }
+            if p.is_private_reference(expression) {
+                p.report_message(.DeletePrivateField)
+                return p.failure_expression()
+            }
+        }
+        if p.peek() == .Exp {
+            p.report_message_at(Location.new(pos, p.peek_end_position()), .UnexpectedTokenUnaryExponentiation)
+            return p.failure_expression()
+        }
+        return p.build_unary_expression(expression, op, pos)
+    }
+    if p.is_valid_reference_expression(expression) {
+        if p.is_identifier(expression) { p.mark_identifier_as_assigned() }
+    } else {
+        p.validate_as_expression()
+        expression = p.rewrite_invalid_reference_expression(expression, expression_position, p.end_position(), .InvalidLhsInPrefixOp, false)
+    }
+    p.ast.add(p.position(), .CountOperation { op, is_prefix: true, expression })
+}
+
+/// `IsPrivateReference`: `a.#b`, or `a?.#b` with the private name as the last link.
+fn Parser.is_private_reference(p: Parser, n: v8.ast.NodeId) -> bool { p.ast.is_private_reference(n) }
+
+fn Parser.parse_await_expression(mut p: Parser) -> v8.ast.NodeId {
+    if p.function_state().kind.is_module() { p.count_usage(.TopLevelAwait) }
+    p.record_parameter_initializer_error(p.scanner.peek_location(), .AwaitExpressionFormalParameter)
+    let await_pos = p.peek_position()
+    p.consume(.Await)
+    if p.scanner.literal_contains_escapes() { p.report_unexpected_token(.EscapedKeyword) }
+    p.enter_level()
+    defer p.leave_level()
+    let value = p.parse_unary_expression()
+    // `await x ** y` is not allowed.
+    if p.peek() == .Exp {
+        p.report_message_at(Location.new(await_pos, p.peek_end_position()), .UnexpectedTokenUnaryExponentiation)
+        return p.failure_expression()
+    }
+    let expr = p.ast.add(await_pos, .Await { expression: value })
+    p.add_suspend()
+    p.record_continuation_range(expr, p.position_after_semicolon())
+    expr
+}
+
+fn Parser.parse_unary_expression(mut p: Parser) -> v8.ast.NodeId {
+    let op = p.peek()
+    if op.is_unary_or_count_op() { return p.parse_unary_or_prefix_expression() }
+    if op == .Await && p.is_await_allowed() { return p.parse_await_expression() }
+    // Postfix expressions.
+    let lhs_beg_pos = p.peek_position()
+    let expression = p.parse_left_hand_side_expression()
+    if !p.peek().is_count_op() || p.scanner.has_line_terminator_before_next() { return expression }
+    p.parse_postfix_continuation(expression, lhs_beg_pos)
+}
+
+fn Parser.parse_postfix_continuation(mut p: Parser, operand: v8.ast.NodeId, lhs_beg_pos: i32) -> v8.ast.NodeId {
+    let expression = operand
+    if !p.is_valid_reference_expression(expression) {
+        p.validate_as_expression()
+        expression = p.rewrite_invalid_reference_expression(expression, lhs_beg_pos, p.end_position(), .InvalidLhsInPostfixOp, false)
+    }
+    if p.is_identifier(expression) { p.mark_identifier_as_assigned() }
+    let op = p.next()
+    p.ast.add(p.position(), .CountOperation { op, is_prefix: false, expression })
+}
+
+/// `RewriteInvalidReferenceExpression`: an early error, except that sloppy `f() = 1` throws when it runs.
+pub fn Parser.rewrite_invalid_reference_expression(mut p: Parser, expression: v8.ast.NodeId, beg_pos: i32, end_pos: i32, message: v8.common.MessageTemplate, early_error: bool) -> v8.ast.NodeId {
+    if p.is_identifier(expression) {
+        // `eval` or `arguments` in strict code.
+        p.report_message_at(Location.new(beg_pos, end_pos), .StrictEvalArguments)
+        return p.failure_expression()
+    }
+    if p.is_call(expression) && !p.ast.has_flag(expression, v8.ast.kNodeTaggedTemplate) && !early_error && !p.is_strict() {
+        p.record_pattern_error(Location.new(beg_pos, end_pos), .InvalidDestructuringTarget)
+        // Kept for web compatibility: `f() = 1` calls f and throws a ReferenceError.
+        p.count_usage(.AssigmentExpressionLHSIsCallInSloppy)
+        let error = p.new_throw_reference_error(message, beg_pos)
+        return p.ast.new_property(expression, error, beg_pos, false)
+    }
+    p.report_message_at(Location.new(beg_pos, end_pos), message)
+    p.failure_expression()
+}
+
+fn Parser.classify_parameter(mut p: Parser, parameter: v8.ast.StringId, begin: i32, end: i32) -> () {
+    if is_eval_or_arguments(parameter) { p.record_strict_mode_parameter_error(Location.new(begin, end), .StrictEvalArguments) }
+}
+
+fn Parser.classify_arrow_parameter(mut p: Parser, acc: i32, position: i32, parameter: v8.ast.NodeId) -> () {
+    if p.ast.is_parenthesized(parameter) || !(p.is_identifier(parameter) || p.ast.is_pattern(parameter) || p.is_assignment(parameter)) {
+        p.accumulation_validate_expression(acc)
+        p.record_declaration_error(Location.new(position, p.end_position()), .InvalidDestructuringTarget)
+        return
+    }
+    p.accumulate(acc)
+    if p.is_identifier(parameter) { p.classify_parameter(p.ast.proxy_name(parameter), position, p.end_position()) } else { p.record_non_simple_parameter() }
+}
+
+/// `ParsePossibleDestructuringSubPattern`: an element that may be a target of a pattern. `acc` may be -1.
+fn Parser.parse_possible_destructuring_sub_pattern(mut p: Parser, acc: i32) -> v8.ast.NodeId {
+    if acc >= 0 { p.accumulate(acc) }
+    let begin = p.peek_position()
+    let accept = p.enter_accept_in(true)
+    defer p.leave_accept_in(accept)
+    let variable_index = p.variable_list_length()
+    let result = p.parse_assignment_expression_cover_grammar()
+    let loc = Location.new(begin, p.end_position())
+    if p.is_identifier(result) {
+        if p.ast.is_parenthesized(result) {
+            // `[(a)] = 1` is fine as an assignment, but not as a declaration.
+            p.record_declaration_error(loc, .InvalidDestructuringTarget)
+        }
+        if !p.is_assignable_identifier(result) { p.record_pattern_error(loc, .StrictEvalArguments) }
+        p.classify_parameter(p.ast.proxy_name(result), begin, p.end_position())
+    } else if p.ast.is_property(result) {
+        p.record_declaration_error(loc, .InvalidPropertyBindingPattern)
+        if acc >= 0 { p.accumulation_validate_expression(acc) }
+        p.discard_variables_since(variable_index)
+    } else if p.ast.is_parenthesized(result) || (!p.ast.is_pattern(result) && !p.is_assignment(result)) {
+        if acc >= 0 { p.accumulation_validate_expression(acc) }
+        p.record_pattern_error(loc, .InvalidDestructuringTarget)
+    }
+    result
+}
+
+// ---------------------------------------------------------------------------
+// Calls and members
+
+/// Reads the arguments into the buffer. Returns whether one is a spread.
+fn Parser.parse_arguments(mut p: Parser, maybe_arrow: bool) -> bool {
+    p.enter_level()
+    defer p.leave_level()
+    let start = p.pointer_buffer.len()
+    let has_spread = false
+    p.consume(.LeftParen)
+    let acc = p.enter_accumulation_scope()
+    defer p.leave_accumulation_scope(acc)
+    let variable_index: u64 = 0
+    while p.peek() != .RightParen {
+        let start_pos = p.peek_position()
+        let is_spread = p.check(.Ellipsis)
+        let expr_pos = p.peek_position()
+        let accept = p.enter_accept_in(true)
+        let argument = p.parse_assignment_expression_cover_grammar()
+        p.leave_accept_in(accept)
+        if maybe_arrow {
+            p.classify_arrow_parameter(acc, expr_pos, argument)
+            if is_spread {
+                p.record_non_simple_parameter()
+                if p.is_assignment(argument) { p.record_declaration_error(p.scanner.location(), .RestDefaultInitializer) }
+                if p.peek() == .Comma { p.record_declaration_error(p.scanner.peek_location(), .ParamAfterRest) }
+            }
+            variable_index = p.set_initializers(variable_index)
+        } else {
+            p.accumulation_validate_expression(acc)
+        }
+        if is_spread {
+            has_spread = true
+            argument = p.ast.add(start_pos, .Spread { expression: argument, expr_pos })
+        }
+        p.pointer_buffer.push(argument.raw)
+        if !p.check(.Comma) { break }
+    }
+    if (p.pointer_buffer.len() - start).to_i32() + 1 > kMaxArguments {
+        p.report_message(.TooManyArguments)
+        return has_spread
+    }
+    let location = p.scanner.location()
+    if !p.check(.RightParen) { p.report_message_at(location, .UnterminatedArgList) }
+    has_spread
+}
+
+fn Parser.parse_left_hand_side_expression(mut p: Parser) -> v8.ast.NodeId {
+    let result = p.parse_member_expression()
+    if p.peek().is_property_or_call() { p.parse_left_hand_side_continuation(result) } else { result }
+}
+
+/// `async (...)`: a call of a function named `async`, or the head of an async arrow function. Sets `done` if it was
+/// the latter.
+fn Parser.parse_async_call_or_arrow_head(mut p: Parser, callee: v8.ast.NodeId, mut done: bool) -> v8.ast.NodeId {
+    let pos = p.position()
+    let could_be_immediately_invoked = p.position_after_last_primary_expression_open_parenthesis == pos
+    let start = p.pointer_buffer.len()
+    defer p.pop_pointers(start)
+    let result = callee
+    {
+        let e = p.enter_arrow_head_parsing_scope(true, p.peek_next_info_id())
+        defer p.leave_expression_scope(e)
+        let snapshot = p.ast.take_snapshot(p.current_scope())
+        defer p.ast.release_snapshot(snapshot)
+        let has_spread = p.parse_arguments(true)
+        if p.peek() == .Arrow {
+            if !p.preparsing { p.fni.remove_async_keyword_from_end() }
+            let scope = p.validate_and_create_scope(e)
+            p.set_next_arrow_function(scope, p.expression_scopes[e].function_literal_id, could_be_immediately_invoked)
+            p.ast.reparent(snapshot, scope)
+        } else {
+            let args = p.make_list(start)
+            result = p.ast.new_call(result, args, pos, has_spread, 0, false)
+            p.validate_expression(e)
+            // The arguments of a call do not take names from it.
+            p.remove_last_function()
+        }
+    }
+    if p.peek() == .Arrow {
+        done = true
+        p.remove_async_keyword()
+        if p.pointer_buffer.len() == start { return p.empty_parentheses(pos) }
+        result = p.expression_list_to_expression(start)
+        p.ast.set_flag(result, v8.ast.kNodeParenthesized)
+    }
+    result
+}
+
+/// `ParseLeftHandSideContinuation`: properties, calls, optional chains and tagged templates.
+fn Parser.parse_left_hand_side_continuation(mut p: Parser, callee: v8.ast.NodeId) -> v8.ast.NodeId {
+    let result = callee
+    if p.peek() == .LeftParen && p.is_identifier(result) && p.scanner.current_token() == .Async && !p.scanner.has_line_terminator_before_next() {
+        let done = false
+        result = p.parse_async_call_or_arrow_head(result, mut done)
+        if done || !p.peek().is_property_or_call() { return result }
+    }
+    let optional_chaining = false
+    let is_optional = false
+    let optional_link_begin: i32 = 0
+    while true {
+        match p.peek() {
+            .QuestionPeriod => {
+                if is_optional {
+                    p.report_unexpected_token(p.peek())
+                    return p.failure_expression()
+                }
+                // What lies between the `?.` and the end of the link is skipped if the left side is null.
+                optional_link_begin = p.peek_position()
+                p.consume(.QuestionPeriod)
+                is_optional = true
+                optional_chaining = true
+                if p.peek().is_property_or_call() { continue }
+                let pos = p.position()
+                let key = p.parse_property_or_private_property_name(true)
+                result = p.ast.new_property(result, key, pos, is_optional)
+            }
+            .LeftBracket => {
+                p.consume(.LeftBracket)
+                let pos = p.position()
+                let index = p.parse_expression()
+                result = p.ast.new_property(result, index, pos, is_optional)
+                p.expect(.RightBracket)
+            }
+            .Period => {
+                if is_optional {
+                    p.report_unexpected_token(p.next())
+                    return p.failure_expression()
+                }
+                p.consume(.Period)
+                let pos = p.position()
+                let key = p.parse_property_or_private_property_name(true)
+                result = p.ast.new_property(result, key, pos, is_optional)
+            }
+            .LeftParen => {
+                let pos = p.peek_position()
+                if p.scanner.current_token().is_callable() {
+                    // The call is at the name: `f` in `f(x)`, `c` in `a.b.c(x)`.
+                    pos = p.position()
+                } else if p.ast.is_function_literal(result) {
+                    // `function(){...}()`
+                    p.set_should_eager_compile(result)
+                }
+                let start = p.pointer_buffer.len()
+                let has_spread = p.parse_arguments(false)
+                let args = p.make_list(start)
+                p.pop_pointers(start)
+                // A call of a name `eval` may be a direct eval, which keeps its variables' scope.
+                let eval_scope_info_index: i32 = 0
+                if p.check_possible_eval_call(result, is_optional) {
+                    eval_scope_info_index = p.get_next_info_id()
+                    if eval_scope_info_index + p.max_drift >= kMaxEvalScopeInfoIndex {
+                        p.report_message(.TooManyEvals)
+                        return p.failure_expression()
+                    }
+                }
+                result = p.ast.new_call(result, args, pos, has_spread, eval_scope_info_index.to_u32(), is_optional)
+                p.remove_last_function()
+            }
+            _ => {
+                if optional_chaining {
+                    p.report_message_at(p.scanner.peek_location(), .OptionalChainingNoTemplate)
+                    return p.failure_expression()
+                }
+                result = p.parse_template_literal(result, true)
+            }
+        }
+        if is_optional {
+            p.record_right_range(result, v8.ast.SourceRange.new(optional_link_begin, p.end_position()))
+            is_optional = false
+        }
+        if !p.peek().is_property_or_call() { break }
+    }
+    if optional_chaining { p.ast.add(0, .OptionalChain { expression: result }) } else { result }
+}
+
+/// `Call::EvalScopeInfoIndexField` has 20 bits.
+const kMaxEvalScopeInfoIndex: i32 = 1 << 20
+
+/// `CheckPossibleEvalCall`.
+fn Parser.check_possible_eval_call(mut p: Parser, expression: v8.ast.NodeId, is_optional_call: bool) -> bool {
+    if !p.is_identifier(expression) || p.ast.proxy_name(expression) != v8.ast.kEvalString || is_optional_call { return false }
+    p.record_function_or_eval_call()
+    p.ast.record_eval_call(p.current_scope())
+    true
+}
+
+fn Parser.set_should_eager_compile(mut p: Parser, f: v8.ast.NodeId) -> () {
+    let scope = p.ast.function(f).scope
+    p.ast.scopes[scope.ix()].should_eager_compile = !p.ast.scopes[scope.ix()].was_lazily_parsed
+}
+
+/// `new X`, `new X(...)`, `new new X`, `new.target`, `new import.meta.X`.
+fn Parser.parse_member_with_present_new_prefixes_expression(mut p: Parser) -> v8.ast.NodeId {
+    p.consume(.New)
+    let new_pos = p.position()
+    p.enter_level()
+    defer p.leave_level()
+    let result = v8.ast.kNoNode
+    if p.peek() == .Import {
+        result = p.parse_import_expressions()
+        if p.ast.kind(result) is .ImportCallExpression { .. } {
+            p.report_message(.ImportCallNotNewExpression)
+            return p.failure_expression()
+        }
+        result = p.parse_member_expression_continuation(result)
+    } else if p.peek() == .Period {
+        result = p.parse_new_target_expression()
+        return p.parse_member_expression_continuation(result)
+    } else {
+        result = p.parse_member_expression()
+        if p.ast.kind(result) is .SuperCallReference { .. } {
+            // `new super()` is never allowed.
+            p.report_message(.UnexpectedSuper)
+            return p.failure_expression()
+        }
+    }
+    if p.peek() == .LeftParen {
+        let start = p.pointer_buffer.len()
+        let has_spread = p.parse_arguments(false)
+        let args = p.make_list(start)
+        p.pop_pointers(start)
+        result = p.ast.new_call_new(result, args, new_pos, has_spread)
+        // The expression can go on after the arguments, `new A().b`.
+        return p.parse_member_expression_continuation(result)
+    }
+    if p.peek() == .QuestionPeriod {
+        p.report_message_at(p.scanner.peek_location(), .OptionalChainingNoNew)
+        return p.failure_expression()
+    }
+    p.ast.new_call_new(result, v8.ast.kEmptyList, new_pos, false)
+}
+
+fn Parser.parse_member_expression(mut p: Parser) -> v8.ast.NodeId {
+    let result = p.parse_primary_expression()
+    p.parse_member_expression_continuation(result)
+}
+
+fn Parser.parse_member_expression_continuation(mut p: Parser, first: v8.ast.NodeId) -> v8.ast.NodeId {
+    let expression = first
+    while p.peek().is_member() {
+        match p.peek() {
+            .LeftBracket => {
+                p.consume(.LeftBracket)
+                let pos = p.position()
+                let index = p.parse_expression()
+                expression = p.ast.new_property(expression, index, pos, false)
+                p.push_property_name(index)
+                p.expect(.RightBracket)
+            }
+            .Period => {
+                p.consume(.Period)
+                let pos = p.peek_position()
+                let key = p.parse_property_or_private_property_name(true)
+                expression = p.ast.new_property(expression, key, pos, false)
+            }
+            _ => {
+                if p.scanner.current_token() != .Identifier && p.ast.is_function_literal(expression) {
+                    // The function will be called at once.
+                    p.set_should_eager_compile(expression)
+                }
+                expression = p.parse_template_literal(expression, true)
+            }
+        }
+    }
+    expression
+}
+
+/// `import(...)`, `import.meta`.
+fn Parser.parse_import_expressions(mut p: Parser) -> v8.ast.NodeId {
+    p.consume(.Import)
+    let pos = p.position()
+    let phase: v8.common.ModuleImportPhase = .Evaluation
+    if p.check(.Period) {
+        if p.flags.js_source_phase_imports && p.check_contextual_keyword(v8.ast.kSourceString) {
+            phase = .Source
+        } else if p.flags.js_defer_import_eval && p.check_contextual_keyword(v8.ast.kDeferString) {
+            phase = .Defer
+        } else {
+            p.expect_contextual_keyword(v8.ast.kMetaString, "import.meta", pos)
+            if !p.has_module_in_scope_chain && !p.flags.parsing_while_debugging {
+                p.report_message(.ImportMetaOutsideModule)
+                return p.failure_expression()
+            }
+            return p.import_meta_expression(pos)
+        }
+    }
+    if p.peek() != .LeftParen {
+        if p.flags.is_module { p.report_unexpected_token(p.next()) } else { p.report_message(.ImportOutsideModule) }
+        return p.failure_expression()
+    }
+    p.consume(.LeftParen)
+    if p.peek() == .RightParen {
+        p.report_message(.ImportMissingSpecifier)
+        return p.failure_expression()
+    }
+    let accept = p.enter_accept_in(true)
+    defer p.leave_accept_in(accept)
+    let specifier = p.parse_assignment_expression()
+    let options = v8.ast.kNoNode
+    if p.flags.harmony_import_attributes && phase != .Source && p.check(.Comma) {
+        // A trailing comma is allowed after either argument.
+        if p.check(.RightParen) { return p.ast.add(pos, .ImportCallExpression { specifier, phase, options }) }
+        options = p.parse_assignment_expression()
+        let _ = p.check(.Comma)
+    }
+    p.expect(.RightParen)
+    p.ast.add(pos, .ImportCallExpression { specifier, phase, options })
+}
+
+fn Parser.parse_super_expression(mut p: Parser) -> v8.ast.NodeId {
+    p.consume(.Super)
+    let pos = p.position()
+    let receiver = p.ast.receiver_scope(p.current_scope())
+    let kind = p.ast.scopes[receiver.ix()].function_kind
+    let closure = p.ast.closure_scope(p.current_scope())
+    let from_scope_info = p.ast.scopes[closure.ix()].from_scope_info()
+    if kind.binds_super() {
+        if p.peek().is_property() {
+            if p.peek() == .Period && p.scanner.peek_ahead() == .PrivateName {
+                p.consume(.Period)
+                p.consume(.PrivateName)
+                p.report_message(.UnexpectedPrivateField)
+                return p.failure_expression()
+            }
+            p.ast.record_super_property_usage(p.current_scope())
+            p.use_this()
+            return p.new_super_property_reference(pos)
+        }
+        if p.peek() == .QuestionPeriod {
+            p.consume(.QuestionPeriod)
+            p.report_message(.OptionalChainingNoSuper)
+            return p.failure_expression()
+        }
+        // `super()` is for derived constructors, and evals in them.
+        if p.peek() == .LeftParen && (kind.is_derived_constructor() || from_scope_info) {
+            p.record_this_use()
+            p.use_this()
+            return p.new_super_call_reference(pos)
+        }
+    } else if from_scope_info {
+        // Debug-evaluate in a function that has no home object: an error at run time.
+        if p.peek().is_property() { return p.new_super_property_reference(pos) }
+        if p.peek() == .LeftParen { return p.new_super_call_reference(pos) }
+    }
+    p.report_message(.UnexpectedSuper)
+    p.failure_expression()
+}
+
+fn Parser.parse_new_target_expression(mut p: Parser) -> v8.ast.NodeId {
+    let pos = p.position()
+    p.consume(.Period)
+    p.expect_contextual_keyword(v8.ast.kTargetString, "new.target", pos)
+    let receiver = p.ast.receiver_scope(p.current_scope())
+    if !p.ast.scopes[receiver.ix()].is_function() && !p.ast.scopes[p.ast.closure_scope(p.current_scope()).ix()].from_scope_info() {
+        p.report_message(.UnexpectedNewTarget)
+        return p.failure_expression()
+    }
+    let proxy = p.ast.new_unresolved(p.current_scope(), v8.ast.kDotNewTargetString, pos)
+    p.ast.set_flag(proxy, v8.ast.kNodeIsNewTarget)
+    proxy
+}
+
+/// `%Name(...)`.
+fn Parser.parse_v8_intrinsic(mut p: Parser) -> v8.ast.NodeId {
+    let pos = p.peek_position()
+    p.consume(.Mod)
+    // Allow "eval" or "arguments" for backward compatibility.
+    let name = p.parse_and_classify_identifier(p.next())
+    if p.peek() != .LeftParen {
+        p.report_unexpected_token(p.peek())
+        return p.failure_expression()
+    }
+    let start = p.pointer_buffer.len()
+    defer p.pop_pointers(start)
+    let has_spread = p.parse_arguments(false)
+    if has_spread {
+        p.report_message_at(Location.new(pos, p.position()), .IntrinsicWithSpread)
+        return p.failure_expression()
+    }
+    p.new_v8_intrinsic(name, start, pos)
+}

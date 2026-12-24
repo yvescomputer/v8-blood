@@ -1,0 +1,225 @@
+/// Port of V8 src/parsing/rewriter.h, src/parsing/rewriter.cc
+///
+/// Makes the value of the last expression statement the result of a script or eval.
+namespace v8.parsing
+
+/// `Processor`. It goes backwards over the statements.
+struct Processor {
+    /// The variable that gets the result.
+    result: v8.ast.VarId
+    closure_scope: v8.ast.ScopeId
+    result_assigned: bool = false
+    /// Whether the result is set for sure when the statement after this one starts.
+    is_set: bool = false
+    /// Whether something around can be left by `break` or `continue`, so that code before counts as well.
+    breakable: bool = false
+}
+
+/// `SetResult`: `.result = value`.
+fn Processor.set_result(mut r: Processor, mut a: v8.ast.Ast, value: v8.ast.NodeId) -> v8.ast.NodeId {
+    r.result_assigned = true
+    let proxy = a.new_bound_proxy(r.result, v8.ast.kNoSourcePosition)
+    a.new_assignment(.Assign, proxy, value, v8.ast.kNoSourcePosition)
+}
+
+fn Processor.set_undefined(mut r: Processor, mut a: v8.ast.Ast) -> v8.ast.NodeId {
+    let undefined = a.new_undefined_literal(v8.ast.kNoSourcePosition)
+    let expression = r.set_result(mut a, undefined)
+    a.add(v8.ast.kNoSourcePosition, .ExpressionStatement { expression })
+}
+
+fn Processor.assign_undefined_before(mut r: Processor, mut a: v8.ast.Ast, s: v8.ast.NodeId) -> v8.ast.NodeId {
+    let assignment = r.set_undefined(mut a)
+    let statements = a.add_list([assignment.raw, s.raw])
+    a.new_block(false, statements)
+}
+
+/// `Process`, for a list, which changes in place.
+fn Processor.process(mut r: Processor, mut a: v8.ast.Ast, statements: v8.ast.NodeList) -> () {
+    let i = statements.len.to_u64()
+    while i > 0 && (r.breakable || !r.is_set) {
+        i -= 1
+        let replacement = r.visit(mut a, a.node_at(statements, i))
+        a.lists[statements.start.to_u64() + i] = replacement.raw
+    }
+}
+
+/// Puts a statement at the start of a block.
+fn insert_first(mut a: v8.ast.Ast, block: v8.ast.NodeId, statement: v8.ast.NodeId) -> () {
+    let .Block { statements, .. } = a.kind(block) else { return }
+    let all: Vec<u32> = [statement.raw]
+    for x in a.list(statements) { all.push(x) }
+    let list = a.add_list(all)
+    a.set_block_statements(block, list)
+}
+
+/// `VisitIterationStatement`, for the body.
+fn Processor.visit_body(mut r: Processor, mut a: v8.ast.Ast, body: v8.ast.NodeId) -> v8.ast.NodeId {
+    let previous = r.breakable
+    r.breakable = true
+    let result = r.visit(mut a, body)
+    r.breakable = previous
+    result
+}
+
+/// Returns the statement to stand in the place of `n`.
+fn Processor.visit(mut r: Processor, mut a: v8.ast.Ast, n: v8.ast.NodeId) -> v8.ast.NodeId {
+    let i = n.ix()
+    match a.kind(n) {
+        .Block { statements, .. } => {
+            if !a.has_flag(n, v8.ast.kNodeIgnoreCompletionValue) {
+                let previous = r.breakable
+                if a.has_flag(n, v8.ast.kNodeIsBreakable) { r.breakable = true }
+                r.process(mut a, statements)
+                r.breakable = previous
+            }
+            n
+        }
+        .ExpressionStatement { expression } => {
+            // `<x>;` is `.result = <x>;`.
+            if !r.is_set {
+                let assignment = r.set_result(mut a, expression)
+                a.nodes[i].kind = .ExpressionStatement { expression: assignment }
+                r.is_set = true
+            }
+            n
+        }
+        .IfStatement { condition, then_statement, else_statement } => {
+            let set_after = r.is_set
+            let new_then = r.visit(mut a, then_statement)
+            let set_in_then = r.is_set
+            r.is_set = set_after
+            let new_else = r.visit(mut a, else_statement)
+            a.nodes[i].kind = .IfStatement { condition, then_statement: new_then, else_statement: new_else }
+            let result = if set_in_then && r.is_set { n } else { r.assign_undefined_before(mut a, n) }
+            r.is_set = true
+            result
+        }
+        .DoWhileStatement { cond, body } => {
+            let new_body = r.visit_body(mut a, body)
+            a.nodes[i].kind = .DoWhileStatement { cond, body: new_body }
+            r.is_set = true
+            r.assign_undefined_before(mut a, n)
+        }
+        .WhileStatement { cond, body } => {
+            let new_body = r.visit_body(mut a, body)
+            a.nodes[i].kind = .WhileStatement { cond, body: new_body }
+            r.is_set = true
+            r.assign_undefined_before(mut a, n)
+        }
+        .ForStatement { init, cond, next, body } => {
+            let new_body = r.visit_body(mut a, body)
+            a.nodes[i].kind = .ForStatement { init, cond, next, body: new_body }
+            r.is_set = true
+            r.assign_undefined_before(mut a, n)
+        }
+        .ForInStatement { each, subject, body, subject_scope } => {
+            let new_body = r.visit_body(mut a, body)
+            a.nodes[i].kind = .ForInStatement { each, subject, body: new_body, subject_scope }
+            r.is_set = true
+            r.assign_undefined_before(mut a, n)
+        }
+        .ForOfStatement { each, subject, body, subject_scope, is_async } => {
+            let new_body = r.visit_body(mut a, body)
+            a.nodes[i].kind = .ForOfStatement { each, subject, body: new_body, subject_scope, is_async }
+            r.is_set = true
+            r.assign_undefined_before(mut a, n)
+        }
+        .TryCatchStatement { try_block, scope, catch_block, prediction } => {
+            // Both blocks have to set it on their own.
+            let set_after = r.is_set
+            let new_try = r.visit(mut a, try_block)
+            let set_in_try = r.is_set
+            r.is_set = set_after
+            let new_catch = r.visit(mut a, catch_block)
+            a.nodes[i].kind = .TryCatchStatement { try_block: new_try, scope, catch_block: new_catch, prediction }
+            if !r.is_set { insert_first(mut a, new_catch, r.set_undefined(mut a)) }
+            let result = if set_in_try { n } else { r.assign_undefined_before(mut a, n) }
+            r.is_set = true
+            result
+        }
+        .TryFinallyStatement { try_block, finally_block } => {
+            let new_finally = finally_block
+            if r.breakable {
+                // The value of `finally` counts only if it is left by a jump: `.backup = .result; ...; .result = .backup`.
+                r.is_set = true
+                new_finally = r.visit(mut a, finally_block)
+                if !r.is_set { insert_first(mut a, new_finally, r.set_undefined(mut a)) }
+                let none = v8.ast.kNoSourcePosition
+                let backup = a.new_temporary(r.closure_scope, v8.ast.kDotResultString, true)
+                let save_target = a.new_bound_proxy(backup, none)
+                let save_value = a.new_bound_proxy(r.result, none)
+                let save = a.new_assignment(.Assign, save_target, save_value, none)
+                let restore_target = a.new_bound_proxy(r.result, none)
+                let restore_value = a.new_bound_proxy(backup, none)
+                let restore = a.new_assignment(.Assign, restore_target, restore_value, none)
+                let save_statement = a.add(none, .ExpressionStatement { expression: save })
+                insert_first(mut a, new_finally, save_statement)
+                let restore_statement = a.add(none, .ExpressionStatement { expression: restore })
+                a.block_push(new_finally, restore_statement)
+                // The value of the `try` part is needed whatever comes after.
+                r.is_set = false
+            }
+            let new_try = r.visit(mut a, try_block)
+            a.nodes[i].kind = .TryFinallyStatement { try_block: new_try, finally_block: new_finally }
+            let result = if r.is_set { n } else { r.assign_undefined_before(mut a, n) }
+            r.is_set = true
+            result
+        }
+        .SwitchStatement { cases, .. } => {
+            let previous = r.breakable
+            r.breakable = true
+            let k = cases.len.to_u64()
+            while k > 0 {
+                k -= 1
+                r.process(mut a, a.cases[a.list(cases)[k].to_u64()].statements)
+            }
+            r.breakable = previous
+            r.is_set = true
+            r.assign_undefined_before(mut a, n)
+        }
+        .ContinueStatement { .. } | .BreakStatement { .. } => {
+            r.is_set = false
+            n
+        }
+        .WithStatement { scope, expression, statement } => {
+            let new_statement = r.visit(mut a, statement)
+            a.nodes[i].kind = .WithStatement { scope, expression, statement: new_statement }
+            let result = if r.is_set { n } else { r.assign_undefined_before(mut a, n) }
+            r.is_set = true
+            result
+        }
+        .ReturnStatement { .. } => {
+            r.is_set = true
+            n
+        }
+        _ => n
+    }
+}
+
+/// `Rewriter::RewriteBody`. Returns the proxy for the result, or `kNoNode` if nothing gives one. `statements` is the
+/// list that replaces the old one.
+fn rewrite_body(mut a: v8.ast.Ast, scope: v8.ast.ScopeId, mut statements: v8.ast.NodeList, is_repl_mode: bool) -> v8.ast.NodeId {
+    if statements.len == 0 { return v8.ast.kNoNode }
+    let result = a.new_temporary(scope, v8.ast.kDotResultString, true)
+    let r = Processor { result, closure_scope: scope }
+    r.process(mut a, statements)
+    if !r.result_assigned { return v8.ast.kNoNode }
+    let value = a.new_bound_proxy(result, v8.ast.kNoSourcePosition)
+    if !is_repl_mode {
+        let statement = a.add(v8.ast.kNoSourcePosition, .ReturnStatement { expression: value, kind: .Normal, end_position: v8.ast.kFunctionLiteralReturnPosition })
+        statements = a.list_push(statements, statement.raw)
+    }
+    value
+}
+
+/// `Rewriter::Rewrite`, for the function literal of a script or eval.
+pub fn rewrite(mut a: v8.ast.Ast, literal: v8.ast.NodeId, is_repl_mode: bool) -> () {
+    let f = a.function_index(literal)
+    let scope = a.functions[f].scope
+    let t = a.scopes[scope.ix()].scope_type
+    if t != .Script && t != .Eval { return }
+    let body = a.functions[f].body
+    let _ = rewrite_body(mut a, scope, mut body, is_repl_mode)
+    a.functions[f].body = body
+}

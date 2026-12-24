@@ -1,0 +1,305 @@
+/// Port of V8 test/unittests/parser/preparser-unittest.cc, parse-decision-unittest.cc and
+/// func-name-inference-unittest.cc
+///
+/// What V8 reads off compiled functions is read off the tree here: a function is compiled with the
+/// one around it if it is marked for that.
+namespace v8.parsing
+
+fn has_skipped_function_inside(a: v8.ast.Ast, s: v8.ast.ScopeId) -> bool {
+    if a.scopes[s.ix()].is_function() && a.scopes[s.ix()].is_skipped_function { return true }
+    let inner = a.scopes[s.ix()].inner
+    while inner.is_some() {
+        if has_skipped_function_inside(a, inner) { return true }
+        inner = a.scopes[inner.ix()].sibling
+    }
+    false
+}
+
+/// Parses every function with preparse data twice, with and without them, and checks that this skips functions or
+/// not. Returns how many there were.
+fn check_skipping(p: Parser, text: [u16], flags: UnoptimizedCompileFlags) -> i32 {
+    let n: i32 = 0
+    for i in 0..p.ast.functions.len() {
+        let f = p.ast.functions[i]
+        if f.produced_preparse_data < 0 || !p.ast.scopes[f.scope.ix()].was_lazily_parsed { continue }
+        n += 1
+        let with = p.parse_function_again(text, i, flags, true)
+        assert with.literal.is_some()
+        assert has_skipped_function_inside(with.ast, with.result_scope())
+        let without = p.parse_function_again(text, i, flags, false)
+        assert without.literal.is_some()
+        assert !has_skipped_function_inside(without.ast, without.result_scope())
+    }
+    n
+}
+
+test "PreParserScopeAnalysis" {
+    let inners = table_pre_parser_scope_analysis_inners()
+    assert inners.len() == 394
+    let failures: u64 = 0
+    for outer in table_pre_parser_scope_analysis_outers() {
+        let parts: Vec<str> = []
+        for part in outer.texts[0].split("%s") { parts.push(part.clone()) }
+        assert parts.len() == 3
+        for inner in inners {
+            let strict = inner.names.contains("SKIP_STRICT")
+            if outer.on[0] && strict { continue }
+            if outer.on[1] && (strict || inner.names.contains("SKIP_STRICT_FUNCTION")) { continue }
+            if outer.on[2] && inner.names.contains("SKIP_ARROW") { continue }
+            let params = if inner.texts.len() == 2 { inner.texts[0].clone() } else { "" }
+            let simple = true
+            for c in table_bytes(params) { for x in b"=[]{}." { if c == x { simple = false } } }
+            if outer.on.len() == 4 && !simple { continue }
+            let source = "${parts[0]}$params${parts[1]}${inner.texts[inner.texts.len() - 1]}${parts[2]}"
+            let p = parse_well(source, script_flags())
+            assert check_skipping(p, CharsOf.utf16(source), script_flags()) > 0
+            let functions: u64 = 0
+            let difference = compare_lazy_functions(table_bytes(source), script_flags(), mut functions)
+            assert functions > 0
+            // The preparser may take a variable for assigned that is not.
+            if difference != "" && !inner.names.contains("NO") {
+                failures += 1
+                let _ = dbg("$source: $difference")
+            }
+        }
+    }
+    assert failures == 0
+}
+
+test "LazyFunctionLength" {
+    let p = parse_well("function lazy(a, b, c) { } lazy", script_flags())
+    let found = false
+    for f in p.ast.functions {
+        if f.function_literal_id != 1 { continue }
+        assert p.ast.scopes[f.scope.ix()].was_lazily_parsed
+        assert f.function_length == 3
+        found = true
+    }
+    assert found
+}
+
+test "Regress753896" {
+    // Found by the preparser too in this port of V8, as in V8 itself by now.
+    assert parse_error("function lazy() { let v = 0; if (true) { var v = 0; } }", script_flags()) != ""
+}
+
+struct CompiledFunctions {
+    names: Vec<str> = []
+    compiled: Vec<bool> = []
+}
+
+fn CompiledFunctions.get(m: CompiledFunctions, name: str) -> Option<bool> {
+    for i in 0..m.names.len() { if m.names[i] == name { return .Some(m.compiled[i]) } }
+    .None
+}
+
+/// Whether the functions with a name, inferred or not, are compiled.
+fn compiled_functions(p: Parser) -> CompiledFunctions {
+    let m = CompiledFunctions {}
+    for f in p.ast.functions {
+        let compiled = p.ast.scopes[f.scope.ix()].should_eager_compile_now()
+        for list in [f.name, f.inferred_name] {
+            let name = ""
+            for part in p.ast.list(list) { name.push(p.ast.strings.to_str(v8.ast.StringId { raw: part })) }
+            if name == "" { continue }
+            m.names.push(name)
+            m.compiled.push(compiled)
+        }
+    }
+    m
+}
+
+test "TopLevelArrowFunctions" {
+    let source = "var a = () => { return 4; }; var b = (() => { return 4; }); var c = x => x + 2; var d = (x => x + 2); var e = (x, y, z) => x + y + z; var f = ((x, y, z) => x + y + z); var g = (x = (y => y * 2)) => { return x; }; var h = ((x = y => y * 2) => { return x; }); var i = (x = (y) => 0) => { return x; }; var j = async () => { return 4; }; var k = (async () => { return 4; }); var l = async x => { return x; }; var m = (async x => { return x; });"
+    let compiled = compiled_functions(parse_well(source, script_flags()))
+    for name in ["a", "c", "e", "g", "i", "j", "l"] { assert (compiled.get(name) ?? true) == false }
+    for name in ["b", "d", "f", "h", "k", "m"] { assert compiled.get(name) ?? false }
+}
+
+test "InnerArrowFunctionsWithPreparseData" {
+    let source = "var uncalledModule, calledModule, innerMethod, innerArrow, subHelper; var conciseArrow, conciseMethod, nonSimpleArrow, defHelper, bodyHelper; var eagerAsyncParens, eagerAsyncIdent, lazyAsyncParens; (() => { uncalledModule = (e, t, i) => { function helper() { return e; } return helper; }; calledModule = (e, t, i) => { class Widget { unusedMethod() { function sub() {} return sub; } } innerMethod = Widget.prototype.unusedMethod; innerArrow = (x) => { function subArrowHelper() { return x; } subHelper = subArrowHelper; return subArrowHelper; }; conciseArrow = (x) => ({ m() { return x; } }); nonSimpleArrow = (x = (() => { function dh() { return e; } defHelper = dh; return dh; })()) => { function bh() { return x(); } bodyHelper = bh; return bh; }; eagerAsyncParens = (async () => { return 1; }); eagerAsyncIdent = (async x => { return x; }); lazyAsyncParens = async () => { return 1; }; }; })();"
+    let text = CharsOf.utf16(source)
+    let p = parse_well(source, script_flags())
+    assert check_skipping(p, text, script_flags()) >= 2
+    let top = compiled_functions(p)
+    assert (top.get("uncalledModule") ?? true) == false
+    assert (top.get("calledModule") ?? true) == false
+    let q = p.compile_by_name(text, "calledModule")
+    let inner = compiled_functions(q)
+    assert (inner.get("unusedMethod") ?? inner.get("Widget.unusedMethod") ?? true) == false
+    assert (inner.get("innerArrow") ?? true) == false
+    assert inner.get("eagerAsyncParens") ?? false
+    assert inner.get("eagerAsyncIdent") ?? false
+    assert (inner.get("lazyAsyncParens") ?? true) == false
+    assert check_skipping(q, text, script_flags()) >= 2
+    // Compiling these keeps the functions in them lazy.
+    let arrow = compiled_functions(q.compile_by_name(text, "innerArrow"))
+    assert (arrow.get("subArrowHelper") ?? true) == false
+    let concise = compiled_functions(q.compile_by_name(text, "conciseArrow"))
+    assert (concise.get("m") ?? concise.get("conciseArrow.m") ?? true) == false
+    let non_simple = compiled_functions(q.compile_by_name(text, "nonSimpleArrow"))
+    assert (non_simple.get("dh") ?? true) == false
+    assert (non_simple.get("bh") ?? true) == false
+}
+
+/// Parses the function with the inferred name on its own.
+fn Parser.compile_by_name(p: Parser, text: [u16], name: str) -> Parser {
+    let found: u64 = 0
+    let seen = false
+    for i in 0..p.ast.functions.len() {
+        let s = ""
+        for part in p.ast.list(p.ast.functions[i].inferred_name) { s.push(p.ast.strings.to_str(v8.ast.StringId { raw: part })) }
+        if s == name {
+            found = i
+            seen = true
+        }
+    }
+    assert seen
+    let q = p.parse_function_again(text, found, script_flags(), true)
+    assert q.literal.is_some()
+    q
+}
+
+test "ProducingAndConsumingByteData" {
+    let b = PreparseDataBuilder { parent: -1 }
+    b.write_varint32(1983)
+    b.write_varint32(2147483647)
+    b.write_uint8(4)
+    b.write_uint8(255)
+    b.write_varint32(0)
+    b.write_uint8(0)
+    b.write_uint8(100)
+    for q in [3u8, 0, 2, 1, 0] { b.write_quarter(q) }
+    b.write_uint8(50)
+    for q in [0u8, 1, 2, 3] { b.write_quarter(q) }
+    b.write_varint32(50)
+    for q in [0u8, 1, 2] { b.write_quarter(q) }
+    b.write_varint32(0xFF)
+    b.write_quarter(2)
+    assert b.bytes.len() == 21
+    let p = Parser.new(v8.ast.Ast.new(0), CharStream.of_utf8([]), script_flags())
+    p.consume_preparse_data([PreparseData { bytes: b.bytes.clone() }], 0)
+    assert p.read_varint32() == 1983
+    assert p.read_varint32() == 2147483647
+    assert p.read_uint8() == 4
+    assert p.read_uint8() == 255
+    assert p.read_varint32() == 0
+    assert p.read_uint8() == 0
+    assert p.read_uint8() == 100
+    for q in [3u8, 0, 2, 1, 0] { assert p.read_quarter() == q }
+    assert p.read_uint8() == 50
+    for q in [0u8, 1, 2, 3] { assert p.read_quarter() == q }
+    assert p.read_varint32() == 50
+    for q in [0u8, 1, 2] { assert p.read_quarter() == q }
+    assert p.read_varint32() == 0xFF
+    assert p.read_quarter() == 2
+    assert p.consumed_preparse_data.index == 21
+}
+
+test "SkipPropertyNameInternalization" {
+    for row in table_skip_property_name_internalization_invalid_classes() { assert parse_error(row.texts[0], script_flags()) != "" }
+    assert parse_error("function test_shorthand() {  let async = 10, get = 20, set = 30, captured = 40;  function inner() {    class C { async() { return 1; } get() { return 2; }               set() { return 3; } static() { return 4; } }    let o = { async, get, set, captured, m() { return 5; } };    return o.async + o.get + o.set + o.captured + o.m() +            new C().static();  }  return inner();}test_shorthand();", script_flags()) == ""
+}
+
+test "EagerlyCompileImmediateUseFunctions" {
+    let compiled = compiled_functions(parse_well("function normal() { var a; }\n(function parenthesized() { var b; })()\n!function exclaimed() { var c; }() \nfunction normal2() { var d; }\n(function parenthesized2() { var e; })()\nfunction normal3() { var f; }\n!function exclaimed2() { var g; }() \nfunction normal4() { var h; }\n", script_flags()))
+    for name in ["parenthesized", "parenthesized2", "exclaimed", "exclaimed2"] { assert compiled.get(name) ?? false }
+    for name in ["normal", "normal2", "normal3", "normal4"] { assert (compiled.get(name) ?? true) == false }
+}
+
+test "CommaFunctionSequence" {
+    let compiled = compiled_functions(parse_well("!function a(){}(),function b(){}(),function c(){}();", script_flags()))
+    for name in ["a", "b", "c"] { assert compiled.get(name) ?? false }
+}
+
+/// The inferred name of the innermost function around a position. Functions that were skipped are parsed first, as
+/// `Debug::FindInnermostContainingFunctionInfo` compiles them.
+fn Parser.inferred_name_at(p: Parser, text: [u16], pos: i32, flags: UnoptimizedCompileFlags) -> str {
+    let best: u64 = 0
+    let start: i32 = -1
+    for i in 0..p.ast.functions.len() {
+        let f = p.ast.functions[i]
+        let s = f.scope.ix()
+        if f.function_literal_id == p.ast.function(p.literal).function_literal_id { continue }
+        if p.ast.scopes[s].start_position <= pos && pos < p.ast.scopes[s].end_position && p.ast.scopes[s].start_position > start {
+            start = p.ast.scopes[s].start_position
+            best = i
+        }
+    }
+    if start < 0 { return "?" }
+    let name = ""
+    for part in p.ast.list(p.ast.functions[best].inferred_name) { name.push(p.ast.strings.to_str(v8.ast.StringId { raw: part })) }
+    if p.ast.scopes[p.ast.functions[best].scope.ix()].was_lazily_parsed {
+        let q = p.parse_function_again(text, best, flags, true)
+        assert q.literal.is_some()
+        let inner = q.inferred_name_at(text, pos, flags)
+        if inner != "?" { return inner }
+    }
+    name
+}
+
+fn check_inferred_names(source: str, places: Vec<str>) -> u64 {
+    let text = CharsOf.utf16(source)
+    let p = parse_well(source, script_flags())
+    let k: u64 = 0
+    let failed: u64 = 0
+    while k + 1 < places.len() {
+        let pos = (source.find(places[k]) ?? 0).to_i32()
+        assert pos > 0
+        let name = p.inferred_name_at(text, pos, script_flags())
+        if name != places[k + 1] {
+            failed += 1
+            let _ = dbg("$source ${places[k]}: $name instead of ${places[k + 1]}")
+        }
+        k += 2
+    }
+    failed
+}
+
+test "FuncNameInferenceTest" {
+    let rows = table_func_name_inference_test()
+    assert rows.len() == 29
+    let failed: u64 = 0
+    for row in rows {
+        // `unittests.status` lists these two as failing in V8: methods of classes have no inferred name.
+        let fails = row.names[0] == "UpperCaseClass" || row.names[0] == "LowerCaseClass"
+        let places: Vec<str> = []
+        for i in 1..row.texts.len() { places.push(if fails && i % 2 == 0 { "" } else { row.texts[i].clone() }) }
+        failed += check_inferred_names(row.texts[0], places)
+    }
+    assert failed == 0
+}
+
+fn natives_flags() -> UnoptimizedCompileFlags {
+    let flags = script_flags()
+    flags.allow_natives_syntax = true
+    flags
+}
+
+test "FuncNameInferrerBasic" {
+    let source = "var foo1 = function() {1}; var foo2 = function foo3() {2}; function not_ctor() {   var foo4 = function() {3};   return %FunctionGetInferredName(foo4); } function Ctor() {   var foo5 = function() {4};   return %FunctionGetInferredName(foo5); } var obj1 = { foo6: function() {5} }; var obj2 = { 'foo7': function() {6} }; var obj3 = {}; obj3[1] = function() {7}; var obj4 = {}; obj4[1] = function foo8() {8}; var obj5 = {}; obj5['foo9'] = function() {9}; var obj6 = { obj7 : { foo10: function() {10} } };"
+    let p = Parser.new(v8.ast.Ast.new(0), CharStream.of_utf8(table_bytes(source)), natives_flags())
+    p.parse_program([], 0)
+    assert p.literal.is_some()
+    let expected = ["foo1", "", "foo4", "Ctor.foo5", "obj1.foo6", "obj2.foo7", "obj3.<computed>", "", "obj5.foo9", "obj6.obj7.foo10"]
+    let text = CharsOf.utf16(source)
+    for i in 0..expected.len() {
+        let pos = (source.find("() {${i + 1}}") ?? 0).to_i32() + 4
+        assert pos > 4
+        let name = p.inferred_name_at(text, pos, natives_flags())
+        if name != expected[i] { let _ = dbg("$i: $name") }
+        assert name == expected[i]
+    }
+}
+
+test "FuncNameInferrerTwoByte and FuncNameInferrerEscaped" {
+    for source in ["var obj1 = { o\u{10D}j2 : { foo1: function() {} } };", "var obj1 = { o\\u010dj2 : { foo1: function() {} } };"] {
+        let bytes = std.bytes.of_str(source)
+        let decoder = v8.strings.Utf8Decoder.new(bytes, .Lossy)
+        let text = decoder.decode_utf16(bytes)
+        let p = Parser.new(v8.ast.Ast.new(0), CharStream.of_two_byte(text), script_flags())
+        p.parse_program([], 0)
+        assert p.literal.is_some()
+        assert p.inferred_name_at(text, text.len().to_i32() - 6, script_flags()) == "obj1.o\u{10D}j2.foo1"
+    }
+}

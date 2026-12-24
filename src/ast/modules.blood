@@ -1,0 +1,256 @@
+/// Port of V8 src/ast/modules.h, src/ast/modules.cc, src/parsing/import-attributes.h, src/parsing/import-attributes.cc
+///
+/// The `Serialize` functions belong to the stage that has a heap.
+namespace v8.ast
+
+/// `with { key: value }`.
+@derive(Copy) pub struct ImportAttribute {
+    pub key: StringId
+    pub value: StringId
+    pub location: v8.parsing.Location
+}
+
+/// Adds an attribute, keeping the list in the order of the keys. Returns false if the key is there already.
+pub fn AstStrings.insert_import_attribute(s: AstStrings, mut list: Vec<ImportAttribute>, attribute: ImportAttribute) -> bool {
+    let i: u64 = 0
+    while i < list.len() {
+        let c = s.compare(attribute.key, list[i].key)
+        if c == 0 { return false }
+        if c < 0 { break }
+        i += 1
+    }
+    list.push(attribute)
+    let k = list.len() - 1
+    while k > i {
+        list[k] = list[k - 1]
+        k -= 1
+    }
+    list[i] = attribute
+    true
+}
+
+/// `Entry`: one import or export.
+@derive(Copy) pub struct ModuleEntry {
+    pub location: v8.parsing.Location
+    pub export_name: StringId = StringId { raw: 0xFFFFFFFF }
+    pub local_name: StringId = StringId { raw: 0xFFFFFFFF }
+    pub import_name: StringId = StringId { raw: 0xFFFFFFFF }
+    /// The index of a module request, or -1.
+    pub module_request: i32 = -1
+    /// See `v8.ast.cell_index_kind`.
+    pub cell_index: i32 = 0
+}
+
+pub struct ModuleRequest {
+    pub specifier: StringId
+    pub phase: v8.common.ModuleImportPhase
+    pub attributes: Vec<ImportAttribute>
+    pub position: i32
+}
+
+@derive(Copy, Eq) @repr(u8) pub enum CellIndexKind { Invalid, Export, Import }
+
+/// Exports have positive cell indices, imports negative ones.
+pub fn cell_index_kind(cell_index: i32) -> CellIndexKind { if cell_index > 0 { .Export } else if cell_index < 0 { .Import } else { .Invalid } }
+
+pub struct SourceTextModuleDescriptor {
+    pub entries: Vec<ModuleEntry> = []
+    /// The index of a request is its place here.
+    pub requests: Vec<ModuleRequest> = []
+    /// Exports without a local name: `export * from` and `export {a as b} from`. Indices into `entries`, like the
+    /// lists below.
+    pub special_exports: Vec<u32> = []
+    /// `import * as x`, in the order of the local names.
+    pub namespace_imports: Vec<u32> = []
+    /// In the order of the local names, then in that of the source. One name can be exported more than once.
+    pub regular_exports: Vec<u32> = []
+    /// In the order of the local names.
+    pub regular_imports: Vec<u32> = []
+}
+
+/// Everything about one import or export declaration that its entries share.
+@derive(Copy) pub struct ModuleRequestSite {
+    pub specifier: StringId
+    pub phase: v8.common.ModuleImportPhase
+    pub specifier_position: i32
+}
+
+fn compare_requests(s: AstStrings, r: ModuleRequest, site: ModuleRequestSite, attributes: [ImportAttribute]) -> bool {
+    if r.specifier != site.specifier || r.phase != site.phase || r.attributes.len() != attributes.len() { return false }
+    let _ = s
+    for i in 0..attributes.len() {
+        if r.attributes[i].key != attributes[i].key || r.attributes[i].value != attributes[i].value { return false }
+    }
+    true
+}
+
+fn SourceTextModuleDescriptor.add_module_request(mut m: SourceTextModuleDescriptor, s: AstStrings, site: ModuleRequestSite, attributes: [ImportAttribute]) -> i32 {
+    for i in 0..m.requests.len() { if compare_requests(s, m.requests[i], site, attributes) { return i.to_i32() } }
+    let copy: Vec<ImportAttribute> = []
+    for x in attributes { copy.push(x) }
+    m.requests.push(ModuleRequest { specifier: site.specifier, phase: site.phase, attributes: move copy, position: site.specifier_position })
+    m.requests.len().to_i32() - 1
+}
+
+/// The first place in `list`, ordered by local names, that is above `name`.
+fn SourceTextModuleDescriptor.upper_bound(m: SourceTextModuleDescriptor, s: AstStrings, list: [u32], name: StringId) -> u64 {
+    let low: u64 = 0
+    let high = list.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if s.compare(name, m.entries[list[mid].to_u64()].local_name) < 0 { high = mid } else { low = mid + 1 }
+    }
+    low
+}
+
+fn insert_at(mut list: Vec<u32>, at: u64, x: u32) -> () {
+    list.push(x)
+    let k = list.len() - 1
+    while k > at {
+        list[k] = list[k - 1]
+        k -= 1
+    }
+    list[at] = x
+}
+
+/// The entry of `list` with the local name, or `None`.
+fn SourceTextModuleDescriptor.find(m: SourceTextModuleDescriptor, s: AstStrings, list: [u32], name: StringId) -> Option<u32> {
+    let i = m.upper_bound(s, list, name)
+    if i > 0 && m.entries[list[i - 1].to_u64()].local_name == name { .Some(list[i - 1]) } else { .None }
+}
+
+fn SourceTextModuleDescriptor.new_entry(mut m: SourceTextModuleDescriptor, e: ModuleEntry) -> u32 {
+    m.entries.push(e)
+    m.entries.len().to_u32() - 1
+}
+
+/// `import {import_name as local_name} from "specifier"`. False if the local name is an import already.
+pub fn SourceTextModuleDescriptor.add_import(mut m: SourceTextModuleDescriptor, s: AstStrings, import_name: StringId, local_name: StringId, site: ModuleRequestSite, attributes: [ImportAttribute], location: v8.parsing.Location) -> bool {
+    let module_request = m.add_module_request(s, site, attributes)
+    if m.find(s, m.regular_imports.view_of(), local_name) is .Some(_) { return false }
+    let at = m.upper_bound(s, m.regular_imports.view_of(), local_name)
+    let e = m.new_entry(ModuleEntry { location, local_name, import_name, module_request })
+    insert_at(mut m.regular_imports, at, e)
+    true
+}
+
+/// `import * as local_name from "specifier"`.
+pub fn SourceTextModuleDescriptor.add_star_import(mut m: SourceTextModuleDescriptor, s: AstStrings, local_name: StringId, site: ModuleRequestSite, attributes: [ImportAttribute], location: v8.parsing.Location) -> bool {
+    let module_request = m.add_module_request(s, site, attributes)
+    if m.find(s, m.namespace_imports.view_of(), local_name) is .Some(_) { return false }
+    let at = m.upper_bound(s, m.namespace_imports.view_of(), local_name)
+    let e = m.new_entry(ModuleEntry { location, local_name, module_request })
+    insert_at(mut m.namespace_imports, at, e)
+    true
+}
+
+/// `import "specifier"`, `import {} from "specifier"` and `export {} from "specifier"`.
+pub fn SourceTextModuleDescriptor.add_empty_import(mut m: SourceTextModuleDescriptor, s: AstStrings, site: ModuleRequestSite, attributes: [ImportAttribute]) -> () {
+    let _ = m.add_module_request(s, site, attributes)
+}
+
+/// `export {local_name as export_name}` and exported declarations.
+pub fn SourceTextModuleDescriptor.add_export(mut m: SourceTextModuleDescriptor, s: AstStrings, local_name: StringId, export_name: StringId, location: v8.parsing.Location) -> () {
+    let at = m.upper_bound(s, m.regular_exports.view_of(), local_name)
+    let e = m.new_entry(ModuleEntry { location, local_name, export_name })
+    insert_at(mut m.regular_exports, at, e)
+}
+
+/// `export {import_name as export_name} from "specifier"`.
+pub fn SourceTextModuleDescriptor.add_indirect_export(mut m: SourceTextModuleDescriptor, s: AstStrings, import_name: StringId, export_name: StringId, site: ModuleRequestSite, attributes: [ImportAttribute], location: v8.parsing.Location) -> () {
+    let module_request = m.add_module_request(s, site, attributes)
+    let e = m.new_entry(ModuleEntry { location, export_name, import_name, module_request })
+    m.special_exports.push(e)
+}
+
+/// `export * from "specifier"`.
+pub fn SourceTextModuleDescriptor.add_star_export(mut m: SourceTextModuleDescriptor, s: AstStrings, site: ModuleRequestSite, attributes: [ImportAttribute], location: v8.parsing.Location) -> () {
+    let module_request = m.add_module_request(s, site, attributes)
+    let e = m.new_entry(ModuleEntry { location, module_request })
+    m.special_exports.push(e)
+}
+
+/// Turns the export of an imported name into an indirect export. With `ns_reexport`, that goes for
+/// `import * as x` too (the flag `js_esm_ns_reexport`).
+fn SourceTextModuleDescriptor.make_indirect_exports_explicit(mut m: SourceTextModuleDescriptor, s: AstStrings, ns_reexport: bool) -> () {
+    let kept: Vec<u32> = []
+    for i in 0..m.regular_exports.len() {
+        let e = m.regular_exports[i]
+        let name = m.entries[e.to_u64()].local_name
+        let from = m.find(s, m.regular_imports.view_of(), name)
+        if from is .None && ns_reexport { from = m.find(s, m.namespace_imports.view_of(), name) }
+        if from is .Some(import) {
+            let source = m.entries[import.to_u64()]
+            m.entries[e.to_u64()].import_name = source.import_name
+            m.entries[e.to_u64()].module_request = source.module_request
+            // The location of the import is where a missing export is reported.
+            m.entries[e.to_u64()].location = source.location
+            m.entries[e.to_u64()].local_name = kNoString
+            m.special_exports.push(e)
+        } else {
+            kept.push(e)
+        }
+    }
+    m.regular_exports = move kept
+}
+
+fn SourceTextModuleDescriptor.assign_cell_indices(mut m: SourceTextModuleDescriptor) -> () {
+    let export_index: i32 = 0
+    let last = kNoString
+    for e in m.regular_exports {
+        let name = m.entries[e.to_u64()].local_name
+        // Exports of the same variable share the cell.
+        if name != last { export_index += 1 }
+        last = name
+        m.entries[e.to_u64()].cell_index = export_index
+    }
+    let import_index: i32 = -1
+    for e in m.regular_imports {
+        m.entries[e.to_u64()].cell_index = import_index
+        import_index -= 1
+    }
+}
+
+/// Of the entries that repeat an export name, the one that comes last in the source.
+fn SourceTextModuleDescriptor.find_duplicate_export(m: SourceTextModuleDescriptor) -> Option<ModuleEntry> {
+    let seen: Map<u32, u32> = Map.new()
+    let duplicate: Option<ModuleEntry> = .None
+    for pass in 0..2 {
+        for i in 0..(if pass == 0 { m.regular_exports.len() } else { m.special_exports.len() }) {
+            let candidate = if pass == 0 { m.regular_exports[i] } else { m.special_exports[i] }
+            let e = m.entries[candidate.to_u64()]
+            if e.export_name.is_none() { continue }
+            if seen.lookup(e.export_name.raw) is .Some(first) {
+                let current = duplicate ?? m.entries[first.to_u64()]
+                duplicate = .Some(if e.location.beg_pos > current.location.beg_pos { e } else { current })
+            } else {
+                seen.insert(e.export_name.raw, candidate)
+            }
+        }
+    }
+    duplicate
+}
+
+/// What is wrong with a module's exports.
+@derive(Copy) pub struct ModuleError {
+    pub location: v8.parsing.Location
+    pub message: v8.common.MessageTemplate
+    pub name: StringId
+}
+
+/// Checks the exports of a module scope, `None` if they are fine, and gives imports and exports their cells.
+pub fn Ast.validate_module(mut a: Ast, scope: ScopeId, ns_reexport: bool) -> Option<ModuleError> {
+    let m = a.scopes[scope.ix()].module.to_u64()
+    if a.modules[m].find_duplicate_export() is .Some(e) {
+        return .Some(ModuleError { location: e.location, message: .DuplicateExport, name: e.export_name })
+    }
+    for i in 0..a.modules[m].regular_exports.len() {
+        let e = a.modules[m].entries[a.modules[m].regular_exports[i].to_u64()]
+        let var = a.lookup_local(scope, e.local_name)
+        if var.is_none() { return .Some(ModuleError { location: e.location, message: .ModuleExportUndefined, name: e.local_name }) }
+        a.vars[var.ix()].is_used = true
+    }
+    a.modules[m].make_indirect_exports_explicit(a.strings, ns_reexport)
+    a.modules[m].assign_cell_indices()
+    .None
+}

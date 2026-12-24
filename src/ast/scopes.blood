@@ -1,0 +1,1043 @@
+/// Port of V8 src/ast/scopes.h, src/ast/scopes.cc: scopes and declarations
+///
+/// `scopes_resolve.blood` holds lookup and allocation. `DeclarationScope`, `ClassScope` and `ModuleScope` are one
+/// struct with `Scope`; the fields that only one of them has are marked.
+namespace v8.ast
+
+/// The slots at the start of every context: scope info and previous context, and the extension in some.
+pub const kMinContextSlots: i32 = 2
+pub const kMinContextExtendedSlots: i32 = 3
+/// The slot of the caught value in a catch context.
+pub const kThrownObjectIndex: i32 = 2
+
+pub struct Scope {
+    pub outer: ScopeId
+    /// The newest inner scope; the others follow by `sibling`.
+    pub inner: ScopeId = ScopeId { raw: 0xFFFFFFFF }
+    pub sibling: ScopeId = ScopeId { raw: 0xFFFFFFFF }
+    pub scope_type: v8.common.ScopeType
+    pub language_mode: v8.common.LanguageMode = .Sloppy
+    pub variables: VariableMap
+    /// The variables that need slots, in the order of declaration.
+    pub locals: Vec<VarId> = []
+    /// Proxies that were not resolved yet. Those with `kNodeRemovedFromUnresolved` do not count.
+    pub unresolved: Vec<NodeId> = []
+    pub declarations: Vec<NodeId> = []
+    /// An index into the scope infos for scopes around the parsed source, or -1.
+    pub scope_info: i32 = -1
+    pub start_position: i32 = -1
+    pub end_position: i32 = -1
+    pub num_stack_slots: i32 = 0
+    pub num_heap_slots: i32 = 0
+
+    pub calls_eval: bool = false
+    pub sloppy_eval_can_extend_vars: bool = false
+    pub is_nonlinear: bool = false
+    pub is_hidden: bool = false
+    /// A `with`, or a function whose variables a sloppy eval may extend.
+    pub is_dynamic_scope: bool = false
+    pub inner_scope_calls_eval: bool = false
+    pub force_context_allocation_for_parameters: bool = false
+    pub is_declaration_scope: bool = false
+    pub private_name_lookup_skips_outer_class: bool = false
+    pub must_use_preparsed_scope_data: bool = false
+    pub needs_home_object: bool = false
+    pub is_block_scope_for_object_literal: bool = false
+    pub has_using_declaration: bool = false
+    pub has_await_using_declaration: bool = false
+    pub is_wrapped_function: bool = false
+    pub has_context_cells: bool = false
+    pub is_hoisted_in_context: bool = false
+
+    // Declaration scopes.
+    pub function_kind: v8.objects.FunctionKind = .NormalFunction
+    pub has_simple_parameters: bool = true
+    pub force_eager_compilation: bool = false
+    pub has_rest: bool = false
+    pub uses_super_property: bool = false
+    pub should_eager_compile: bool = false
+    pub was_lazily_parsed: bool = false
+    pub is_skipped_function: bool = false
+    pub has_inferred_function_name: bool = false
+    pub has_checked_syntax: bool = false
+    pub has_this_reference: bool = false
+    pub has_this_declaration: bool = false
+    pub needs_private_name_context_chain_recalc: bool = false
+    pub class_scope_has_private_brand: bool = false
+    pub class_initializer_allows_await: bool = false
+    pub num_parameters: i32 = 0
+    pub eval_position: i32 = -1
+    pub params: Vec<VarId> = []
+    pub sloppy_block_functions: Vec<NodeId> = []
+    pub receiver: VarId = VarId { raw: 0xFFFFFFFF }
+    /// The name of a named function expression.
+    pub function_var: VarId = VarId { raw: 0xFFFFFFFF }
+    pub new_target: VarId = VarId { raw: 0xFFFFFFFF }
+    pub arguments: VarId = VarId { raw: 0xFFFFFFFF }
+    pub this_function: VarId = VarId { raw: 0xFFFFFFFF }
+    pub generator_object: VarId = VarId { raw: 0xFFFFFFFF }
+    /// An index into the parser's preparse data builders, or -1.
+    pub preparse_data_builder: i32 = -1
+
+    // Module scopes: an index into `modules`.
+    pub module: i32 = -1
+
+    // Class scopes.
+    pub is_parsing_heritage: bool = false
+    pub private_names: VariableMap
+    pub unresolved_private_names: Vec<NodeId> = []
+    pub brand: VarId = VarId { raw: 0xFFFFFFFF }
+    pub class_variable: VarId = VarId { raw: 0xFFFFFFFF }
+    pub has_static_private_methods: bool = false
+    pub has_explicit_static_private_methods_access: bool = false
+    pub is_anonymous_class: bool = false
+    pub should_save_class_variable_flag: bool = false
+}
+
+@inline pub fn Ast.scope(a: Ast, s: ScopeId) -> view Scope from { a } { a.scopes[s.ix()] }
+
+@inline pub fn Scope.is_script(s: Scope) -> bool { s.scope_type == .Script || s.scope_type == .ReplMode }
+@inline pub fn Scope.is_repl_mode(s: Scope) -> bool { s.scope_type == .ReplMode }
+@inline pub fn Scope.is_eval(s: Scope) -> bool { s.scope_type == .Eval }
+@inline pub fn Scope.is_module(s: Scope) -> bool { s.scope_type == .Module }
+@inline pub fn Scope.is_function(s: Scope) -> bool { s.scope_type == .Function }
+@inline pub fn Scope.is_catch(s: Scope) -> bool { s.scope_type == .Catch }
+@inline pub fn Scope.is_block(s: Scope) -> bool { s.scope_type == .Block || s.scope_type == .Class }
+@inline pub fn Scope.is_with(s: Scope) -> bool { s.scope_type == .With }
+@inline pub fn Scope.is_class(s: Scope) -> bool { s.scope_type == .Class }
+@inline pub fn Scope.is_toplevel(s: Scope) -> bool { s.scope_type <= .Module }
+@inline pub fn Scope.is_closure(s: Scope) -> bool { s.is_declaration_scope && !s.is_block() }
+@inline pub fn Scope.is_arrow(s: Scope) -> bool { s.is_function() && s.function_kind.is_arrow_function() }
+@inline pub fn Scope.is_sloppy(s: Scope) -> bool { s.language_mode == .Sloppy }
+@inline pub fn Scope.is_strict(s: Scope) -> bool { s.language_mode == .Strict }
+@inline pub fn Scope.from_scope_info(s: Scope) -> bool { s.scope_info >= 0 }
+@inline pub fn Scope.is_home_object_scope(s: Scope) -> bool { s.is_class() || (s.is_block() && s.is_block_scope_for_object_literal) }
+@inline pub fn Scope.is_constructor_scope(s: Scope) -> bool { s.is_declaration_scope && s.function_kind.is_class_constructor() }
+@inline pub fn Scope.should_eager_compile_now(s: Scope) -> bool { s.force_eager_compilation || s.should_eager_compile }
+/// Whether the function may be compiled when it is first called (`AllowsLazyCompilation`).
+pub fn Scope.allows_lazy_compilation(s: Scope) -> bool { !s.force_eager_compilation && !s.function_kind.is_class_initializer_function() }
+/// The last parameter if it is a rest parameter.
+pub fn Scope.rest_parameter(s: Scope) -> VarId { if s.has_rest { s.params[s.params.len() - 1] } else { kNoVar } }
+pub fn Scope.should_save_class_variable(s: Scope) -> bool {
+    s.should_save_class_variable_flag || s.has_explicit_static_private_methods_access || (s.has_static_private_methods && s.inner_scope_calls_eval)
+}
+/// `GetArgumentsType`: sloppy functions with simple parameters alias them in `arguments`.
+pub fn Scope.arguments_type(s: Scope) -> v8.common.CreateArgumentsType {
+    if s.is_sloppy() && s.has_simple_parameters { .Mapped } else { .Unmapped }
+}
+pub fn Scope.has_context_extension_slot(s: Scope) -> bool {
+    match s.scope_type {
+        .Module | .With => true
+        _ => s.sloppy_eval_can_extend_vars
+    }
+}
+pub fn Scope.context_header_length(s: Scope) -> i32 { if s.has_context_extension_slot() { kMinContextExtendedSlots } else { kMinContextSlots } }
+@inline pub fn Scope.needs_context(s: Scope) -> bool { s.num_heap_slots > 0 }
+@inline pub fn Scope.needs_scope_info(s: Scope) -> bool { s.is_function() || s.needs_context() }
+
+pub fn Ast.is_script_scope(a: Ast, s: ScopeId) -> bool { a.scopes[s.ix()].is_script() }
+
+/// The caught variable of a catch scope.
+pub fn Ast.catch_variable(a: Ast, s: ScopeId) -> VarId { VarId { raw: a.scopes[s.ix()].variables.ids[0] } }
+
+// ---------------------------------------------------------------------------
+// Construction
+
+fn Ast.push_scope(mut a: Ast, move s: Scope) -> ScopeId {
+    let id = ScopeId { raw: a.scopes.len().to_u32() }
+    a.scopes.push(move s)
+    id
+}
+
+fn empty_scope(outer: ScopeId, scope_type: v8.common.ScopeType, flags: AstFlags) -> Scope {
+    Scope {
+        outer, scope_type, variables: VariableMap {}, private_names: VariableMap {}, is_dynamic_scope: scope_type == .With,
+        has_context_cells: ((scope_type == .Script || scope_type == .ReplMode) && flags.script_context_cells)
+            || (scope_type == .Function && flags.function_context_cells)
+    }
+}
+
+fn Ast.set_declaration_defaults(mut a: Ast, s: ScopeId, kind: v8.objects.FunctionKind) -> () {
+    a.scopes[s.ix()].is_declaration_scope = true
+    a.scopes[s.ix()].function_kind = kind
+    let t = a.scopes[s.ix()].scope_type
+    a.scopes[s.ix()].has_this_declaration = (t == .Function && !kind.is_arrow_function()) || t == .Module
+}
+
+/// The scope of a script, with a dynamic `this`.
+pub fn Ast.new_script_scope(mut a: Ast, repl_mode: bool) -> ScopeId {
+    let s = a.push_scope(empty_scope(kNoScope, if repl_mode { .ReplMode } else { .Script }, a.flags))
+    a.set_declaration_defaults(s, if repl_mode { .AsyncFunction } else { .NormalFunction })
+    a.scopes[s.ix()].receiver = a.declare_dynamic_global(s, kThisString, .This, s)
+    s
+}
+
+pub fn Ast.switch_script_scope_to_repl_mode(mut a: Ast, s: ScopeId) -> () {
+    a.scopes[s.ix()].scope_type = .ReplMode
+    a.scopes[s.ix()].function_kind = .AsyncFunction
+}
+
+fn Ast.add_inner_scope(mut a: Ast, outer: ScopeId, inner: ScopeId) -> () {
+    a.scopes[inner.ix()].sibling = a.scopes[outer.ix()].inner
+    a.scopes[outer.ix()].inner = inner
+    a.scopes[inner.ix()].outer = outer
+}
+
+/// `Scope(Zone*, Scope* outer_scope, ScopeType)`.
+pub fn Ast.new_scope(mut a: Ast, outer: ScopeId, scope_type: v8.common.ScopeType) -> ScopeId {
+    let s = a.push_scope(empty_scope(outer, scope_type, a.flags))
+    a.scopes[s.ix()].language_mode = a.scopes[outer.ix()].language_mode
+    if a.scopes[outer.ix()].is_class() && a.scopes[outer.ix()].is_parsing_heritage {
+        a.scopes[s.ix()].private_name_lookup_skips_outer_class = true
+        a.record_needs_private_name_context_chain_recalc(a.closure_scope(outer))
+    }
+    a.add_inner_scope(outer, s)
+    s
+}
+
+pub fn Ast.new_declaration_scope(mut a: Ast, outer: ScopeId, scope_type: v8.common.ScopeType, kind: v8.objects.FunctionKind) -> ScopeId {
+    let s = a.new_scope(outer, scope_type)
+    a.set_declaration_defaults(s, kind)
+    if a.scopes[s.ix()].private_name_lookup_skips_outer_class { a.record_needs_private_name_context_chain_recalc(s) }
+    s
+}
+
+pub fn Ast.new_module_scope(mut a: Ast, script_scope: ScopeId) -> ScopeId {
+    let s = a.new_declaration_scope(script_scope, .Module, .Module)
+    a.scopes[s.ix()].module = a.modules.len().to_i32()
+    a.modules.push(SourceTextModuleDescriptor {})
+    a.scopes[s.ix()].language_mode = .Strict
+    a.declare_this(s)
+    s
+}
+
+pub fn Ast.new_class_scope(mut a: Ast, outer: ScopeId, is_anonymous: bool) -> ScopeId {
+    let s = a.new_scope(outer, .Class)
+    a.scopes[s.ix()].language_mode = .Strict
+    a.scopes[s.ix()].is_anonymous_class = is_anonymous
+    s
+}
+
+/// A scope around the parsed source.
+fn Ast.new_deserialized_scope(mut a: Ast, scope_type: v8.common.ScopeType, info: u64) -> ScopeId {
+    let s = a.push_scope(empty_scope(kNoScope, scope_type, a.flags))
+    let i = s.ix()
+    a.scopes[i].scope_info = info.to_i32()
+    a.scopes[i].language_mode = a.scope_infos[info].language_mode
+    a.scopes[i].private_name_lookup_skips_outer_class = a.scope_infos[info].private_name_lookup_skips_outer_class
+    a.scopes[i].must_use_preparsed_scope_data = true
+    if scope_type == .Block && a.scope_infos[info].context_local(kDotHomeObjectString) is .Some(_) { a.scopes[i].is_block_scope_for_object_literal = true }
+    a.scopes[i].has_context_cells = a.scope_infos[info].has_context_cells
+    a.scopes[i].is_hoisted_in_context = a.scope_infos[info].is_hoisted_in_context
+    s
+}
+
+fn Ast.new_deserialized_declaration_scope(mut a: Ast, scope_type: v8.common.ScopeType, info: u64) -> ScopeId {
+    let s = a.new_deserialized_scope(scope_type, info)
+    let i = s.ix()
+    a.set_declaration_defaults(s, a.scope_infos[info].function_kind)
+    if a.scope_infos[info].sloppy_eval_can_extend_vars {
+        a.scopes[i].sloppy_eval_can_extend_vars = true
+        a.scopes[i].is_dynamic_scope = true
+    }
+    if a.scope_infos[info].class_scope_has_private_brand { a.scopes[i].class_scope_has_private_brand = true }
+    if scope_type == .Function && !a.scope_infos[info].has_simple_parameters { a.scopes[i].has_simple_parameters = false }
+    s
+}
+
+fn Ast.new_deserialized_class_scope(mut a: Ast, info: u64) -> ScopeId {
+    let s = a.new_deserialized_scope(.Class, info)
+    let i = s.ix()
+    a.scopes[i].language_mode = .Strict
+    if a.scope_infos[info].class_scope_has_private_brand { a.scopes[i].brand = a.lookup_in_scope_info(s, kDotBrandString, s) }
+    let name = a.scope_infos[info].saved_class_variable_name
+    if name.is_some() {
+        let var = a.declare_class_variable(s, name, a.scope_infos[info].end_position)
+        a.vars[var.ix()].maybe_assigned = true
+        a.allocate_to(var, .Context, kMinContextSlots + a.scope_infos[info].saved_class_variable_index)
+    }
+    s
+}
+
+/// Rebuilds the scopes around the parsed source from `infos`, innermost first, and hangs them below `script_scope`.
+/// Returns the innermost one. With `scopes_only`, the scopes know no variables.
+pub fn Ast.deserialize_scope_chain(mut a: Ast, move infos: Vec<ScopeInfoData>, script_scope: ScopeId, scopes_only: bool, mut has_module_in_scope_chain: bool) -> ScopeId {
+    let current = kNoScope
+    let innermost = kNoScope
+    let has_debug_evaluate_scope = false
+    for info in move infos {
+        let ix = a.scope_infos.len()
+        let t = info.scope_type
+        let is_declaration = info.is_declaration_scope
+        let is_debug_evaluate = info.is_debug_evaluate_scope
+        let is_empty_eval = info.is_empty_eval
+        let start = info.start_position
+        let end = info.end_position
+        let length = info.context_length
+        let eval_position = info.eval_position
+        a.scope_infos.push(move info)
+        if t == .Script || t == .ReplMode {
+            if t == .ReplMode { a.switch_script_scope_to_repl_mode(script_scope) }
+            let i = script_scope.ix()
+            if !scopes_only { a.scopes[i].scope_info = ix.to_i32() }
+            a.scopes[i].has_context_cells = a.scope_infos[ix].has_context_cells
+            a.scopes[i].is_hoisted_in_context = a.scope_infos[ix].is_hoisted_in_context
+            a.scopes[i].num_heap_slots = length
+            a.scopes[i].start_position = start
+            a.scopes[i].end_position = end
+            break
+        }
+        let s = match t {
+            .Class => a.new_deserialized_class_scope(ix)
+            .Block => if is_declaration { a.new_deserialized_declaration_scope(.Block, ix) } else { a.new_deserialized_scope(.Block, ix) }
+            .With => if is_debug_evaluate {
+                has_debug_evaluate_scope = true
+                let d = a.new_deserialized_declaration_scope(.Function, ix)
+                a.scopes[d.ix()].is_dynamic_scope = true
+                d
+            } else { a.new_deserialized_scope(.With, ix) }
+            .Catch => a.new_deserialized_catch_scope(ix)
+            .Module => {
+                if has_debug_evaluate_scope { has_module_in_scope_chain = true }
+                let m = a.new_deserialized_declaration_scope(.Module, ix)
+                a.scopes[m.ix()].language_mode = .Strict
+                m
+            }
+            _ => a.new_deserialized_declaration_scope(t, ix)
+        }
+        if t == .Eval { a.scopes[s.ix()].eval_position = eval_position }
+        if is_empty_eval && current.is_some() {
+            a.scopes[s.ix()].private_name_lookup_skips_outer_class = a.scopes[current.ix()].private_name_lookup_skips_outer_class
+            a.scopes[current.ix()].private_name_lookup_skips_outer_class = false
+        }
+        if scopes_only && !is_empty_eval { a.scopes[s.ix()].scope_info = -1 }
+        if current.is_some() { a.add_inner_scope(s, current) }
+        a.scopes[s.ix()].num_heap_slots = length
+        a.scopes[s.ix()].start_position = start
+        a.scopes[s.ix()].end_position = end
+        current = s
+        if innermost.is_none() { innermost = s }
+    }
+    if !scopes_only && a.scopes[script_scope.ix()].scope_info < 0 {
+        // `global_this_binding_scope_info`: declares nothing that a lookup finds.
+        a.scopes[script_scope.ix()].scope_info = a.scope_infos.len().to_i32()
+        a.scope_infos.push(ScopeInfoData { scope_type: .Script, language_mode: .Sloppy })
+    }
+    if innermost.is_none() { return script_scope }
+    a.add_inner_scope(script_scope, current)
+    innermost
+}
+
+/// `DeserializeReceiver`: gives the scope that declares `this` for `s` its variable again, if it had a place.
+pub fn Ast.deserialize_receiver(mut a: Ast, s: ScopeId) -> () {
+    let r = a.receiver_scope(s)
+    let info = a.scopes[r.ix()].scope_info
+    if info < 0 || a.scopes[r.ix()].is_script() { return }
+    let i = info.to_u64()
+    let is_debug_evaluate = a.scope_infos[i].is_debug_evaluate_scope
+    if !a.scope_infos[i].has_allocated_receiver && !is_debug_evaluate { return }
+    a.declare_this(r)
+    let v = a.scopes[r.ix()].receiver
+    if is_debug_evaluate { a.allocate_to(v, .Lookup, -1) } else { a.allocate_to(v, .Context, a.scope_infos[i].receiver_context_slot_index) }
+}
+
+fn Ast.new_deserialized_catch_scope(mut a: Ast, info: u64) -> ScopeId {
+    let s = a.new_deserialized_scope(.Catch, info)
+    let local = a.scope_infos[info].context_locals[0]
+    let was_added = false
+    let var = a.declare(s, local.name, .Var, .Normal, false, local.maybe_assigned, mut was_added)
+    a.allocate_heap_slot(s, var)
+    s
+}
+
+// ---------------------------------------------------------------------------
+// The chain of scopes
+
+pub fn Ast.declaration_scope(a: Ast, s: ScopeId) -> ScopeId {
+    let x = s
+    while !a.scopes[x.ix()].is_declaration_scope { x = a.scopes[x.ix()].outer }
+    x
+}
+
+pub fn Ast.non_eval_declaration_scope(a: Ast, s: ScopeId) -> ScopeId {
+    let x = s
+    while !a.scopes[x.ix()].is_declaration_scope || a.scopes[x.ix()].is_eval() { x = a.scopes[x.ix()].outer }
+    x
+}
+
+/// The innermost scope that belongs to a function, script, module or eval.
+pub fn Ast.closure_scope(a: Ast, s: ScopeId) -> ScopeId {
+    let x = s
+    while !a.scopes[x.ix()].is_closure() { x = a.scopes[x.ix()].outer }
+    x
+}
+
+/// The scope that declares `this`.
+pub fn Ast.receiver_scope(a: Ast, s: ScopeId) -> ScopeId {
+    let x = s
+    while !a.scopes[x.ix()].is_declaration_scope || (!a.scopes[x.ix()].is_script() && !a.scopes[x.ix()].has_this_declaration) {
+        x = a.scopes[x.ix()].outer
+    }
+    x
+}
+
+pub fn Ast.constructor_scope(a: Ast, s: ScopeId) -> ScopeId {
+    let x = s
+    while x.is_some() && !a.scopes[x.ix()].is_constructor_scope() { x = a.scopes[x.ix()].outer }
+    x
+}
+
+pub fn Ast.script_scope(a: Ast, s: ScopeId) -> ScopeId {
+    let x = s
+    while !a.scopes[x.ix()].is_script() { x = a.scopes[x.ix()].outer }
+    x
+}
+
+/// The scope that holds the home object for `super` in `s`, or `kNoScope`.
+pub fn Ast.home_object_scope(a: Ast, s: ScopeId) -> ScopeId {
+    let x = a.receiver_scope(s)
+    if !a.scopes[x.ix()].function_kind.binds_super() { return kNoScope }
+    a.scopes[x.ix()].outer
+}
+
+/// The nearest scope around `s` that has a context, or `kNoScope`.
+pub fn Ast.outer_scope_with_context(a: Ast, s: ScopeId) -> ScopeId {
+    let x = a.scopes[s.ix()].outer
+    while x.is_some() && !a.scopes[x.ix()].needs_context() { x = a.scopes[x.ix()].outer }
+    x
+}
+
+/// Whether `s` is `other` or around it, within the function of `other`.
+pub fn Ast.is_outer_scope_up_to_closure_scope_of(a: Ast, s: ScopeId, other: ScopeId) -> bool {
+    let x = other
+    while x != s {
+        if a.scopes[x.ix()].is_closure() { return false }
+        x = a.scopes[x.ix()].outer
+        if x.is_none() { return false }
+    }
+    true
+}
+
+pub fn Ast.is_outer_scope_of(a: Ast, s: ScopeId, other: ScopeId) -> bool {
+    let x = other
+    while x.is_some() {
+        if x == s { return true }
+        x = a.scopes[x.ix()].outer
+    }
+    false
+}
+
+/// The number of contexts between `s` and `outer`.
+pub fn Ast.context_chain_length(a: Ast, s: ScopeId, outer: ScopeId) -> i32 {
+    let n: i32 = 0
+    let x = s
+    while x != outer {
+        if a.scopes[x.ix()].needs_context() { n += 1 }
+        x = a.scopes[x.ix()].outer
+    }
+    n
+}
+
+pub fn Ast.context_chain_length_until_outermost_sloppy_eval(a: Ast, s: ScopeId) -> i32 {
+    let result: i32 = 0
+    let length: i32 = 0
+    let x = s
+    while x.is_some() {
+        if a.scopes[x.ix()].needs_context() {
+            length += 1
+            if a.scopes[x.ix()].is_declaration_scope && a.scopes[x.ix()].sloppy_eval_can_extend_vars { result = length }
+        }
+        x = a.scopes[x.ix()].outer
+    }
+    result
+}
+
+/// Whether a function in `s` may be parsed lazily without knowing its unresolved variables: only if nothing between
+/// `s` and `outer` could hold them.
+pub fn Ast.allows_lazy_parsing_without_unresolved_variables(a: Ast, s: ScopeId, outer: ScopeId) -> bool {
+    let x = s
+    while x != outer {
+        if a.scopes[x.ix()].is_eval() { return a.scopes[x.ix()].is_sloppy() }
+        if !a.scopes[x.ix()].is_catch() && !a.scopes[x.ix()].is_with() { return false }
+        x = a.scopes[x.ix()].outer
+    }
+    true
+}
+
+pub fn Ast.has_simple_parameters(a: Ast, s: ScopeId) -> bool {
+    let c = a.closure_scope(s)
+    !a.scopes[c.ix()].is_function() || a.scopes[c.ix()].has_simple_parameters
+}
+
+/// `arguments` may not be used in class field initializers.
+pub fn Ast.should_ban_arguments(a: Ast, s: ScopeId) -> bool {
+    a.scopes[a.receiver_scope(s).ix()].function_kind.is_class_initializer_function() && !a.scopes[a.closure_scope(s).ix()].from_scope_info()
+}
+
+pub fn Ast.has_this_reference(a: Ast, s: ScopeId) -> bool {
+    if a.scopes[s.ix()].is_declaration_scope && a.scopes[s.ix()].has_this_reference { return true }
+    let x = a.scopes[s.ix()].inner
+    while x.is_some() {
+        if !a.scopes[x.ix()].is_declaration_scope || !a.scopes[x.ix()].has_this_declaration {
+            if a.has_this_reference(x) { return true }
+        }
+        x = a.scopes[x.ix()].sibling
+    }
+    false
+}
+
+pub fn Ast.unique_id_in_script(a: Ast, s: ScopeId) -> i32 {
+    let x = a.scopes[s.ix()]
+    if x.is_script() || x.is_eval() || x.is_module() { return -2 }
+    if x.is_function() && x.is_wrapped_function { return -1 }
+    if x.is_declaration_scope && x.function_kind.is_default_constructor() { return x.start_position + 1 }
+    x.start_position
+}
+
+/// The scope after `s` in a walk over the scopes below `root` (`ForEach`): into `s` if `descend`, otherwise past it.
+/// `kNoScope` at the end.
+pub fn Ast.next_scope(a: Ast, root: ScopeId, s: ScopeId, descend: bool) -> ScopeId {
+    if descend && a.scopes[s.ix()].inner.is_some() { return a.scopes[s.ix()].inner }
+    let x = s
+    while a.scopes[x.ix()].sibling.is_none() {
+        if x == root { return kNoScope }
+        x = a.scopes[x.ix()].outer
+    }
+    if x == root { return kNoScope }
+    a.scopes[x.ix()].sibling
+}
+
+pub fn Ast.set_must_use_preparse_data(mut a: Ast, s: ScopeId) -> () {
+    let x = s
+    while x.is_some() && !a.scopes[x.ix()].must_use_preparsed_scope_data {
+        a.scopes[x.ix()].must_use_preparsed_scope_data = true
+        x = a.scopes[x.ix()].outer
+    }
+}
+
+/// Every function from here up to the script is compiled right away.
+pub fn Ast.force_eager_compilation(mut a: Ast, s: ScopeId) -> () {
+    let x = s
+    while !a.scopes[x.ix()].is_script() {
+        a.scopes[x.ix()].force_eager_compilation = true
+        x = a.closure_scope(a.scopes[x.ix()].outer)
+    }
+    a.scopes[x.ix()].force_eager_compilation = true
+}
+
+pub fn Ast.record_needs_private_name_context_chain_recalc(mut a: Ast, s: ScopeId) -> () {
+    let x = s
+    while x.is_some() {
+        if a.scopes[x.ix()].needs_private_name_context_chain_recalc { return }
+        a.scopes[x.ix()].needs_private_name_context_chain_recalc = true
+        let outer = a.scopes[x.ix()].outer
+        x = if outer.is_some() { a.closure_scope(outer) } else { kNoScope }
+    }
+}
+
+/// A use of `this` in `s`, a closure scope.
+pub fn Ast.uses_this(mut a: Ast, s: ScopeId) -> () {
+    a.scopes[s.ix()].has_this_reference = true
+    a.force_context_allocation(a.scopes[a.receiver_scope(s).ix()].receiver)
+}
+
+/// A direct call of `eval` in `s`.
+pub fn Ast.record_eval_call(mut a: Ast, s: ScopeId) -> () {
+    a.scopes[s.ix()].calls_eval = true
+    if a.scopes[s.ix()].is_sloppy() {
+        let d = a.declaration_scope(s).ix()
+        a.scopes[d].calls_eval = true
+        // A sloppy eval in a script or in another eval declares its variables outside of this declaration scope.
+        if !a.scopes[d].is_script() && !a.scopes[d].is_eval() {
+            a.scopes[d].is_dynamic_scope = true
+            a.scopes[d].sloppy_eval_can_extend_vars = true
+        }
+    }
+    a.record_inner_scope_eval_call(s)
+    a.record_needs_private_name_context_chain_recalc(a.closure_scope(s))
+    // The eval may contain a super property access.
+    let r = a.receiver_scope(s)
+    if a.scopes[r.ix()].function_kind.binds_super() { a.record_super_property_usage(s) }
+}
+
+pub fn Ast.record_inner_scope_eval_call(mut a: Ast, s: ScopeId) -> () {
+    a.scopes[s.ix()].inner_scope_calls_eval = true
+    let x = a.scopes[s.ix()].outer
+    while x.is_some() {
+        if a.scopes[x.ix()].inner_scope_calls_eval { return }
+        a.scopes[x.ix()].inner_scope_calls_eval = true
+        x = a.scopes[x.ix()].outer
+    }
+}
+
+pub fn Ast.record_super_property_usage(mut a: Ast, s: ScopeId) -> () {
+    let r = a.receiver_scope(s)
+    assert a.scopes[r.ix()].function_kind.binds_super()
+    a.scopes[r.ix()].uses_super_property = true
+    let home = a.scopes[r.ix()].outer
+    a.scopes[home.ix()].needs_home_object = true
+    let x = a.closure_scope(s)
+    while x != r && !a.scopes[x.ix()].from_scope_info() {
+        a.scopes[x.ix()].uses_super_property = true
+        x = a.closure_scope(a.scopes[x.ix()].outer)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Declarations
+
+fn Ast.push_var(mut a: Ast, move v: Variable) -> VarId {
+    let id = VarId { raw: a.vars.len().to_u32() }
+    a.vars.push(v)
+    id
+}
+
+/// `VariableMap::Declare` on the map of `cache`, for a variable of `s`.
+fn Ast.map_declare(mut a: Ast, cache: ScopeId, s: ScopeId, name: StringId, mode: v8.common.VariableMode, kind: v8.common.VariableKind, needs_initialization: bool, maybe_assigned: bool, mut was_added: bool) -> VarId {
+    let old = a.scopes[cache.ix()].variables.lookup(name)
+    was_added = old.is_none()
+    if !was_added { return old }
+    let v = a.push_var(Variable { scope: s, name, mode, kind, needs_initialization, maybe_assigned })
+    a.scopes[cache.ix()].variables.add(name, v)
+    v
+}
+
+/// Declares a name in the scope itself (`Scope::Declare`).
+fn Ast.declare(mut a: Ast, s: ScopeId, name: StringId, mode: v8.common.VariableMode, kind: v8.common.VariableKind, needs_initialization: bool, maybe_assigned: bool, mut was_added: bool) -> VarId {
+    let v = a.map_declare(s, s, name, mode, kind, needs_initialization, maybe_assigned, mut was_added)
+    if mode == .Using { a.scopes[s.ix()].has_using_declaration = true }
+    if mode == .AwaitUsing { a.scopes[s.ix()].has_await_using_declaration = true }
+    if was_added { a.scopes[s.ix()].locals.push(v) }
+    v
+}
+
+/// The variable of that name in the scope itself.
+@inline pub fn Ast.lookup_local(a: Ast, s: ScopeId, name: StringId) -> VarId { a.scopes[s.ix()].variables.lookup(name) }
+
+pub fn Ast.declare_local(mut a: Ast, s: ScopeId, name: StringId, mode: v8.common.VariableMode, kind: v8.common.VariableKind, needs_initialization: bool, mut was_added: bool) -> VarId {
+    a.declare(s, name, mode, kind, needs_initialization, false, mut was_added)
+}
+
+/// The outcome of [[Ast.declare_variable]].
+@derive(Copy) pub struct Declared {
+    pub var: VarId
+    pub was_added: bool
+    /// False if the name conflicts with another declaration.
+    pub ok: bool = true
+    /// A sloppy block function was declared again, which is allowed.
+    pub sloppy_mode_block_scope_function_redefinition: bool = false
+}
+
+/// Declares the variable of a declaration node, `var`s in the declaration scope.
+pub fn Ast.declare_variable(mut a: Ast, scope: ScopeId, declaration: NodeId, name: StringId, mode: v8.common.VariableMode, kind: v8.common.VariableKind, needs_initialization: bool) -> Declared {
+    let s = if mode == .Var { a.declaration_scope(scope) } else { scope }
+    let d = Declared { var: a.lookup_local(s, name), was_added: false }
+    if d.var.is_none() {
+        d.was_added = true
+        if a.scopes[s.ix()].is_eval() && a.scopes[s.ix()].is_sloppy() && mode == .Var {
+            // The variable goes to the scope around the eval, at run time.
+            d.var = a.non_local(s, name, .Dynamic)
+            a.vars[d.var.ix()].is_used = true
+        } else {
+            d.var = a.declare_local(s, name, mode, kind, needs_initialization, mut d.was_added)
+        }
+    } else {
+        a.set_maybe_assigned(d.var)
+        if mode.is_lexical() || a.vars[d.var.ix()].mode.is_lexical() {
+            // Annex B.3.3.4 allows sloppy block functions of the same name.
+            d.ok = a.vars[d.var.ix()].kind == .SloppyBlockFunction && kind == .SloppyBlockFunction
+            d.sloppy_mode_block_scope_function_redefinition = d.ok
+        }
+    }
+    a.scopes[s.ix()].declarations.push(declaration)
+    match a.nodes[declaration.ix()].kind {
+        .VariableDeclaration { scope: nested, .. } => { a.nodes[declaration.ix()].kind = .VariableDeclaration { var: d.var, scope: nested } }
+        .FunctionDeclaration { fun, .. } => { a.nodes[declaration.ix()].kind = .FunctionDeclaration { var: d.var, fun } }
+        _ => { assert false }
+    }
+    d
+}
+
+/// Declares a name without a declaration node (the preparser's way). `kNoVar` on a conflict.
+pub fn Ast.declare_variable_name(mut a: Ast, scope: ScopeId, name: StringId, mode: v8.common.VariableMode, mut was_added: bool, kind: v8.common.VariableKind) -> VarId {
+    let s = if mode == .Var { a.declaration_scope(scope) } else { scope }
+    let v = a.declare_local(s, name, mode, kind, false, mut was_added)
+    if !was_added {
+        if (mode.is_lexical() || a.vars[v.ix()].mode.is_lexical()) && (a.vars[v.ix()].kind != .SloppyBlockFunction || kind != .SloppyBlockFunction) {
+            return kNoVar
+        }
+        a.set_maybe_assigned(v)
+    }
+    a.vars[v.ix()].is_used = true
+    v
+}
+
+pub fn Ast.declare_catch_variable_name(mut a: Ast, s: ScopeId, name: StringId) -> VarId {
+    let was_added = false
+    let v = a.declare(s, name, .Var, .Normal, false, false, mut was_added)
+    a.vars[v.ix()].is_used = true
+    v
+}
+
+fn Ast.declare_home_object(mut a: Ast, s: ScopeId, name: StringId) -> VarId {
+    let was_added = false
+    let v = a.declare(s, name, .Const, .Normal, false, false, mut was_added)
+    a.vars[v.ix()].is_used = true
+    a.force_context_allocation(v)
+    v
+}
+pub fn Ast.declare_home_object_variable(mut a: Ast, s: ScopeId) -> VarId { a.declare_home_object(s, kDotHomeObjectString) }
+pub fn Ast.declare_static_home_object_variable(mut a: Ast, s: ScopeId) -> VarId { a.declare_home_object(s, kDotStaticHomeObjectString) }
+
+pub fn Ast.declare_this(mut a: Ast, s: ScopeId) -> () {
+    let derived = a.scopes[s.ix()].function_kind.is_derived_constructor()
+    let v = a.push_var(Variable { scope: s, name: kThisString, mode: if derived { .Const } else { .Var }, kind: .This, needs_initialization: derived })
+    a.scopes[s.ix()].receiver = v
+    if derived { a.force_hole_initialization(v, kHasHoleCheckUseInUnknownScope) }
+    a.scopes[s.ix()].locals.push(v)
+}
+
+pub fn Ast.declare_arguments(mut a: Ast, s: ScopeId) -> () {
+    if a.scopes[s.ix()].arguments.is_some() { return }
+    // An arguments object is needed unless there is a parameter or a lexical variable of that name. A var or
+    // function of that name replaces it later on.
+    let was_added = false
+    let v = a.declare(s, kArgumentsString, .Var, .Normal, false, false, mut was_added)
+    if was_added {
+        a.scopes[s.ix()].arguments = v
+    } else if !a.vars[v.ix()].mode.is_lexical() && !a.vars[v.ix()].is_parameter() {
+        a.scopes[s.ix()].arguments = v
+        a.set_maybe_assigned(v)
+    }
+}
+
+/// `this`, `new.target` and, for methods and constructors, the function itself.
+pub fn Ast.declare_default_function_variables(mut a: Ast, s: ScopeId) -> () {
+    a.declare_this(s)
+    let was_added = false
+    a.scopes[s.ix()].new_target = a.declare(s, kDotNewTargetString, .Const, .Normal, false, false, mut was_added)
+    if a.scopes[s.ix()].function_kind.binds_super() {
+        a.scopes[s.ix()].this_function = a.declare(s, kDotThisFunctionString, .Const, .Normal, false, false, mut was_added)
+    }
+}
+
+/// The variable that a named function expression's name stands for inside of it.
+pub fn Ast.declare_function_var(mut a: Ast, s: ScopeId, name: StringId, cache: ScopeId) -> VarId {
+    let c = if cache.is_none() { s } else { cache }
+    if a.scopes[s.ix()].function_var.is_none() {
+        let kind: v8.common.VariableKind = if a.scopes[s.ix()].is_sloppy() { .SloppyFunctionName } else { .Normal }
+        a.scopes[s.ix()].function_var = a.push_var(Variable { scope: s, name, mode: .Const, kind, needs_initialization: false })
+    }
+    let v = a.scopes[s.ix()].function_var
+    if a.scopes[s.ix()].sloppy_eval_can_extend_vars {
+        let _ = a.non_local(c, name, .Dynamic)
+    } else {
+        a.scopes[c.ix()].variables.add(name, v)
+    }
+    v
+}
+
+pub fn Ast.declare_generator_object_var(mut a: Ast, s: ScopeId) -> VarId {
+    let v = a.new_temporary(s, kDotGeneratorObjectString, false)
+    a.scopes[s.ix()].generator_object = v
+    a.vars[v.ix()].is_used = true
+    v
+}
+
+/// Makes the variable, which is declared already unless it is a temporary, the function's next parameter.
+pub fn Ast.declare_parameter(mut a: Ast, s: ScopeId, name: StringId, mode: v8.common.VariableMode, is_rest: bool, position: i32) -> VarId {
+    let v = if mode == .Temporary { a.new_temporary(s, name, true) } else { a.lookup_local(s, name) }
+    a.scopes[s.ix()].has_rest = is_rest
+    a.vars[v.ix()].initializer_position = position
+    a.scopes[s.ix()].params.push(v)
+    if !is_rest { a.scopes[s.ix()].num_parameters += 1 }
+    v
+}
+
+pub fn Ast.record_parameter(mut a: Ast, s: ScopeId, is_rest: bool) -> () {
+    a.scopes[s.ix()].has_rest = is_rest
+    if !is_rest { a.scopes[s.ix()].num_parameters += 1 }
+}
+
+pub fn Ast.make_parameters_non_simple(mut a: Ast, s: ScopeId) -> () {
+    a.scopes[s.ix()].has_simple_parameters = false
+    for i in 0..a.scopes[s.ix()].variables.ids.len() {
+        let v = VarId { raw: a.scopes[s.ix()].variables.ids[i] }
+        if a.vars[v.ix()].is_parameter() { a.make_parameter_non_simple(v) }
+    }
+}
+
+/// A variable that is looked up in the global object, kept in the map of `cache`.
+fn Ast.declare_dynamic_global(mut a: Ast, s: ScopeId, name: StringId, kind: v8.common.VariableKind, cache: ScopeId) -> VarId {
+    let was_added = false
+    a.map_declare(cache, s, name, .DynamicGlobal, kind, false, false, mut was_added)
+}
+
+/// A variable that is looked up by name at run time.
+fn Ast.non_local(mut a: Ast, s: ScopeId, name: StringId, mode: v8.common.VariableMode) -> VarId {
+    let was_added = false
+    let v = a.map_declare(s, s, name, mode, .Normal, false, false, mut was_added)
+    a.allocate_to(v, .Lookup, -1)
+    v
+}
+
+/// A temporary of the function around `s`.
+pub fn Ast.new_temporary(mut a: Ast, s: ScopeId, name: StringId, maybe_assigned: bool) -> VarId {
+    let c = a.closure_scope(s)
+    let v = a.push_var(Variable { scope: c, name, mode: .Temporary, kind: .Normal, needs_initialization: false })
+    a.scopes[c.ix()].locals.push(v)
+    if maybe_assigned { a.set_maybe_assigned(v) }
+    v
+}
+
+pub fn Ast.new_unresolved(mut a: Ast, s: ScopeId, name: StringId, pos: i32) -> NodeId {
+    let proxy = a.new_variable_proxy(name, pos)
+    a.scopes[s.ix()].unresolved.push(proxy)
+    proxy
+}
+
+pub fn Ast.add_unresolved(mut a: Ast, s: ScopeId, proxy: NodeId) -> () { a.scopes[s.ix()].unresolved.push(proxy) }
+pub fn Ast.delete_unresolved(mut a: Ast, proxy: NodeId) -> () { a.set_flag(proxy, kNodeRemovedFromUnresolved) }
+
+/// The first name declared in `other` that `s` declares too, with a mode of at most `mode_limit`. V8 goes by the
+/// order of its hash table; this goes by that of the declarations.
+pub fn Ast.find_variable_declared_in(a: Ast, s: ScopeId, other: ScopeId, mode_limit: v8.common.VariableMode) -> StringId {
+    for raw in a.scopes[other.ix()].variables.names {
+        let v = a.lookup_local(s, StringId { raw })
+        if v.is_some() && a.vars[v.ix()].mode <= mode_limit { return StringId { raw } }
+    }
+    kNoString
+}
+
+fn Ast.conflicts_with_var_declaration(a: Ast, s: ScopeId, v: VarId) -> bool {
+    let mode = a.vars[v.ix()].mode
+    mode.is_lexical() || (mode == .Var && a.scopes[s.ix()].is_function() && !a.scopes[s.ix()].has_simple_parameters)
+}
+
+/// The first `var` that a lexical declaration between it and `s` is in the way of, or `kNoNode`.
+pub fn Ast.check_conflicting_var_declarations(a: Ast, s: ScopeId, mut allowed_catch_binding_var_redeclaration: bool) -> NodeId {
+    if a.scopes[s.ix()].has_checked_syntax { return kNoNode }
+    for d in a.scopes[s.ix()].declarations {
+        match a.nodes[d.ix()].kind {
+            .VariableDeclaration { var, scope } => {
+                if scope.is_none() { continue }
+                let mode = a.vars[var.ix()].mode
+                if mode != .Var && mode != .Dynamic { continue }
+                let name = a.vars[var.ix()].name
+                let x = scope
+                while x != s {
+                    // `var` may repeat a simple catch parameter (Annex B.3.5).
+                    let other = a.lookup_local(x, name)
+                    if a.scopes[x.ix()].is_catch() {
+                        allowed_catch_binding_var_redeclaration = allowed_catch_binding_var_redeclaration || other.is_some()
+                    } else if other.is_some() {
+                        return d
+                    }
+                    x = a.scopes[x.ix()].outer
+                }
+            }
+            _ => {}
+        }
+    }
+    kNoNode
+}
+
+/// The part of `CheckConflictingVarDeclarations` for sloppy evals: their `var`s must not cross lexical variables of
+/// the scopes around the eval.
+pub fn Ast.check_conflicting_eval_declarations(mut a: Ast, s: ScopeId) -> NodeId {
+    if a.scopes[s.ix()].has_checked_syntax || !a.scopes[s.ix()].is_eval() || !a.scopes[s.ix()].is_sloppy() { return kNoNode }
+    let end = a.scopes[a.non_eval_declaration_scope(a.scopes[s.ix()].outer).ix()].outer
+    for i in 0..a.scopes[s.ix()].declarations.len() {
+        let d = a.scopes[s.ix()].declarations[i]
+        let var = a.declaration_var(d)
+        if a.vars[var.ix()].mode.is_lexical() { continue }
+        let name = a.vars[var.ix()].name
+        let x = a.scopes[s.ix()].outer
+        while x != end {
+            let other = a.lookup_in_scope_or_scope_info(x, name, x)
+            if other.is_some() && !a.scopes[x.ix()].is_catch() {
+                if a.conflicts_with_var_declaration(x, other) { return d }
+                break
+            }
+            x = a.scopes[x.ix()].outer
+        }
+    }
+    kNoNode
+}
+
+pub fn Ast.declaration_var(a: Ast, d: NodeId) -> VarId {
+    match a.nodes[d.ix()].kind {
+        .VariableDeclaration { var, .. } => var
+        .FunctionDeclaration { var, .. } => var
+        _ => kNoVar
+    }
+}
+
+/// Annex B.3.3: gives sloppy block functions a `var` too, unless that would be an early error. The assignment to it
+/// goes into the statement that the parser left where the function was.
+pub fn Ast.hoist_sloppy_block_functions(mut a: Ast, s: ScopeId) -> () {
+    let count = a.scopes[s.ix()].sloppy_block_functions.len()
+    if count == 0 { return }
+    // With parameter expressions the body has a scope of its own, below that of the parameters.
+    let parameter_scope = if a.has_simple_parameters(s) { s } else { a.scopes[s.ix()].outer }
+    let end = a.scopes[a.non_eval_declaration_scope(s).ix()].outer
+    for i in 0..count {
+        let n = a.scopes[s.ix()].sloppy_block_functions[i]
+        let .SloppyBlockFunctionStatement { statement, var: block_var, init } = a.nodes[n.ix()].kind else { continue }
+        let _ = statement
+        let name = a.vars[block_var.ix()].name
+        let maybe_parameter = a.lookup_local(parameter_scope, name)
+        if maybe_parameter.is_some() && a.vars[maybe_parameter.ix()].is_parameter() { continue }
+        let query = a.scopes[a.vars[block_var.ix()].scope.ix()].outer
+        let should_hoist = true
+        while true {
+            let v = a.lookup_in_scope_or_scope_info(query, name, query)
+            if v.is_some() && a.conflicts_with_var_declaration(query, v) && !a.vars[v.ix()].is_sloppy_block_function() {
+                should_hoist = false
+                break
+            }
+            query = a.scopes[query.ix()].outer
+            if query == end { break }
+        }
+        if !should_hoist { continue }
+        let pos = a.pos(n)
+        let declaration = a.add(pos, .VariableDeclaration { var: kNoVar, scope: kNoScope })
+        let d = a.declare_variable(s, declaration, name, .Var, .Normal, false)
+        let source = a.new_bound_proxy(block_var, kNoSourcePosition)
+        let target = a.new_bound_proxy(d.var, kNoSourcePosition)
+        let assignment = a.new_assignment(init, target, source, pos)
+        a.set_flag(assignment, kNodeLookupHoistingLegacySloppy)
+        let st = a.add(pos, .ExpressionStatement { expression: assignment })
+        a.nodes[n.ix()].kind = .SloppyBlockFunctionStatement { statement: st, var: block_var, init }
+        if init == .Assign { a.set_maybe_assigned(d.var) }
+    }
+}
+
+/// Takes a block scope without variables out of the chain. Returns `kNoScope` if it did.
+pub fn Ast.finalize_block_scope(mut a: Ast, s: ScopeId) -> ScopeId {
+    let i = s.ix()
+    if a.scopes[i].variables.occupancy() > 0 || (a.scopes[i].is_declaration_scope && a.scopes[i].sloppy_eval_can_extend_vars) { return s }
+    let outer = a.scopes[i].outer
+    let o = outer.ix()
+    a.remove_inner_scope(outer, s)
+    let inner = a.scopes[i].inner
+    if inner.is_some() {
+        let x = inner
+        while true {
+            a.scopes[x.ix()].outer = outer
+            if a.scopes[i].private_name_lookup_skips_outer_class {
+                a.scopes[x.ix()].private_name_lookup_skips_outer_class = true
+                a.record_needs_private_name_context_chain_recalc(a.closure_scope(x))
+            }
+            if a.scopes[x.ix()].is_function() { a.scopes[x.ix()].is_hoisted_in_context = false }
+            if a.scopes[x.ix()].sibling.is_none() { break }
+            x = a.scopes[x.ix()].sibling
+        }
+        a.scopes[x.ix()].sibling = a.scopes[o].inner
+        a.scopes[o].inner = inner
+        a.scopes[i].inner = kNoScope
+    }
+    for k in 0..a.scopes[i].unresolved.len() {
+        let proxy = a.scopes[i].unresolved[k]
+        a.scopes[o].unresolved.push(proxy)
+    }
+    a.scopes[i].unresolved.clear()
+    if a.scopes[i].inner_scope_calls_eval { a.scopes[o].inner_scope_calls_eval = true }
+    kNoScope
+}
+
+fn Ast.remove_inner_scope(mut a: Ast, outer: ScopeId, inner: ScopeId) -> () {
+    if a.scopes[outer.ix()].inner == inner {
+        a.scopes[outer.ix()].inner = a.scopes[inner.ix()].sibling
+        return
+    }
+    let x = a.scopes[outer.ix()].inner
+    while x.is_some() {
+        if a.scopes[x.ix()].sibling == inner {
+            a.scopes[x.ix()].sibling = a.scopes[inner.ix()].sibling
+            return
+        }
+        x = a.scopes[x.ix()].sibling
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot: what was added to a scope since a point turns out to belong to an arrow function.
+
+@derive(Copy) pub struct ScopeSnapshot {
+    outer: ScopeId
+    declaration: ScopeId
+    top_inner: ScopeId
+    top_unresolved: u64
+    top_local: u64
+    calls_eval: bool
+    declaration_calls_eval: bool
+    sloppy_eval_can_extend_vars: bool
+}
+
+pub fn Ast.take_snapshot(mut a: Ast, s: ScopeId) -> ScopeSnapshot {
+    let d = a.declaration_scope(s)
+    let snapshot = ScopeSnapshot {
+        outer: s, declaration: d, top_inner: a.scopes[s.ix()].inner, top_unresolved: a.scopes[s.ix()].unresolved.len(),
+        top_local: a.scopes[a.closure_scope(s).ix()].locals.len(), calls_eval: a.scopes[s.ix()].calls_eval,
+        declaration_calls_eval: a.scopes[d.ix()].calls_eval, sloppy_eval_can_extend_vars: a.scopes[d.ix()].sloppy_eval_can_extend_vars
+    }
+    a.clear_eval_flags(snapshot)
+    snapshot
+}
+
+fn Ast.clear_eval_flags(mut a: Ast, snapshot: ScopeSnapshot) -> () {
+    let d = snapshot.declaration.ix()
+    a.scopes[snapshot.outer.ix()].calls_eval = false
+    a.scopes[d].calls_eval = false
+    a.scopes[d].sloppy_eval_can_extend_vars = false
+    a.scopes[d].is_dynamic_scope = false
+}
+
+/// The end of the snapshot's life (its destructor): the flags that it cleared come back.
+pub fn Ast.release_snapshot(mut a: Ast, snapshot: ScopeSnapshot) -> () {
+    if snapshot.sloppy_eval_can_extend_vars {
+        a.scopes[snapshot.declaration.ix()].is_dynamic_scope = true
+        a.scopes[snapshot.declaration.ix()].sloppy_eval_can_extend_vars = true
+    }
+    if snapshot.declaration_calls_eval { a.scopes[snapshot.declaration.ix()].calls_eval = true }
+    if snapshot.calls_eval { a.scopes[snapshot.outer.ix()].calls_eval = true }
+}
+
+/// Moves everything that was added since the snapshot into `new_parent`, the newest inner scope.
+pub fn Ast.reparent(mut a: Ast, snapshot: ScopeSnapshot, new_parent: ScopeId) -> () {
+    let p = new_parent.ix()
+    let o = snapshot.outer.ix()
+    let first = a.scopes[p].sibling
+    if first != snapshot.top_inner {
+        let x = first
+        while true {
+            a.scopes[x.ix()].outer = new_parent
+            a.scopes[x.ix()].private_name_lookup_skips_outer_class = false
+            if a.scopes[x.ix()].inner_scope_calls_eval { a.scopes[p].inner_scope_calls_eval = true }
+            if a.scopes[x.ix()].sibling == snapshot.top_inner { break }
+            x = a.scopes[x.ix()].sibling
+        }
+        a.scopes[p].inner = first
+        a.scopes[x.ix()].sibling = kNoScope
+        a.scopes[p].sibling = snapshot.top_inner
+    }
+    for k in snapshot.top_unresolved..a.scopes[o].unresolved.len() {
+        let proxy = a.scopes[o].unresolved[k]
+        a.scopes[p].unresolved.push(proxy)
+    }
+    a.scopes[o].unresolved.truncate(snapshot.top_unresolved)
+    // Temporaries of complex parameters are locals of the closure around the arrow function.
+    let c = a.closure_scope(snapshot.outer).ix()
+    for k in snapshot.top_local..a.scopes[c].locals.len() {
+        let v = a.scopes[c].locals[k]
+        a.vars[v.ix()].scope = new_parent
+        a.scopes[p].locals.push(v)
+    }
+    a.scopes[c].locals.truncate(snapshot.top_local)
+    if a.scopes[o].calls_eval {
+        // An eval in the parameters belongs to the function.
+        a.record_eval_call(new_parent)
+        a.clear_eval_flags(snapshot)
+    }
+}

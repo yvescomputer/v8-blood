@@ -1,0 +1,159 @@
+/// Port of V8 test/unittests/parser/parsing-unittest.cc: the tests of module descriptors
+namespace v8.parsing
+
+fn parse_module(parts: Vec<str>) -> Parser {
+    let source = ""
+    for s in parts { source.push(s) }
+    let flags = script_flags()
+    flags.is_module = true
+    parse_well(source, flags)
+}
+
+fn Parser.name_or_dash(p: Parser, s: v8.ast.StringId) -> str { if s.is_none() { "-" } else { p.ast.strings.to_str(s) } }
+
+/// The fields of an entry: export, local and import name, module request.
+fn Parser.show_entry(p: Parser, i: u32) -> str {
+    let e = p.ast.modules[0].entries[i.to_u64()]
+    "${p.name_or_dash(e.export_name)} ${p.name_or_dash(e.local_name)} ${p.name_or_dash(e.import_name)} ${e.module_request}"
+}
+
+fn Parser.show_entries(p: Parser, list: Vec<u32>) -> str {
+    let s = ""
+    for i in list { s.push("${p.show_entry(i)}; ") }
+    s
+}
+
+/// `specifier@position{key@position:value,...}` for each request, by index.
+fn Parser.show_requests(p: Parser, positions: bool) -> Vec<str> {
+    let result: Vec<str> = []
+    for r in p.ast.modules[0].requests {
+        let s = "${p.ast.strings.to_str(r.specifier)}${if positions { "@${r.position}" } else { "" }}{"
+        for a in r.attributes { s.push("${p.ast.strings.to_str(a.key)}${if positions { "@${a.location.beg_pos}" } else { "" }}:${p.ast.strings.to_str(a.value)},") }
+        s.push("}")
+        result.push(s)
+    }
+    result
+}
+
+test "ModuleParsingInternals" {
+    let p = parse_module([
+        "let x = 5;",
+        "export { x as y };",
+        "import { q as z } from 'm.js';",
+        "import n from 'n.js';",
+        "export { a as b } from 'm.js';",
+        "export * from 'p.js';",
+        "export var foo;",
+        "export function goo() {};",
+        "export let hoo;",
+        "export const joo = 42;",
+        "export default (function koo() {});",
+        "import 'q.js';",
+        "let nonexport = 42;",
+        "import {m as mm} from 'm.js';",
+        "import {aa} from 'm.js';",
+        "export {aa as bb, x};",
+        "import * as loo from 'bar.js';",
+        "import * as foob from 'bar.js';",
+        "export {foob};",
+    ])
+    let scope = p.result_scope()
+    let outer = p.ast.scopes[scope.ix()].outer
+    assert p.ast.scopes[outer.ix()].is_script()
+    assert p.ast.scopes[outer.ix()].outer.is_none()
+    assert p.ast.scopes[scope.ix()].is_module()
+    let found: Vec<str> = []
+    for d in p.ast.scopes[scope.ix()].declarations {
+        let v = p.ast.declaration_var(d).ix()
+        found.push("${p.ast.strings.to_str(p.ast.vars[v].name)} ${p.ast.vars[v].mode.string()}${if p.ast.vars[v].binding_needs_init() { " init" } else { "" }}${if p.ast.vars[v].location == .Module { " module" } else if p.ast.vars[v].location == .Local { " local" } else { "" }}")
+    }
+    assert found == ["x LET init module", "z CONST init module", "n CONST init module", "foo VAR module", "goo LET module", "hoo LET init module", "joo CONST init module",
+        ".default CONST init module", "nonexport LET local", "mm CONST init module", "aa CONST init module", "loo CONST", "foob CONST local"]
+    assert p.show_requests(true) == ["m.js@51{}", "n.js@72{}", "p.js@123{}", "q.js@249{}", "bar.js@370{}"]
+    assert p.show_entries(p.ast.modules[0].special_exports) == "b - a 0; - - - 2; bb - aa 0; foob - - 4; "
+    let regular = p.show_entries(p.ast.modules[0].regular_exports)
+    assert p.ast.modules[0].regular_exports.len() == 7
+    for e in ["foo foo - -1; ", "goo goo - -1; ", "hoo hoo - -1; ", "joo joo - -1; ", "default .default - -1; ", "y x - -1; x x - -1; "] { assert regular.contains(e) }
+    let namespaces = p.show_entries(p.ast.modules[0].namespace_imports)
+    assert p.ast.modules[0].namespace_imports.len() == 2 && namespaces.contains("- loo - 4; ") && namespaces.contains("- foob - 4; ")
+    let imports = p.show_entries(p.ast.modules[0].regular_imports)
+    assert p.ast.modules[0].regular_imports.len() == 4
+    for e in ["- n default 1; ", "- z q 0; ", "- aa aa 0; ", "- mm m 0; "] { assert imports.contains(e) }
+}
+
+test "ModuleParsingInternalsWithImportAttributes" {
+    let p = parse_module([
+        "import { q as z } from 'm.js';",
+        "import { q as z2 } from 'm.js' with { foo: 'bar'};",
+        "import { q as z3 } from 'm.js' with { foo2: 'bar'};",
+        "import { q as z4 } from 'm.js' with { foo: 'bar2'};",
+        "import { q as z5 } from 'm.js' with { foo: 'bar', foo2: 'bar'};",
+        "import { q as z6 } from 'n.js' with { foo: 'bar'};",
+        "import 'm.js' with { foo: 'bar'};",
+        "export * from 'm.js' with { foo: 'bar', foo2: 'bar'};",
+    ])
+    assert p.ast.scopes[p.result_scope().ix()].is_module()
+    assert p.show_requests(true) == ["m.js@23{}", "m.js@54{foo@68:bar,}", "m.js@104{foo2@118:bar,}", "m.js@155{foo@169:bar2,}", "m.js@206{foo@220:bar,foo2@232:bar,}", "n.js@269{foo@283:bar,}"]
+}
+
+// V8 keeps the requests in a set and tests its order. Nothing else sees that order, as requests go by their index;
+// here they are only kept by index.
+test "ModuleParsingModuleRequestOrdering" {
+    let p = parse_module([
+        "import 'foo' with { };",
+        "import 'baaaaaar' with { };",
+        "import 'aa' with { };",
+        "import 'a' with { a: 'b' };",
+        "import 'b' with { };",
+        "import 'd' with { a: 'b' };",
+        "import 'c' with { };",
+        "import 'f' with { };",
+        "import 'f' with { a: 'b'};",
+        "import 'g' with { a: 'b' };",
+        "import 'g' with { };",
+        "import 'h' with { a: 'd' };",
+        "import 'h' with { b: 'c' };",
+        "import 'i' with { b: 'c' };",
+        "import 'i' with { a: 'd' };",
+        "import 'j' with { a: 'b' };",
+        "import 'j' with { a: 'c' };",
+        "import 'k' with { a: 'c' };",
+        "import 'k' with { a: 'b' };",
+        "import 'l' with { a: 'b', e: 'f' };",
+        "import 'l' with { a: 'c', d: 'g' };",
+        "import 'm' with { a: 'c', d: 'g' };",
+        "import 'm' with { a: 'b', e: 'f' };",
+        "import 'n' with { 'd': '' };",
+        "import 'n' with { 'a': 'b' };",
+        "import 'o' with { 'a': 'b' };",
+        "import 'o' with { 'd': '' };",
+        "import 'p' with { 'z': 'c' };",
+        "import 'p' with { 'a': 'c', 'b': 'c' };",
+    ])
+    assert p.show_requests(false) == ["foo{}", "baaaaaar{}", "aa{}", "a{a:b,}", "b{}", "d{a:b,}", "c{}", "f{}", "f{a:b,}", "g{a:b,}", "g{}", "h{a:d,}", "h{b:c,}", "i{b:c,}", "i{a:d,}", "j{a:b,}", "j{a:c,}",
+        "k{a:c,}", "k{a:b,}", "l{a:b,e:f,}", "l{a:c,d:g,}", "m{a:c,d:g,}", "m{a:b,e:f,}", "n{d:,}", "n{a:b,}", "o{a:b,}", "o{d:,}", "p{z:c,}", "p{a:c,b:c,}"]
+}
+
+test "ModuleParsingImportAttributesKeySorting" {
+    let p = parse_module([
+        "import 'a' with { 'b':'z', 'a': 'c' };",
+        "import 'b' with { 'aaaaaa': 'c', 'b': 'z' };",
+        "import 'c' with { '': 'c', 'b': 'z' };",
+        "import 'd' with { 'aabbbb': 'c', 'aaabbb': 'z' };",
+        "import 'e' with { 'zzzz\\u0005': 'second', 'yyyy\\u0100': 'first' };",
+        "import 'f' with { 'xxxx\\u0005\\u0101': 'first', ",
+        "'xxxx\\u0100\\u0101': 'second' };",
+    ])
+    let requests = p.show_requests(false)
+    assert requests.len() == 6
+    assert requests[0] == "a{a:c,b:z,}"
+    assert requests[1] == "b{aaaaaa:c,b:z,}"
+    assert requests[2] == "c{:c,b:z,}"
+    assert requests[3] == "d{aaabbb:z,aabbbb:c,}"
+    for i in 4u64..6u64 {
+        let list = p.ast.modules[0].requests[i].attributes
+        assert list.len() == 2
+        assert p.ast.strings.to_str(list[0].value) == "first"
+        assert p.ast.strings.to_str(list[1].value) == "second"
+    }
+}

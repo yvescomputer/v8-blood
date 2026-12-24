@@ -1,0 +1,273 @@
+/// Port of V8 test/unittests/parser/scanner-unittest.cc and the scanner cases of parsing-unittest.cc
+namespace v8.parsing
+
+fn make_scanner(text: str) -> Scanner {
+    let s = Scanner.new(CharStream.of_utf8(std.bytes.of_str(text)), false)
+    s.initialize()
+    s
+}
+
+fn tokens_of(text: str) -> Vec<Token> {
+    let s = make_scanner(text)
+    let v: Vec<Token> = []
+    while true {
+        let t = s.next()
+        v.push(t)
+        if t == .Eos || t == .Illegal { break }
+    }
+    v
+}
+
+fn names(v: Vec<Token>) -> str {
+    let s = ""
+    for t in v { s.push("${t.name()} ") }
+    s
+}
+
+struct DelimiterCase { source: str, literal: Token, following: Token, immediate: bool }
+
+test "HasImmediateCommaOrRightBracket" {
+    let cases: Vec<DelimiterCase> = [
+        DelimiterCase { source: "1,2", literal: .Smi, following: .Comma, immediate: true },
+        DelimiterCase { source: "1]", literal: .Smi, following: .RightBracket, immediate: true },
+        DelimiterCase { source: "1 ,2", literal: .Smi, following: .Comma, immediate: false },
+        DelimiterCase { source: "1\n]", literal: .Smi, following: .RightBracket, immediate: false },
+        DelimiterCase { source: "1/*comment*/,2", literal: .Smi, following: .Comma, immediate: false },
+        DelimiterCase { source: "1//comment\n]", literal: .Smi, following: .RightBracket, immediate: false },
+        DelimiterCase { source: "1n]", literal: .BigInt, following: .RightBracket, immediate: true },
+        DelimiterCase { source: "'s',2", literal: .String, following: .Comma, immediate: true },
+        DelimiterCase { source: "null]", literal: .NullLiteral, following: .RightBracket, immediate: true },
+        DelimiterCase { source: "1", literal: .Smi, following: .Eos, immediate: false },
+        DelimiterCase { source: "1/*", literal: .Smi, following: .Illegal, immediate: false },
+        DelimiterCase { source: "1+2]", literal: .Smi, following: .Add, immediate: false },
+        DelimiterCase { source: "1/*]*/+2", literal: .Smi, following: .Add, immediate: false },
+        DelimiterCase { source: "'s'.length]", literal: .String, following: .Period, immediate: false },
+    ]
+    for c in cases {
+        for lookahead in 0..3 {
+            let s = make_scanner(c.source)
+            if lookahead > 0 { let _ = s.peek_ahead() }
+            if lookahead > 1 { let _ = s.peek_ahead_ahead() }
+            assert s.has_immediate_comma_or_right_bracket() == (c.immediate && lookahead == 0)
+            assert s.next() == c.literal
+            assert s.next() == c.following
+            let e = make_scanner(c.source)
+            if lookahead > 0 { let _ = e.peek_ahead() }
+            if lookahead > 1 { let _ = e.peek_ahead_ahead() }
+            e.set_parser_error()
+            assert !e.has_immediate_comma_or_right_bracket()
+            assert e.next() == .Illegal
+        }
+    }
+}
+
+/// Scans to the end, taking array literal element runs wherever possible, and compares with a scanner that goes
+/// token by token. Returns the number of run elements.
+fn expect_runs_match_reference(mut s: Scanner, mut reference: Scanner) -> u64 {
+    let elements: u64 = 0
+    while true {
+        while s.peek() == .Comma {
+            let n = s.scan_array_literal_elements()
+            if n == 0 { break }
+            for i in 0..n {
+                let e = s.array_literal_element(i)
+                assert reference.next() == .Comma
+                let t = reference.next()
+                if e.is_null {
+                    assert t == .NullLiteral
+                } else if t == .Smi {
+                    assert reference.smi_value().to_f64() == e.number
+                } else {
+                    assert t == .Number
+                    assert reference.double_value() == e.number
+                }
+                assert reference.location() == e.location
+                elements += 1
+            }
+            assert reference.peek_location() == s.peek_location()
+        }
+        let want = reference.next()
+        assert s.next() == want
+        assert reference.location() == s.location()
+        assert reference.has_line_terminator_before_next() == s.has_line_terminator_before_next()
+        if want == .Smi { assert reference.smi_value() == s.smi_value() }
+        if want == .Eos || want == .Illegal { break }
+    }
+    assert reference.error() == s.error()
+    elements
+}
+
+test "ArrayLiteralElements" {
+    let text = ",0,1,2147483648,999999999999999,null,7]"
+    let one = make_scanner(text)
+    let r1 = make_scanner(text)
+    assert expect_runs_match_reference(mut one, mut r1) == 5
+    let two = Scanner.new(CharStream.of_two_byte(widen(std.bytes.of_str(text))), false)
+    two.initialize()
+    let r2 = make_scanner(text)
+    assert expect_runs_match_reference(mut two, mut r2) == 5
+    for source in [",01,]", ",08,]", ",0x10,]", ",0b10,]", ",0o10,]", ",1n,]", ",1.5,]", ",1e2,]", ",1_000,]", ",-1,]", ",+1,]", ",1 ,]",
+        ",1/*x*/,]", ",1//x\n,]", ", 1,]", ",\nnull,]", ",nullx,]", ",nu,]", ",nul,]", ",null?.x,]", ",,]", ",1]", ",null]", ",1", ",null", ",",
+        ",n", ",nul", ",1e+", ",1,", ",null,", ",1000000000000000,]"] {
+        let s = make_scanner(source)
+        let r = make_scanner(source)
+        assert expect_runs_match_reference(mut s, mut r) == 0
+    }
+}
+
+test "ArrayLiteralElement batches and stream boundaries" {
+    let source = ","
+    for i in 0..1000 { source.push(if i % 3 == 0 { "null," } else { "42," }) }
+    source.push("]")
+    let s = make_scanner(source)
+    let r = make_scanner(source)
+    assert expect_runs_match_reference(mut s, mut r) > 990
+    for padding in 490..520 {
+        for suffix in ["123456789012345,]", "null,]", "1234567890123456,]", "nullx,]", "123456789012345", "nul", "1,2,3,null,4,]"] {
+            let text = ""
+            for _ in 0..padding { text.push(" ") }
+            text.push(",")
+            text.push(suffix)
+            let a = make_scanner(text)
+            let b = make_scanner(text)
+            let _ = expect_runs_match_reference(mut a, mut b)
+        }
+    }
+    let x = make_scanner("x\n,0,\n1]")
+    assert x.next() == .Identifier
+    assert x.has_line_terminator_before_next()
+    assert x.scan_array_literal_elements() == 1
+    assert !x.has_line_terminator_before_next()
+    assert x.next() == .Comma
+    assert x.has_line_terminator_before_next()
+    assert x.next() == .Smi
+    assert x.smi_value() == 1
+}
+
+test "Bookmarks" {
+    let text = "function foo() { var x = 2 * a() + b; }"
+    let tokens = tokens_of(text)
+    for at in 0..tokens.len() {
+        let s = make_scanner(text)
+        let b = Bookmark.new(s)
+        for i in 0..std.num.min(at + 10, tokens.len()) {
+            if i == at { b.set(s.peek_location().beg_pos.to_u64()) }
+            assert s.next() == tokens[i]
+        }
+        b.apply(mut s)
+        assert b.has_been_applied()
+        for i in at..tokens.len() { assert s.next() == tokens[i] }
+    }
+}
+
+test "AllThePushbacks and look-ahead" {
+    assert names(tokens_of("<-x")) == "kLessThan kSub kIdentifier kEos "
+    assert names(tokens_of("<!x")) == "kLessThan kNot kIdentifier kEos "
+    assert names(tokens_of("<!-x")) == "kLessThan kNot kSub kIdentifier kEos "
+    assert names(tokens_of("<!-- xx -->\nx")) == "kIdentifier kEos "
+    for text in ["await using a = 2;", "await using + 5;"] {
+        let tokens = tokens_of(text)
+        let s = make_scanner(text)
+        let b = Bookmark.new(s)
+        b.set(s.peek_location().beg_pos.to_u64())
+        b.apply(mut s)
+        assert s.next() == tokens[0]
+        assert s.peek() == tokens[1]
+        assert s.peek_ahead() == tokens[2]
+        assert s.peek_ahead_ahead() == tokens[3]
+    }
+}
+
+test "tokens" {
+    assert names(tokens_of("a?.b ?? c ??= ?.5")) == "kIdentifier kQuestionPeriod kIdentifier kNullish kIdentifier kAssignNullish kConditional kNumber kEos "
+    assert names(tokens_of("**= ** => ... >>>= >>> === !== &&= ||=")) == "kAssignExp kExp kArrow kEllipsis kAssignShr kShr kEqStrict kNotEqStrict kAssignAnd kAssignOr kEos "
+    assert names(tokens_of("#!shebang\n#x async l\\u0065t y\\u{69}eld")) == "kPrivateName kAsync kEscapedStrictReservedWord kYield kEos "
+    assert names(tokens_of("v\\u0061r \u{1F600}")) == "kEscapedKeyword kIllegal "
+    assert names(tokens_of("\u{20BB7} \u{FEFF}\u{2028}é")) == "kIdentifier kIdentifier kEos "
+    assert names(tokens_of("1_000 0x1F 017 08.5 1n 0b11 3in")) == "kSmi kNumber kNumber kNumber kBigInt kNumber kIllegal "
+    assert names(tokens_of("/* a\n */ --> x")) == "kEos "
+    assert names(tokens_of("a --> b")) == "kIdentifier kDec kGreaterThan kIdentifier kEos "
+}
+
+fn number_of(text: str) -> f64 {
+    let s = make_scanner(text)
+    let t = s.next()
+    if t == .Smi { return s.smi_value().to_f64() }
+    assert t == .Number
+    s.double_value()
+}
+
+test "number values" {
+    assert number_of("0x1F") == 31.0
+    assert number_of("0b101") == 5.0
+    assert number_of("0o17") == 15.0
+    assert number_of("017") == 15.0
+    assert number_of("089.5") == 89.5
+    assert number_of(".5e1") == 5.0
+    assert number_of("5.") == 5.0
+    assert number_of("1_0.2_5") == 10.25
+    assert number_of("4294967296") == 4294967296.0
+    assert number_of("0x20000000000001") == 9007199254740992.0
+    assert number_of("0x20000000000003") == 9007199254740996.0
+    assert number_of("0xfffffffffffffbff") == 18446744073709549568.0
+    assert number_of("1e400") == std.f64.INFINITY
+}
+
+test "strings, templates and regular expressions" {
+    let s = make_scanner("'a\\x41\\u{1F600}\\\r\nb\\0' `x\\n$${1}y\r\n`/[/]\\//gi")
+    assert s.next() == .String
+    assert !s.current_literal().is_one_byte
+    assert s.current_literal().two_byte == [97, 65, 0xD83D, 0xDE00, 98, 0]
+    assert s.literal_contains_escapes()
+    assert s.next() == .TemplateSpan
+    assert s.current_literal().equals(b"x\n")
+    assert s.current_raw_literal().equals(b"x\\n")
+    assert s.next() == .Smi
+    assert s.peek() == .RightBrace
+    assert s.scan_template_continuation() == .TemplateTail
+    assert s.next() == .TemplateTail
+    assert s.current_literal().equals(b"y\n")
+    assert s.peek() == .Div
+    assert s.scan_regexp_pattern()
+    assert s.next_literal().equals(b"[/]\\/")
+    assert (s.scan_regexp_flags() ?? 0) == 3
+    let bad = make_scanner("`\\u{` '\\u{110000}'")
+    assert bad.next() == .TemplateTail
+    assert bad.has_invalid_template_escape()
+    assert bad.next() == .Illegal
+    assert bad.error() == .UndefinedUnicodeCodePoint
+}
+
+test "magic comments" {
+    let s = make_scanner("//# sourceURL=foo.js \n//# sourceMappingURL= bar baz\n//# allFunctionsCalledOnLoad\n//# debugId=\nx")
+    assert s.peek() == .Identifier
+    let l = s.debug_magic_comment_locations()
+    assert l.source_url == Location.new(14, 20)
+    assert !l.source_mapping_url.is_valid()
+    assert l.debug_id.is_valid() && l.debug_id.len() == 0
+    assert s.saw_magic_comment_compile_hints_all()
+    let pos: u64 = 0
+    assert vlq_base64_decode(b"2HwcqxB", mut pos) == 123
+    assert vlq_base64_decode(b"2HwcqxB", mut pos) == 456
+    assert vlq_base64_decode(b"2HwcqxB", mut pos) == 789
+}
+
+test "keywords" {
+    for i in 0..kNumTokens {
+        let t = kAllTokens[i]
+        if t.is_keyword() {
+            let bytes = std.bytes.of_str(t.string())
+            assert keyword_or_identifier_token(bytes) == t
+            for k in 0..bytes.len() {
+                let old = bytes[k]
+                bytes[k] = '_'
+                assert keyword_or_identifier_token(bytes) == .Identifier
+                bytes[k] = old
+            }
+        }
+        assert t.is_property_name() == (t.is_keyword() || t.is_any_identifier() || t == .EscapedKeyword)
+    }
+    for w in ["implements", "interface", "package", "private", "protected", "public"] {
+        assert keyword_or_identifier_token(std.bytes.of_str(w)) == .FutureStrictReservedWord
+    }
+}

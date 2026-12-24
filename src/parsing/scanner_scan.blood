@@ -1,0 +1,995 @@
+/// Port of V8 src/parsing/scanner-inl.h, src/parsing/scanner.cc: scanning the tokens.
+namespace v8.parsing
+
+const kCannotBeKeyword: u8 = 1
+const kCannotBeKeywordStart: u8 = 2
+const kStringTerminator: u8 = 4
+const kMultilineCommentCharacterNeedsSlowPath: u8 = 8
+
+/// Flags of the ASCII characters for the fast paths.
+const kCharacterScanFlags: [u8; 128] = character_scan_flags()
+
+fn character_scan_flags() -> [u8; 128] {
+    let t = [0u8; 128]
+    for i in 0..128 {
+        let c = i.to_u32()
+        let f: u8 = 0
+        // Keywords are all lower case and hold only these letters.
+        if v8.strings.is_ascii_identifier(c) && !is_keyword_character(c) { f = f | 1 }
+        if !is_keyword_start(c) { f = f | 2 }
+        if c == '\'' || c == '"' || c == '\n' || c == '\r' || c == '\\' { f = f | 4 }
+        if c == '\n' || c == '\r' || c == '*' { f = f | 8 }
+        t[i] = f
+    }
+    t
+}
+
+fn is_keyword_start(c: u32) -> bool {
+    v8.strings.is_ascii_lower(c) && c != 'h' && c != 'j' && c != 'k' && c != 'm' && c != 'q' && c != 'x' && c != 'z'
+}
+
+fn is_keyword_character(c: u32) -> bool { v8.strings.is_ascii_lower(c) && c != 'j' && c != 'q' && c != 'z' }
+
+/// The shortest token each ASCII character starts; what follows may change it.
+const kOneCharTokens: [Token; 128] = one_char_tokens()
+
+fn one_char_tokens() -> [Token; 128] {
+    let t = [Token.Illegal; 128]
+    for i in 0..128 { t[i] = one_char_token(i.to_u32()) }
+    t
+}
+
+fn one_char_token(c: u32) -> Token {
+    match c {
+        '(' => .LeftParen
+        ')' => .RightParen
+        '{' => .LeftBrace
+        '}' => .RightBrace
+        '[' => .LeftBracket
+        ']' => .RightBracket
+        '?' => .Conditional
+        ':' => .Colon
+        ';' => .Semicolon
+        ',' => .Comma
+        '.' => .Period
+        '|' => .BitOr
+        '&' => .BitAnd
+        '^' => .BitXor
+        '~' => .BitNot
+        '!' => .Not
+        '<' => .LessThan
+        '>' => .GreaterThan
+        '%' => .Mod
+        '=' => .Assign
+        '+' => .Add
+        '-' => .Sub
+        '*' => .Mul
+        '/' => .Div
+        '#' => .PrivateName
+        '"' | '\'' => .String
+        '`' => .TemplateSpan
+        '\\' => .Identifier
+        ' ' | 9 | 10 | 11 | 12 | 13 => .Whitespace
+        _ => if v8.strings.is_decimal_digit(c) { .Number } else if v8.strings.is_ascii_identifier(c) { .Identifier } else { .Illegal }
+    }
+}
+
+@inline fn char_can_be_keyword(c: u32) -> bool { c < 128 && kCharacterScanFlags[c.to_u64()] & kCannotBeKeyword == 0 }
+
+/// The bit of a regular expression flag, in V8's numbering, or 0. Like V8, this looks at the low byte only.
+fn regexp_flag_from_char(c: u32, allow_linear: bool) -> u32 {
+    match c & 0xFF {
+        'g' => 1
+        'i' => 2
+        'm' => 4
+        'y' => 8
+        'u' => 16
+        's' => 32
+        'l' => if allow_linear { 64 } else { 0 }
+        'd' => 128
+        'v' => 256
+        _ => 0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Low-level support
+
+@inline fn Scanner.advance(mut s: Scanner) -> () { s.c0 = s.stream.advance() }
+
+/// Moves on, and adds the character to the raw literal if `capture_raw`.
+@inline fn Scanner.advance_raw(mut s: Scanner, capture_raw: bool) -> () {
+    if capture_raw { s.tokens[s.next_ix].raw_literal_chars.add_char(s.c0) }
+    s.c0 = s.stream.advance()
+}
+
+@inline fn Scanner.add_literal_char(mut s: Scanner, c: u32) -> () { s.tokens[s.next_ix].literal_chars.add_char(c) }
+@inline fn Scanner.add_raw_literal_char(mut s: Scanner, c: u32) -> () { s.tokens[s.next_ix].raw_literal_chars.add_char(c) }
+
+@inline fn Scanner.add_literal_char_advance(mut s: Scanner) -> () {
+    s.tokens[s.next_ix].literal_chars.add_char(s.c0)
+    s.c0 = s.stream.advance()
+}
+
+@inline fn Scanner.peek_char(mut s: Scanner) -> u32 { s.stream.peek() }
+
+fn Scanner.push_back(mut s: Scanner, c: u32) -> () {
+    s.stream.back()
+    s.c0 = c
+}
+
+@inline fn Scanner.select(mut s: Scanner, t: Token) -> Token {
+    s.advance()
+    t
+}
+
+@inline fn Scanner.select_if(mut s: Scanner, next: u32, then: Token, otherwise: Token) -> Token {
+    s.advance()
+    if s.c0 != next { return otherwise }
+    s.advance()
+    then
+}
+
+fn Scanner.combine_surrogate_pair(mut s: Scanner) -> bool {
+    if !v8.strings.is_lead_surrogate(s.c0) { return false }
+    let c1 = s.stream.advance()
+    if v8.strings.is_trail_surrogate(c1) {
+        s.c0 = v8.strings.combine_surrogate_pair(s.c0, c1)
+        return true
+    }
+    s.stream.back()
+    false
+}
+
+fn Scanner.report_scanner_error(mut s: Scanner, location: Location, error: v8.common.MessageTemplate) -> () {
+    if s.has_error() { return }
+    s.scanner_error = error
+    s.scanner_error_location = location
+}
+
+fn Scanner.report_scanner_error_at(mut s: Scanner, pos: i32, error: v8.common.MessageTemplate) -> () {
+    s.report_scanner_error(Location.new(pos, pos + 1), error)
+}
+
+// ---------------------------------------------------------------------------
+// Tokens
+
+/// Scans one token into the next slot.
+fn Scanner.scan(mut s: Scanner) -> () {
+    let token = s.scan_single_token()
+    let end = s.source_pos()
+    s.tokens[s.next_ix].token = token
+    s.tokens[s.next_ix].location.end_pos = end
+}
+
+fn Scanner.scan_single_token(mut s: Scanner) -> Token {
+    let old_saw_non_comment = s.saw_non_comment
+    // Until it turns out to be a comment.
+    s.saw_non_comment = true
+    while true {
+        s.tokens[s.next_ix].location.beg_pos = s.source_pos()
+        let token: Token = .Whitespace
+        if s.c0 < 128 {
+            token = kOneCharTokens[s.c0.to_u64()]
+            match token {
+                .Whitespace => { token = s.skip_white_space() }
+                .Identifier => { return s.scan_identifier_or_keyword() }
+                .LeftParen | .RightParen | .LeftBrace | .RightBrace | .LeftBracket | .RightBracket | .Colon | .Semicolon | .Comma
+                    | .BitNot | .Illegal => { return s.select(token) }
+                .String => { return s.scan_string() }
+                .Number => { return s.scan_number(false) }
+                .Conditional => {
+                    // ? ?. ?? ??=
+                    s.advance()
+                    if s.c0 == '.' {
+                        s.advance()
+                        if !v8.strings.is_decimal_digit(s.c0) { return .QuestionPeriod }
+                        s.push_back('.')
+                    } else if s.c0 == '?' {
+                        return s.select_if('=', .AssignNullish, .Nullish)
+                    }
+                    return .Conditional
+                }
+                .LessThan => {
+                    // < <= << <<= <!--
+                    s.advance()
+                    if s.c0 == '=' { return s.select(.LessThanEq) }
+                    if s.c0 == '<' { return s.select_if('=', .AssignShl, .Shl) }
+                    if s.c0 != '!' { return .LessThan }
+                    token = s.scan_html_comment()
+                }
+                .GreaterThan => {
+                    // > >= >> >>= >>> >>>=
+                    s.advance()
+                    if s.c0 == '=' { return s.select(.GreaterThanEq) }
+                    if s.c0 != '>' { return .GreaterThan }
+                    s.advance()
+                    if s.c0 == '=' { return s.select(.AssignSar) }
+                    if s.c0 == '>' { return s.select_if('=', .AssignShr, .Shr) }
+                    return .Sar
+                }
+                .Assign => {
+                    // = == === =>
+                    s.advance()
+                    if s.c0 == '=' { return s.select_if('=', .EqStrict, .Eq) }
+                    if s.c0 == '>' { return s.select(.Arrow) }
+                    return .Assign
+                }
+                .Not => {
+                    // ! != !==
+                    s.advance()
+                    if s.c0 == '=' { return s.select_if('=', .NotEqStrict, .NotEq) }
+                    return .Not
+                }
+                .Add => {
+                    // + ++ +=
+                    s.advance()
+                    if s.c0 == '+' { return s.select(.Inc) }
+                    if s.c0 == '=' { return s.select(.AssignAdd) }
+                    return .Add
+                }
+                .Sub => {
+                    // - -- --> -=
+                    s.advance()
+                    if s.c0 == '-' {
+                        s.advance()
+                        if s.c0 != '>' || !s.tokens[s.next_ix].after_line_terminator { return .Dec }
+                        // A line that starts with an HTML comment end is skipped.
+                        token = s.skip_single_html_comment()
+                    } else {
+                        if s.c0 == '=' { return s.select(.AssignSub) }
+                        return .Sub
+                    }
+                }
+                .Mul => {
+                    // * *= ** **=
+                    s.advance()
+                    if s.c0 == '*' { return s.select_if('=', .AssignExp, .Exp) }
+                    if s.c0 == '=' { return s.select(.AssignMul) }
+                    return .Mul
+                }
+                .Mod => { return s.select_if('=', .AssignMod, .Mod) }
+                .Div => {
+                    // / // /* /=
+                    s.advance()
+                    if s.c0 == '/' {
+                        s.saw_non_comment = old_saw_non_comment
+                        let c = s.peek_char()
+                        if c == '#' || c == '@' {
+                            s.advance()
+                            s.advance()
+                            token = s.skip_magic_comment(c)
+                        } else {
+                            token = s.skip_single_line_comment()
+                        }
+                    } else if s.c0 == '*' {
+                        s.saw_non_comment = old_saw_non_comment
+                        token = s.skip_multi_line_comment()
+                    } else {
+                        if s.c0 == '=' { return s.select(.AssignDiv) }
+                        return .Div
+                    }
+                }
+                .BitAnd => {
+                    // & && &= &&=
+                    s.advance()
+                    if s.c0 == '&' { return s.select_if('=', .AssignAnd, .And) }
+                    if s.c0 == '=' { return s.select(.AssignBitAnd) }
+                    return .BitAnd
+                }
+                .BitOr => {
+                    // | || |= ||=
+                    s.advance()
+                    if s.c0 == '|' { return s.select_if('=', .AssignOr, .Or) }
+                    if s.c0 == '=' { return s.select(.AssignBitOr) }
+                    return .BitOr
+                }
+                .BitXor => { return s.select_if('=', .AssignBitXor, .BitXor) }
+                .Period => {
+                    // . ... or a number
+                    s.advance()
+                    if v8.strings.is_decimal_digit(s.c0) { return s.scan_number(true) }
+                    if s.c0 == '.' && s.peek_char() == '.' {
+                        s.advance()
+                        s.advance()
+                        return .Ellipsis
+                    }
+                    return .Period
+                }
+                .TemplateSpan => {
+                    s.advance()
+                    return s.scan_template_span()
+                }
+                .PrivateName => {
+                    if s.source_pos() != 0 || s.peek_char() != '!' { return s.scan_private_name() }
+                    // A hashbang.
+                    token = s.skip_single_line_comment()
+                }
+                _ => { return .Illegal }
+            }
+        } else {
+            if v8.strings.is_identifier_start(s.c0) || (s.combine_surrogate_pair() && v8.strings.is_identifier_start(s.c0)) {
+                return s.scan_identifier_or_keyword()
+            }
+            if s.c0 == kEndOfInput { return if s.stream.has_parser_error() { .Illegal } else { .Eos } }
+            token = s.skip_white_space()
+        }
+        if token != .Whitespace { return token }
+    }
+    .Illegal
+}
+
+fn Scanner.skip_white_space(mut s: Scanner) -> Token {
+    if !v8.strings.is_white_space_or_line_terminator(s.c0) { return .Illegal }
+    let newline = s.tokens[s.next_ix].after_line_terminator || v8.strings.is_line_terminator(s.c0)
+    let hint: u32 = ' '
+    while true {
+        s.advance()
+        if s.c0 == hint { continue }
+        if !v8.strings.is_white_space_or_line_terminator(s.c0) { break }
+        newline = newline || v8.strings.is_line_terminator(s.c0)
+        hint = s.c0
+    }
+    s.tokens[s.next_ix].after_line_terminator = newline
+    .Whitespace
+}
+
+// ---------------------------------------------------------------------------
+// Comments
+
+fn Scanner.skip_single_html_comment(mut s: Scanner) -> Token {
+    if s.is_module {
+        s.report_scanner_error_at(s.source_pos(), .HtmlCommentInModule)
+        return .Illegal
+    }
+    s.skip_single_line_comment()
+}
+
+/// Skips to the line terminator, which is not part of the comment.
+fn Scanner.skip_single_line_comment(mut s: Scanner) -> Token {
+    s.c0 = s.stream.advance_until { c => v8.strings.is_line_terminator(c) }
+    .Whitespace
+}
+
+fn Scanner.skip_magic_comment(mut s: Scanner, hash_or_at_sign: u32) -> Token {
+    s.try_to_parse_magic_comment(hash_or_at_sign)
+    if v8.strings.is_line_terminator(s.c0) || s.c0 == kEndOfInput { return .Whitespace }
+    s.skip_single_line_comment()
+}
+
+/// Reads the value of a magic comment, from the `=` on, into `value`. Invalid if anything but whitespace follows the
+/// value on its line.
+fn Scanner.scan_magic_comment_value(mut s: Scanner, mut value: LiteralBuffer) -> Location {
+    s.advance()
+    while v8.strings.is_white_space(s.c0) { s.advance() }
+    let begin = s.source_pos()
+    while s.c0 != kEndOfInput && !v8.strings.is_white_space_or_line_terminator(s.c0) {
+        value.add_char(s.c0)
+        s.advance()
+    }
+    let location = Location.new(begin, s.source_pos())
+    while s.c0 != kEndOfInput && !v8.strings.is_line_terminator(s.c0) {
+        if !v8.strings.is_white_space(s.c0) { return Location.invalid() }
+        s.advance()
+    }
+    location
+}
+
+/// Magic comments look like `//[#@]\s<name>=\s*<value>\s*.*`; anything else is left alone.
+fn Scanner.try_to_parse_magic_comment(mut s: Scanner, hash_or_at_sign: u32) -> () {
+    if !v8.strings.is_white_space(s.c0) { return }
+    s.advance()
+    let name = LiteralBuffer.new()
+    while s.c0 != kEndOfInput && !v8.strings.is_white_space_or_line_terminator(s.c0) && s.c0 != '=' {
+        name.add_char(s.c0)
+        s.advance()
+    }
+    if !name.is_one_byte { return }
+    let is_hash = hash_or_at_sign == '#'
+    let value = LiteralBuffer.new()
+    if name.equals(b"sourceURL") {
+        if s.c0 != '=' { return }
+        s.debug_magic_comment_locations.source_url = s.scan_magic_comment_value(mut value)
+    } else if name.equals(b"sourceMappingURL") {
+        s.saw_source_mapping_url_magic_comment_at_sign = !is_hash
+        if s.c0 != '=' { return }
+        s.debug_magic_comment_locations.source_mapping_url = s.scan_magic_comment_value(mut value)
+    } else if !s.saw_non_comment && name.equals(b"allFunctionsCalledOnLoad") && is_hash && s.c0 != '=' {
+        s.saw_magic_comment_compile_hints_all = true
+    } else if name.equals(b"functionsCalledOnLoad") && is_hash {
+        if s.c0 != '=' { return }
+        // A value with something behind it counts as empty, which clears the hints seen so far.
+        if !s.scan_magic_comment_value(mut value).is_valid() { value.start() }
+        if !value.is_one_byte { return }
+        s.per_function_compile_hint_positions_idx = 0
+        s.per_function_compile_hint_positions = per_function_compile_hints(value.one_byte, s.source_pos())
+    } else if name.equals(b"debugId") && is_hash {
+        if s.c0 != '=' { return }
+        s.debug_magic_comment_locations.debug_id = s.scan_magic_comment_value(mut value)
+    }
+}
+
+/// Decodes the hints, which are relative to the end of their comment. Bad data gives no hints.
+fn per_function_compile_hints(data: [u8], current_position: i32) -> Vec<i32> {
+    let positions: Vec<i32> = []
+    let last = current_position
+    let pos: u64 = 0
+    while pos < data.len() {
+        let delta = vlq_base64_decode(data, mut pos)
+        if delta == std.i32.MIN { return [] }
+        last = last.wrapping_add(delta)
+        positions.push(last)
+    }
+    positions
+}
+
+fn vlq_digit(c: u8) -> i32 {
+    if c >= 'A' && c <= 'Z' { return c.to_i32() - 'A' }
+    if c >= 'a' && c <= 'z' { return c.to_i32() - 'a' + 26 }
+    if c >= '0' && c <= '9' { return c.to_i32() - '0' + 52 }
+    if c == '+' { return 62 }
+    if c == '/' { return 63 }
+    -1
+}
+
+/// `base::VLQBase64Decode`: the least `i32` for malformed data.
+pub fn vlq_base64_decode(data: [u8], mut pos: u64) -> i32 {
+    let res: u32 = 0
+    let shift: u32 = 0
+    while true {
+        if pos >= data.len() { return std.i32.MIN }
+        let digit = vlq_digit(data[pos])
+        let is_last_byte = shift + 5 >= 32
+        if digit == -1 || (is_last_byte && digit >> 2 != 0) { return std.i32.MIN }
+        res = res.wrapping_add((digit & 31).to_u32() << shift)
+        shift += 5
+        pos += 1
+        if digit & 32 == 0 { break }
+    }
+    if res & 1 != 0 { -((res >> 1).to_i32()) } else { (res >> 1).to_i32() }
+}
+
+fn Scanner.skip_multi_line_comment(mut s: Scanner) -> Token {
+    // Up to the first newline, look for `*` and newlines.
+    if !s.tokens[s.next_ix].after_line_terminator {
+        while true {
+            s.c0 = s.stream.advance_until { c =>
+                if c > 127 { v8.strings.is_line_terminator(c) } else { kCharacterScanFlags[c.to_u64()] & kMultilineCommentCharacterNeedsSlowPath != 0 }
+            }
+            while s.c0 == '*' {
+                s.advance()
+                if s.c0 == '/' { return s.select(.Whitespace) }
+            }
+            if v8.strings.is_line_terminator(s.c0) {
+                s.tokens[s.next_ix].after_line_terminator = true
+                break
+            }
+            if s.c0 == kEndOfInput { break }
+        }
+    }
+    // After that only the end of the comment matters.
+    while s.c0 != kEndOfInput {
+        s.c0 = s.stream.advance_until { c => c == '*' }
+        while s.c0 == '*' {
+            s.advance()
+            if s.c0 == '/' { return s.select(.Whitespace) }
+        }
+    }
+    .Illegal
+}
+
+/// Checks for `<!--` comments.
+fn Scanner.scan_html_comment(mut s: Scanner) -> Token {
+    s.advance()
+    if s.c0 != '-' || s.peek_char() != '-' {
+        s.push_back('!')
+        return .LessThan
+    }
+    s.advance()
+    s.found_html_comment = true
+    s.skip_single_html_comment()
+}
+
+// ---------------------------------------------------------------------------
+// Strings, templates and escape sequences
+
+/// The value of `expected_length` hex digits, or `kEndOfInput` after reporting an error.
+fn Scanner.scan_hex_number(mut s: Scanner, expected_length: i32, capture_raw: bool, unicode: bool) -> u32 {
+    let begin = s.source_pos() - 2
+    let x: u32 = 0
+    for _ in 0..expected_length {
+        let d = v8.strings.hex_value(s.c0)
+        if d < 0 {
+            s.report_scanner_error(Location.new(begin, begin + expected_length + 2),
+                if unicode { .InvalidUnicodeEscapeSequence } else { .InvalidHexEscapeSequence })
+            return kEndOfInput
+        }
+        x = x * 16 + d.to_u32()
+        s.advance_raw(capture_raw)
+    }
+    x
+}
+
+/// A hex number of any length that is at most `max_value`.
+fn Scanner.scan_unlimited_length_hex_number(mut s: Scanner, max_value: u32, beg_pos: i32, capture_raw: bool) -> u32 {
+    let x: u32 = 0
+    let d = v8.strings.hex_value(s.c0)
+    if d < 0 { return kEndOfInput }
+    while d >= 0 {
+        x = x * 16 + d.to_u32()
+        if x > max_value {
+            s.report_scanner_error(Location.new(beg_pos, s.source_pos() + 1), .UndefinedUnicodeCodePoint)
+            return kEndOfInput
+        }
+        s.advance_raw(capture_raw)
+        d = v8.strings.hex_value(s.c0)
+    }
+    x
+}
+
+/// Reads `\uXXXX` or `\u{X...}`, from behind the `u` on.
+fn Scanner.scan_unicode_escape(mut s: Scanner, capture_raw: bool) -> u32 {
+    if s.c0 != '{' { return s.scan_hex_number(4, capture_raw, true) }
+    let begin = s.source_pos() - 2
+    s.advance_raw(capture_raw)
+    let cp = s.scan_unlimited_length_hex_number(v8.strings.kMaxCodePoint, begin, capture_raw)
+    if cp == kEndOfInput || s.c0 != '}' {
+        s.report_scanner_error_at(s.source_pos(), .InvalidUnicodeEscapeSequence)
+        return kEndOfInput
+    }
+    s.advance_raw(capture_raw)
+    cp
+}
+
+fn Scanner.scan_identifier_unicode_escape(mut s: Scanner) -> u32 {
+    s.advance()
+    if s.c0 != 'u' { return kEndOfInput }
+    s.advance()
+    s.scan_unicode_escape(false)
+}
+
+/// Reads an escape sequence of a string or template, from behind the backslash on, and adds what it stands for to
+/// the literal. False if it is malformed.
+fn Scanner.scan_escape(mut s: Scanner, capture_raw: bool) -> bool {
+    let c = s.c0
+    s.advance_raw(capture_raw)
+    // Escaped newlines vanish; CR LF counts as one.
+    if !capture_raw && v8.strings.is_line_terminator(c) {
+        if c == '\r' && s.c0 == '\n' { s.advance() }
+        return true
+    }
+    match c {
+        'b' => { c = 8 }
+        'f' => { c = 12 }
+        'n' => { c = 10 }
+        'r' => { c = 13 }
+        't' => { c = 9 }
+        'v' => { c = 11 }
+        'u' => {
+            c = s.scan_unicode_escape(capture_raw)
+            if c == kEndOfInput { return false }
+        }
+        'x' => {
+            c = s.scan_hex_number(2, capture_raw, false)
+            if c == kEndOfInput { return false }
+        }
+        '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' => { c = s.scan_octal_escape(c, 2, capture_raw) }
+        '8' | '9' => {
+            // Not allowed in strict mode; shares the error state of octal escapes.
+            s.octal_pos = Location.new(s.source_pos() - 2, s.source_pos() - 1)
+            s.octal_message = if capture_raw { .Template8Or9Escape } else { .Strict8Or9Escape }
+        }
+        _ => {}
+    }
+    // Any other escaped character stands for itself. An escape at the end of the input adds the marker, as V8 does.
+    s.add_literal_char(c)
+    true
+}
+
+fn Scanner.scan_octal_escape(mut s: Scanner, c: u32, length: i32, capture_raw: bool) -> u32 {
+    let x = c - '0'
+    let i: i32 = 0
+    while i < length {
+        if !v8.strings.is_octal_digit(s.c0) { break }
+        let nx = x * 8 + (s.c0 - '0')
+        if nx >= 256 { break }
+        x = nx
+        s.advance_raw(capture_raw)
+        i += 1
+    }
+    // Everything but `\0` is an octal escape, which strict mode forbids. The string may stand before "use strict",
+    // so only note where it is.
+    if c != '0' || i > 0 || v8.strings.is_non_octal_decimal_digit(s.c0) {
+        s.octal_pos = Location.new(s.source_pos() - i - 1, s.source_pos() - 1)
+        s.octal_message = if capture_raw { .TemplateOctalLiteral } else { .StrictOctalEscape }
+    }
+    x
+}
+
+fn Scanner.scan_string(mut s: Scanner) -> Token {
+    let quote = s.c0
+    let ix = s.next_ix
+    s.tokens[ix].literal_chars.start()
+    s.c0 = s.stream.advance_until_narrowing(mut s.tokens[ix].literal_chars) { c =>
+        c == quote || kCharacterScanFlags[c.to_u64()] & kStringTerminator != 0 && c != '"' && c != '\''
+    }
+    while true {
+        while s.c0 == '\\' {
+            s.advance()
+            if s.c0 == kEndOfInput || !s.scan_escape(false) { return .Illegal }
+        }
+        if s.c0 == quote { return s.select(.String) }
+        if s.c0 == kEndOfInput || v8.strings.is_string_literal_line_terminator(s.c0) { return .Illegal }
+        s.add_literal_char(s.c0)
+        if s.tokens[ix].literal_chars.is_one_byte {
+            s.c0 = s.stream.advance_until_narrowing(mut s.tokens[ix].literal_chars) { c =>
+                c == quote || kCharacterScanFlags[c.to_u64()] & kStringTerminator != 0 && c != '"' && c != '\''
+            }
+        } else {
+            s.advance()
+            while s.c0 < 128 && kCharacterScanFlags[s.c0.to_u64()] & kStringTerminator == 0 { s.add_literal_char_advance() }
+        }
+    }
+    .Illegal
+}
+
+fn Scanner.scan_private_name(mut s: Scanner) -> Token {
+    s.tokens[s.next_ix].literal_chars.start()
+    let pos = s.source_pos()
+    s.advance()
+    if v8.strings.is_identifier_start(s.c0) || (s.combine_surrogate_pair() && v8.strings.is_identifier_start(s.c0)) {
+        s.add_literal_char('#')
+        return if s.scan_identifier_or_keyword_inner() == .Illegal { .Illegal } else { .PrivateName }
+    }
+    s.report_scanner_error_at(pos, .InvalidOrUnexpectedToken)
+    .Illegal
+}
+
+/// Scans a template from behind its backquote, or from behind the `}` of a substitution on.
+pub fn Scanner.scan_template_continuation(mut s: Scanner) -> Token { s.scan_template_span() }
+
+/// Moves an error that an escape sequence left into the token: whether it is one depends on the template being
+/// tagged, which only the parser knows.
+fn Scanner.move_escape_errors(mut s: Scanner) -> () {
+    if s.scanner_error != .None {
+        if s.tokens[s.next_ix].invalid_template_escape_message == .None {
+            s.tokens[s.next_ix].invalid_template_escape_message = s.scanner_error
+            s.tokens[s.next_ix].invalid_template_escape_location = s.scanner_error_location
+        }
+        s.scanner_error = .None
+        s.scanner_error_location = Location.invalid()
+    }
+    if s.octal_message != .None {
+        if s.tokens[s.next_ix].invalid_template_escape_message == .None {
+            s.tokens[s.next_ix].invalid_template_escape_message = s.octal_message
+            s.tokens[s.next_ix].invalid_template_escape_location = s.octal_pos
+        }
+        s.octal_message = .None
+        s.octal_pos = Location.invalid()
+    }
+}
+
+/// `TemplateSpan` ends at `${`, `TemplateTail` at the closing backquote.
+fn Scanner.scan_template_span(mut s: Scanner) -> Token {
+    let old_error = s.scanner_error
+    let old_error_location = s.scanner_error_location
+    let old_octal_message = s.octal_message
+    let old_octal_pos = s.octal_pos
+    s.scanner_error = .None
+    s.octal_message = .None
+    let result: Token = .TemplateSpan
+    s.tokens[s.next_ix].literal_chars.start()
+    s.tokens[s.next_ix].raw_literal_chars.start()
+    while true {
+        let c = s.c0
+        if c == '`' {
+            s.advance()
+            result = .TemplateTail
+            break
+        } else if c == '$' && s.peek_char() == '{' {
+            s.advance()
+            s.advance()
+            break
+        } else if c == '\\' {
+            s.advance()
+            s.add_raw_literal_char('\\')
+            if v8.strings.is_line_terminator(s.c0) {
+                // A line continuation has no value, and its raw form ends in LF.
+                let last = s.c0
+                s.advance()
+                if last == '\r' {
+                    if s.c0 == '\n' { s.advance() }
+                    last = '\n'
+                }
+                s.add_raw_literal_char(last)
+            } else {
+                let _ = s.scan_escape(true)
+                s.move_escape_errors()
+            }
+        } else if c == kEndOfInput {
+            // Unterminated.
+            break
+        } else {
+            s.advance()
+            // CR and CR LF both read as LF.
+            if c == '\r' {
+                if s.c0 == '\n' { s.advance() }
+                c = '\n'
+            }
+            s.add_raw_literal_char(c)
+            s.add_literal_char(c)
+        }
+    }
+    s.scanner_error = old_error
+    s.scanner_error_location = old_error_location
+    s.octal_message = old_octal_message
+    s.octal_pos = old_octal_pos
+    s.tokens[s.next_ix].location.end_pos = s.source_pos()
+    s.tokens[s.next_ix].token = result
+    result
+}
+
+// ---------------------------------------------------------------------------
+// Numbers
+
+fn Scanner.scan_digits_with_numeric_separators(mut s: Scanner, predicate: u32 -> bool, check_first_digit: bool) -> bool {
+    // At least one digit has to follow `0x`, `0b` and `0o`.
+    if check_first_digit && !predicate(s.c0) { return false }
+    let separator_seen = false
+    while predicate(s.c0) || s.c0 == '_' {
+        if s.c0 == '_' {
+            s.advance()
+            if s.c0 == '_' {
+                s.report_scanner_error_at(s.source_pos(), .ContinuousNumericSeparator)
+                return false
+            }
+            separator_seen = true
+            continue
+        }
+        separator_seen = false
+        s.add_literal_char_advance()
+    }
+    if separator_seen {
+        s.report_scanner_error_at(s.source_pos(), .TrailingNumericSeparator)
+        return false
+    }
+    true
+}
+
+fn Scanner.scan_decimal_digits(mut s: Scanner, allow_numeric_separator: bool) -> bool {
+    if allow_numeric_separator { return s.scan_digits_with_numeric_separators({ c => v8.strings.is_decimal_digit(c) }, false) }
+    while v8.strings.is_decimal_digit(s.c0) { s.add_literal_char_advance() }
+    if s.c0 == '_' {
+        s.report_scanner_error_at(s.source_pos(), .InvalidOrUnexpectedToken)
+        return false
+    }
+    true
+}
+
+/// Scans decimal digits and their value, which wraps around if there are too many.
+fn Scanner.scan_decimal_as_smi(mut s: Scanner, mut value: u64, allow_numeric_separator: bool) -> bool {
+    let separator_seen = false
+    while v8.strings.is_decimal_digit(s.c0) || (allow_numeric_separator && s.c0 == '_') {
+        if s.c0 == '_' {
+            s.advance()
+            if s.c0 == '_' {
+                s.report_scanner_error_at(s.source_pos(), .ContinuousNumericSeparator)
+                return false
+            }
+            separator_seen = true
+            continue
+        }
+        separator_seen = false
+        value = value.wrapping_mul(10).wrapping_add((s.c0 - '0').to_u64())
+        s.add_literal_char_advance()
+    }
+    if separator_seen {
+        s.report_scanner_error_at(s.source_pos(), .TrailingNumericSeparator)
+        return false
+    }
+    true
+}
+
+fn Scanner.scan_implicit_octal_digits(mut s: Scanner, start_pos: i32, mut kind: NumberKind) -> () {
+    while true {
+        if v8.strings.is_non_octal_decimal_digit(s.c0) {
+            kind = .DecimalWithLeadingZero
+            return
+        }
+        if !v8.strings.is_octal_digit(s.c0) {
+            s.octal_pos = Location.new(start_pos, s.source_pos())
+            s.octal_message = .StrictOctalLiteral
+            return
+        }
+        s.add_literal_char_advance()
+    }
+}
+
+fn Scanner.scan_signed_integer(mut s: Scanner) -> bool {
+    if s.c0 == '+' || s.c0 == '-' { s.add_literal_char_advance() }
+    if !v8.strings.is_decimal_digit(s.c0) { return false }
+    s.scan_decimal_digits(true)
+}
+
+/// `BigInt::kMaxBits`.
+const kMaxBigIntBits: i32 = 1073741824
+
+/// Scans a number, from its first digit or the first digit behind the period on.
+fn Scanner.scan_number(mut s: Scanner, move seen_period: bool) -> Token {
+    let kind: NumberKind = .Decimal
+    s.tokens[s.next_ix].literal_chars.start()
+    let at_start = !seen_period
+    let start_pos = s.source_pos()
+    if seen_period {
+        s.add_literal_char('.')
+        if s.c0 == '_' || !s.scan_decimal_digits(true) { return .Illegal }
+    } else {
+        if s.c0 == '0' {
+            // 0, 0exxx, 0.xxx, or a hex, binary or octal number.
+            s.add_literal_char_advance()
+            let lower = v8.strings.ascii_alpha_to_lower(s.c0)
+            if lower == 'x' {
+                s.add_literal_char_advance()
+                kind = .Hex
+                if !s.scan_digits_with_numeric_separators({ c => v8.strings.is_hex_digit(c) }, true) { return .Illegal }
+            } else if lower == 'o' {
+                s.add_literal_char_advance()
+                kind = .Octal
+                if !s.scan_digits_with_numeric_separators({ c => v8.strings.is_octal_digit(c) }, true) { return .Illegal }
+            } else if lower == 'b' {
+                s.add_literal_char_advance()
+                kind = .Binary
+                if !s.scan_digits_with_numeric_separators({ c => v8.strings.is_binary_digit(c) }, true) { return .Illegal }
+            } else if v8.strings.is_octal_digit(s.c0) {
+                kind = .ImplicitOctal
+                s.scan_implicit_octal_digits(start_pos, mut kind)
+                if kind == .DecimalWithLeadingZero { at_start = false }
+            } else if v8.strings.is_non_octal_decimal_digit(s.c0) {
+                kind = .DecimalWithLeadingZero
+            } else if s.c0 == '_' {
+                s.report_scanner_error_at(s.source_pos(), .ZeroDigitNumericSeparator)
+                return .Illegal
+            }
+        }
+        if kind == .Decimal || kind == .DecimalWithLeadingZero {
+            let allow_numeric_separator = kind != .DecimalWithLeadingZero
+            if at_start {
+                let value: u64 = 0
+                if !s.scan_decimal_as_smi(mut value, allow_numeric_separator) { return .Illegal }
+                if s.tokens[s.next_ix].literal_chars.len() <= 10 && value <= 0x7FFFFFFF && s.c0 != '.' && !v8.strings.is_identifier_start(s.c0) {
+                    s.tokens[s.next_ix].smi_value = value.to_u32()
+                    if kind == .DecimalWithLeadingZero {
+                        s.octal_pos = Location.new(start_pos, s.source_pos())
+                        s.octal_message = .StrictDecimalWithLeadingZero
+                    }
+                    return .Smi
+                }
+            }
+            if !s.scan_decimal_digits(allow_numeric_separator) { return .Illegal }
+            if s.c0 == '.' {
+                seen_period = true
+                s.add_literal_char_advance()
+                if s.c0 == '_' || !s.scan_decimal_digits(true) { return .Illegal }
+            }
+        }
+    }
+    let is_bigint = false
+    if s.c0 == 'n' && !seen_period && kind != .ImplicitOctal && kind != .DecimalWithLeadingZero {
+        // Four bits a character, for simplicity.
+        let length = s.source_pos() - start_pos - (if kind != .Decimal { 2 } else { 0 })
+        if length > kMaxBigIntBits / 4 {
+            s.report_scanner_error(Location.new(start_pos, s.source_pos()), .BigIntTooBig)
+            return .Illegal
+        }
+        is_bigint = true
+        s.advance()
+    } else if v8.strings.ascii_alpha_to_lower(s.c0) == 'e' {
+        if kind != .Decimal && kind != .DecimalWithLeadingZero { return .Illegal }
+        s.add_literal_char_advance()
+        if !s.scan_signed_integer() { return .Illegal }
+    }
+    // Neither a digit nor an identifier may follow directly (ECMA-262, 7.8.3).
+    if v8.strings.is_decimal_digit(s.c0) || v8.strings.is_identifier_start(s.c0) { return .Illegal }
+    if kind == .DecimalWithLeadingZero {
+        s.octal_pos = Location.new(start_pos, s.source_pos())
+        s.octal_message = .StrictDecimalWithLeadingZero
+    }
+    s.tokens[s.next_ix].number_kind = kind
+    if is_bigint { .BigInt } else { .Number }
+}
+
+// ---------------------------------------------------------------------------
+// Identifiers and keywords
+
+fn Scanner.scan_identifier_or_keyword(mut s: Scanner) -> Token {
+    s.tokens[s.next_ix].literal_chars.start()
+    s.scan_identifier_or_keyword_inner()
+}
+
+fn Scanner.scan_identifier_or_keyword_inner(mut s: Scanner) -> Token {
+    let escaped = false
+    let can_be_keyword = true
+    if s.c0 < 128 {
+        if s.c0 != '\\' {
+            can_be_keyword = kCharacterScanFlags[s.c0.to_u64()] & kCannotBeKeywordStart == 0
+            let ix = s.next_ix
+            s.add_literal_char(s.c0)
+            s.c0 = s.stream.advance_until_narrowing(mut s.tokens[ix].literal_chars) { c => !v8.strings.is_ascii_identifier(c) }
+            if s.c0 != '\\' && (s.c0 < 128 || s.c0 == kEndOfInput) {
+                if !can_be_keyword { return .Identifier }
+                return keyword_or_identifier_token(s.tokens[ix].literal_chars.one_byte)
+            }
+        } else {
+            escaped = true
+            let c = s.scan_identifier_unicode_escape()
+            if c == '\\' || !v8.strings.is_identifier_start(c) { return .Illegal }
+            s.add_literal_char(c)
+            can_be_keyword = char_can_be_keyword(c)
+        }
+    }
+    s.scan_identifier_or_keyword_inner_slow(escaped, can_be_keyword)
+}
+
+fn Scanner.scan_identifier_or_keyword_inner_slow(mut s: Scanner, move escaped: bool, move can_be_keyword: bool) -> Token {
+    while true {
+        if s.c0 == '\\' {
+            escaped = true
+            let c = s.scan_identifier_unicode_escape()
+            if c == '\\' || !v8.strings.is_identifier_part(c) { return .Illegal }
+            can_be_keyword = can_be_keyword && char_can_be_keyword(c)
+            s.add_literal_char(c)
+        } else if v8.strings.is_identifier_part(s.c0) || (s.combine_surrogate_pair() && v8.strings.is_identifier_part(s.c0)) {
+            can_be_keyword = can_be_keyword && char_can_be_keyword(s.c0)
+            s.add_literal_char_advance()
+        } else {
+            break
+        }
+    }
+    if !can_be_keyword || !s.tokens[s.next_ix].literal_chars.is_one_byte { return .Identifier }
+    let token = keyword_or_identifier_token(s.tokens[s.next_ix].literal_chars.one_byte)
+    if !escaped { return token }
+    if token >= .Identifier && token <= .Async { return .Identifier }
+    if token == .Await || token == .Yield { return token }
+    if token >= .Let && token <= .FutureStrictReservedWord { return .EscapedStrictReservedWord }
+    .EscapedKeyword
+}
+
+// ---------------------------------------------------------------------------
+// Regular expressions
+
+/// Scans a regular expression's pattern; the next token must be `/` or `/=`. The pattern itself is not looked into.
+pub fn Scanner.scan_regexp_pattern(mut s: Scanner) -> bool {
+    let in_character_class = false
+    let was_assign_div = s.peek() == .AssignDiv
+    s.tokens[s.next_ix].literal_chars.start()
+    if was_assign_div { s.add_literal_char('=') }
+    while s.c0 != '/' || in_character_class {
+        if s.c0 == kEndOfInput || v8.strings.is_line_terminator(s.c0) { return false }
+        if s.c0 == '\\' {
+            s.add_literal_char_advance()
+            if s.c0 == kEndOfInput || v8.strings.is_line_terminator(s.c0) { return false }
+            s.add_literal_char_advance()
+        } else {
+            if s.c0 == '[' { in_character_class = true }
+            if s.c0 == ']' { in_character_class = false }
+            s.add_literal_char_advance()
+        }
+    }
+    s.advance()
+    s.tokens[s.next_ix].token = .RegExpLiteral
+    true
+}
+
+/// Scans a regular expression's flags: their bits, or none if a flag is unknown or repeated.
+pub fn Scanner.scan_regexp_flags(mut s: Scanner) -> Option<u32> {
+    let flags: u32 = 0
+    s.tokens[s.next_ix].literal_chars.start()
+    while v8.strings.is_identifier_part(s.c0) {
+        let flag = regexp_flag_from_char(s.c0, s.allow_linear_regexp_flag)
+        if flag == 0 || flags & flag != 0 { return .None }
+        s.add_literal_char_advance()
+        flags = flags | flag
+    }
+    s.tokens[s.next_ix].location.end_pos = s.source_pos()
+    .Some(flags)
+}

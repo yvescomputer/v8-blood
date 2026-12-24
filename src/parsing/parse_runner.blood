@@ -1,0 +1,258 @@
+/// A program that parses files, to compare the front end with test262 and with V8.
+///
+///     test262 [--eager] [--list] DIR...   parses all tests and compares with their `negative: phase: parse`
+///     check [--eager] [--natives]         reads paths from the input, and prints for each `path<TAB>kind<TAB>start<TAB>end<TAB>message`;
+///                                         a path that starts with `module:` is parsed as a module
+///     lazy [--natives]                    reads paths like `check`, parses every function that was skipped on its own, and
+///                                         compares tree and scopes with those of a parse that skips nothing
+///     print FILE...                       prints the syntax tree
+namespace v8.parsing.parse_runner
+
+struct Outcome {
+    ok: bool
+    message: str = ""
+    start: i32 = -1
+    end: i32 = -1
+    has_regexp: bool = false
+}
+
+fn parse_text(text: [u8], flags: v8.parsing.UnoptimizedCompileFlags) -> Outcome {
+    let p = v8.parsing.Parser.new(v8.ast.Ast.new(0x5bd1e995), v8.parsing.CharStream.of_utf8(text), flags)
+    p.parse_program([], 0)
+    let has_regexp = p.regexp_literals.len() != 0
+    if p.literal.is_some() { return Outcome { ok: true, has_regexp } }
+    let details = p.pending_error_handler.error_details
+    Outcome { ok: false, message: p.pending_error_handler.format_error_message(p.ast.strings), start: details.start_position, end: details.end_position, has_regexp }
+}
+
+/// The front matter's entry `key`, with the lines that belong to it.
+fn entry(meta: str, key: str) -> str {
+    let result = ""
+    let inside = false
+    for line in meta.split("\n") {
+        let starts_entry = line.len() != 0 && !line.starts_with(" ") && !line.starts_with("-") && !line.starts_with("\t")
+        if starts_entry { inside = line.starts_with(key) }
+        if inside { result.push("$line\n") }
+    }
+    result
+}
+
+fn front_matter(text: str) -> str {
+    let start = text.find("/*---") ?? text.len()
+    let end = text.find("---*/") ?? 0
+    if end < start { return "" }
+    let normal = text.replace("\r\n", "\n")
+    let lines = normal.replace("\r", "\n")
+    let from = lines.find("/*---") ?? 0
+    let to = lines.find("---*/") ?? 0
+    lines[from + 5..to].clone()
+}
+
+struct Totals {
+    passed: u64 = 0
+    failed: u64 = 0
+    regexp: u64 = 0
+    runs: u64 = 0
+    positive: u64 = 0
+    negative: u64 = 0
+}
+
+/// Parses one test in one mode. Returns what went wrong, "regexp" for an error that needs the regular expression
+/// parser, or "".
+fn run_mode(text: [u8], flags: v8.parsing.UnoptimizedCompileFlags, expects_error: bool) -> str {
+    let r = parse_text(text, flags)
+    if r.ok == !expects_error { return "" }
+    if r.ok { return if r.has_regexp { "regexp" } else { "no error" } }
+    "${r.start}-${r.end}: ${r.message}"
+}
+
+fn run_test(path: str, eager: bool, list: bool, mut t: Totals) -> () needs { std.sys.Host } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    let meta = front_matter(std.text.from_utf8_lossy(bytes))
+    let flags_entry = entry(meta, "flags:")
+    let features = entry(meta, "features:")
+    let negative = entry(meta, "negative:")
+    let expects_error = negative.contains("phase: parse")
+    if expects_error { t.negative += 1 } else { t.positive += 1 }
+    let is_module = flags_entry.contains("module")
+    let flags = v8.parsing.UnoptimizedCompileFlags.for_toplevel_compile(.Sloppy, false, is_module, !eager)
+    flags.js_source_phase_imports = features.contains("source-phase-imports")
+    flags.js_defer_import_eval = features.contains("import-defer")
+    flags.js_decorators = features.contains("decorators")
+    let result = ""
+    if is_module || flags_entry.contains("raw") || flags_entry.contains("noStrict") {
+        t.runs += 1
+        result = run_mode(bytes, flags, expects_error)
+    } else {
+        if !flags_entry.contains("onlyStrict") {
+            t.runs += 1
+            result = run_mode(bytes, flags, expects_error)
+        }
+        if result == "" {
+            t.runs += 1
+            let strict = std.bytes.Bytes.new()
+            strict.push_str("\"use strict\";\n")
+            strict.push_bytes(bytes)
+            result = run_mode(strict.view_of(), flags, expects_error)
+            if result != "" && result != "regexp" { result = "strict: $result" }
+        }
+    }
+    if result == "" {
+        t.passed += 1
+    } else if result == "regexp" {
+        t.regexp += 1
+        if list { write_line("REGEXP $path") }
+    } else {
+        t.failed += 1
+        write_line("FAIL $path: $result")
+    }
+}
+
+fn write_line(s: str) -> () needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b.push_byte('\n')
+    std.sys.Stdio.write_out(b.view_of()) ?? ()
+}
+
+fn collect(dir: str, mut files: Vec<str>) -> () needs { std.sys.Host } fails { std.sys.IoError } {
+    if dir.ends_with(".js") {
+        files.push(dir.clone())
+        return
+    }
+    for e in std.sys.Fs.list(dir)? {
+        let path = "$dir/${e.name}"
+        if e.kind == .Dir { collect(path, mut files)? } else if e.name.ends_with(".js") && !e.name.contains("_FIXTURE") { files.push(move path) }
+    }
+}
+
+/// Whether the preparser says the same about a whole script as the parser.
+fn compare_preparser(line: str) -> () needs { std.sys.Host } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(line)?
+    let flags = v8.parsing.UnoptimizedCompileFlags.for_toplevel_compile(.Sloppy, false, false, false)
+    flags.allow_natives_syntax = true
+    let parsed = parse_text(bytes, flags)
+    let p = v8.parsing.Parser.new(v8.ast.Ast.new(1), v8.parsing.CharStream.of_utf8(bytes), flags)
+    let _ = p.pre_parse_program()
+    let vague = p.pending_error_handler.unidentifiable_error
+    let ok = !p.pending_error_handler.has_pending_error
+    let message = if ok || vague { "" } else { p.pending_error_handler.format_error_message(p.ast.strings) }
+    let same = ok == parsed.ok && (ok || vague || message == parsed.message)
+    write_line("$line\t${if same { "ok" } else { "parser: ${parsed.message}, preparser: ${if vague { "?" } else { message }}" }}")
+}
+
+fn check_one(line: str, eager: bool, natives: bool, lazy: bool) -> () needs { std.sys.Host } fails { std.sys.IoError } {
+    let is_module = line.starts_with("module:")
+    let path = if is_module { line[7..line.len()].clone() } else { line.clone() }
+    let bytes = std.sys.Fs.read(path)?
+    let flags = v8.parsing.UnoptimizedCompileFlags.for_toplevel_compile(.Sloppy, false, is_module, !eager)
+    flags.allow_natives_syntax = natives
+    if lazy {
+        let functions: u64 = 0
+        let result = v8.parsing.compare_lazy_functions(bytes, flags, mut functions)
+        write_line("$line\t$functions\t${if result == "" { "ok" } else { result }}")
+        return
+    }
+    let r = parse_text(bytes, flags)
+    write_line(if r.ok { "$line\tok" } else { "$line\terror\t${r.start}\t${r.end}\t${r.message}" })
+}
+
+/// How many slots the contexts of the functions have, for a comparison with the bytecode that V8 prints.
+fn describe_contexts(line: str) -> () needs { std.sys.Host } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(line)?
+    let flags = v8.parsing.UnoptimizedCompileFlags.for_toplevel_compile(.Sloppy, false, false, false)
+    flags.allow_natives_syntax = true
+    let p = v8.parsing.Parser.new(v8.ast.Ast.new(1), v8.parsing.CharStream.of_utf8(bytes), flags)
+    p.parse_program([], 0)
+    if p.literal.is_none() {
+        write_line("$line\terror")
+        return
+    }
+    let s = line.clone()
+    for f in p.ast.functions {
+        let i = f.scope.ix()
+        s.push("\t${f.parameter_count}:${if p.ast.scopes[i].is_function() && p.ast.scopes[i].needs_context() { p.ast.scopes[i].num_heap_slots - v8.ast.kMinContextSlots } else { 0 }}")
+    }
+    // The names of variables whose use has to look for the hole, and with a question mark those that have a hole at all.
+    s.push("\t|")
+    for n in p.ast.nodes {
+        if n.kind is .VariableProxy { var, .. } {
+            if n.flags & v8.ast.kNodeIsResolved == 0 { continue }
+            let name = p.ast.strings.to_str(p.ast.vars[var.ix()].name)
+            if n.flags & v8.ast.kNodeNeedsHoleCheck != 0 { s.push("\t$name") }
+            if p.ast.vars[var.ix()].binding_needs_init() { s.push("\t?$name") }
+        }
+    }
+    write_line(s)
+}
+
+fn push_range(mut s: str, r: v8.ast.SourceRange) -> () { if !r.is_empty() { s.push("\t${r.start},${r.end}") } }
+
+/// Every source range that a block coverage counter may be made for, for a comparison with the counters of V8.
+fn describe_ranges(line: str) -> () needs { std.sys.Host } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(line)?
+    let flags = v8.parsing.UnoptimizedCompileFlags.for_toplevel_compile(.Sloppy, false, false, false)
+    flags.allow_natives_syntax = true
+    let p = v8.parsing.Parser.new(v8.ast.Ast.new(1), v8.parsing.CharStream.of_utf8(bytes), flags)
+    p.collect_source_ranges = true
+    p.parse_program([], 0)
+    if p.literal.is_none() {
+        write_line("$line\terror")
+        return
+    }
+    let s = line.clone()
+    for r in p.ast.source_ranges.ranges {
+        match r.ranges {
+            .NaryOperation { ranges } => { for x in ranges { push_range(mut s, x) } }
+            .ConditionalChain { then_ranges, else_ranges } => {
+                for x in then_ranges { push_range(mut s, x) }
+                for x in else_ranges { push_range(mut s, x) }
+            }
+            _ => {
+                let kinds: Vec<v8.ast.SourceRangeKind> = [.Body, .Catch, .Continuation, .Else, .Finally, .Right, .Then]
+                for k in kinds { if r.has_range(k) { push_range(mut s, r.range(k)) } }
+            }
+        }
+    }
+    write_line(s)
+}
+
+pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let eager = false
+    let list = false
+    let natives = false
+    let rest: Vec<str> = []
+    for a in args {
+        if a == "--eager" { eager = true } else if a == "--list" { list = true } else if a == "--natives" { natives = true } else { rest.push(a.clone()) }
+    }
+    if rest.len() == 0 {
+        std.sys.Stdio.eprintln("usage: test262 [--eager] [--list] DIR... | check [--eager] [--natives] | lazy [--natives] | contexts | ranges | sync | print FILE...")
+        return 2
+    }
+    if rest[0] == "check" || rest[0] == "lazy" || rest[0] == "contexts" || rest[0] == "ranges" || rest[0] == "sync" {
+        let input = std.bytes.Bytes.new()
+        while std.sys.Stdio.read_in(mut input)? > 0 {}
+        for line in (std.text.from_utf8_slice(input.view_of()) ?? "").split("\n") {
+            if line.len() == 0 { continue }
+            if rest[0] == "contexts" { describe_contexts(line)? } else if rest[0] == "ranges" { describe_ranges(line)? } else if rest[0] == "sync" { compare_preparser(line)? } else { check_one(line, eager, natives, rest[0] == "lazy")? }
+        }
+        return 0
+    }
+    if rest[0] == "print" {
+        for i in 1..rest.len() {
+            let bytes = std.sys.Fs.read(rest[i])?
+            let flags = v8.parsing.UnoptimizedCompileFlags.for_toplevel_compile(.Sloppy, false, false, !eager)
+            let p = v8.parsing.Parser.new(v8.ast.Ast.new(1), v8.parsing.CharStream.of_utf8(bytes), flags)
+            p.parse_program([], 0)
+            write_line(if p.literal.is_some() { p.ast.print_program(p.literal) } else { p.pending_error_handler.format_error_message(p.ast.strings) })
+        }
+        return 0
+    }
+    let files: Vec<str> = []
+    for i in 1..rest.len() { collect(rest[i], mut files)? }
+    let t = Totals {}
+    for f in files { run_test(f, eager, list, mut t)? }
+    write_line("files ${files.len()}, runs ${t.runs}, should parse ${t.positive}, should not ${t.negative}: passed ${t.passed}, failed ${t.failed}, regexp errors not checked here ${t.regexp}")
+    if t.failed == 0 { 0 } else { 1 }
+}
