@@ -45,7 +45,9 @@ pub struct ScopeInfoData {
     /// The name of a named function expression, if it has a context slot.
     pub function_name: StringId = StringId { raw: 0xFFFFFFFF }
     pub function_context_slot_index: i32 = -1
-    /// The slot of `this`, or -1 (`HasAllocatedReceiver`).
+    /// Whether `this` is used, so that it has a place on the stack or in the context (`HasAllocatedReceiver`).
+    pub has_allocated_receiver: bool = false
+    /// The slot of `this`, or -1.
     pub receiver_context_slot_index: i32 = -1
     /// `SavedClassVariable`: the name and the index among the context locals.
     pub saved_class_variable_name: StringId = StringId { raw: 0xFFFFFFFF }
@@ -65,4 +67,73 @@ fn ScopeInfoData.context_local(s: ScopeInfoData, name: StringId) -> Option<Conte
 fn ScopeInfoData.module_local(s: ScopeInfoData, name: StringId) -> Option<ModuleLocal> {
     for l in s.module_locals { if l.name == name { return .Some(l) } }
     .None
+}
+
+/// The same string in another parse's table.
+fn Ast.copy_string(a: Ast, mut to: AstStrings, s: StringId) -> StringId {
+    if s.is_none() { return s }
+    if a.strings.is_one_byte(s) { to.get_one_byte_string(a.strings.one_byte_chars(s)) } else { to.get_two_byte_string(a.strings.two_byte_chars(s)) }
+}
+
+/// What `ScopeInfo::Create` stores of an analyzed scope, with names in the table `to`.
+pub fn Ast.scope_info_data(a: Ast, id: ScopeId, mut to: AstStrings) -> ScopeInfoData {
+    let s = a.scopes[id.ix()]
+    if s.scope_info >= 0 { return a.copy_scope_info(s.scope_info.to_u64(), mut to) }
+    let info = ScopeInfoData {
+        scope_type: s.scope_type, language_mode: s.language_mode, function_kind: s.function_kind, is_declaration_scope: s.is_declaration_scope,
+        sloppy_eval_can_extend_vars: s.is_declaration_scope && s.sloppy_eval_can_extend_vars, has_simple_parameters: s.is_function() && s.has_simple_parameters,
+        class_scope_has_private_brand: if s.is_class() { s.brand.is_some() } else { s.is_constructor_scope() && s.class_scope_has_private_brand },
+        private_name_lookup_skips_outer_class: s.private_name_lookup_skips_outer_class, has_context_cells: s.has_context_cells,
+        is_hoisted_in_context: s.is_hoisted_in_context, context_length: s.num_heap_slots, start_position: s.start_position, end_position: s.end_position,
+        eval_position: s.eval_position
+    }
+    for v in s.locals {
+        let x = a.vars[v.ix()]
+        let name = a.copy_string(mut to, x.name)
+        if x.location == .Context || x.location == .ReplGlobal {
+            info.context_locals.push(ContextLocal {
+                name, index: x.index, mode: x.mode, needs_initialization: x.needs_initialization, maybe_assigned: x.maybe_assigned,
+                is_static: x.is_static, initializer_position: x.initializer_position
+            })
+        } else if x.location == .Module {
+            info.module_locals.push(ModuleLocal {
+                name, cell_index: x.index, mode: x.mode, needs_initialization: x.needs_initialization, maybe_assigned: x.maybe_assigned,
+                initializer_position: x.initializer_position
+            })
+        }
+    }
+    if s.is_declaration_scope && s.has_this_declaration {
+        info.has_allocated_receiver = a.vars[s.receiver.ix()].is_used
+        if a.vars[s.receiver.ix()].is_context_slot() { info.receiver_context_slot_index = a.vars[s.receiver.ix()].index }
+    }
+    if s.is_class() && s.should_save_class_variable() {
+        let x = a.vars[s.class_variable.ix()]
+        info.saved_class_variable_name = a.copy_string(mut to, x.name)
+        info.saved_class_variable_index = x.index - kMinContextSlots
+    }
+    if s.is_function() && s.function_var.is_some() && a.vars[s.function_var.ix()].is_context_slot() {
+        info.function_name = a.copy_string(mut to, a.vars[s.function_var.ix()].name)
+        info.function_context_slot_index = a.vars[s.function_var.ix()].index
+    }
+    info
+}
+
+fn Ast.copy_scope_info(a: Ast, index: u64, mut to: AstStrings) -> ScopeInfoData {
+    let info = a.scope_infos[index].clone()
+    for i in 0..info.context_locals.len() { info.context_locals[i].name = a.copy_string(mut to, info.context_locals[i].name) }
+    for i in 0..info.module_locals.len() { info.module_locals[i].name = a.copy_string(mut to, info.module_locals[i].name) }
+    info.function_name = a.copy_string(mut to, info.function_name)
+    info.saved_class_variable_name = a.copy_string(mut to, info.saved_class_variable_name)
+    info
+}
+
+/// The scopes with a context around `s`, the innermost first: what a later parse of the function of `s` needs.
+pub fn Ast.outer_scope_infos(a: Ast, s: ScopeId, mut to: AstStrings) -> Vec<ScopeInfoData> {
+    let result: Vec<ScopeInfoData> = []
+    let x = a.outer_scope_with_context(s)
+    while x.is_some() {
+        result.push(a.scope_info_data(x, mut to))
+        x = a.outer_scope_with_context(x)
+    }
+    result
 }

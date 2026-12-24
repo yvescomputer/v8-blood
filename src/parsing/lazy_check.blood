@@ -1,0 +1,128 @@
+/// A check of the preparser in the manner of V8 test/unittests/parser/preparser-unittest.cc: a function that was
+/// skipped and is parsed on its own later has to come out as in a parse that skips nothing.
+namespace v8.parsing
+
+struct LazyCheck {
+    text: Vec<u16>
+    flags: UnoptimizedCompileFlags
+    /// By function literal id, what the parse without skipping made.
+    expected: Vec<str>
+    functions: u64 = 0
+    problem: str = ""
+}
+
+fn without_names(tree: str) -> str {
+    let out = ""
+    let first = true
+    for line in tree.split("\n") {
+        if line.contains(". INFERRED NAME") || (first && line.starts_with(". NAME")) {
+            first = false
+            continue
+        }
+        out.push("$line\n")
+    }
+    out
+}
+
+fn describe_function(a: v8.ast.Ast, index: u64) -> str {
+    // The class adds its fields to the properties of the constructor. A skipped function got its names when it was skipped; and names in it can be inferred from what is around it.
+    let f = a.functions[index]
+    "${without_names(a.print_function(index, 0, false))}length ${f.function_length}, parameters ${f.parameter_count}, properties ${if a.scopes[f.scope.ix()].function_kind.is_class_constructor() { 0 } else { f.expected_property_count }}, duplicates ${f.has_duplicate_parameters}\n${a.print_scope(f.scope, false, false)}"
+}
+
+/// The first line that differs, with the one before it.
+fn first_difference(a: str, b: str) -> str {
+    let x: Vec<str> = []
+    for line in a.split("\n") { x.push(line.clone()) }
+    let y: Vec<str> = []
+    for line in b.split("\n") { y.push(line.clone()) }
+    let i: u64 = 0
+    while i < x.len() && i < y.len() && x[i] == y[i] { i += 1 }
+    "after `${if i > 0 { x[i - 1].trim() } else { "" }}`: `${if i < x.len() { x[i].trim() } else { "" }}` | `${if i < y.len() { y[i].trim() } else { "" }}`"
+}
+
+/// Whether everything around the function gets code together with the outermost function.
+fn is_compiled_around(a: v8.ast.Ast, s: v8.ast.ScopeId) -> bool {
+    let x = a.scopes[s.ix()].outer
+    while x.is_some() {
+        let i = x.ix()
+        if a.scopes[i].from_scope_info() { return true }
+        if a.scopes[i].is_function() && !a.scopes[i].should_eager_compile_now() { return false }
+        x = a.scopes[i].outer
+    }
+    true
+}
+
+/// Compares the functions that `p` parsed in full, and parses the others.
+fn LazyCheck.visit(mut c: LazyCheck, p: Parser, use_data: bool) -> () {
+    for i in 0..p.ast.functions.len() {
+        if c.problem != "" { return }
+        let f = p.ast.functions[i]
+        let id = f.function_literal_id.to_u64()
+        if id >= c.expected.len() || c.expected[id] == "" {
+            c.problem = "function $id is not in the full parse"
+            return
+        }
+        let s = f.scope.ix()
+        // Functions in a function that is not compiled yet come up again when that one is parsed.
+        if !is_compiled_around(p.ast, f.scope) { continue }
+        if p.ast.scopes[s].should_eager_compile_now() {
+            let found = describe_function(p.ast, i)
+            if found != c.expected[id] { c.problem = "function $id: ${first_difference(c.expected[id], found)}" }
+            continue
+        }
+        c.functions += 1
+        let a = v8.ast.Ast.new(7)
+        let infos = p.ast.outer_scope_infos(f.scope, mut a.strings)
+        let units: Vec<u16> = []
+        for part in p.ast.list(f.name) {
+            let x = v8.ast.StringId { raw: part }
+            for k in 0..p.ast.strings.length(x) { units.push(p.ast.strings.char_at(x, k).to_u16()) }
+        }
+        let name = a.strings.get_two_byte_string(units)
+        let start = p.ast.scopes[s].start_position
+        let end = p.ast.scopes[s].end_position
+        let stream = CharStream.of_two_byte_range(c.text, start.to_u64(), end.to_u64())
+        let q = Parser.new(move a, move stream, UnoptimizedCompileFlags.for_function_compile(c.flags, p.ast, f))
+        assert !use_data || f.produced_preparse_data < 0 || p.ast.scopes[s].was_lazily_parsed
+        if use_data && f.produced_preparse_data >= 0 { q.consume_preparse_data(p.preparse_data.clone(), f.produced_preparse_data) }
+        q.parse_lazy_function(move infos, start, end, f.function_literal_id, name)
+        if q.literal.is_none() {
+            c.problem = "function $id at $start-$end: ${q.pending_error_handler.format_error_message(q.ast.strings)}"
+            return
+        }
+        c.visit(q, use_data)
+    }
+}
+
+/// Returns the first difference, or "". Counts the functions that were parsed on their own.
+pub fn compare_lazy_functions(bytes: [u8], flags: UnoptimizedCompileFlags, mut functions: u64) -> str {
+    let decoder = v8.strings.Utf8Decoder.new(bytes, .Lossy)
+    let text = decoder.decode_utf16(bytes)
+    let eager = flags
+    eager.is_eager = true
+    eager.allow_lazy_parsing = false
+    eager.allow_lazy_compile = false
+    let p = Parser.new(v8.ast.Ast.new(1), CharStream.of_two_byte(text), eager)
+    p.parse_program([], 0)
+    if p.literal.is_none() { return "" }
+    let expected: Vec<str> = []
+    for i in 0..p.ast.functions.len() {
+        let id = p.ast.functions[i].function_literal_id.to_u64()
+        while expected.len() <= id { expected.push("") }
+        expected[id] = describe_function(p.ast, i)
+    }
+    let c = LazyCheck { text: move text, flags, expected }
+    for use_data in [true, false] {
+        let q = Parser.new(v8.ast.Ast.new(1), CharStream.of_two_byte(c.text), flags)
+        q.parse_program([], 0)
+        if q.literal.is_none() { return "the parse that skips functions fails" }
+        c.visit(q, use_data)
+        if c.problem != "" {
+            c.problem = "${if use_data { "with" } else { "without" }} data: ${c.problem}"
+            break
+        }
+    }
+    functions = c.functions
+    c.problem
+}

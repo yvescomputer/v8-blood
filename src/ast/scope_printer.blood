@@ -1,0 +1,135 @@
+/// Port of V8 src/ast/scopes.cc: `Scope::Print`
+///
+/// Scopes and nameless variables are printed with their id where V8 prints an address, variables in the order of
+/// their declaration. Without `ids`, two parses of the same function print the same: that leaves out as well what
+/// was only looked up in the scope, why a variable is in the context, and where parameters and other `var`s are
+/// initialized, which arrow functions and anonymous
+/// classes tell differently.
+namespace v8.ast
+
+struct ScopePrinter {
+    out: AstPrinter
+    ids: bool
+    /// Whether scopes of functions in the scope are printed.
+    functions: bool
+}
+
+fn comma_separated(parts: Vec<str>) -> str {
+    let out = ""
+    for i in 0..parts.len() { out.push(if i == 0 { parts[i].clone() } else { ", ${parts[i]}" }) }
+    out
+}
+
+fn scope_header(s: Scope) -> str {
+    match s.scope_type {
+        .Eval => "eval"
+        .Function => if s.function_kind.is_generator_function() { "function*" } else if s.function_kind.is_async_function() { "async function" } else if s.function_kind.is_arrow_function() { "arrow" } else { "function" }
+        .Module => "module"
+        .ReplMode => "repl"
+        .Script => "global"
+        .Catch => "catch"
+        .Block => if s.is_declaration_scope { "varblock" } else { "block" }
+        .Class => "class"
+        .With => "with"
+        .ShadowRealm => "shadowrealm"
+    }
+}
+
+/// `Print`: the scope and all in it.
+pub fn Ast.print_scope(a: Ast, s: ScopeId, ids: bool, functions: bool) -> str {
+    let p = ScopePrinter { out: AstPrinter {}, ids, functions }
+    p.scope(a, s, 0)
+    p.out.finish()
+}
+
+fn ScopePrinter.line(mut p: ScopePrinter, n: i32, text: str) -> () {
+    for _ in 0..n { p.out.text(" ") }
+    p.out.text(text)
+    p.out.text("\n")
+}
+
+fn ScopePrinter.variable(mut p: ScopePrinter, a: Ast, n: i32, id: VarId) -> () {
+    let v = a.vars[id.ix()]
+    let name = if v.name.is_empty() { if p.ids { ".${id.raw}" } else { "." } } else { a.strings.to_str(v.name) }
+    let notes: Vec<str> = []
+    if !v.is_unallocated() { notes.push(v.place()) }
+    if v.force_context_allocation && p.ids { notes.push("forced context allocation") }
+    if !v.maybe_assigned { notes.push("never assigned") }
+    if !v.is_used { notes.push("never used") }
+    if v.needs_initialization && !v.binding_needs_init() { notes.push("hole initialization elided") }
+    if v.initializer_position != kNoSourcePosition && (p.ids || (v.mode != .Var && v.mode != .Temporary && !v.name.is_empty())) { notes.push("init: ${v.initializer_position}") }
+    p.line(n, "${v.mode.string()} $name;  // ${if p.ids { "(${id.raw}) " } else { "" }}${comma_separated(notes)}")
+}
+
+fn ScopePrinter.map(mut p: ScopePrinter, a: Ast, n: i32, label: str, ids: Vec<u32>, locals: bool) -> () {
+    let printed = false
+    for raw in ids {
+        let v = a.vars[raw.to_u64()]
+        if v.is_dynamic() == locals || (!v.is_used && v.is_unallocated()) { continue }
+        if !printed { p.line(n, label) }
+        printed = true
+        p.variable(a, n, VarId { raw })
+    }
+}
+
+fn ScopePrinter.scope(mut p: ScopePrinter, a: Ast, id: ScopeId, n: i32) -> () {
+    let s = a.scopes[id.ix()]
+    let m = n + 2
+    let parameters = ""
+    if s.is_function() {
+        let names: Vec<str> = []
+        for v in s.params { names.push(a.strings.to_str(a.vars[v.ix()].name)) }
+        parameters = " (${comma_separated(names)})"
+    }
+    p.line(n, "${scope_header(s)}$parameters { // ${if p.ids { "(${id.raw}) " } else { "" }}(${s.start_position}, ${s.end_position})")
+    if s.is_hidden { p.line(m, "// is hidden") }
+    let function = if s.is_function() { s.function_var } else { kNoVar }
+    if function.is_some() { p.line(m, "// (local) function name: ${a.strings.to_str(a.vars[function.ix()].name)}") }
+    if s.is_strict() { p.line(m, "// strict mode scope") }
+    if s.is_declaration_scope && s.sloppy_eval_can_extend_vars { p.line(m, "// scope calls sloppy 'eval'") }
+    if s.private_name_lookup_skips_outer_class { p.line(m, "// scope skips outer class for #-names") }
+    if s.inner_scope_calls_eval { p.line(m, "// inner scope calls 'eval'") }
+    if s.is_hoisted_in_context { p.line(m, "// is hoisted in context") }
+    if s.is_declaration_scope {
+        if s.was_lazily_parsed { p.line(m, "// lazily parsed") }
+        if s.should_eager_compile_now() && p.ids { p.line(m, "// will be compiled") }
+        if s.needs_private_name_context_chain_recalc && p.ids { p.line(m, "// needs #-name context chain recalc") }
+        p.line(m, "// ${s.function_kind.string()}")
+        if s.class_scope_has_private_brand { p.line(m, "// class scope has private brand") }
+    }
+    if s.num_stack_slots > 0 { p.line(m, "// ${s.num_stack_slots} stack slots") }
+    if s.num_heap_slots > 0 { p.line(m, "// ${s.num_heap_slots} heap slots") }
+    if function.is_some() {
+        p.line(m, "// function var:")
+        p.variable(a, m, function)
+    }
+    let temporaries = false
+    for v in s.locals {
+        if a.vars[v.ix()].mode != .Temporary { continue }
+        if !temporaries { p.line(m, "// temporary vars:") }
+        temporaries = true
+        p.variable(a, m, v)
+    }
+    p.map(a, m, "// local vars:", s.variables.ids, true)
+    if p.ids { p.map(a, m, "// dynamic vars:", s.variables.ids, false) }
+    if s.is_class() {
+        p.map(a, m, "// private name vars:", s.private_names.ids, true)
+        if s.brand.is_some() {
+            p.line(m, "// brand var:")
+            p.variable(a, m, s.brand)
+        }
+        if s.class_variable.is_some() {
+            p.line(m, "// class var, ${if a.vars[s.class_variable.ix()].is_used { "used" } else { "unused" }}, ${if s.should_save_class_variable() { "saved" } else { "not saved" }}:")
+            p.variable(a, m, s.class_variable)
+        }
+    }
+    let inner = s.inner
+    while inner.is_some() {
+        if p.functions || !a.scopes[inner.ix()].is_function() {
+            p.line(0, "")
+            p.scope(a, inner, m)
+        }
+        inner = a.scopes[inner.ix()].sibling
+    }
+    p.line(n, "}")
+}
