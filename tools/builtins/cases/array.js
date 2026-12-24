@@ -194,3 +194,6 @@ class M extends Array { }; let m = M.from([1, 2]); [m instanceof M, m.map((x) =>
 let [a, , b = 5, ...c] = [1, 2, undefined, 4, 5]; [a, b, c]
 Array.fromAsync([1, Promise.resolve(2)]).then((v) => { r.push(...v) }); var r = []; r
 class NoLength extends Array { constructor() { super(); Object.defineProperty(this, "length", {writable: false}) } } let a = new NoLength; a.constructor = NoLength; let src = [1, 2]; src.constructor = {[Symbol.species]: NoLength}; ["map", "filter", "slice", "splice", "concat", "flat", "flatMap"].map(m => { try { src[m](m == "splice" || m == "slice" ? 0 : x => [x]); return m } catch (e) { return m + " " + e } })
+Array.from({ length: 40 }, (_, i) => ({ i, toString: () => "ab"[i % 2] })).sort().map((o) => o.i)
+[3, "3", 1, "1", 2, "1", 1].sort()
+[3, "3", 1, "1", 2, "1", 1].toSorted()
