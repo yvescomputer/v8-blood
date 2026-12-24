@@ -1,4 +1,249 @@
-/// The builtins of the iterators and Iterator. Nothing of them is ported yet; V8 has them in builtins-iterator-gen.cc, iterator*.tq of src/builtins.
+/// Iterator, Iterator.from with its wrapper, and the methods of Iterator.prototype that use an iterator up.
+/// Port of V8 src/builtins/iterator.tq (constructor and accessors), src/builtins/iterator-from.tq, the consuming half of
+/// src/builtins/iterator-helpers.tq, and the iterator parts of Genesis::InitializeGlobal and InitializeGlobal_js_iterator_*
 namespace v8
 
-pub fn install_iterator_builtins(iso: Iso, native: Val, global: Val) needs { Rt } {}
+pub fn install_iterator_builtins(iso: Iso, native: Val, global: Val) needs { Rt } {
+    let e = entry_id()
+    let p = ctx_get(native, NC_INITIAL_ITERATOR_PROTOTYPE)
+    let _ = install_function_as(iso, p, iso.root(R_ITERATOR_SYMBOL), "[Symbol.iterator]", Sys.entry(e, |i, a| a.receiver()), 0, true, DONT_ENUM)
+    let f = install_constructor(iso, global, intern(iso, "Iterator"), JS_OBJECT_TYPE, JS_OBJECT_SIZE, 0, p, Sys.entry(e, |i, a| js(i, try iterator_constructor(i, a))), 0)
+    let _ = install_function(iso, f, "from", Sys.entry(e, |i, a| js(i, try iterator_from(i, a.arg(i, 0)))), 1, true)
+    install_intrinsic(iso, f, NC_ITERATOR_FUNCTION)
+    ctx_set(iso, native, NC_INITIAL_ITERATOR_FUNCTION, f)
+
+    // %WrapForValidIteratorPrototype%
+    let wrap = new_js_object(iso, ctx_get(native, NC_OBJECT_FUNCTION))
+    force_set_prototype(iso, wrap, p)
+    install_accessor(iso, p, iso.root(R_CONSTRUCTOR_STRING), "constructor", Sys.entry(e, |i, a| nc(i, NC_INITIAL_ITERATOR_FUNCTION)),
+        Sys.entry(e, |i, a| js(i, try set_ignoring_prototype(i, a, i.root(R_CONSTRUCTOR_STRING), "set Iterator.prototype.constructor"))))
+    let _ = install_function(iso, wrap, "next", Sys.entry(e, |i, a| js(i, try wrapped_next(i, a.receiver()))), 0, true)
+    let _ = install_function(iso, wrap, "return", Sys.entry(e, |i, a| js(i, try wrapped_return(i, a.receiver()))), 0, true)
+    ctx_set(iso, native, NC_VALID_ITERATOR_WRAPPER_MAP, iterator_object_map(iso, JS_VALID_ITERATOR_WRAPPER_TYPE, JS_VALID_ITERATOR_WRAPPER_SIZE, wrap, f))
+
+    // %IteratorHelperPrototype%
+    let helper = new_js_object(iso, ctx_get(native, NC_OBJECT_FUNCTION))
+    force_set_prototype(iso, helper, p)
+    install_to_string_tag(iso, helper, "Iterator Helper")
+    let _ = install_function(iso, helper, "next", Sys.entry(e, |i, a| js(i, try iterator_helper_next(i, a.receiver()))), 0, true)
+    let _ = install_function(iso, helper, "return", Sys.entry(e, |i, a| js(i, try iterator_helper_return(i, a.receiver()))), 0, true)
+    let _ = install_function(iso, p, "reduce", Sys.entry(e, |i, a| js(i, try iterator_reduce(i, a))), 1, false)
+    let _ = install_function(iso, p, "toArray", Sys.entry(e, |i, a| js(i, try iterator_to_array(i, a.receiver()))), 0, true)
+    let _ = install_function(iso, p, "forEach", Sys.entry(e, |i, a| js(i, try iterator_for_each(i, a))), 1, true)
+    let _ = install_function(iso, p, "some", Sys.entry(e, |i, a| js(i, try iterator_some(i, a))), 1, true)
+    let _ = install_function(iso, p, "every", Sys.entry(e, |i, a| js(i, try iterator_every(i, a))), 1, true)
+    let _ = install_function(iso, p, "find", Sys.entry(e, |i, a| js(i, try iterator_find(i, a))), 1, true)
+    install_accessor(iso, p, iso.root(R_TO_STRING_TAG_SYMBOL), "[Symbol.toStringTag]", Sys.entry(e, |i, a| intern(i, "Iterator")),
+        Sys.entry(e, |i, a| js(i, try set_ignoring_prototype(i, a, i.root(R_TO_STRING_TAG_SYMBOL), "set Iterator.prototype[Symbol.toStringTag]"))))
+    ctx_set(iso, native, NC_INITIAL_ITERATOR_HELPER_PROTOTYPE, helper)
+    install_iterator_helpers(iso, native, p, helper, f)
+    if flag(iso, FLAG_JS_ITERATOR_JOIN) { let _ = install_function(iso, p, "join", Sys.entry(e, |i, a| js(i, try iterator_join(i, a))), 1, true) }
+    if flag(iso, FLAG_JS_ITERATOR_INCLUDES) { let _ = install_function(iso, p, "includes", Sys.entry(e, |i, a| js(i, try iterator_includes(i, a))), 1, false) }
+}
+/// A map without properties for the objects of the iterator builtins: Factory::NewContextfulMapForCurrentContext
+pub fn iterator_object_map(iso: Iso, t: u16, size: u64, prototype: Val, constructor: Val) -> Val needs { Rt } {
+    let m = new_js_map(iso, t, size, TERMINAL_FAST_ELEMENTS_KIND, 0)
+    map_set_prototype(iso, m, prototype, true)
+    map_set_constructor(iso, m, constructor)
+    m
+}
+
+/// https://tc39.es/ecma262/#sec-iterator
+fn iterator_constructor(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let name = intern(iso, "Iterator")
+    if a.new_target() == iso.undefined() { return type_error<Val>(iso, .ConstructorNotFunction, [name])? }
+    if a.new_target() == a.target() { return type_error<Val>(iso, .ConstructAbstractClass, [name])? }
+    new_js_object_from_any_map(iso, derived_map(iso, a.target(), a.new_target())?)
+}
+/// AllocateFastOrSlowJSObjectFromMap
+pub fn new_js_object_from_any_map(iso: Iso, m: Val) -> Val needs { Rt } { if map_is_dictionary(m) { new_slow_js_object_from_map(iso, m, 0) } else { new_js_object_from_map(iso, m) } }
+/// SetterThatIgnoresPrototypeProperties, with %Iterator.prototype% as the home object
+fn set_ignoring_prototype(iso: Iso, a: Args, name: Val, method: str) -> Val needs { Rt } fails { JsThrow } {
+    let o = a.receiver()
+    let v = a.arg(iso, 0)
+    if !is_js_receiver(o) { return type_error<Val>(iso, .CalledOnNonObject, [new_string(iso, method)])? }
+    let home = nc(iso, NC_INITIAL_ITERATOR_PROTOTYPE)
+    if o == home { return type_error<Val>(iso, .StrictReadOnlyProperty, [name, intern(iso, "object"), home])? }
+    let k = key_of_name(iso, name)
+    if has_own_property(iso, o, k)? { set_property(iso, o, k, v, .Throw)? } else { let _ = create_data_property(iso, o, k, v, .Throw)? }
+    iso.undefined()
+}
+/// https://tc39.es/ecma262/#sec-iteratorprototype-@@dispose
+pub fn iterator_prototype_dispose(iso: Iso, receiver: Val) -> Val needs { Rt } fails { JsThrow } {
+    let method = get_method(iso, receiver, iso.root(R_RETURN_STRING))?
+    if method != iso.undefined() { let _ = call(iso, method, receiver, [])? }
+    iso.undefined()
+}
+
+/// GetIteratorDirect
+pub fn get_iterator_direct(iso: Iso, o: Val) -> IteratorRecord needs { Rt } fails { JsThrow } {
+    let next = get_named(iso, o, iso.root(R_NEXT_STRING))?
+    IteratorRecord { object: o, next: next }
+}
+/// GetIteratorFlattenable, for a value that is a receiver or a string
+pub fn get_iterator_flattenable(iso: Iso, o: Val) -> IteratorRecord needs { Rt } fails { JsThrow } {
+    let method = get_method(iso, o, iso.root(R_ITERATOR_SYMBOL))?
+    let it = if method == iso.undefined() { o } else { call(iso, method, o, [])? }
+    if !is_js_receiver(it) { return type_error<IteratorRecord>(iso, .NotIterable, [o])? }
+    get_iterator_direct(iso, it)?
+}
+/// https://tc39.es/ecma262/#sec-iterator.from
+fn iterator_from(iso: Iso, o: Val) -> Val needs { Rt } fails { JsThrow } {
+    if !is_js_receiver(o) && !is_string(o) { return type_error<Val>(iso, .CalledOnNonObject, [new_string(iso, "Iterator.from")])? }
+    let it = get_iterator_flattenable(iso, o)?
+    if ordinary_has_instance(iso, nc(iso, NC_INITIAL_ITERATOR_FUNCTION), it.object)? { return it.object }
+    let w = new_js_object_from_map(iso, nc(iso, NC_VALID_ITERATOR_WRAPPER_MAP))
+    store_field(iso, w, JS_VALID_ITERATOR_WRAPPER_UNDERLYING_OBJECT, it.object)
+    store_field(iso, w, JS_VALID_ITERATOR_WRAPPER_UNDERLYING_NEXT, it.next)
+    w
+}
+fn wrapped_next(iso: Iso, w: Val) -> Val needs { Rt } fails { JsThrow } {
+    if !has_type(w, JS_VALID_ITERATOR_WRAPPER_TYPE) { return type_error<Val>(iso, .IncompatibleMethodReceiver, [new_string(iso, "%WrapForValidIteratorPrototype%.next"), w])? }
+    call(iso, w.f(JS_VALID_ITERATOR_WRAPPER_UNDERLYING_NEXT), w.f(JS_VALID_ITERATOR_WRAPPER_UNDERLYING_OBJECT), [])?
+}
+fn wrapped_return(iso: Iso, w: Val) -> Val needs { Rt } fails { JsThrow } {
+    if !has_type(w, JS_VALID_ITERATOR_WRAPPER_TYPE) { return type_error<Val>(iso, .IncompatibleMethodReceiver, [new_string(iso, "%WrapForValidIteratorPrototype%.return"), w])? }
+    let it = w.f(JS_VALID_ITERATOR_WRAPPER_UNDERLYING_OBJECT)
+    let method = get_method(iso, it, iso.root(R_RETURN_STRING))?
+    if method == iso.undefined() { return new_iterator_result(iso, iso.undefined(), true) }
+    call(iso, method, it, [])?
+}
+
+/// The receiver of a method of Iterator.prototype, which has to be an object
+pub fn iterator_receiver(iso: Iso, o: Val, method: str) -> Val needs { Rt } fails { JsThrow } {
+    if !is_js_receiver(o) { return type_error<Val>(iso, .CalledOnNonObject, [new_string(iso, "Iterator.prototype.$method")])? }
+    o
+}
+/// The same with a function to call: without one, the iterator is closed before the error.
+fn iterator_and_function(iso: Iso, o: Val, f: Val, method: str) -> IteratorRecord needs { Rt } fails { JsThrow } {
+    let _ = iterator_receiver(iso, o, method)?
+    if !is_callable(f) {
+        iterator_close_quietly(iso, o)?
+        return throw_called_non_callable<IteratorRecord>(iso, f)?
+    }
+    get_iterator_direct(iso, o)?
+}
+/// Calls a function of the user; if it throws, the iterator is closed.
+pub fn call_or_close(iso: Iso, iterator: Val, f: Val, args: [Val]) -> Val needs { Rt } fails { JsThrow } {
+    let r = try call(iso, f, iso.undefined(), args)
+    if r is .Ok(v) { return v }
+    iterator_close_on_exception<Val>(iso, iterator)?
+}
+/// Calls `f` with (value, counter) for all values. `stop`: 0 never, 1 at a true result, 2 at a false one, and the iterator is closed.
+/// Gives the value where it stopped, or NO_VAL.
+fn iterate_with(iso: Iso, a: Args, method: str, stop: u64) -> Val needs { Rt } fails { JsThrow } {
+    let f = a.arg(iso, 0)
+    let it = iterator_and_function(iso, a.receiver(), f, method)?
+    let counter: f64 = 0.0
+    while true {
+        let v = iterator_step_value(iso, it)?
+        if v == NO_VAL { break }
+        let r = call_or_close(iso, it.object, f, [v, new_number(iso, counter)])?
+        if stop != 0 && boolean_value(iso, r) == (stop == 1) {
+            iterator_close(iso, it.object)?
+            return v
+        }
+        counter += 1.0
+    }
+    NO_VAL
+}
+/// https://tc39.es/ecma262/#sec-iteratorprototype.foreach
+fn iterator_for_each(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let _ = iterate_with(iso, a, "forEach", 0)?
+    iso.undefined()
+}
+/// https://tc39.es/ecma262/#sec-iteratorprototype.some
+fn iterator_some(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } { iso.boolean(iterate_with(iso, a, "some", 1)? != NO_VAL) }
+/// https://tc39.es/ecma262/#sec-iteratorprototype.every
+fn iterator_every(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } { iso.boolean(iterate_with(iso, a, "every", 2)? == NO_VAL) }
+/// https://tc39.es/ecma262/#sec-iteratorprototype.find
+fn iterator_find(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let v = iterate_with(iso, a, "find", 1)?
+    if v == NO_VAL { iso.undefined() } else { v }
+}
+/// https://tc39.es/ecma262/#sec-iteratorprototype.reduce
+fn iterator_reduce(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let f = a.arg(iso, 0)
+    let it = iterator_and_function(iso, a.receiver(), f, "reduce")?
+    let accumulator = a.arg(iso, 1)
+    let counter: f64 = 0.0
+    if a.count() == 1 {
+        accumulator = iterator_step_value(iso, it)?
+        if accumulator == NO_VAL { return type_error<Val>(iso, .IteratorReduceNoInitial, [])? }
+        counter = 1.0
+    }
+    while true {
+        let v = iterator_step_value(iso, it)?
+        if v == NO_VAL { break }
+        accumulator = call_or_close(iso, it.object, f, [accumulator, v, new_number(iso, counter)])?
+        counter += 1.0
+    }
+    accumulator
+}
+/// https://tc39.es/ecma262/#sec-iteratorprototype.toarray
+fn iterator_to_array(iso: Iso, o: Val) -> Val needs { Rt } fails { JsThrow } {
+    let it = get_iterator_direct(iso, iterator_receiver(iso, o, "toArray")?)?
+    let l = new_value_list(iso)
+    while true {
+        let v = iterator_step_value(iso, it)?
+        if v == NO_VAL { break }
+        l.add(iso, v)
+    }
+    l.to_js_array(iso)
+}
+/// ToString of a value; if it throws, the iterator is closed.
+fn string_or_close(iso: Iso, iterator: Val, v: Val) -> Val needs { Rt } fails { JsThrow } {
+    let r = try to_string(iso, v)
+    if r is .Ok(s) { return s }
+    iterator_close_on_exception<Val>(iso, iterator)?
+}
+/// Iterator.prototype.join, https://tc39.es/proposal-iterator-join/
+fn iterator_join(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let o = iterator_receiver(iso, a.receiver(), "join")?
+    let separator = if a.arg(iso, 0) == iso.undefined() { new_string(iso, ",") } else { string_or_close(iso, o, a.arg(iso, 0))? }
+    let it = get_iterator_direct(iso, o)?
+    let r = iso.root(R_EMPTY_STRING)
+    let first = true
+    while true {
+        let v = iterator_step_value(iso, it)?
+        if v == NO_VAL { break }
+        if !first { r = string_concat(iso, r, separator)? }
+        first = false
+        if is_null_or_undefined(iso, v) { continue }
+        r = string_concat(iso, r, string_or_close(iso, o, v)?)?
+    }
+    r
+}
+/// Iterator.prototype.includes, https://tc39.es/proposal-iterator-includes/
+fn iterator_includes(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let o = iterator_receiver(iso, a.receiver(), "includes")?
+    let skipped = a.arg(iso, 1)
+    let skip: f64 = 0.0
+    if skipped != iso.undefined() {
+        // IsIntegerOrSomeInfinity
+        if is_number(skipped) { skip = number_value(skipped) }
+        if !is_number(skipped) || skip != skip.trunc() {
+            iterator_close_quietly(iso, o)?
+            return type_error<Val>(iso, .ArgumentIsNotUndefinedOrInteger, [intern(iso, "skippedElements")])?
+        }
+    }
+    if skip < 0.0 || (!skip.is_infinite() && skip > 9007199254740991.0) {
+        iterator_close_quietly(iso, o)?
+        return range_error<Val>(iso, .MustBePositive, [skipped])?
+    }
+    let it = get_iterator_direct(iso, o)?
+    let n: f64 = 0.0
+    while true {
+        let v = iterator_step_value(iso, it)?
+        if v == NO_VAL { break }
+        if n < skip {
+            n += 1.0
+            continue
+        }
+        if same_value_zero(v, a.arg(iso, 0)) {
+            iterator_close(iso, o)?
+            return iso.boolean(true)
+        }
+    }
+    iso.boolean(false)
+}
