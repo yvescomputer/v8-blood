@@ -1,0 +1,96 @@
+/// d8's functions and objects, V8's natives for tests, and access checks between realms.
+namespace v8
+
+fn check_shell(flags: [str], source: Vec<str>, expected: Vec<str>) needs { Rt } { assert differing_log_lines(flags, source, expected) == 0 }
+
+test "realms" { provide { std.Unsafe } { provide { Sys } { check_realms() } } }
+fn check_realms() needs { Rt } { check_shell([], [
+    "const a = Realm.current(), b = Realm.create();",
+    "log(a, b, Realm.owner(globalThis), Realm.eval(b, 'Realm.current()'));",
+    "log(Realm.eval(b, 'globalThis') === Realm.global(b), Realm.eval(b, '[]') instanceof Array, Realm.eval(b, '[] instanceof Array'));",
+    "Realm.shared = { x: 1 }; log(Realm.eval(b, 'Realm.shared.x'));",
+    "try { Realm.global(b).x } catch (e) { log(e.name, e.message) }",
+    "log(Object.getOwnPropertyNames(Realm.global(b)).length);",
+    "log(Object.getPrototypeOf(Realm.global(b)));",
+    "const c = Realm.createAllowCrossRealmAccess(); Realm.eval(c, 'var y = 7'); log(Realm.global(c).y);",
+    "Realm.detachGlobal(c); try { log(Realm.global(c).y) } catch (e) { log(e.message) }",
+    "try { Realm.eval(99, '1') } catch (e) { log(e.message) }",
+], [
+    "0 1 0 1", "true false true", "1", "TypeError no access", "0", "null", "7", "no access", "Invalid realm index",
+]) }
+
+test "natives" { provide { std.Unsafe } { provide { Sys } { check_natives() } } }
+fn check_natives() needs { Rt } { check_shell(["--allow-natives-syntax"], [
+    "const o = { a: 1, b: 2 }, p = { a: 3, b: 4 };",
+    "log(%HaveSameMap(o, p), %HasFastProperties(o), %HasSmiElements([1]), %HasDoubleElements([1.5]), %HasObjectElements(['a']));",
+    "delete o.a; log(%HasFastProperties(o), %HaveSameMap(o, p)); %ToFastProperties(o); log(%HasFastProperties(o));",
+], ["true true true true true", "false false", "true"]) }
+
+test "constants of dictionaries" { provide { std.Unsafe } { provide { Sys } { check_constants_of_dictionaries() } } }
+fn check_constants_of_dictionaries() needs { Rt } { check_shell(["--allow-natives-syntax"], [
+    "const make = () => { const o = { a: 1, b: 2 }; delete o.b; return o }, is = (o, k) => %HasOwnConstDataProperty(o, k);",
+    "const store = (o, v) => { o.x = v }, keyed = (o, k, v) => { o[k] = v };",
+    "for (let i = 0; i < 10; i++) { const w = make(); w.x = 1; store(w, 1); keyed(w, 'k' + i, 1) }",
+    "const o = make(); o.x = 1; log(is(o, 'x')); store(o, 1); log(is(o, 'x')); store(o, 2); log(is(o, 'x'), o.x);",
+    "keyed(o, 'y', 1); log(is(o, 'y')); keyed(o, 'y', 1); log(is(o, 'y')); keyed(o, 'y', 2); log(is(o, 'y'), o.y);",
+], ["true", "true", "false 2", "true", "true", "false 2"]) }
+
+test "keyed stores make a dictionary sooner" { provide { std.Unsafe } { provide { Sys } { check_keyed_stores_make_a_dictionary_sooner() } } }
+fn check_keyed_stores_make_a_dictionary_sooner() needs { Rt } { check_shell(["--allow-natives-syntax"], [
+    "const o = {}, p = {}; for (let i = 0; i < 40; i++) o['k' + i] = i;",
+    "log(%HasFastProperties(o), Object.keys(o).length);",
+    "p.a1 = p.a2 = p.a3 = p.a4 = p.a5 = p.a6 = p.a7 = p.a8 = p.a9 = p.b1 = p.b2 = p.b3 = p.b4 = p.b5 = p.b6 = p.b7 = p.b8 = p.b9 = p.c1 = 1; log(%HasFastProperties(p));",
+], ["false 40", "true"]) }
+
+test "external strings" { provide { std.Unsafe } { provide { Sys } { check_external_strings() } } }
+fn check_external_strings() needs { Rt } { check_shell(["--allow-natives-syntax", "--expose-externalize-string"], [
+    "const s = createExternalizableString('abcdefghijklmnopqrstuvwxyz'); externalizeString(s); log(isOneByteString(s), s.length, s.slice(3, 20), s.charCodeAt(5));",
+    "const t = createExternalizableTwoByteString('zyabcdefghijklmnopqrstuvwxyz'.slice(2)); externalizeString(t); log(isOneByteString(t), t === s, { [s]: 1 }[t], (t + s).indexOf('za'));",
+], ["true 26 defghijklmnopqrst 102", "false true 1 25"]) }
+
+test "generated functions" { provide { std.Unsafe } { provide { Sys } { check_generated_functions() } } }
+fn check_generated_functions() needs { Rt } { check_shell([], [
+    "log(typeof print, typeof load, typeof quit, typeof Realm.create, typeof performance.now(), typeof version());",
+    "log(new print() instanceof print);",
+    "setTimeout(() => log('later')); Promise.resolve().then(() => log('micro')); log('now');",
+], ["function function function function number string", "true", "now", "micro", "later"]) }
+
+test "termination ends a loop without a body" { provide { std.Unsafe } { provide { Sys } { check_loop_termination() } } }
+fn check_loop_termination() needs { Rt } {
+    assert with_realm(0) { iso =>
+        request_interrupt(iso, INTERRUPT_TERMINATE_EXECUTION)
+        // The budget of the loop pays for the jump itself too, so this ends.
+        assert failed(try js_eval(iso, "for (;;) {}")) && is_terminating(iso)
+        clear_exception(iso)
+        assert !failed(try js_eval(iso, "1"))
+    }
+}
+
+test "private names by their description" { provide { std.Unsafe } { provide { Sys } { check_private_names() } } }
+fn check_private_names() needs { Rt } { check_shell(["--allow-natives-syntax"], [
+    "class K { #f = 1; #m() { return 'm' } get #a() { return this.#f + 1 } set #a(v) { this.#f = v } get #g() { return 0 } set #s(v) {} static #t = 5; static #u() { return 6 } }",
+    "class L extends K { #f = 2 }",
+    "const o = new K, l = new L, run = (s) => { try { log(s, eval(s)) } catch (e) { log(s, e.name, e.message) } };",
+    "run(\"%GetPrivateMember(o, '#f')\"); run(\"%GetPrivateMember(o, '#m')()\"); run(\"%GetPrivateMember(o, '#a')\"); run(\"%SetPrivateMember(o, '#a', 7)\"); run(\"%GetPrivateMember(o, '#f')\");",
+    "run(\"%SetPrivateMember(o, '#f', 9)\"); run(\"%GetPrivateMember(o, '#a')\"); run(\"%SetPrivateMember(o, '#m', 9)\"); run(\"%SetPrivateMember(o, '#g', 9)\"); run(\"%GetPrivateMember(o, '#s')\");",
+    "run(\"%GetPrivateMember(o, '#none')\"); run(\"%HasPrivateMember(o, '#none')\"); run(\"%HasPrivateMember(o, '#m')\"); run(\"%HasPrivateMember(l, '#f')\"); run(\"%HasPrivateMember(1, '#f')\");",
+    "run(\"%GetPrivateMember(K, '#t')\"); run(\"%GetPrivateMember(K, '#u')()\"); run(\"%HasPrivateMember(o, '#u')\"); run(\"%GetPrivateMember(1, '#f')\");",
+], [
+    "%GetPrivateMember(o, '#f') 1", "%GetPrivateMember(o, '#m')() m", "%GetPrivateMember(o, '#a') 2", "%SetPrivateMember(o, '#a', 7) undefined", "%GetPrivateMember(o, '#f') 7",
+    "%SetPrivateMember(o, '#f', 9) 9", "%GetPrivateMember(o, '#a') 10", "%SetPrivateMember(o, '#m', 9) Error Private method '#m' is not writable",
+    "%SetPrivateMember(o, '#g', 9) Error '#g' was defined without a setter", "%GetPrivateMember(o, '#s') Error '#s' was defined without a getter",
+    "%GetPrivateMember(o, '#none') Error Cannot read private member #none from an object whose class did not declare it", "%HasPrivateMember(o, '#none') false", "%HasPrivateMember(o, '#m') true",
+    "%HasPrivateMember(l, '#f') Error Operation is ambiguous because there are more than one private name'#f' on the object",
+    "%HasPrivateMember(1, '#f') TypeError Cannot use 'in' operator to search for '#f' in 1",
+    "%GetPrivateMember(K, '#t') 5", "%GetPrivateMember(K, '#u')() 6", "%HasPrivateMember(o, '#u') false",
+    "%GetPrivateMember(1, '#f') TypeError Cannot access private name #f from 1",
+]) }
+
+test "chains of bound functions" { provide { std.Unsafe } { provide { Sys } { check_bound_chains() } } }
+fn check_bound_chains() needs { Rt } { check_shell(["--allow-natives-syntax"], [
+    "let f = function(...a) { return new.target ? { t: new.target === g, a } : [this, a] }; const g = f;",
+    "f = f.bind('one', 1).bind('two', 2, 3).bind('three'); log(String(f(4)), JSON.stringify(new f(4)));",
+    "class A { constructor() { this.t = new.target.name } }; class B {}; const b = A.bind(null).bind(null); log(new b().t, Reflect.construct(b, [], B).t, Reflect.construct(b, [], A.bind()).t);",
+    "let d = () => 5; for (let i = 0; i < 20000; i++) d = d.bind(); log(d());",
+    "log(%HasHoleyElements(new Array(0)), %HasHoleyElements(new Array()), print.arguments);",
+], ["one,1,2,3,4 {\"t\":true,\"a\":[1,2,3,4]}", "A B bound A", "5", "true false null"]) }

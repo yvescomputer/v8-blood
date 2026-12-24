@@ -133,6 +133,18 @@ Behaviour that is left out or done elsewhere:
   `DEFINE_REQUIREMENT`. `--stack-size` limits the native stack only. Values are those of a release build for x64 on Linux.
 - The bytecode decoder prints a constant that is not a string or a number as `<TYPE>`.
 
+## Bytecode compiler (`src/interpreter/bytecode_*`, `src/codegen/compiler.blood`)
+
+- The builder, the register optimizer, the writer and the constant array builder are structs that the generator owns. Constants are AST values until the function is
+  finished; `bytecode_generator_heap.blood` then makes heap objects of them, in V8's order.
+- The control flow builders and the scopes of the generator are plain values that the visiting functions open and close by hand; C++ does it in destructors.
+- How deep a tree may be is counted in levels and not measured with the stack pointer. The limit follows from the frame size of the build: about 2300 levels in a
+  release build, 500 in a build without optimization. V8 gives a RangeError at another depth.
+- The compilation cache keeps an entry until it was not used for some full collections and the table has to grow; V8 drops it when the bytecode is flushed.
+- The coverage counters of a function are a byte array that is found by the unique id of its `SharedFunctionInfo`, not by a `DebugInfo`. The binary coverage modes are left out.
+- `--print-bytecode` prints objects of the constant pool by type and name, without addresses.
+- There is one compilation at a time, on the main thread.
+
 ## Builtins of objects, functions, arrays, iterators, errors and proxies
 - An array method that V8 has as a fast and a slow Torque path is one function with a fast loop that hands over to the generic one.
   The continuations for deoptimized code are left out, and so are allocation sites in `new Array` and in literals.
@@ -146,18 +158,6 @@ Behaviour that is left out or done elsewhere:
 - The `zipKeyed` helper has the type of the `zip` helper with keys, and `windows` keeps its window in a ring buffer.
 - The callbacks of an embedder that decide about code from strings are absent; only the flag of the context counts. There are no trace categories.
 - `%GetPrivateMember`, `%SetPrivateMember` and `%HasPrivateMember` are not there.
-
-## Bytecode compiler (`src/interpreter/bytecode_*`, `src/codegen/compiler.blood`)
-
-- The builder, the register optimizer, the writer and the constant array builder are structs that the generator owns. Constants are AST values until the function is
-  finished; `bytecode_generator_heap.blood` then makes heap objects of them, in V8's order.
-- The control flow builders and the scopes of the generator are plain values that the visiting functions open and close by hand; C++ does it in destructors.
-- How deep a tree may be is counted in levels and not measured with the stack pointer. The limit follows from the frame size of the build: about 2300 levels in a
-  release build, 500 in a build without optimization. V8 gives a RangeError at another depth.
-- The compilation cache keeps an entry until it was not used for some full collections and the table has to grow; V8 drops it when the bytecode is flushed.
-- The coverage counters of a function are a byte array that is found by the unique id of its `SharedFunctionInfo`, not by a `DebugInfo`. The binary coverage modes are left out.
-- `--print-bytecode` prints objects of the constant pool by type and name, without addresses.
-- There is one compilation at a time, on the main thread.
 
 ## Promises, collections, buffers, modules
 - Microtasks: one loop in Blood stands for the CSA builtin RunMicrotasks and the C++ entry around it. A queue that belongs to a context
