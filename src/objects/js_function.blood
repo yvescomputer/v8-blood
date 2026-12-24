@@ -294,8 +294,16 @@ pub fn sfi_debug_name(iso: Iso, s: Val) -> Val needs { Rt } {
     let name = sfi_name(iso, s)
     if str_len(name) > 0 { name } else { sfi_inferred_name(iso, s) }
 }
-/// JSFunction::GetDebugName
+/// UseFastFunctionNameLookup: the "name" property is still the accessor that every function starts with.
+fn uses_name_accessor(iso: Iso, m: Val) -> bool needs { Rt } {
+    if map_is_dictionary(m) || map_own_descriptors(m) < 2 { return false }
+    let d = map_descriptors(m)
+    let v = da_value(d, 1)
+    da_key(d, 1) == iso.root(R_NAME_STRING) && !v.is_weak() && has_type(v.val(), ACCESSOR_INFO_TYPE)
+}
+/// JSFunction::GetDebugName. A function from `new Function` is "anonymous" for scripts but has no name here.
 pub fn function_debug_name(iso: Iso, f: Val) -> Val needs { Rt } {
+    if uses_name_accessor(iso, f.map()) { return sfi_debug_name(iso, function_shared(f)) }
     let name = get_data_property(iso, f, iso.root(R_NAME_STRING))
     if is_string(name) { name } else { sfi_debug_name(iso, function_shared(f)) }
 }
@@ -325,11 +333,11 @@ fn bound_function_name(iso: Iso, f0: Val) -> Val needs { Rt } fails { JsThrow } 
         f = f.f(JS_BOUND_FUNCTION_BOUND_TARGET_FUNCTION)
     }
     let target = f.f(JS_BOUND_FUNCTION_BOUND_TARGET_FUNCTION)
-    if has_type(target, JS_WRAPPED_FUNCTION_TYPE) { return string_concat(iso, name, unimplemented<Val>("JSWrappedFunction::GetName"))? }
+    if has_type(target, JS_WRAPPED_FUNCTION_TYPE) { return string_concat(iso, name, wrapped_function_name(iso, target)?)? }
     if is_js_function(target) { string_concat(iso, name, function_name(iso, target))? } else { name }
 }
 /// JSBoundFunction::GetLength
-fn bound_function_length(f0: Val) -> u64 needs { Rt } {
+fn bound_function_length(iso: Iso, f0: Val) -> u64 needs { Rt } fails { JsThrow } {
     let f = f0
     let bound = fa_len(f.f(JS_BOUND_FUNCTION_BOUND_ARGUMENTS))
     while has_type(f.f(JS_BOUND_FUNCTION_BOUND_TARGET_FUNCTION), JS_BOUND_FUNCTION_TYPE) {
@@ -337,9 +345,21 @@ fn bound_function_length(f0: Val) -> u64 needs { Rt } {
         bound += fa_len(f.f(JS_BOUND_FUNCTION_BOUND_ARGUMENTS))
     }
     let target = f.f(JS_BOUND_FUNCTION_BOUND_TARGET_FUNCTION)
-    if !is_js_function(target) { return unimplemented<u64>("JSWrappedFunction::GetLength") }
-    let n = function_length(target)
+    let n = if is_js_function(target) { function_length(target) } else { wrapped_function_length(iso, target)? }
     if n > bound { n - bound } else { 0 }
+}
+/// JSWrappedFunction::GetName
+fn wrapped_function_name(iso: Iso, f: Val) -> Val needs { Rt } fails { JsThrow } {
+    stack_check(iso)?
+    let target = f.f(JS_WRAPPED_FUNCTION_WRAPPED_TARGET_FUNCTION)
+    if has_type(target, JS_BOUND_FUNCTION_TYPE) { return bound_function_name(iso, target)? }
+    if is_js_function(target) { function_name(iso, target) } else { iso.root(R_EMPTY_STRING) }
+}
+/// JSWrappedFunction::GetLength. Targets that are no functions get a property of their own, and don't use this.
+fn wrapped_function_length(iso: Iso, f: Val) -> u64 needs { Rt } fails { JsThrow } {
+    stack_check(iso)?
+    let target = f.f(JS_WRAPPED_FUNCTION_WRAPPED_TARGET_FUNCTION)
+    if has_type(target, JS_BOUND_FUNCTION_TYPE) { bound_function_length(iso, target)? } else { function_length(target) }
 }
 /// Code::kMaxArguments
 pub const MAX_ARGUMENTS: u64 = (1 << 16) - 2
@@ -357,6 +377,15 @@ pub fn new_bound_function(iso: Iso, target: Val, bound_this: Val, args: [Val], p
     store_field(iso, r, JS_BOUND_FUNCTION_BOUND_ARGUMENTS, bound)
     r
 }
+/// Whether the first two properties of a function are the accessors that functions have for "length" and "name", and its prototype is
+/// `prototype`. CheckAccessor of src/builtins/function.tq
+pub fn has_function_accessors(iso: Iso, f: Val, prototype: Val) -> bool needs { std.Unsafe } {
+    let m = f.map()
+    if map_is_dictionary(m) || map_own_descriptors(m) < 2 || map_prototype(m) != prototype { return false }
+    let d = map_descriptors(m)
+    is_accessor_info_of(d, 0, iso.root(R_LENGTH_STRING)) && is_accessor_info_of(d, 1, iso.root(R_NAME_STRING))
+}
+fn is_accessor_info_of(d: Val, i: u64, name: Val) -> bool needs { std.Unsafe } { da_key(d, i) == name && da_details(d, i).is_accessor() && has_type(da_strong_value(d, i), ACCESSOR_INFO_TYPE) }
 /// JSFunctionOrBoundFunctionOrWrappedFunction::CopyNameAndLength. `prefix`: a string, or NO_VAL
 pub fn copy_name_and_length(iso: Iso, f: Val, target: Val, prefix: Val, arg_count: u64) needs { Rt } fails { JsThrow } {
     // Setup the "length" property based on the "length" of the {target}. If the targets length is the default JSFunction accessor,
@@ -405,14 +434,15 @@ fn native_getter(iso: Iso, id: u64, holder: Val, name: Val) -> Val needs { Rt } 
         ACC_FUNCTION_PROTOTYPE => get_function_prototype(iso, holder),
         ACC_FUNCTION_LENGTH => smi_u(function_length(holder)),
         ACC_FUNCTION_NAME => function_name(iso, holder),
-        ACC_BOUND_FUNCTION_LENGTH => smi_u(bound_function_length(holder)),
+        ACC_BOUND_FUNCTION_LENGTH => smi_u(bound_function_length(iso, holder)?),
         ACC_BOUND_FUNCTION_NAME => bound_function_name(iso, holder)?,
         ACC_VALUE_UNAVAILABLE => {
             throw_reference_error(iso, .AccessedUnavailableVariable, [name])?
             iso.undefined()
         }
         ACC_MODULE_NAMESPACE_ENTRY => namespace_get_export(iso, holder, unique_name(iso, name))?,
-        ACC_WRAPPED_FUNCTION_LENGTH | ACC_WRAPPED_FUNCTION_NAME => unimplemented<Val>("wrapped functions of ShadowRealm"),
+        ACC_WRAPPED_FUNCTION_LENGTH => smi_u(wrapped_function_length(iso, holder)?),
+        ACC_WRAPPED_FUNCTION_NAME => wrapped_function_name(iso, holder)?,
         _ => unimplemented<Val>("native getter ${id}"),
     }
 }
