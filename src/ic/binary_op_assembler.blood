@@ -1,0 +1,182 @@
+/// Binary operators that record the types of their operands in the bytecode.
+/// Port of V8 src/ic/binary-op-assembler.cc, and of the embedded feedback in src/codegen/code-stub-assembler.cc (UpdateEmbeddedFeedback,
+/// TaggedToWord32OrBigIntWithFeedback)
+///
+/// `at` is the address of the feedback byte. Bits are those of BINARY_FEEDBACK_BITS.
+namespace v8
+
+const FB_SIGNED_SMALL: u16 = 1
+const FB_SIGNED_SMALL_INPUTS: u16 = 3
+const FB_ADDITIVE_SAFE_INTEGER: u16 = 7
+const FB_NUMBER: u16 = 0xf
+const FB_NUMBER_OR_ODDBALL: u16 = 0x1f
+const FB_BIGINT64: u16 = 0x20
+const FB_BIGINT: u16 = 0x60
+const FB_STRING: u16 = 0x80
+const FB_STRING_OR_STRING_WRAPPER: u16 = 0x180
+const FB_ANY: u16 = 0x1ff
+
+/// UpdateEmbeddedFeedback<BinaryOperationFeedback>
+@inline(always)
+pub fn record_binary(at: u64, bits: u16) needs { std.Unsafe } {
+    let old = BINARY_FEEDBACK_BITS[(ld8(at) & 15).to_u64()]
+    if old & bits != bits { st8(at, binary_feedback_index(old | bits)) }
+}
+/// The same for kSignedSmall, which every index from 1 to 5 covers.
+@inline(always)
+@overflow(wrap)
+pub fn record_binary_small(at: u64) needs { std.Unsafe } { if ld8(at) - 1 > 4 { record_binary(at, FB_SIGNED_SMALL) } }
+
+/// IsAdditiveSafeInteger: an integer other than -0 in -2^52..=2^52-1
+@inline(always)
+fn is_additive_safe_integer(x: f64) -> bool {
+    if !(x >= -4503599627370496.0 && x <= 4503599627370495.0) { return false }
+    x.to_i64().to_f64().to_bits() == x.to_bits()
+}
+@inline(always)
+fn is_oddball(v: Val) -> bool needs { std.Unsafe } { has_type(v, ODDBALL_TYPE) }
+/// The complement of GotoIfLargeBigInt: at most one digit, whose sign bit is clear.
+fn is_small_bigint(b: Val) -> bool needs { std.Unsafe } { bigint_len(b) == 0 || (bigint_len(b) == 1 && bigint_digit(b, 0) >> 63 == 0) }
+
+/// Generate_AddWithFeedback
+@inline(never)
+pub fn add_with_feedback(iso: Iso, a: Val, b: Val, at: u64) -> Val needs { Rt } fails { JsThrow } {
+    if is_number(a) && is_number(b) {
+        let x = number_value(a)
+        let y = number_value(b)
+        let r = x + y
+        if a.is_smi() && b.is_smi() && r >= -2147483648.0 && r <= 2147483647.0 {
+            record_binary_small(at)
+            return smi(r.to_i32())
+        }
+        let safe = flag(iso, FLAG_ADDITIVE_SAFE_INT_FEEDBACK) && is_additive_safe_integer(x) && is_additive_safe_integer(y) && is_additive_safe_integer(r)
+        record_binary(at, if safe { FB_ADDITIVE_SAFE_INTEGER } else { FB_NUMBER })
+        return new_heap_number(iso, r)
+    }
+    if is_string(a) && is_string(b) {
+        record_binary(at, FB_STRING)
+        return string_concat(iso, a, b)?
+    }
+    if is_bigint(a) && is_bigint(b) { return bigint_with_feedback(iso, OP_ADD, a, b, at)? }
+    if is_string(a) && has_type(b, JS_PRIMITIVE_WRAPPER_TYPE) && is_string(b.f(JS_PRIMITIVE_WRAPPER_VALUE)) && is_protector_intact(iso, R_STRING_WRAPPER_TO_PRIMITIVE_PROTECTOR) {
+        record_binary(at, FB_STRING_OR_STRING_WRAPPER)
+        return string_concat(iso, a, b.f(JS_PRIMITIVE_WRAPPER_VALUE))?
+    }
+    record_binary(at, if (is_number(a) || is_oddball(a)) && (is_number(b) || is_oddball(b)) { FB_NUMBER_OR_ODDBALL } else { FB_ANY })
+    add_operation(iso, a, b)?
+}
+/// The BigInt cases: a throw makes the feedback kAny.
+@cold
+fn bigint_with_feedback(iso: Iso, op: u64, a: Val, b: Val, at: u64) -> Val needs { Rt } fails { JsThrow } {
+    let sixty_four = op != OP_EXPONENTIATE && op != OP_SHIFT_LEFT && op != OP_SHIFT_RIGHT && op != OP_SHIFT_RIGHT_LOGICAL
+    record_binary(at, if sixty_four && is_small_bigint(a) && is_small_bigint(b) { FB_BIGINT64 } else { FB_BIGINT })
+    let r = try bigint_binary_operation(iso, op, a, b)
+    if r is .Err(_) { record_binary(at, FB_ANY) }
+    r?
+}
+
+/// Generate_BinaryOperationWithFeedback for one of -, *, /, %, **
+@inline(always)
+@overflow(wrap)
+fn arithmetic_with_feedback(iso: Iso, op: u64, a: Val, b: Val, at: u64) -> Val needs { Rt } fails { JsThrow } {
+    if a.is_smi() && b.is_smi() {
+        let x = a.smi().to_i64()
+        let y = b.smi().to_i64()
+        match op {
+            OP_SUBTRACT => {
+                let r = x - y
+                if smi_fits(r) {
+                    record_binary_small(at)
+                    return smi(r.to_i32())
+                }
+            }
+            OP_MULTIPLY => {
+                let r = x * y
+                if smi_fits(r) && (r != 0 || (x | y) >= 0) {
+                    record_binary_small(at)
+                    return smi(r.to_i32())
+                }
+            }
+            OP_DIVIDE => {
+                // TrySmiDiv
+                if y != 0 && (x != 0 || y > 0) && !(y == -1 && x == SMI_MIN) {
+                    let q = x / y
+                    if q * y == x {
+                        record_binary_small(at)
+                        return smi(q.to_i32())
+                    }
+                }
+                record_binary(at, FB_SIGNED_SMALL_INPUTS)
+                return new_heap_number(iso, x.to_f64() / y.to_f64())
+            }
+            OP_MODULUS => {
+                if y != 0 {
+                    let r = x % y
+                    if r != 0 || x >= 0 {
+                        record_binary_small(at)
+                        return smi(r.to_i32())
+                    }
+                }
+            }
+            _ => {}
+        }
+        record_binary(at, FB_NUMBER)
+        return new_heap_number(iso, float_operation(op, x.to_f64(), y.to_f64()))
+    }
+    if is_number(a) && is_number(b) {
+        record_binary(at, FB_NUMBER)
+        return new_heap_number(iso, float_operation(op, number_value(a), number_value(b)))
+    }
+    arithmetic_on_others(iso, op, a, b, at)?
+}
+@cold
+fn arithmetic_on_others(iso: Iso, op: u64, a: Val, b: Val, at: u64) -> Val needs { Rt } fails { JsThrow } {
+    if is_bigint(a) && is_bigint(b) { return bigint_with_feedback(iso, op, a, b, at)? }
+    record_binary(at, if (is_number(a) || is_oddball(a)) && (is_number(b) || is_oddball(b)) { FB_NUMBER_OR_ODDBALL } else { FB_ANY })
+    binary_operation(iso, op, a, b)?
+}
+@inline(never)
+pub fn subtract_with_feedback(iso: Iso, a: Val, b: Val, at: u64) -> Val needs { Rt } fails { JsThrow } { arithmetic_with_feedback(iso, OP_SUBTRACT, a, b, at)? }
+@inline(never)
+pub fn multiply_with_feedback(iso: Iso, a: Val, b: Val, at: u64) -> Val needs { Rt } fails { JsThrow } { arithmetic_with_feedback(iso, OP_MULTIPLY, a, b, at)? }
+@inline(never)
+pub fn divide_with_feedback(iso: Iso, a: Val, b: Val, at: u64) -> Val needs { Rt } fails { JsThrow } { arithmetic_with_feedback(iso, OP_DIVIDE, a, b, at)? }
+@inline(never)
+pub fn modulus_with_feedback(iso: Iso, a: Val, b: Val, at: u64) -> Val needs { Rt } fails { JsThrow } { arithmetic_with_feedback(iso, OP_MODULUS, a, b, at)? }
+@inline(never)
+pub fn exponentiate_with_feedback(iso: Iso, a: Val, b: Val, at: u64) -> Val needs { Rt } fails { JsThrow } { arithmetic_with_feedback(iso, OP_EXPONENTIATE, a, b, at)? }
+
+/// The feedback of one operand of TaggedToWord32OrBigIntWithFeedback
+fn operand_feedback(v: Val) -> u16 needs { std.Unsafe } {
+    if v.is_smi() { return FB_SIGNED_SMALL }
+    match instance_type(v) {
+        HEAP_NUMBER_TYPE => FB_NUMBER,
+        ODDBALL_TYPE => FB_NUMBER_OR_ODDBALL,
+        BIG_INT_TYPE => if is_small_bigint(v) { FB_BIGINT64 } else { FB_BIGINT },
+        _ => FB_ANY,
+    }
+}
+/// Generate_BitwiseBinaryOpWithOptionalFeedback
+@inline(never)
+pub fn bitwise_with_feedback(iso: Iso, op: u64, a: Val, b: Val, at: u64) -> Val needs { Rt } fails { JsThrow } {
+    if is_number(a) && is_number(b) {
+        let r = word32_operation(iso, op, number_to_int32(a), number_to_int32(b))
+        record_binary(at, operand_feedback(a) | operand_feedback(b) | (if r.is_smi() { FB_SIGNED_SMALL } else { FB_NUMBER }))
+        return r
+    }
+    if is_bigint(a) && is_bigint(b) { return bigint_with_feedback(iso, op, a, b, at)? }
+    // The feedback comes after the conversions, but the kAny of the first operand to be converted is recorded before.
+    let x = operand_with_feedback(iso, a, at)?
+    let y = operand_with_feedback(iso, b, at)?
+    if is_number(x) != is_number(y) {
+        record_binary(at, FB_ANY)
+        return type_error<Val>(iso, .BigIntMixedTypes, [])?
+    }
+    record_binary(at, operand_feedback(a) | operand_feedback(b))
+    numeric_operation(iso, op, x, y)?
+}
+fn operand_with_feedback(iso: Iso, v: Val, at: u64) -> Val needs { Rt } fails { JsThrow } {
+    let r = try to_numeric(iso, v)
+    if r is .Err(_) { record_binary(at, FB_ANY) }
+    r?
+}
