@@ -1,0 +1,104 @@
+/// Tests of the source ranges, the traversal and the printer.
+namespace v8.ast
+
+fn parse_all(source: str, ranges: bool) -> v8.parsing.Parser {
+    let flags = v8.parsing.UnoptimizedCompileFlags.for_toplevel_compile(.Sloppy, false, false, false)
+    let p = v8.parsing.Parser.new(Ast.new(1), v8.parsing.CharStream.of_utf8(std.bytes.of_str(source)), flags)
+    p.collect_source_ranges = ranges
+    p.parse_program([], 0)
+    p
+}
+
+test "source ranges are those of V8's block coverage counters" {
+    let source = "function f(a, b) {\n  if (a) { b = 1; } else { b = 2; }\n  for (var i = 0; i < 3; i++) { if (i == 1) continue; }\n  try { f(); } catch (e) { b = a || i && b; } finally { a = a ? 1 : 2; }\n  switch (a) { case 1: break; default: b ??= 2; }\n  while (a) { a = b || 1 || i; }\n  return a ? 1 : b ? 2 : 3;\n}\n"
+    let p = parse_all(source, true)
+    let found: Map<str, bool> = Map.new()
+    for r in p.ast.source_ranges.ranges {
+        match r.ranges {
+            .NaryOperation { ranges } => { for x in ranges { found.insert("${x.start},${x.end}", true) } }
+            .ConditionalChain { then_ranges, else_ranges } => {
+                for x in then_ranges { found.insert("${x.start},${x.end}", true) }
+                for x in else_ranges { if !x.is_empty() { found.insert("${x.start},${x.end}", true) } }
+            }
+            _ => {
+                let kinds: Vec<SourceRangeKind> = [.Body, .Catch, .Continuation, .Else, .Finally, .Right, .Then]
+                for k in kinds {
+                    if !r.has_range(k) { continue }
+                    let x = r.range(k)
+                    if !x.is_empty() { found.insert("${x.start},${x.end}", true) }
+                }
+            }
+        }
+    }
+    // From `--trace-block-coverage` of Node 26.15.1.
+    let expected: Vec<str> = [
+        "-2,-2", "28,38", "38,54", "38,-1", "54,-1", "85,110", "99,108", "110,-1", "126,156", "144,153", "149,153", "156,-1", "157,183", "173,176",
+        "177,180", "183,-1", "199,213", "214,231", "233,-1", "246,266", "254,258", "259,263", "266,-1", "278,281", "282,293", "286,289", "290,293"
+    ]
+    for e in expected { assert found.contains(e) }
+    assert found.len() == expected.len()
+}
+
+test "a yield without operand has undefined for one" {
+    let p = parse_all("function* g() { yield }", true)
+    // The other one is the yield at the start of every generator.
+    let yields: u64 = 0
+    for n in p.ast.nodes {
+        if n.kind is .Yield { expression, .. } {
+            assert expression.is_some()
+            if p.ast.is_undefined_literal(expression) { yields += 1 }
+        }
+    }
+    assert yields == 1
+}
+
+test "the traversal reaches nested functions in source order" {
+    let p = parse_all("(function a() { return () => 1 }); (class { m() {} static x = () => 2 })", false)
+    let order: Vec<i32> = []
+    for n in p.ast.preorder(p.literal, false) {
+        if p.ast.nodes[n.ix()].kind is .FunctionLiteral { index } { order.push(p.ast.functions[index.to_u64()].function_literal_id) }
+    }
+    let unique: Map<i32, bool> = Map.new()
+    for id in order { unique.insert(id, true) }
+    assert order[0] == 0 && order[1] == 1 && order[2] == 2
+    assert unique.len() == p.ast.functions.len()
+}
+
+test "printed tree" {
+    let p = parse_all("function f(a) { let b = a.c + 1; return b(...a) }", false)
+    let text = ""
+    for i in 0..p.ast.functions.len() { if p.ast.functions[i].parameter_count == 1 { text = p.ast.print_function(i, 10, false) } }
+    let expected: Vec<str> = [
+        "FUNC at 10",
+        ". KIND 0",
+        ". LITERAL ID 1",
+        ". SUSPEND COUNT 0",
+        ". NAME \"f\"",
+        ". INFERRED NAME \"\"",
+        ". PARAMS",
+        ". . VAR \"a\"",
+        ". DECLS",
+        ". . VARIABLE \"a\"",
+        ". . VARIABLE \"b\"",
+        ". BLOCK NOCOMPLETIONS at -1",
+        ". . EXPRESSION STATEMENT at 24",
+        ". . . kInit at 24",
+        ". . . . VAR PROXY local[0] \"b\"",
+        ". . . . kAdd at 28",
+        ". . . . . PROPERTY at 26",
+        ". . . . . . VAR PROXY parameter[0] \"a\"",
+        ". . . . . . NAME c",
+        ". . . . . LITERAL 1",
+        ". RETURN at 33",
+        ". . CALL",
+        ". . . VAR PROXY local[0] \"b\"",
+        ". . . SPREAD at 42",
+        ". . . . VAR PROXY parameter[0] \"a\""
+    ]
+    let i: u64 = 0
+    for line in text.split("\n") {
+        if i < expected.len() { assert line == expected[i] } else { assert line == "" }
+        i += 1
+    }
+    assert i >= expected.len()
+}

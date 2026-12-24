@@ -126,6 +126,21 @@ fn collect(dir: str, mut files: Vec<str>) -> () needs { std.sys.Host } fails { s
     }
 }
 
+/// Whether the preparser says the same about a whole script as the parser.
+fn compare_preparser(line: str) -> () needs { std.sys.Host } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(line)?
+    let flags = v8.parsing.UnoptimizedCompileFlags.for_toplevel_compile(.Sloppy, false, false, false)
+    flags.allow_natives_syntax = true
+    let parsed = parse_text(bytes, flags)
+    let p = v8.parsing.Parser.new(v8.ast.Ast.new(1), v8.parsing.CharStream.of_utf8(bytes), flags)
+    let _ = p.pre_parse_program()
+    let vague = p.pending_error_handler.unidentifiable_error
+    let ok = !p.pending_error_handler.has_pending_error
+    let message = if ok || vague { "" } else { p.pending_error_handler.format_error_message(p.ast.strings) }
+    let same = ok == parsed.ok && (ok || vague || message == parsed.message)
+    write_line("$line\t${if same { "ok" } else { "parser: ${parsed.message}, preparser: ${if vague { "?" } else { message }}" }}")
+}
+
 fn check_one(line: str, eager: bool, natives: bool, lazy: bool) -> () needs { std.sys.Host } fails { std.sys.IoError } {
     let is_module = line.starts_with("module:")
     let path = if is_module { line[7..line.len()].clone() } else { line.clone() }
@@ -171,6 +186,37 @@ fn describe_contexts(line: str) -> () needs { std.sys.Host } fails { std.sys.IoE
     write_line(s)
 }
 
+fn push_range(mut s: str, r: v8.ast.SourceRange) -> () { if !r.is_empty() { s.push("\t${r.start},${r.end}") } }
+
+/// Every source range that a block coverage counter may be made for, for a comparison with the counters of V8.
+fn describe_ranges(line: str) -> () needs { std.sys.Host } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(line)?
+    let flags = v8.parsing.UnoptimizedCompileFlags.for_toplevel_compile(.Sloppy, false, false, false)
+    flags.allow_natives_syntax = true
+    let p = v8.parsing.Parser.new(v8.ast.Ast.new(1), v8.parsing.CharStream.of_utf8(bytes), flags)
+    p.collect_source_ranges = true
+    p.parse_program([], 0)
+    if p.literal.is_none() {
+        write_line("$line\terror")
+        return
+    }
+    let s = line.clone()
+    for r in p.ast.source_ranges.ranges {
+        match r.ranges {
+            .NaryOperation { ranges } => { for x in ranges { push_range(mut s, x) } }
+            .ConditionalChain { then_ranges, else_ranges } => {
+                for x in then_ranges { push_range(mut s, x) }
+                for x in else_ranges { push_range(mut s, x) }
+            }
+            _ => {
+                let kinds: Vec<v8.ast.SourceRangeKind> = [.Body, .Catch, .Continuation, .Else, .Finally, .Right, .Then]
+                for k in kinds { if r.has_range(k) { push_range(mut s, r.range(k)) } }
+            }
+        }
+    }
+    write_line(s)
+}
+
 pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
     let args = std.os.args()
     let eager = false
@@ -181,15 +227,15 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
         if a == "--eager" { eager = true } else if a == "--list" { list = true } else if a == "--natives" { natives = true } else { rest.push(a.clone()) }
     }
     if rest.len() == 0 {
-        std.sys.Stdio.eprintln("usage: test262 [--eager] [--list] DIR... | check [--eager] [--natives] | lazy [--natives] | contexts | print FILE...")
+        std.sys.Stdio.eprintln("usage: test262 [--eager] [--list] DIR... | check [--eager] [--natives] | lazy [--natives] | contexts | ranges | sync | print FILE...")
         return 2
     }
-    if rest[0] == "check" || rest[0] == "lazy" || rest[0] == "contexts" {
+    if rest[0] == "check" || rest[0] == "lazy" || rest[0] == "contexts" || rest[0] == "ranges" || rest[0] == "sync" {
         let input = std.bytes.Bytes.new()
         while std.sys.Stdio.read_in(mut input)? > 0 {}
         for line in (std.text.from_utf8_slice(input.view_of()) ?? "").split("\n") {
             if line.len() == 0 { continue }
-            if rest[0] == "contexts" { describe_contexts(line)? } else { check_one(line, eager, natives, rest[0] == "lazy")? }
+            if rest[0] == "contexts" { describe_contexts(line)? } else if rest[0] == "ranges" { describe_ranges(line)? } else if rest[0] == "sync" { compare_preparser(line)? } else { check_one(line, eager, natives, rest[0] == "lazy")? }
         }
         return 0
     }
