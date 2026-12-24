@@ -1,0 +1,215 @@
+/// Operations of the differential driver for src/bigint. BigInts travel as signed hex, and results
+/// as signed hex computed here digit by digit, so that only `tostring` cases depend on `to_string`.
+namespace v8.difftest.numeric
+
+struct Big { d: Vec<u64>, neg: bool }
+
+priv fn parse_big(s0: [u8]) -> Big {
+    let neg = s0.len() > 0 && s0[0] == '-'
+    let s: [u8] = if neg { s0[1..] } else { s0[0..] }
+    let d: Vec<u64> = []
+    let end = s.len()
+    while end > 0 {
+        let from = if end > 16 { end - 16 } else { 0 }
+        d.push(hex_u64(s[from..end]))
+        end = from
+    }
+    let n = v8.bigint.normalized(d).len()
+    d.truncate(n)
+    Big { neg: neg && n > 0, d }
+}
+
+priv fn push_big(mut out: std.bytes.Bytes, d: [u64], neg: bool) {
+    let n = v8.bigint.normalized(d).len()
+    if n == 0 {
+        out.push_byte('0')
+        return
+    }
+    if neg { out.push_byte('-') }
+    out.push_hex(d[n - 1], 1, .Lower)
+    let i = n - 1
+    while i > 0 {
+        i -= 1
+        out.push_hex(d[i], 16, .Lower)
+    }
+}
+
+priv fn zeros(n: u64) -> Vec<u64> { Vec.filled(n, 0xDEAD_BEEF_DEAD_BEEFu64) }
+
+pub fn run_bigint(mut p: v8.bigint.Processor, op: str, a: [u8], b: [u8], mut out: std.bytes.Bytes) -> bool {
+    if op == "bparse" {
+        let v = units(a)
+        let r = v8.numbers.string_to_big_int(mut p, v)
+        if latin1(v) is .Some(l) {
+            let r8 = v8.numbers.string_to_big_int(mut p, l)
+            let same = match r8 {
+                .None => r.is_none(),
+                .Some(x) => if r is .Some(y) { y.negative == x.negative && std.slice.eq(x.digits, y.digits) } else { false },
+            }
+            if !same { out.push_str("one-byte and two-byte results differ ") }
+        }
+        match r {
+            .None => out.push_str("junk"),
+            .Some(x) => push_big(mut out, x.digits, x.negative),
+        }
+        return true
+    }
+    if op == "btostring" {
+        let x = parse_big(a)
+        p.to_string(mut out, x.d, dec(b), x.neg)
+        return true
+    }
+    if op == "bclassic" {
+        let x = parse_big(a)
+        v8.bigint.to_string_impl(mut p, mut out, x.d, dec(b), x.neg, false)
+        return true
+    }
+    if op == "basint" || op == "basuint" {
+        let x = parse_big(a)
+        let n = dec(b)
+        if op == "basint" {
+            match v8.bigint.as_int_n_result_length(x.d, x.neg, n) {
+                .None => push_big(mut out, x.d, x.neg),
+                .Some(length) => {
+                    let z = zeros(length)
+                    let neg = v8.bigint.as_int_n(mut z, x.d, x.neg, n)
+                    push_big(mut out, z, neg)
+                }
+            }
+            return true
+        }
+        if x.neg {
+            let z = zeros(v8.bigint.as_uint_n_neg_result_length(n))
+            v8.bigint.as_uint_n_neg(mut z, x.d, n)
+            push_big(mut out, z, false)
+            return true
+        }
+        match v8.bigint.as_uint_n_pos_result_length(x.d, n) {
+            .None => push_big(mut out, x.d, false),
+            .Some(length) => {
+                let z = zeros(length)
+                v8.bigint.as_uint_n_pos(mut z, x.d, n)
+                push_big(mut out, z, false)
+            }
+        }
+        return true
+    }
+    if op == "bshl" || op == "bshr" {
+        let x = parse_big(a)
+        let n = dec(b)
+        if op == "bshl" {
+            let z = zeros(x.d.len() + n / 64 + 1)
+            v8.bigint.left_shift(mut z, x.d, n)
+            push_big(mut out, z, x.neg)
+            return true
+        }
+        let plan = v8.bigint.right_shift_result_length(x.d, x.neg, n)
+        if plan.length == 0 {
+            out.push_str(if x.neg { "-1" } else { "0" })
+            return true
+        }
+        let z = zeros(plan.length)
+        v8.bigint.right_shift(mut z, x.d, n, plan)
+        push_big(mut out, z, x.neg)
+        return true
+    }
+    if op == "bnumber" {
+        let x = parse_big(a)
+        push_f64(mut out, v8.bigint.to_double(x.d, x.neg))
+        return true
+    }
+    if op == "bfromnumber" {
+        let x = std.f64.from_bits(hex_u64(a))
+        push_big(mut out, v8.bigint.from_double(x), x < 0.0)
+        return true
+    }
+    if op == "bcmpnumber" {
+        let x = parse_big(a)
+        match v8.bigint.compare_to_double(x.d, x.neg, std.f64.from_bits(hex_u64(b))) {
+            .None => out.push_str("nan"),
+            .Some(c) => out.push_i64(c.to_i64()),
+        }
+        return true
+    }
+    let binary = op == "bmul" || op == "bdiv" || op == "bmod" || op == "badd" || op == "bsub" || op == "band" || op == "bor" || op == "bxor" || op == "bcachedmod" || op == "bincdec"
+    if !binary { return false }
+    let x = parse_big(a)
+    let y = parse_big(b)
+    let xl = x.d.len()
+    let yl = y.d.len()
+    if op == "bmul" {
+        let z = zeros(v8.bigint.multiply_result_length(xl, yl))
+        assert p.multiply(mut z, x.d, y.d) == .Ok
+        push_big(mut out, z, x.neg != y.neg)
+    } else if op == "bdiv" {
+        if xl < yl {
+            out.push_byte('0')
+            return true
+        }
+        let z = zeros(v8.bigint.divide_result_length(xl, yl))
+        assert p.divide(mut z, x.d, y.d) == .Ok
+        push_big(mut out, z, x.neg != y.neg)
+    } else if op == "bmod" {
+        let z = zeros(yl)
+        assert p.modulo(mut z, x.d, y.d) == .Ok
+        push_big(mut out, z, x.neg)
+    } else if op == "bcachedmod" {
+        p.cached_mod_make_inverse(y.d)
+        let z = zeros(yl)
+        p.cached_mod(mut z, x.d)
+        push_big(mut out, z, x.neg)
+    } else if op == "badd" {
+        let z = zeros(v8.bigint.add_signed_result_length(xl, yl, x.neg == y.neg))
+        let neg = v8.bigint.add_signed(mut z, x.d, x.neg, y.d, y.neg)
+        push_big(mut out, z, neg)
+    } else if op == "bsub" {
+        let z = zeros(v8.bigint.subtract_signed_result_length(xl, yl, x.neg == y.neg))
+        let neg = v8.bigint.subtract_signed(mut z, x.d, x.neg, y.d, y.neg)
+        push_big(mut out, z, neg)
+    } else if op == "bincdec" {
+        let z = zeros(xl + 1)
+        v8.bigint.add_one(mut z, x.d)
+        push_big(mut out, z, false)
+        out.push_byte(' ')
+        z = zeros(yl)
+        v8.bigint.subtract_one(mut z, y.d)
+        push_big(mut out, z, false)
+    } else {
+        let z = zeros(std.num.max(xl, yl) + 1)
+        if op == "band" {
+            if x.neg && y.neg {
+                v8.bigint.bitwise_and_neg_neg(mut z, x.d, y.d)
+            } else if x.neg {
+                v8.bigint.bitwise_and_pos_neg(mut z, y.d, x.d)
+            } else if y.neg {
+                v8.bigint.bitwise_and_pos_neg(mut z, x.d, y.d)
+            } else {
+                v8.bigint.bitwise_and_pos_pos(mut z, x.d, y.d)
+            }
+            push_big(mut out, z, x.neg && y.neg)
+        } else if op == "bor" {
+            if x.neg && y.neg {
+                v8.bigint.bitwise_or_neg_neg(mut z, x.d, y.d)
+            } else if x.neg {
+                v8.bigint.bitwise_or_pos_neg(mut z, y.d, x.d)
+            } else if y.neg {
+                v8.bigint.bitwise_or_pos_neg(mut z, x.d, y.d)
+            } else {
+                v8.bigint.bitwise_or_pos_pos(mut z, x.d, y.d)
+            }
+            push_big(mut out, z, x.neg || y.neg)
+        } else {
+            if x.neg && y.neg {
+                v8.bigint.bitwise_xor_neg_neg(mut z, x.d, y.d)
+            } else if x.neg {
+                v8.bigint.bitwise_xor_pos_neg(mut z, y.d, x.d)
+            } else if y.neg {
+                v8.bigint.bitwise_xor_pos_neg(mut z, x.d, y.d)
+            } else {
+                v8.bigint.bitwise_xor_pos_pos(mut z, x.d, y.d)
+            }
+            push_big(mut out, z, x.neg != y.neg)
+        }
+    }
+    true
+}

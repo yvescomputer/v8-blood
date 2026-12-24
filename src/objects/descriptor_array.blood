@@ -1,0 +1,233 @@
+/// Descriptor arrays: the properties of fast maps, shared along a chain of transitions.
+/// Port of V8 src/objects/descriptor-array.h, src/objects/descriptor-array-inl.h, the DescriptorArray functions of
+/// src/objects/objects.cc, and src/objects/enum-cache (EnumCache)
+namespace v8
+
+// Header (enum cache, lookup table), then per descriptor: key, details, value (a constant, an accessor, or a field type).
+const DESCRIPTOR_SIZE: u64 = 24
+const DESCRIPTOR_DETAILS: u64 = 8
+const DESCRIPTOR_VALUE: u64 = 16
+const MAX_LINEAR_SEARCH: u64 = 32
+
+// Flags: FastIterableState
+pub const FAST_ITERABLE_JSON_FAST: u32 = 0
+pub const FAST_ITERABLE_JSON_SLOW: u32 = 1
+pub const FAST_ITERABLE_UNKNOWN: u32 = 3
+
+/// Factory::NewDescriptorArray: `n` descriptors and room for `slack` more. All keys are undefined.
+pub fn new_descriptor_array(iso: Iso, n: u64, slack: u64) -> Val needs { Rt } {
+    let all = n + slack
+    if all == 0 && iso.root(R_EMPTY_DESCRIPTOR_ARRAY) != SMI_ZERO { return iso.root(R_EMPTY_DESCRIPTOR_ARRAY) }
+    check(all <= MAX_NUMBER_OF_DESCRIPTORS, "number of descriptors")
+    let table = iso.undefined()
+    if all > MAX_LINEAR_SEARCH { table = new_byte_array(iso, lookup_capacity(all) * 4) }
+    let d = allocate_raw(iso, DESCRIPTOR_ARRAY_SIZE + all * DESCRIPTOR_SIZE)
+    store_init(d, 0, iso.root(R_DESCRIPTOR_ARRAY_MAP))
+    d.set_u64(8, 0)
+    d.set_u16(DESCRIPTOR_ARRAY_NUMBER_OF_ALL_DESCRIPTORS, all.to_u16())
+    d.set_u16(DESCRIPTOR_ARRAY_NUMBER_OF_DESCRIPTORS, n.to_u16())
+    d.set_u32(DESCRIPTOR_ARRAY_FLAGS, if all == 0 { FAST_ITERABLE_JSON_FAST } else { FAST_ITERABLE_UNKNOWN })
+    store_init(d, DESCRIPTOR_ARRAY_ENUM_CACHE, iso.root(R_EMPTY_ENUM_CACHE))
+    store_init(d, DESCRIPTOR_ARRAY_LOOKUP_TABLE, table)
+    fill_words(d.addr() + DESCRIPTOR_ARRAY_SIZE, iso.undefined().bits, all * 3)
+    d
+}
+
+@inline(always)
+pub fn da_len(d: Val) -> u64 needs { std.Unsafe } { d.u16_at(DESCRIPTOR_ARRAY_NUMBER_OF_DESCRIPTORS).to_u64() }
+@inline(always)
+pub fn da_len_all(d: Val) -> u64 needs { std.Unsafe } { d.u16_at(DESCRIPTOR_ARRAY_NUMBER_OF_ALL_DESCRIPTORS).to_u64() }
+/// DescriptorArray::number_of_slack_descriptors
+pub fn da_slack(d: Val) -> u64 needs { std.Unsafe } { da_len_all(d) - da_len(d) }
+@inline(always)
+@overflow(wrap)
+fn da_off(i: u64) -> u64 { DESCRIPTOR_ARRAY_SIZE + i * DESCRIPTOR_SIZE }
+@inline(always)
+pub fn da_key(d: Val, i: u64) -> Val needs { std.Unsafe } { d.f(da_off(i)) }
+@inline(always)
+pub fn da_details(d: Val, i: u64) -> Details needs { std.Unsafe } { details_of(d.f(da_off(i) + DESCRIPTOR_DETAILS)) }
+@inline(always)
+pub fn da_value(d: Val, i: u64) -> MaybeVal needs { std.Unsafe } { d.mf(da_off(i) + DESCRIPTOR_VALUE) }
+/// DescriptorArray::GetStrongValue
+@inline(always)
+pub fn da_strong_value(d: Val, i: u64) -> Val needs { std.Unsafe } { d.f(da_off(i) + DESCRIPTOR_VALUE) }
+/// DescriptorArray::GetFieldType: Any, None, or a map.
+pub fn da_field_type(d: Val, i: u64) -> Val needs { std.Unsafe } {
+    let m = da_value(d, i)
+    if m.is_cleared() { FIELD_TYPE_NONE } else { m.val() }
+}
+pub fn da_set_details(d: Val, i: u64, x: Details) needs { std.Unsafe } { store_init(d, da_off(i) + DESCRIPTOR_DETAILS, x.to_smi()) }
+pub fn da_set_value(iso: Iso, d: Val, i: u64, v: MaybeVal) needs { Rt } { store_maybe_weak_field(iso, d, da_off(i) + DESCRIPTOR_VALUE, v) }
+/// DescriptorArray::Set
+pub fn da_set(iso: Iso, d: Val, i: u64, key: Val, value: MaybeVal, details: Details) needs { Rt } {
+    check(i < da_len(d), "descriptor index")
+    store_field(iso, d, da_off(i), key)
+    // SetKey: set_fast_iterable_if(kUnknown, kJsonFast)
+    if d.u32_at(DESCRIPTOR_ARRAY_FLAGS) & 3 == FAST_ITERABLE_JSON_FAST { d.set_u32(DESCRIPTOR_ARRAY_FLAGS, FAST_ITERABLE_UNKNOWN) }
+    da_set_details(d, i, details)
+    da_set_value(iso, d, i, value)
+}
+
+/// A property to put in a descriptor array (V8's Descriptor).
+@derive(Copy)
+pub struct Descriptor { pub key: Val, pub value: MaybeVal, pub details: Details }
+
+/// DescriptorArray::Append. There is slack.
+pub fn da_append(iso: Iso, d: Val, x: Descriptor) needs { Rt } {
+    let i = da_len(d)
+    check(i < da_len_all(d), "no slack in descriptor array")
+    d.set_u16(DESCRIPTOR_ARRAY_NUMBER_OF_DESCRIPTORS, (i + 1).to_u16())
+    da_set(iso, d, i, x.key, x.value, x.details)
+    if i + 1 <= MAX_LINEAR_SEARCH {
+        check(da_linear_search(d, x.key, i) == NOT_FOUND, "duplicate descriptor")
+        return
+    }
+    if i + 1 == MAX_LINEAR_SEARCH + 1 { da_rebuild_lookup_table(iso, d, i + 1) } else {
+        let table = d.f(DESCRIPTOR_ARRAY_LOOKUP_TABLE)
+        lookup_insert(byte_array_data(table), fa_len(table) / 4, name_hash(iso, x.key), i)
+    }
+}
+
+// ---- lookup table: open addressing with quadratic probing, u32 entries: low 22 bits a hash tag, high 10 the index plus one
+
+/// DescriptorLookupTable::CapacityFor
+fn lookup_capacity(n: u64) -> u64 { std.num.max(round_up_pow2(n + n / 2), 4) }
+
+@overflow(wrap)
+fn lookup_insert(data: u64, capacity: u64, hash: u64, index: u64) needs { std.Unsafe } {
+    let e = hash & (capacity - 1)
+    let count: u64 = 1
+    while ld32(data + e * 4) != 0 {
+        e = (e + count) & (capacity - 1)
+        count += 1
+    }
+    st32(data + e * 4, ((hash >> 8) | ((index + 1) << 22)).to_u32())
+}
+
+/// DescriptorArray::RebuildLookupTable for the first `n` descriptors.
+pub fn da_rebuild_lookup_table(iso: Iso, d: Val, n: u64) needs { Rt } {
+    if n <= MAX_LINEAR_SEARCH { return }
+    let table = d.f(DESCRIPTOR_ARRAY_LOOKUP_TABLE)
+    check(table != iso.undefined(), "descriptor array without a lookup table")
+    let cap = fa_len(table) / 4
+    fill_words(byte_array_data(table), 0, cap / 2)
+    for i in 0..n { lookup_insert(byte_array_data(table), cap, name_hash(iso, da_key(d, i)), i) }
+}
+
+@overflow(wrap)
+fn da_linear_search(d: Val, name: Val, n: u64) -> u64 needs { std.Unsafe } {
+    let p = d.addr() + DESCRIPTOR_ARRAY_SIZE
+    for i in 0..n {
+        if ld(p) == name.bits { return i }
+        p += DESCRIPTOR_SIZE
+    }
+    NOT_FOUND
+}
+
+/// DescriptorArray::Search among the first `n` descriptors. `name` is unique.
+@inline(always)
+pub fn da_search(iso: Iso, d: Val, name: Val, n: u64) -> u64 needs { Rt } {
+    if n <= MAX_LINEAR_SEARCH { da_linear_search(d, name, n) } else { da_table_search(iso, d, name, n) }
+}
+/// DescriptorArray::TableSearch
+@overflow(wrap)
+fn da_table_search(iso: Iso, d: Val, name: Val, n: u64) -> u64 needs { Rt } {
+    let table = d.f(DESCRIPTOR_ARRAY_LOOKUP_TABLE)
+    let data = byte_array_data(table)
+    let mask = fa_len(table) / 4 - 1
+    let hash = name_hash(iso, name)
+    let tag = (hash >> 8).to_u32()
+    let e = hash & mask
+    let count: u64 = 1
+    while true {
+        let x = ld32(data + e * 4)
+        if x == 0 { return NOT_FOUND }
+        if x & 0x3f_ffff == tag {
+            let i = (x >> 22).to_u64() - 1
+            if i < n && da_key(d, i) == name { return i }
+        }
+        e = (e + count) & mask
+        count += 1
+    }
+    NOT_FOUND
+}
+/// Search among the own descriptors of `map`.
+@inline(always)
+pub fn map_find_descriptor(iso: Iso, map: Val, name: Val) -> u64 needs { Rt } {
+    da_search(iso, map_descriptors(map), name, map_own_descriptors(map))
+}
+
+/// DescriptorArray::CopyUpToAddAttributes. V8 can also hand the lookup table over; here it is rebuilt.
+pub fn da_copy_up_to(iso: Iso, source: Val, n: u64, attributes: u32, slack: u64) -> Val needs { Rt } {
+    if n + slack == 0 { return iso.root(R_EMPTY_DESCRIPTOR_ARRAY) }
+    let copy = new_descriptor_array(iso, n, slack)
+    for i in 0..n {
+        let value = da_value(source, i)
+        let key = da_key(source, i)
+        let details = da_details(source, i)
+        if attributes != NONE && !is_any_private(key) {
+            let mask = DONT_DELETE | DONT_ENUM
+            // READ_ONLY is an invalid attribute for JS setters/getters.
+            if !details.is_accessor() || !(value.is_strong() && has_type(value.val(), ACCESSOR_PAIR_TYPE)) { mask = mask | READ_ONLY }
+            details = details.add_attributes(attributes & mask)
+        }
+        da_set(iso, copy, i, key, value, details)
+    }
+    da_rebuild_lookup_table(iso, copy, n)
+    copy
+}
+
+/// DescriptorArray::IsEqualUpTo
+pub fn da_equal_up_to(a: Val, b: Val, n: u64) -> bool needs { std.Unsafe } {
+    for i in 0..n {
+        if da_key(a, i) != da_key(b, i) || da_value(a, i) != da_value(b, i) { return false }
+        let x = da_details(a, i)
+        let y = da_details(b, i)
+        if x.kind() != y.kind() || x.location() != y.location() || x.representation() != y.representation() { return false }
+    }
+    true
+}
+
+/// DescriptorArray::GeneralizeAllFields
+pub fn da_generalize_all_fields(iso: Iso, d: Val) needs { Rt } {
+    for i in 0..da_len(d) {
+        let details = da_details(d, i).with_representation(REP_TAGGED)
+        if details.location() == LOCATION_FIELD { da_set_value(iso, d, i, FIELD_TYPE_ANY.strong()) }
+        da_set_details(d, i, details)
+    }
+}
+
+// ---- enum cache
+
+@inline(always)
+pub fn da_enum_cache(d: Val) -> Val needs { std.Unsafe } { d.f(DESCRIPTOR_ARRAY_ENUM_CACHE) }
+/// DescriptorArray::InitializeOrChangeEnumCache
+pub fn da_set_enum_cache(iso: Iso, d: Val, keys: Val, indices: Val) needs { Rt } {
+    let c = da_enum_cache(d)
+    if c == iso.root(R_EMPTY_ENUM_CACHE) {
+        c = new_struct(iso, R_ENUM_CACHE_MAP, ENUM_CACHE_SIZE)
+        store_init(c, ENUM_CACHE_KEYS, keys)
+        store_init(c, ENUM_CACHE_INDICES, indices)
+        store_field(iso, d, DESCRIPTOR_ARRAY_ENUM_CACHE, c)
+    } else {
+        store_field(iso, c, ENUM_CACHE_KEYS, keys)
+        store_field(iso, c, ENUM_CACHE_INDICES, indices)
+    }
+}
+
+/// DescriptorArray::DescriptorArrayVerify
+fn verify_descriptor_array(iso: Iso, d: Val) needs { Rt } {
+    let n = da_len(d)
+    check(n <= da_len_all(d), "number of descriptors")
+    for i in 0..n {
+        let details = da_details(d, i)
+        check(is_unique_name(da_key(d, i)), "descriptor key")
+        let v = da_value(d, i)
+        if details.location() == LOCATION_FIELD {
+            check(v.is_cleared() || v == FIELD_TYPE_ANY.strong() || v == FIELD_TYPE_NONE.strong() || (v.is_weak() && is_map(v.val())), "field type")
+        } else {
+            check(!v.is_cleared() && !v.is_weak(), "descriptor constant")
+        }
+        if n > MAX_LINEAR_SEARCH { check(da_table_search(iso, d, da_key(d, i), n) == i, "descriptor lookup table") }
+    }
+}

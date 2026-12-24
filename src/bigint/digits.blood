@@ -1,0 +1,519 @@
+/// Port of V8 src/bigint/bigint-inl.h, src/bigint/vector-arithmetic-inl.h (comparison, addition,
+/// subtraction, single-digit operations)
+///
+/// A BigInt's magnitude is a little-endian slice of 64-bit digits, "normalized" when it has no
+/// leading zero digit. Output slices never overlap inputs here; operations V8 runs in place with
+/// aliased arguments have versions of their own, named `*_assign`.
+namespace v8.bigint
+
+/// `x` without leading zero digits.
+@inline
+pub fn normalized(x: [u64]) -> [u64] {
+    let n = x.len()
+    while n > 0 && x[n - 1] == 0 { n -= 1 }
+    x[0..n]
+}
+
+/// Up to `len` digits of `x` from `offset`; fewer or none past its end.
+@inline
+priv fn part(x: [u64], offset: u64, len: u64) -> [u64] {
+    let from = std.num.min(offset, x.len())
+    x[from..from + std.num.min(len, x.len() - from)]
+}
+
+@inline
+priv fn is_normalized(x: [u64]) -> bool { x.len() == 0 || x[x.len() - 1] != 0 }
+
+@inline
+priv fn msd(x: [u64]) -> u64 { x[x.len() - 1] }
+
+@inline
+priv fn clear(mut z: [u64]) { z.fill(0) }
+
+/// The number of significant bits of a normalized, nonempty `x`.
+@inline
+pub fn bit_length(x: [u64]) -> u64 { x.len() * DIGIT_BITS - msd(x).leading_zeros() }
+
+@inline(always)
+priv fn bit(b: bool) -> u64 { if b { 1 } else { 0 } }
+
+/// `a + b + c` for carries `c` of any size, as (sum, carry).
+@inline(always)
+priv fn digit_add3(a: u64, b: u64, c: u64) -> (u64, u64) {
+    let (s, c1) = a.carrying_add(b, false)
+    let (t, c2) = s.carrying_add(c, false)
+    (t, bit(c1) + bit(c2))
+}
+
+@inline(always)
+priv fn digit_add2(a: u64, b: u64) -> (u64, u64) {
+    let (s, c) = a.carrying_add(b, false)
+    (s, bit(c))
+}
+
+@inline(always)
+priv fn digit_sub(a: u64, b: u64) -> (u64, u64) {
+    let (s, c) = a.borrowing_sub(b, false)
+    (s, bit(c))
+}
+
+/// `a - b - borrow` as (difference, borrow out), for any `borrow`.
+@inline(always)
+priv fn digit_sub2(a: u64, b: u64, borrow: u64) -> (u64, u64) {
+    let (s, c1) = a.borrowing_sub(b, false)
+    let (t, c2) = s.borrowing_sub(borrow, false)
+    (t, bit(c1) + bit(c2))
+}
+
+/// The quotient and remainder of `(high, low) / divisor`, where `high < divisor`.
+@inline
+priv fn digit_div(high: u64, low: u64, divisor: u64) -> (u64, u64) {
+    try { std.u64.div_rem_wide(std.u64.Wide { hi: high, lo: low }, divisor)? } catch {
+        std.DivByZero { .. } => unreachable("division by zero"),
+        std.Overflow { .. } => unreachable("quotient overflow"),
+    }
+}
+
+/// Compares normalized numbers: negative, 0 or positive like `a - b`.
+@inline
+pub fn compare_no_normalize(a: [u64], b: [u64]) -> i32 {
+    if a.len() != b.len() { return if a.len() < b.len() { -1 } else { 1 } }
+    let i = a.len()
+    while i > 0 {
+        i -= 1
+        if a[i] != b[i] { return if a[i] > b[i] { 1 } else { -1 } }
+    }
+    0
+}
+
+@inline
+pub fn compare(a: [u64], b: [u64]) -> i32 { compare_no_normalize(normalized(a), normalized(b)) }
+
+@inline
+priv fn greater_than_or_equal(a: [u64], b: [u64]) -> bool { compare(a, b) >= 0 }
+
+/// The digits `add` needs.
+pub fn add_result_length(x_length: u64, y_length: u64) -> u64 { std.num.max(x_length, y_length) + 1 }
+
+pub fn add_signed_result_length(x_length: u64, y_length: u64, same_sign: bool) -> u64 {
+    if same_sign { add_result_length(x_length, y_length) } else { std.num.max(x_length, y_length) }
+}
+
+pub fn subtract_result_length(x_length: u64) -> u64 { x_length }
+
+pub fn subtract_signed_result_length(x_length: u64, y_length: u64, same_sign: bool) -> u64 {
+    if same_sign { std.num.max(x_length, y_length) } else { add_result_length(x_length, y_length) }
+}
+
+pub fn multiply_result_length(x_length: u64, y_length: u64) -> u64 { x_length + y_length }
+
+/// The digits a quotient needs; the Barrett division uses one more for itself.
+pub fn divide_result_length(a_length: u64, b_length: u64) -> u64 {
+    a_length - b_length + 1 + (if b_length >= BARRETT_THRESHOLD { 1u64 } else { 0u64 })
+}
+
+pub fn modulo_result_length(b_length: u64) -> u64 { b_length }
+
+/// `z = x + y`. A carry out of `z` is dropped.
+pub fn add(mut z: [u64], x: [u64], y: [u64]) {
+    if x.len() < y.len() { return add_ordered(mut z, y, x) }
+    add_ordered(mut z, x, y)
+}
+
+priv fn add_ordered(mut z: [u64], x: [u64], y: [u64]) {
+    let n = x.len()
+    let m = y.len()
+    assert m <= n && n <= z.len()
+    let carry = false
+    for i in 0..m {
+        let (s, c) = x[i].carrying_add(y[i], carry)
+        z[i] = s
+        carry = c
+    }
+    for i in m..n {
+        let (s, c) = x[i].carrying_add(0, carry)
+        z[i] = s
+        carry = c
+    }
+    for i in n..z.len() {
+        z[i] = bit(carry)
+        carry = false
+    }
+}
+
+/// `z = x - y` for normalized `x >= y`.
+pub fn subtract(mut z: [u64], x: [u64], y: [u64]) {
+    let n = x.len()
+    let m = y.len()
+    assert m <= n && n <= z.len()
+    let borrow = false
+    for i in 0..m {
+        let (s, c) = x[i].borrowing_sub(y[i], borrow)
+        z[i] = s
+        borrow = c
+    }
+    for i in m..n {
+        let (s, c) = x[i].borrowing_sub(0, borrow)
+        z[i] = s
+        borrow = c
+    }
+    assert !borrow
+    for i in n..z.len() { z[i] = 0 }
+}
+
+/// `z = x + y` for signed numbers; returns whether the result is negative.
+pub fn add_signed(mut z: [u64], x0: [u64], x_negative: bool, y0: [u64], y_negative: bool) -> bool {
+    if x_negative == y_negative {
+        add(mut z, x0, y0)
+        return x_negative
+    }
+    let x = normalized(x0)
+    let y = normalized(y0)
+    if compare_no_normalize(x, y) >= 0 {
+        subtract(mut z, x, y)
+        return x_negative
+    }
+    subtract(mut z, y, x)
+    !x_negative
+}
+
+/// `z = x - y` for signed numbers; returns whether the result is negative.
+pub fn subtract_signed(mut z: [u64], x: [u64], x_negative: bool, y: [u64], y_negative: bool) -> bool {
+    add_signed(mut z, x, x_negative, y, !y_negative)
+}
+
+/// `z += y` for signed numbers of which the result fits `z`; returns the new sign.
+priv fn add_signed_assign(mut z: [u64], z_negative: bool, y0: [u64], y_negative: bool) -> bool {
+    if z_negative == y_negative {
+        let _ = add_and_return_overflow(mut z, y0)
+        return z_negative
+    }
+    let y = normalized(y0)
+    if compare(z, y) >= 0 {
+        let _ = sub_and_return_borrow(mut z, y)
+        return z_negative
+    }
+    // z = y - z
+    let borrow = false
+    for i in 0..y.len() {
+        let (s, c) = y[i].borrowing_sub(z[i], borrow)
+        z[i] = s
+        borrow = c
+    }
+    assert !borrow
+    !z_negative
+}
+
+priv fn subtract_signed_assign(mut z: [u64], z_negative: bool, y: [u64], y_negative: bool) -> bool {
+    add_signed_assign(mut z, z_negative, y, !y_negative)
+}
+
+/// `z = x + 1`
+pub fn add_one(mut z: [u64], x: [u64]) {
+    let carry = true
+    for i in 0..x.len() {
+        let (s, c) = x[i].carrying_add(0, carry)
+        z[i] = s
+        carry = c
+    }
+    for i in x.len()..z.len() {
+        z[i] = bit(carry)
+        carry = false
+    }
+    assert !carry
+}
+
+/// `z = x - 1` for `x > 0`.
+pub fn subtract_one(mut z: [u64], x: [u64]) {
+    let borrow = true
+    for i in 0..x.len() {
+        let (s, c) = x[i].borrowing_sub(0, borrow)
+        z[i] = s
+        borrow = c
+    }
+    assert !borrow
+    for i in x.len()..z.len() { z[i] = 0 }
+}
+
+/// `x += y`, which must fit.
+priv fn add_digit(mut x: [u64], y: u64) {
+    let carry = y
+    let i: u64 = 0
+    while carry != 0 {
+        let (s, c) = digit_add2(x[i], carry)
+        x[i] = s
+        carry = c
+        i += 1
+    }
+}
+
+/// `x -= y`, for `x >= y`.
+priv fn subtract_digit(mut x: [u64], y: u64) {
+    let borrow = y
+    let i: u64 = 0
+    while borrow != 0 {
+        let (s, c) = digit_sub(x[i], borrow)
+        x[i] = s
+        borrow = c
+        i += 1
+    }
+}
+
+/// `z += x` over exactly `x`'s digits; returns the carry.
+priv fn inplace_add_and_return_carry(mut z: [u64], x: [u64]) -> u64 {
+    let n = x.len()
+    assert n <= z.len()
+    let carry = false
+    for i in 0..n {
+        let (s, c) = z[i].carrying_add(x[i], carry)
+        z[i] = s
+        carry = c
+    }
+    bit(carry)
+}
+
+/// `z -= x` over exactly `x`'s digits; returns the borrow.
+priv fn inplace_sub_and_return_borrow(mut z: [u64], x: [u64]) -> u64 {
+    let n = x.len()
+    assert n <= z.len()
+    let borrow = false
+    for i in 0..n {
+        let (s, c) = z[i].borrowing_sub(x[i], borrow)
+        z[i] = s
+        borrow = c
+    }
+    bit(borrow)
+}
+
+/// `z = x + y` over exactly `y`'s digits; returns the carry.
+priv fn add_and_return_carry(mut z: [u64], x: [u64], y: [u64]) -> u64 {
+    let n = y.len()
+    assert n <= z.len() && n <= x.len()
+    let carry = false
+    for i in 0..n {
+        let (s, c) = x[i].carrying_add(y[i], carry)
+        z[i] = s
+        carry = c
+    }
+    bit(carry)
+}
+
+/// `z = x - y` over exactly `y`'s digits; returns the borrow.
+priv fn subtract_and_return_borrow(mut z: [u64], x: [u64], y: [u64]) -> u64 {
+    let n = y.len()
+    assert n <= z.len() && n <= x.len()
+    let borrow = false
+    for i in 0..n {
+        let (s, c) = x[i].borrowing_sub(y[i], borrow)
+        z[i] = s
+        borrow = c
+    }
+    bit(borrow)
+}
+
+/// `z += x`, propagating the carry through all of `z`; returns the carry out of it.
+priv fn add_and_return_overflow(mut z: [u64], x0: [u64]) -> u64 {
+    let x = normalized(x0)
+    let carry = inplace_add_and_return_carry(mut z, x)
+    let i = x.len()
+    while carry != 0 && i < z.len() {
+        let (s, c) = digit_add2(z[i], carry)
+        z[i] = s
+        carry = c
+        i += 1
+    }
+    carry
+}
+
+/// `z -= x`, propagating the borrow through all of `z`; returns the borrow out of it.
+priv fn sub_and_return_borrow(mut z: [u64], x0: [u64]) -> u64 {
+    let x = normalized(x0)
+    let borrow = inplace_sub_and_return_borrow(mut z, x)
+    let i = x.len()
+    while borrow != 0 && i < z.len() {
+        let (s, c) = digit_sub(z[i], borrow)
+        z[i] = s
+        borrow = c
+        i += 1
+    }
+    borrow
+}
+
+/// `z = x * y + c`, zeroing the rest of `z`.
+priv fn multiply_single_add(mut z: [u64], x: [u64], y: u64, c: u64) {
+    let n = x.len()
+    assert n <= z.len()
+    let carry = c
+    for i in 0..n {
+        let w = x[i].mul_wide(y)
+        let (s, o) = w.lo.carrying_add(carry, false)
+        z[i] = s
+        // The product's high half is at most 2^64 - 2.
+        carry = w.hi.wrapping_add(bit(o))
+    }
+    if n < z.len() {
+        z[n] = carry
+        for i in n + 1..z.len() { z[i] = 0 }
+    } else {
+        assert carry == 0
+    }
+}
+
+/// `z = x * y`
+priv fn multiply_single(mut z: [u64], x: [u64], y: u64) { multiply_single_add(mut z, x, y, 0) }
+
+/// `z[0..n] = z[0..n] * y + c`; returns the digit that follows.
+priv fn multiply_single_add_assign(mut z: [u64], y: u64, c: u64) -> u64 {
+    let carry = c
+    for i in 0..z.len() {
+        let w = z[i].mul_wide(y)
+        let (s, o) = w.lo.carrying_add(carry, false)
+        z[i] = s
+        carry = w.hi.wrapping_add(bit(o))
+    }
+    carry
+}
+
+/// `z[0..x.len()] += x * y`; returns the digit that carries out.
+@inline
+priv fn add_multiplied(mut z: [u64], x: [u64], y: u64) -> u64 {
+    let n = x.len()
+    assert n <= z.len()
+    let carry: u64 = 0
+    for i in 0..n {
+        let w = x[i].mul_wide(y)
+        let (s, c1) = w.lo.carrying_add(z[i], false)
+        let (t, c2) = s.carrying_add(carry, false)
+        z[i] = t
+        // (2^64 - 1)^2 + 2 * (2^64 - 1) is 2^128 - 1, so the carry fits a digit.
+        carry = w.hi.wrapping_add(bit(c1)).wrapping_add(bit(c2))
+    }
+    carry
+}
+
+/// `z = x * y` for normalized inputs with `x.len() >= y.len()`. O(n^2).
+///
+/// V8 computes the product column by column; the rows used here, which V8 has for 256-bit
+/// operands, need no three-digit accumulator.
+priv fn multiply_schoolbook(mut z: [u64], x: [u64], y: [u64]) {
+    let n = x.len()
+    let m = y.len()
+    if n == 0 || m == 0 {
+        clear(mut z)
+        return
+    }
+    assert z.len() >= n + m
+    let carry: u64 = 0
+    let y0 = y[0]
+    for i in 0..n {
+        let w = x[i].mul_wide(y0)
+        let (s, o) = w.lo.carrying_add(carry, false)
+        z[i] = s
+        carry = w.hi.wrapping_add(bit(o))
+    }
+    z[n] = carry
+    for j in 1..m {
+        z[n + j] = add_multiplied(mut z[j..j + n], x, y[j])
+    }
+    for i in n + m..z.len() { z[i] = 0 }
+}
+
+/// Divides by a digit: `q = a / b`, returning the remainder.
+pub fn divide_single(mut q: [u64], a: [u64], b: u64) -> u64 {
+    assert b != 0 && a.len() <= q.len()
+    let rem: u64 = 0
+    let i = a.len()
+    if msd(a) < b {
+        i -= 1
+        rem = a[i]
+        q[i] = 0
+    }
+    while i > 0 {
+        i -= 1
+        let (d, r) = digit_div(rem, a[i], b)
+        q[i] = d
+        rem = r
+    }
+    for j in a.len()..q.len() { q[j] = 0 }
+    rem
+}
+
+/// `q = q / b` in place, returning the remainder.
+priv fn divide_single_assign(mut q: [u64], b: u64) -> u64 {
+    let rem: u64 = 0
+    let i = q.len()
+    while i > 0 {
+        i -= 1
+        let (d, r) = digit_div(rem, q[i], b)
+        q[i] = d
+        rem = r
+    }
+    rem
+}
+
+/// `a % b` for a digit `b`.
+pub fn mod_single(a: [u64], b: u64) -> u64 {
+    assert b != 0
+    let rem: u64 = 0
+    let i = a.len()
+    while i > 0 {
+        i -= 1
+        let (_d, r) = digit_div(rem, a[i], b)
+        rem = r
+    }
+    rem
+}
+
+/// `z = x`, zero-extended.
+@inline
+priv fn copy(mut z: [u64], x: [u64]) {
+    let n = x.len()
+    assert n <= z.len()
+    for i in 0..n { z[i] = x[i] }
+    for i in n..z.len() { z[i] = 0 }
+}
+
+/// Copies up to `count` digits of `a` to `z`, zero-extended to `count`.
+@inline
+priv fn put_at(mut z: [u64], a: [u64], count: u64) { copy(mut z[0..count], part(a, 0, count)) }
+
+/// `z = x << shift` for less than a digit; what doesn't fit `z` must be zero.
+priv fn left_shift_small(mut z: [u64], x: [u64], shift: u64) {
+    if shift == 0 { return copy(mut z, x) }
+    let n = x.len()
+    assert n <= z.len()
+    let carry: u64 = 0
+    for i in 0..n {
+        let d = x[i]
+        z[i] = (d << shift) | carry
+        carry = d >> (64 - shift)
+    }
+    if n < z.len() {
+        z[n] = carry
+        for i in n + 1..z.len() { z[i] = 0 }
+    } else {
+        assert carry == 0
+    }
+}
+
+/// `z = x >> shift` for less than a digit.
+priv fn right_shift_small(mut z: [u64], x0: [u64], shift: u64) {
+    let x = normalized(x0)
+    if shift == 0 { return copy(mut z, x) }
+    let n = x.len()
+    assert n <= z.len()
+    for i in 0..n {
+        let above = if i + 1 < n { x[i + 1] << (64 - shift) } else { 0 }
+        z[i] = (x[i] >> shift) | above
+    }
+    for i in n..z.len() { z[i] = 0 }
+}
+
+priv fn right_shift_small_assign(mut z: [u64], shift: u64) {
+    if shift == 0 { return }
+    let n = z.len()
+    for i in 0..n {
+        let above = if i + 1 < n { z[i + 1] << (64 - shift) } else { 0 }
+        z[i] = (z[i] >> shift) | above
+    }
+}

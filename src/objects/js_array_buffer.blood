@@ -1,0 +1,274 @@
+/// Array buffers with their memory, and making, detaching and resizing the views on them.
+/// Port of V8 src/objects/js-array-buffer.cc, the ResizeHelper of src/builtins/builtins-arraybuffer.cc, the parts of
+/// src/objects/backing-store.cc that are not about Wasm, and the array buffer functions of src/heap/factory.cc
+namespace v8
+
+/// JSArrayBuffer::kMaxByteLength: Number.MAX_SAFE_INTEGER
+pub const MAX_ARRAY_BUFFER_LENGTH: u64 = 0x1f_ffff_ffff_ffff
+/// JSTypedArray::kMaxSizeInHeap
+pub const MAX_TYPED_ARRAY_IN_HEAP: u64 = 64
+/// JSArrayBuffer::kNoView and kManyViews
+const NO_VIEW: MaybeVal = MaybeVal { bits: 0 }
+const MANY_VIEWS: MaybeVal = MaybeVal { bits: SMI_ONE_BITS }
+const SMI_ONE_BITS: u64 = 1 << 32
+
+// ---- the memory
+
+/// Zeroed memory for `max` bytes, of which `bytes` count as used. V8 reserves address space for a resizable buffer and commits pages as it
+/// grows; calloc leaves that to the kernel, which gives pages when they are first touched. 0 if there is no memory, even after a collection.
+fn allocate_buffer_memory(iso: Iso, bytes: u64, max: u64) -> u64 needs { Rt } {
+    let p = allocate_backing_store(max)
+    if p == 0 {
+        collect_garbage(iso, GC_FULL)
+        p = allocate_backing_store(max)
+        if p == 0 { return 0 }
+    }
+    st(p - 8, bytes)
+    p
+}
+/// BackingStore::byte_length
+fn backing_store_length(p: u64) -> u64 needs { std.Unsafe } { ld(p - 8) }
+
+// ---- array buffers
+
+fn set_buffer_flag(b: Val, flag: u32, on: bool) needs { std.Unsafe } {
+    let x = b.u32_at(JS_ARRAY_BUFFER_BIT_FIELD)
+    b.set_u32(JS_ARRAY_BUFFER_BIT_FIELD, if on { x | flag } else { x & (0xffff_ffff ^ flag) })
+}
+/// JSArrayBuffer::has_detach_key
+fn has_detach_key(b: Val) -> bool needs { std.Unsafe } {
+    let x = MaybeVal { bits: b.u64_at(JS_ARRAY_BUFFER_VIEWS_OR_DETACH_KEY) }
+    x.is_strong() && has_type(x.val(), CELL_TYPE)
+}
+/// JSArrayBuffer::Setup. `store` is 0 for a buffer without memory, and otherwise comes from allocate_buffer_memory.
+priv fn setup_array_buffer(iso: Iso, b: Val, shared: bool, resizable: bool, store: u64, max: u64, views: MaybeVal) needs { Rt } {
+    b.set_u64(JS_ARRAY_BUFFER_CPP_HEAP_WRAPPABLE, 0)
+    b.set_u64(JS_ARRAY_BUFFER_EXTENSION, 0)
+    store_maybe_weak_field(iso, b, JS_ARRAY_BUFFER_VIEWS_OR_DETACH_KEY, views)
+    b.set_u32(JS_ARRAY_BUFFER_BIT_FIELD, 0)
+    set_buffer_flag(b, BUFFER_IS_SHARED, shared)
+    set_buffer_flag(b, BUFFER_IS_RESIZABLE, resizable)
+    set_buffer_flag(b, BUFFER_IS_DETACHABLE, !shared)
+    b.set_u64(JS_ARRAY_BUFFER_BACKING_STORE, store)
+    let length = if store == 0 { 0 } else { backing_store_length(store) }
+    // Growable shared buffers read their length from the backing store.
+    b.set_u64(JS_ARRAY_BUFFER_RAW_BYTE_LENGTH, if shared && resizable { 0 } else { length })
+    b.set_u64(JS_ARRAY_BUFFER_RAW_MAX_BYTE_LENGTH, if resizable { max } else { length })
+    if store != 0 { register_backing_store(iso, b, store) }
+}
+fn new_buffer_object(iso: Iso, shared: bool) -> Val needs { Rt } {
+    let b = new_js_object(iso, ctx_get(native_context(iso), if shared { NC_SHARED_ARRAY_BUFFER_FUN } else { NC_ARRAY_BUFFER_FUN }))
+    // The fields are not in order before Setup, which can collect garbage.
+    b.set_u32(JS_ARRAY_BUFFER_BIT_FIELD, 0)
+    b
+}
+/// Factory::NewJSArrayBufferAndBackingStore for a buffer that can't be resized. None if there is no memory for it.
+pub fn new_array_buffer(iso: Iso, length: u64, shared: bool) -> Option<Val> needs { Rt } {
+    let b = new_buffer_object(iso, shared)
+    if init_array_buffer(iso, b, length, .None, shared) { .Some(b) } else { .None }
+}
+/// Factory::NewJSArrayBufferAndBackingStore for one that can: `max` is its maximum length.
+pub fn new_resizable_array_buffer(iso: Iso, length: u64, max: u64, shared: bool) -> Option<Val> needs { Rt } {
+    let b = new_buffer_object(iso, shared)
+    if init_array_buffer(iso, b, length, .Some(max), shared) { .Some(b) } else { .None }
+}
+/// Gives a buffer object fresh from its constructor its memory. False if there is none, and the buffer is empty then.
+pub fn init_array_buffer(iso: Iso, b: Val, length: u64, max: Option<u64>, shared: bool) -> bool needs { Rt } {
+    let resizable = max is .Some(_)
+    let most = max ?? length
+    check(length <= most, "the length of an array buffer is at most its maximum")
+    if most > MAX_ARRAY_BUFFER_LENGTH || (most == 0 && !resizable) {
+        setup_array_buffer(iso, b, shared, false, 0, 0, NO_VIEW)
+        return most == 0
+    }
+    // The object has to be whole when allocating the memory collects garbage.
+    setup_array_buffer(iso, b, shared, false, 0, 0, NO_VIEW)
+    let store = allocate_buffer_memory(iso, length, most)
+    if store == 0 { return false }
+    setup_array_buffer(iso, b, shared, resizable, store, most, NO_VIEW)
+    true
+}
+/// JSArrayBuffer::SetDetachKey
+pub fn array_buffer_set_detach_key(iso: Iso, b: Val, key: Val) needs { Rt } {
+    if key == iso.undefined() && !has_detach_key(b) { return }
+    store_field(iso, b, JS_ARRAY_BUFFER_VIEWS_OR_DETACH_KEY, new_cell(iso, key))
+}
+/// JSArrayBuffer::Detach
+pub fn array_buffer_detach(iso: Iso, b: Val, maybe_key: Option<Val>) needs { Rt } fails { JsThrow } {
+    let key = if has_detach_key(b) { b.f(JS_ARRAY_BUFFER_VIEWS_OR_DETACH_KEY).f(CELL_MAYBE_VALUE) } else { iso.undefined() }
+    let given = maybe_key ?? iso.undefined()
+    let mismatch = if key != iso.undefined() { maybe_key is .None || !strict_equals(given, key) } else { given != iso.undefined() }
+    if mismatch { return type_error<()>(iso, .ArrayBufferDetachKeyDoesntMatch, [])? }
+    if buffer_flag(b, BUFFER_IS_IMMUTABLE) { return type_error<()>(iso, .TypedArrayImmutableBufferErrorOperation, [intern(iso, "DetachArrayBuffer")])? }
+    if buffer_flag(b, BUFFER_WAS_DETACHED) || !buffer_flag(b, BUFFER_IS_DETACHABLE) { return }
+    detach_internal(iso, b)
+}
+/// JSArrayBuffer::DetachInternal
+fn detach_internal(iso: Iso, b: Val) needs { Rt } {
+    let store = b.u64_at(JS_ARRAY_BUFFER_BACKING_STORE)
+    if store != 0 {
+        detach_backing_store(iso, b, store)
+        if ld(store - 16) == 0 { free_backing_store(store) }
+    }
+    set_buffer_flag(b, BUFFER_WAS_DETACHED, true)
+    // V8 does the two steps below after updating the views, which a debugger could see. Nothing here can run between them.
+    b.set_u64(JS_ARRAY_BUFFER_BACKING_STORE, 0)
+    b.set_u64(JS_ARRAY_BUFFER_RAW_BYTE_LENGTH, 0)
+    if is_protector_intact(iso, R_ARRAY_BUFFER_DETACHING_PROTECTOR) && !try_detach_views(iso, b) { invalidate_protector(iso, R_ARRAY_BUFFER_DETACHING_PROTECTOR) }
+}
+/// JSArrayBuffer::TryDetachViews
+fn try_detach_views(iso: Iso, b: Val) -> bool needs { Rt } {
+    if has_detach_key(b) { return false }
+    let views = MaybeVal { bits: b.u64_at(JS_ARRAY_BUFFER_VIEWS_OR_DETACH_KEY) }
+    if views == MANY_VIEWS { return false }
+    if !views.is_weak() { return true }
+    let view = views.val()
+    if has_type(view, JS_TYPED_ARRAY_TYPE) {
+        mark_typed_array_detached(iso, view)
+        store_maybe_weak_field(iso, b, JS_ARRAY_BUFFER_VIEWS_OR_DETACH_KEY, NO_VIEW)
+        return true
+    }
+    // No need to track further if we failed to update the view.
+    store_maybe_weak_field(iso, b, JS_ARRAY_BUFFER_VIEWS_OR_DETACH_KEY, MANY_VIEWS)
+    false
+}
+/// JSTypedArray::MarkDetached
+fn mark_typed_array_detached(iso: Iso, a: Val) needs { Rt } {
+    let u = MapUpdater.new(iso, a.map())
+    let new = u.detach_typed_array()
+    migrate_to_map(iso, a, new)
+    a.set_u64(JS_TYPED_ARRAY_RAW_LENGTH, 0)
+    a.set_u64(JS_ARRAY_BUFFER_VIEW_RAW_BYTE_LENGTH, 0)
+}
+/// JSArrayBuffer::MakeImmutable
+pub fn array_buffer_make_immutable(iso: Iso, b: Val) needs { Rt } {
+    if buffer_flag(b, BUFFER_IS_IMMUTABLE) { return }
+    set_buffer_flag(b, BUFFER_IS_IMMUTABLE, true)
+    if is_protector_intact(iso, R_ARRAY_BUFFER_MUTABLE_PROTECTOR) { invalidate_protector(iso, R_ARRAY_BUFFER_MUTABLE_PROTECTOR) }
+}
+/// The end of ResizeHelper: gives a resizable or growable buffer another length. False if that is more than its maximum, or less than
+/// its length for a shared one; the caller throws InvalidArrayBufferResizeLength then.
+pub fn array_buffer_resize(iso: Iso, b: Val, length: u64) -> bool needs { Rt } {
+    check(buffer_flag(b, BUFFER_IS_RESIZABLE) && !buffer_flag(b, BUFFER_WAS_DETACHED), "only resizable buffers with memory are resized")
+    let shared = buffer_flag(b, BUFFER_IS_SHARED)
+    let store = b.u64_at(JS_ARRAY_BUFFER_BACKING_STORE)
+    let old = backing_store_length(store)
+    if length > b.u64_at(JS_ARRAY_BUFFER_RAW_MAX_BYTE_LENGTH) || (shared && length < old) { return false }
+    if length < old {
+        // Zero the memory, so that if the buffer is grown later its contents are zero already.
+        let _ = Sys.fill(store + length, 0, old - length)
+        // Typed arrays in optimized code may go out of bounds. Trigger deopts through the protector.
+        if is_protector_intact(iso, R_ARRAY_BUFFER_DETACHING_PROTECTOR) { invalidate_protector(iso, R_ARRAY_BUFFER_DETACHING_PROTECTOR) }
+    }
+    resize_backing_store(iso, store, length)
+    if !shared { b.set_u64(JS_ARRAY_BUFFER_RAW_BYTE_LENGTH, length) }
+    true
+}
+
+// ---- views
+
+/// Factory::NewJSArrayBufferView
+fn new_array_buffer_view(iso: Iso, m: Val, elements: Val, buffer: Val, offset: u64, bytes: u64) -> Val needs { Rt } {
+    let whole = buffer_byte_length(buffer)
+    if has_type(elements, BYTE_ARRAY_TYPE) && elements != iso.root(R_EMPTY_BYTE_ARRAY) {
+        check(offset == 0 && whole == 0 && bytes <= fa_len(elements), "the elements of a typed array on the heap")
+    } else if !is_rab_gsab_kind(map_elements_kind(m)) {
+        check(bytes <= whole && offset <= whole && offset + bytes <= whole, "a view is inside of its buffer")
+    }
+    let v = new_js_object_from_map(iso, m)
+    v.set_u64(JS_ARRAY_BUFFER_VIEW_CPP_HEAP_WRAPPABLE, 0)
+    if has_type(v, JS_TYPED_ARRAY_TYPE) {
+        v.set_u64(JS_TYPED_ARRAY_RAW_LENGTH, 0)
+        v.set_u64(JS_TYPED_ARRAY_EXTERNAL_POINTER, 0)
+        v.set_u64(JS_TYPED_ARRAY_BASE_POINTER, 0)
+    } else {
+        v.set_u64(JS_DATA_VIEW_DATA_POINTER, 0)
+    }
+    v.set_u64(JS_ARRAY_BUFFER_VIEW_BIT_FIELD, 0)
+    v.set_u64(JS_ARRAY_BUFFER_VIEW_RAW_BYTE_OFFSET, offset)
+    v.set_u64(JS_ARRAY_BUFFER_VIEW_RAW_BYTE_LENGTH, bytes)
+    store_field(iso, v, JS_OBJECT_ELEMENTS, elements)
+    store_field(iso, v, JS_ARRAY_BUFFER_VIEW_BUFFER, buffer)
+    attach_view(iso, buffer, v)
+    v
+}
+/// JSArrayBuffer::AttachView
+fn attach_view(iso: Iso, b: Val, v: Val) needs { Rt } {
+    if buffer_flag(b, BUFFER_IS_SHARED) || has_detach_key(b) { return }
+    let views = MaybeVal { bits: b.u64_at(JS_ARRAY_BUFFER_VIEWS_OR_DETACH_KEY) }
+    if views == MANY_VIEWS { return }
+    store_maybe_weak_field(iso, b, JS_ARRAY_BUFFER_VIEWS_OR_DETACH_KEY, if views.is_cleared() || views == NO_VIEW { v.weak() } else { MANY_VIEWS })
+}
+/// The context slot of the constructor of typed arrays of this kind of elements.
+pub fn typed_array_fun_slot(kind: u8) -> u64 { NC_UINT8_ARRAY_FUN + (non_rab_gsab_kind(kind) - UINT8_ELEMENTS).to_u64() }
+/// The context slot of the map of such typed arrays on resizable buffers.
+pub fn rab_gsab_typed_array_map_slot(kind: u8) -> u64 { NC_RAB_GSAB_UINT8_ARRAY_MAP + (non_rab_gsab_kind(kind) - UINT8_ELEMENTS).to_u64() }
+priv fn set_view_flags(v: Val, length_tracking: bool, rab: bool) needs { std.Unsafe } {
+    v.set_u32(JS_ARRAY_BUFFER_VIEW_BIT_FIELD, (if length_tracking { VIEW_IS_LENGTH_TRACKING } else { 0 }) | (if rab { VIEW_IS_BACKED_BY_RAB } else { 0 }))
+}
+/// Factory::NewJSTypedArray. `length` is None for one that follows the length of its buffer.
+pub fn new_typed_array(iso: Iso, kind: u8, buffer: Val, offset: u64, length: Option<u64>) -> Val needs { Rt } {
+    let native = native_context(iso)
+    let tracking = length is .None
+    let rab = buffer_flag(buffer, BUFFER_IS_RESIZABLE) && !buffer_flag(buffer, BUFFER_IS_SHARED)
+    let m = if rab || tracking { ctx_get(native, rab_gsab_typed_array_map_slot(kind)) } else { function_initial_map(ctx_get(native, typed_array_fun_slot(kind))) }
+    let shift = elements_kind_shift(kind)
+    let n = length ?? 0
+    check(n <= MAX_ARRAY_BUFFER_LENGTH >> shift && offset & ((1 << shift) - 1) == 0, "the length and alignment of a typed array")
+    let a = new_array_buffer_view(iso, m, iso.root(R_EMPTY_BYTE_ARRAY), buffer, offset, n << shift)
+    a.set_u64(JS_TYPED_ARRAY_RAW_LENGTH, n)
+    a.set_u64(JS_TYPED_ARRAY_EXTERNAL_POINTER, buffer.u64_at(JS_ARRAY_BUFFER_BACKING_STORE) + offset)
+    set_view_flags(a, tracking, rab)
+    a
+}
+/// Factory::NewJSTypedArrayWithData, without the data: zeros. Small ones have their elements on the heap. None if there is no memory.
+pub fn new_typed_array_of_length(iso: Iso, kind: u8, length: u64) -> Option<Val> needs { Rt } {
+    let shift = elements_kind_shift(kind)
+    if length > MAX_ARRAY_BUFFER_LENGTH >> shift { return .None }
+    let bytes = length << shift
+    if bytes > MAX_TYPED_ARRAY_IN_HEAP || bytes == 0 {
+        let b = new_array_buffer(iso, bytes, false)
+        return match b {
+            .Some(buffer) => .Some(new_typed_array(iso, kind, buffer, 0, .Some(length))),
+            .None => .None,
+        }
+    }
+    let m = function_initial_map(ctx_get(native_context(iso), typed_array_fun_slot(kind)))
+    let buffer = new_buffer_object(iso, false)
+    setup_array_buffer(iso, buffer, false, false, 0, 0, NO_VIEW)
+    let elements = new_byte_array(iso, bytes)
+    let _ = Sys.fill(elements.addr() + FIXED_ARRAY_BASE_SIZE, 0, bytes)
+    let a = new_array_buffer_view(iso, m, elements, buffer, 0, bytes)
+    a.set_u64(JS_TYPED_ARRAY_RAW_LENGTH, length)
+    // The data is at the sum of the two, and elements is a tagged pointer.
+    a.set_u64(JS_TYPED_ARRAY_EXTERNAL_POINTER, FIXED_ARRAY_BASE_SIZE - 1)
+    store_field(iso, a, JS_TYPED_ARRAY_BASE_POINTER, elements)
+    .Some(a)
+}
+/// JSTypedArray::is_on_heap
+pub fn typed_array_is_on_heap(a: Val) -> bool needs { std.Unsafe } { a.u64_at(JS_TYPED_ARRAY_BASE_POINTER) != 0 }
+/// JSTypedArray::GetBuffer: the buffer of a typed array, with the elements in it from now on.
+pub fn typed_array_get_buffer(iso: Iso, a: Val) -> Val needs { Rt } {
+    let b = view_buffer(a)
+    if !typed_array_is_on_heap(a) { return b }
+    let bytes = a.u64_at(JS_ARRAY_BUFFER_VIEW_RAW_BYTE_LENGTH)
+    let store = allocate_buffer_memory(iso, bytes, bytes)
+    if store == 0 { return fatal<Val>("out of memory: JSTypedArray::GetBuffer") }
+    copy_bytes(store, typed_data(a), bytes)
+    setup_array_buffer(iso, b, false, false, store, bytes, MaybeVal { bits: b.u64_at(JS_ARRAY_BUFFER_VIEWS_OR_DETACH_KEY) })
+    store_field(iso, a, JS_OBJECT_ELEMENTS, iso.root(R_EMPTY_BYTE_ARRAY))
+    a.set_u64(JS_TYPED_ARRAY_EXTERNAL_POINTER, store)
+    a.set_u64(JS_TYPED_ARRAY_BASE_POINTER, 0)
+    b
+}
+/// Factory::NewJSDataViewOrRabGsabDataView. `length` is None for one that follows the length of its buffer.
+pub fn new_data_view(iso: Iso, buffer: Val, offset: u64, length: Option<u64>) -> Val needs { Rt } {
+    let native = native_context(iso)
+    let tracking = length is .None
+    let rab = buffer_flag(buffer, BUFFER_IS_RESIZABLE) && !buffer_flag(buffer, BUFFER_IS_SHARED)
+    let m = if rab || tracking { ctx_get(native, NC_JS_RAB_GSAB_DATA_VIEW_MAP) } else { function_initial_map(ctx_get(native, NC_DATA_VIEW_FUN)) }
+    let v = new_array_buffer_view(iso, m, iso.empty_fixed_array(), buffer, offset, length ?? 0)
+    v.set_u64(JS_DATA_VIEW_DATA_POINTER, buffer.u64_at(JS_ARRAY_BUFFER_BACKING_STORE) + offset)
+    set_view_flags(v, tracking, rab)
+    v
+}

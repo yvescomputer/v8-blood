@@ -1,0 +1,96 @@
+/// Port of LLVM libc src/__support/math/expm1.h
+namespace v8.third_party.llvm_libc
+
+/// Parts of -2^-12 * log(2).
+priv const MLOG_2_EXP2_M12_HI: f64 = -0.00016922538588914904
+priv const MLOG_2_EXP2_M12_MID: f64 = 1.0256140314162804e-14
+priv const MLOG_2_EXP2_M12_MID_30: f64 = 1.0256140311365355e-14
+priv const MLOG_2_EXP2_M12_LO: f64 = 2.797449396191097e-24
+
+priv fn td_accurate(t: [f64], i: u64) -> Dyadic {
+    quick_add(dyadic(t[3 * i + 2]), quick_add(dyadic(t[3 * i + 1]), dyadic(t[3 * i])))
+}
+
+/// exp(x) - 1 in 128-bit arithmetic, for x close to k * 2^-12 * log(2).
+@cold
+priv fn expm1_accurate(x: f64, kd: f64, idx1: u64, idx2: u64) -> f64 {
+    let t1 = kd * MLOG_2_EXP2_M12_HI + x
+    let t2 = kd * MLOG_2_EXP2_M12_MID_30
+    let t3 = kd * MLOG_2_EXP2_M12_LO
+    let dx = quick_add(dyadic(t1), quick_add(dyadic(t2), dyadic(t3)))
+    let exp_mid = quick_mul(td_accurate(EXP2_MID1, idx1), td_accurate(EXP2_MID2, idx2))
+    let hi = kd.to_i32() >> 12
+    let exp_mid_m1 = quick_add(exp_mid, Dyadic { neg: true, exponent: -127 - hi, hi: SIGN_MASK, lo: 0 })
+    let p = dyadic_polyeval(dx, COEFFS_128)
+    dyadic_to_f64(mul_pow_2(dyadic_multiply_add(quick_mul(exp_mid, dx), p, exp_mid_m1), hi))
+}
+
+priv fn expm1_double_double(x: f64, kd: f64, exp_mid: DoubleDouble, hi_part: DoubleDouble) -> DoubleDouble {
+    let t1 = kd * MLOG_2_EXP2_M12_HI + x
+    let t2 = kd * MLOG_2_EXP2_M12_MID_30
+    let t3 = kd * MLOG_2_EXP2_M12_LO
+    let dx = exact_add(t1, t2)
+    dx.lo += t3
+    let p = dd_at(COEFFS_DD, 6)
+    let i: u64 = 6
+    while i > 0 {
+        i -= 1
+        p = dd_multiply_add(dx, p, dd_at(COEFFS_DD, i))
+    }
+    dd_multiply_add(quick_mult(exp_mid, dx), p, hi_part)
+}
+
+@cold
+priv fn expm1_exceptional(x: f64) -> f64 {
+    let bits = x.to_bits()
+    if (bits & ~SIGN_MASK) <= 0x3CA0_0000_0000_0000 { return x }
+    if x.is_nan() { return x }
+    if x < 0.0 { -1.0 } else { std.f64.INFINITY }
+}
+
+/// `x * 2^n`, if that is normal.
+@inline(always)
+priv fn add_exponent(x: f64, n: i32) -> f64 { f64.from_bits(x.to_bits().wrapping_add(n.to_i64().to_u64() << 52)) }
+
+pub fn expm1(x: f64) -> f64 {
+    let bits = x.to_bits()
+    // x < log(2^-54), x >= 709.78.. or |x| <= 2^-53
+    if bits >= 0xC042_B708_8723_20E2 || (bits <= 0xBCA0_0000_0000_0000 && bits >= 0x4086_2E42_FEFA_39F0) || bits <= 0x3CA0_0000_0000_0000 {
+        return expm1_exceptional(x)
+    }
+    let negative = (bits >> 63) != 0
+    // x = log(2) * (hi + idx1 / 2^6 + idx2 / 2^12) + dx
+    let tmp = x * 1.4426950408889634 + 3145728.0001220703
+    let k = (tmp.to_bits() >> 19).to_u32().to_i32()
+    let kd = k.to_f64()
+    let idx1 = ((k >> 6) & 0x3F).to_u64()
+    let idx2 = (k & 0x3F).to_u64()
+    let hi = k >> 12
+    let exp_mid = quick_mult(
+        DoubleDouble { lo: EXP2_MID1[3 * idx1 + 1], hi: EXP2_MID1[3 * idx1 + 2] }, DoubleDouble { lo: EXP2_MID2[3 * idx2 + 1], hi: EXP2_MID2[3 * idx2 + 2] })
+    let one_exp = if hi < EXP_BIAS { EXP_BIAS - hi } else { 1 }
+    let one_scaled = f64.from_bits(SIGN_MASK | (one_exp.to_u64() << 52))
+    // 2^(mid1 + mid2) - 2^-hi
+    let hi_part = if negative { exact_add(one_scaled, exp_mid.hi) } else { exact_add(exp_mid.hi, one_scaled) }
+    hi_part.lo += exp_mid.lo
+    let lo_h = kd * MLOG_2_EXP2_M12_HI + x
+    let dx = kd * MLOG_2_EXP2_M12_MID + lo_h
+    let mid_lo = dx * exp_mid.hi
+    // (exp(dx) - 1) / dx
+    let dx2 = dx * dx
+    let c0 = dx * 0.5 + 1.0
+    let c1 = dx * 0.041666666666666664 + 0.16666666666666666
+    let p = dx2 * c1 + c0
+    let lo = p * mid_lo + hi_part.lo
+    let err: u64 = if negative { (-hi).to_u64() << 52 } else { 0 }
+    let err_d = f64.from_bits(0x3C08_0000_0000_0000 + err)
+    let upper = hi_part.hi + (lo + err_d)
+    let lower = hi_part.hi + (lo - err_d)
+    if upper == lower { return add_exponent(upper, hi) }
+    let r = expm1_double_double(x, kd, exp_mid, hi_part)
+    let err_dd = f64.from_bits(0x39C0_0000_0000_0000 + err)
+    let upper_dd = r.hi + (r.lo + err_dd)
+    let lower_dd = r.hi + (r.lo - err_dd)
+    if upper_dd == lower_dd { return add_exponent(upper_dd, hi) }
+    expm1_accurate(x, kd, idx1, idx2)
+}

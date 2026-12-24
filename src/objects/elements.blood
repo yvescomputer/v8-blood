@@ -1,0 +1,558 @@
+/// Elements: what is stored at the array indices of an object, for every elements kind.
+/// An entry says where an element is: an index into the backing store, or an entry of the dictionary; for arguments objects
+/// the mapped parameters come first, for string wrappers the characters.
+/// Port of V8 src/objects/elements.cc and the elements functions of src/objects/js-objects.cc
+namespace v8
+
+pub const FIXED_ARRAY_MAX_LENGTH: u64 = 128 * 1024 * 1024
+/// JSArray::kMaxFastArrayLength
+const FAST_ARRAY_MAX_LENGTH: u64 = 32 * 1024 * 1024
+const COPY_TO_END: u64 = 0xffff_ffff
+const MIN_ADDED_ELEMENTS_CAPACITY: u64 = 16
+const MAX_GAP: u64 = 1024
+const MAX_UNCHECKED_FAST_ELEMENTS: u64 = 5000
+const MAX_UNCHECKED_OLD_FAST_ELEMENTS: u64 = 500
+const PREFER_FAST_ELEMENTS_SIZE_FACTOR: u64 = 3
+const NUMBER_DICTIONARY_ENTRY_SIZE: u64 = 3
+/// JSArray::kPreallocatedArrayElements
+pub const PREALLOCATED_ARRAY_ELEMENTS: u64 = 4
+
+/// Details of an ordinary element
+pub const ELEMENT_DETAILS: Details = Details { bits: 0 }
+
+// ---- arrays' length
+
+/// The length of a JSArray.
+@inline(always)
+pub fn js_array_len(a: Val) -> u64 needs { std.Unsafe } { let l = a.f(JS_ARRAY_LENGTH); if l.is_smi() { l.usmi() } else { l.f64_at(HEAP_NUMBER_VALUE).to_u64() } }
+pub fn set_js_array_len(iso: Iso, a: Val, n: u64) needs { Rt } { store_field(iso, a, JS_ARRAY_LENGTH, number_from_u64(iso, n)) }
+
+// ---- the parts of arguments objects and string wrappers
+
+fn sloppy_mapped_len(store: Val) -> u64 needs { std.Unsafe } { fa_len(store) }
+fn sloppy_mapped(store: Val, i: u64) -> Val needs { std.Unsafe } { store.f(SLOPPY_ARGUMENTS_ELEMENTS_SIZE + i * 8) }
+fn sloppy_set_mapped(iso: Iso, store: Val, i: u64, v: Val) needs { Rt } { store_field(iso, store, SLOPPY_ARGUMENTS_ELEMENTS_SIZE + i * 8, v) }
+pub fn sloppy_arguments(store: Val) -> Val needs { std.Unsafe } { store.f(SLOPPY_ARGUMENTS_ELEMENTS_ARGUMENTS) }
+fn sloppy_set_arguments(iso: Iso, store: Val, a: Val) needs { Rt } { store_field(iso, store, SLOPPY_ARGUMENTS_ELEMENTS_ARGUMENTS, a) }
+fn sloppy_context(store: Val) -> Val needs { std.Unsafe } { store.f(SLOPPY_ARGUMENTS_ELEMENTS_CONTEXT) }
+/// Factory::NewSloppyArgumentsElements; the mapped entries are holes.
+pub fn new_sloppy_arguments_elements(iso: Iso, len: u64, context: Val, arguments: Val) -> Val needs { Rt } {
+    let r = allocate_raw(iso, SLOPPY_ARGUMENTS_ELEMENTS_SIZE + len * 8)
+    store_init(r, 0, iso.root(R_SLOPPY_ARGUMENTS_ELEMENTS_MAP))
+    r.set_u64(FIXED_ARRAY_BASE_LENGTH, len)
+    store_init(r, SLOPPY_ARGUMENTS_ELEMENTS_CONTEXT, context)
+    store_init(r, SLOPPY_ARGUMENTS_ELEMENTS_ARGUMENTS, arguments)
+    fill_words(r.addr() + SLOPPY_ARGUMENTS_ELEMENTS_SIZE, iso.the_hole().bits, len)
+    r
+}
+fn new_aliased_arguments_entry(iso: Iso, slot: Val) -> Val needs { Rt } {
+    let r = new_struct(iso, R_ALIASED_ARGUMENTS_ENTRY_MAP, ALIASED_ARGUMENTS_ENTRY_SIZE)
+    store_init(r, ALIASED_ARGUMENTS_ENTRY_ALIASED_CONTEXT_SLOT, slot)
+    r
+}
+fn is_aliased_entry(v: Val) -> bool needs { std.Unsafe } { has_type(v, ALIASED_ARGUMENTS_ENTRY_TYPE) }
+fn wrapped_string(o: Val) -> Val needs { std.Unsafe } { o.f(JS_PRIMITIVE_WRAPPER_VALUE) }
+/// How many entries come before those of the backing store.
+fn entry_base(o: Val, kind: u8) -> u64 needs { std.Unsafe } {
+    if is_sloppy_arguments_kind(kind) { sloppy_mapped_len(js_elements(o)) } else if is_string_wrapper_kind(kind) { str_len(wrapped_string(o)) } else { 0 }
+}
+/// The array or dictionary behind the entries from entry_base on.
+fn backing_store(o: Val, kind: u8) -> Val needs { std.Unsafe } { if is_sloppy_arguments_kind(kind) { sloppy_arguments(js_elements(o)) } else { js_elements(o) } }
+fn set_backing_store(iso: Iso, o: Val, kind: u8, s: Val) needs { Rt } { if is_sloppy_arguments_kind(kind) { sloppy_set_arguments(iso, js_elements(o), s) } else { set_elements(iso, o, s) } }
+/// Whether the elements of the kind that are not special are in a dictionary.
+pub fn is_slow_kind(k: u8) -> bool { k == DICTIONARY_ELEMENTS || k == SLOW_SLOPPY_ARGUMENTS_ELEMENTS || k == SLOW_STRING_WRAPPER_ELEMENTS }
+
+// ---- single elements
+
+fn store_has(iso: Iso, s: Val, i: u64) -> bool needs { std.Unsafe } { if instance_type(s) == FIXED_DOUBLE_ARRAY_TYPE { !fda_is_hole(s, i) } else { fa_get(s, i) != iso.the_hole() } }
+/// ElementsAccessor::GetEntryForIndex, or NOT_FOUND
+pub fn element_entry(iso: Iso, o: Val, index: u64) -> u64 needs { Rt } {
+    let kind = js_elements_kind(o)
+    if kind <= HOLEY_FROZEN_ELEMENTS {
+        let s = js_elements(o)
+        let n = if is_js_array(o) { js_array_len(o) } else { fa_len(s) }
+        return if index < n && (!is_holey_kind(kind) || store_has(iso, s, index)) { index } else { NOT_FOUND }
+    }
+    if is_typed_array_or_rab_gsab_kind(kind) { return if index < typed_length(o) { index } else { NOT_FOUND } }
+    if kind == NO_ELEMENTS { return NOT_FOUND }
+    let base = entry_base(o, kind)
+    if is_string_wrapper_kind(kind) { if index < base { return index } } else if is_sloppy_arguments_kind(kind) && index < base && sloppy_mapped(js_elements(o), index) != iso.the_hole() { return index }
+    let s = backing_store(o, kind)
+    if is_slow_kind(kind) {
+        if index > 0xffff_fffe { return NOT_FOUND }
+        let e = num_find(iso, s, index.to_u32())
+        return if e == NOT_FOUND { e } else { e + base }
+    }
+    if index < fa_len(s) && store_has(iso, s, index) { index + base } else { NOT_FOUND }
+}
+/// ElementsAccessor::GetDetails
+pub fn element_details(o: Val, e: u64) -> Details needs { std.Unsafe } {
+    let kind = js_elements_kind(o)
+    if kind <= PACKED_NONEXTENSIBLE_ELEMENTS + 1 { return ELEMENT_DETAILS }
+    if is_sealed_kind(kind) { return dictionary_details(KIND_DATA, SEALED, MUTABLE) }
+    if is_frozen_kind(kind) { return dictionary_details(KIND_DATA, FROZEN, MUTABLE) }
+    if is_typed_array_or_rab_gsab_kind(kind) { return if buffer_flag(view_buffer(o), BUFFER_IS_IMMUTABLE) { dictionary_details(KIND_DATA, FROZEN, MUTABLE) } else { ELEMENT_DETAILS } }
+    let base = entry_base(o, kind)
+    if e < base { return if is_string_wrapper_kind(kind) { dictionary_details(KIND_DATA, FROZEN, MUTABLE) } else { ELEMENT_DETAILS } }
+    if is_slow_kind(kind) { num_details(backing_store(o, kind), e - base) } else { ELEMENT_DETAILS }
+}
+/// FixedDoubleArray::get
+pub fn fda_get_value(iso: Iso, a: Val, i: u64) -> Val needs { Rt } {
+    let bits = fda_bits(a, i)
+    if bits == HOLE_NAN_BITS { iso.the_hole() } else if bits == UNDEFINED_NAN_BITS { iso.undefined() } else { new_number(iso, std.f64.from_bits(bits)) }
+}
+/// FastDoubleElementsAccessor::SetImpl
+pub fn fda_set_value(iso: Iso, a: Val, i: u64, v: Val) needs { Rt } {
+    if v == iso.undefined() { fda_set_bits(a, i, UNDEFINED_NAN_BITS) } else if v == iso.the_hole() { fda_set_bits(a, i, HOLE_NAN_BITS) } else { fda_set(a, i, number_value(v)) }
+}
+fn store_get(iso: Iso, s: Val, i: u64) -> Val needs { Rt } { if instance_type(s) == FIXED_DOUBLE_ARRAY_TYPE { fda_get_value(iso, s, i) } else { fa_get(s, i) } }
+/// ElementsAccessor::Get. An accessor element gives its AccessorPair.
+pub fn element_get(iso: Iso, o: Val, e: u64) -> Val needs { Rt } {
+    let kind = js_elements_kind(o)
+    if kind <= HOLEY_FROZEN_ELEMENTS { return if is_double_kind(kind) { fda_get_value(iso, js_elements(o), e) } else { fa_get(js_elements(o), e) } }
+    if is_typed_array_or_rab_gsab_kind(kind) { return typed_get(iso, o, e) }
+    let base = entry_base(o, kind)
+    if e < base {
+        if is_string_wrapper_kind(kind) { return single_character_string(iso, char_at(flatten(iso, wrapped_string(o)), e)) }
+        return ctx_get(sloppy_context(js_elements(o)), sloppy_mapped(js_elements(o), e).usmi())
+    }
+    let s = backing_store(o, kind)
+    let v = if is_slow_kind(kind) { num_value(s, e - base) } else { fa_get(s, e - base) }
+    if is_aliased_entry(v) { ctx_get(sloppy_context(js_elements(o)), v.f(ALIASED_ARGUMENTS_ENTRY_ALIASED_CONTEXT_SLOT).usmi()) } else { v }
+}
+/// ElementsAccessor::Set. The object's elements are writable, and its kind can hold the value.
+pub fn element_set(iso: Iso, o: Val, e: u64, v: Val) needs { Rt } {
+    let kind = js_elements_kind(o)
+    if kind <= HOLEY_FROZEN_ELEMENTS { return if is_double_kind(kind) { fda_set_value(iso, js_elements(o), e, v) } else { fa_set(iso, js_elements(o), e, v) } }
+    if is_typed_array_or_rab_gsab_kind(kind) { return typed_set(o, e, v) }
+    let base = entry_base(o, kind)
+    if e < base {
+        if is_string_wrapper_kind(kind) { return }
+        return ctx_set(iso, sloppy_context(js_elements(o)), sloppy_mapped(js_elements(o), e).usmi(), v)
+    }
+    let s = backing_store(o, kind)
+    let old = if is_slow_kind(kind) { num_value(s, e - base) } else { fa_get(s, e - base) }
+    if is_aliased_entry(old) { return ctx_set(iso, sloppy_context(js_elements(o)), old.f(ALIASED_ARGUMENTS_ENTRY_ALIASED_CONTEXT_SLOT).usmi(), v) }
+    if is_slow_kind(kind) { num_set_value(iso, s, e - base, v) } else { fa_set(iso, s, e - base, v) }
+}
+
+// ---- capacities and when to use a dictionary
+
+/// JSObject::NewElementsCapacity
+pub fn new_elements_capacity(old: u64) -> u64 {
+    let n = old + old / 2 + MIN_ADDED_ELEMENTS_CAPACITY
+    if n > FIXED_ARRAY_MAX_LENGTH && old + MIN_ADDED_ELEMENTS_CAPACITY <= FIXED_ARRAY_MAX_LENGTH { FIXED_ARRAY_MAX_LENGTH } else { n }
+}
+fn holey_usage(iso: Iso, o: Val, s: Val) -> u64 needs { std.Unsafe } {
+    let limit = if is_js_array(o) { js_array_len(o) } else { fa_len(s) }
+    let n: u64 = 0
+    for i in 0..limit { if store_has(iso, s, i) { n += 1 } }
+    n
+}
+/// JSObject::GetFastElementsUsage
+pub fn fast_elements_usage(iso: Iso, o: Val) -> u64 needs { std.Unsafe } {
+    let kind = js_elements_kind(o)
+    let s = backing_store(o, kind)
+    if fa_len(s) == 0 { return 0 }
+    if is_holey_kind(kind) || kind > HOLEY_FROZEN_ELEMENTS { holey_usage(iso, o, s) } else if is_js_array(o) { js_array_len(o) } else { fa_len(s) }
+}
+fn dictionary_is_smaller(used: u64, capacity: u64) -> bool { PREFER_FAST_ELEMENTS_SIZE_FACTOR * compute_hash_capacity(used) * NUMBER_DICTIONARY_ENTRY_SIZE <= capacity }
+/// ShouldConvertToSlowElements: the new capacity, or None if the elements go into a dictionary.
+fn new_capacity_unless_slow(iso: Iso, o: Val, capacity: u64, index: u64) -> Option<u64> needs { std.Unsafe } {
+    if index < capacity { return .Some(capacity) }
+    if index - capacity >= MAX_GAP { return .None }
+    let n = new_elements_capacity(index + 1)
+    if n <= MAX_UNCHECKED_OLD_FAST_ELEMENTS || (n <= MAX_UNCHECKED_FAST_ELEMENTS && !is_marked(iso, o)) { return .Some(n) }
+    if dictionary_is_smaller(fast_elements_usage(iso, o), n) { .None } else { .Some(n) }
+}
+/// ShouldConvertToFastElements: the new capacity, or None if the elements stay in the dictionary.
+fn new_capacity_if_fast(o: Val, d: Val, index: u64) -> Option<u64> needs { std.Unsafe } {
+    if num_requires_slow(d) || index >= 0x7fff_ffff { return .None }
+    let n: u64 = 0
+    if is_js_array(o) {
+        if !o.f(JS_ARRAY_LENGTH).is_smi() { return .None }
+        n = js_array_len(o)
+    } else if has_type(o, JS_ARGUMENTS_OBJECT_TYPE) { return .None } else { n = num_max_key(d) + 1 }
+    n = std.num.max(index + 1, n)
+    if 2 * hash_table_capacity(d) * NUMBER_DICTIONARY_ENTRY_SIZE >= n { .Some(n) } else { .None }
+}
+/// Object::OptimalElementsKind
+pub fn optimal_elements_kind(iso: Iso, v: Val) -> u8 needs { std.Unsafe } {
+    if v.is_smi() { PACKED_SMI_ELEMENTS } else if is_heap_number(v) { PACKED_DOUBLE_ELEMENTS } else if v == iso.undefined() { HOLEY_DOUBLE_ELEMENTS } else { PACKED_ELEMENTS }
+}
+/// BestFittingFastElementsKind
+fn best_fitting_fast_kind(iso: Iso, o: Val) -> u8 needs { std.Unsafe } {
+    let kind = js_elements_kind(o)
+    if !can_have_transitionable_elements(instance_type(o)) { return HOLEY_ELEMENTS }
+    if is_sloppy_arguments_kind(kind) { return FAST_SLOPPY_ARGUMENTS_ELEMENTS }
+    if is_string_wrapper_kind(kind) { return FAST_STRING_WRAPPER_ELEMENTS }
+    let d = js_elements(o)
+    let r = HOLEY_SMI_ELEMENTS
+    for e in 0..hash_table_capacity(d) {
+        if !is_number_key(iso, num_key(d, e)) { continue }
+        let v = num_value(d, e)
+        if v.is_smi() { continue }
+        if !is_heap_number(v) { return HOLEY_ELEMENTS }
+        r = HOLEY_DOUBLE_ELEMENTS
+    }
+    r
+}
+fn is_number_key(iso: Iso, k: Val) -> bool needs { std.Unsafe } { k != iso.undefined() && k != iso.the_hole() }
+
+// ---- copying between backing stores
+
+/// The CopyElementsImpl functions. The rest of `to` becomes holes if `n0` is COPY_TO_END.
+pub fn copy_elements(iso: Iso, from: Val, from_kind: u8, from_start: u64, to: Val, to_start: u64, n0: u64) needs { Rt } {
+    let to_double = instance_type(to) == FIXED_DOUBLE_ARRAY_TYPE
+    let slow = is_slow_kind(from_kind)
+    let n = n0
+    if n0 == COPY_TO_END {
+        n = std.num.min(if slow { num_max_key(from) + 1 - from_start } else { fa_len(from) - from_start }, fa_len(to) - to_start)
+        if to_double { fda_fill_holes(to, to_start + n, fa_len(to)) } else { fa_fill_holes(iso, to, to_start + n, fa_len(to)) }
+    }
+    if n == 0 { return }
+    if slow {
+        n = std.num.min(n, fa_len(to) - to_start)
+        for i in 0..n {
+            let e = num_find(iso, from, (from_start + i).to_u32())
+            let v = if e == NOT_FOUND { iso.the_hole() } else { num_value(from, e) }
+            if to_double { fda_set_value(iso, to, to_start + i, v) } else { fa_set(iso, to, to_start + i, v) }
+        }
+        return
+    }
+    let from_double = instance_type(from) == FIXED_DOUBLE_ARRAY_TYPE
+    if from_double && to_double {
+        move_words(to.addr() + FIXED_ARRAY_BASE_SIZE + to_start * 8, from.addr() + FIXED_ARRAY_BASE_SIZE + from_start * 8, n)
+    } else if from_double {
+        for i in 0..n { fa_set(iso, to, to_start + i, fda_get_value(iso, from, from_start + i)) }
+    } else if to_double {
+        for i in 0..n { fda_set_value(iso, to, to_start + i, fa_get(from, from_start + i)) }
+    } else { fa_copy(iso, to, to_start, from, from_start, n) }
+}
+/// ElementsAccessorBase::ConvertElementsWithCapacity
+fn convert_elements(iso: Iso, old: Val, from_kind: u8, to_double: bool, capacity: u64, src: u64, dst: u64) -> Val needs { Rt } fails { JsThrow } {
+    if capacity > FIXED_ARRAY_MAX_LENGTH { throw_range_error(iso, .InvalidArrayLength, [])? }
+    let new = if to_double { new_fixed_double_array_with_holes(iso, capacity) } else { new_fixed_array_with_holes(iso, capacity) }
+    copy_elements(iso, old, from_kind, src, new, dst, COPY_TO_END)
+    new
+}
+/// JSObject::SetMapAndElements
+pub fn set_map_and_elements(iso: Iso, o: Val, m: Val, e: Val) needs { Rt } {
+    migrate_to_map(iso, o, m)
+    set_elements(iso, o, e)
+}
+/// ElementsAccessor::GrowCapacityAndConvert to fast elements of the kind `to0`
+pub fn grow_and_convert(iso: Iso, o: Val, to0: u8, capacity: u64) needs { Rt } fails { JsThrow } {
+    let from_kind = js_elements_kind(o)
+    if is_smi_or_object_kind(from_kind) || from_kind == FAST_STRING_WRAPPER_ELEMENTS { update_no_elements_protector(iso, o) }
+    let old = backing_store(o, from_kind)
+    let new = convert_elements(iso, old, from_kind, is_double_kind(to0), capacity, 0, 0)?
+    if to0 == FAST_SLOPPY_ARGUMENTS_ELEMENTS {
+        migrate_to_map(iso, o, map_transition_elements_to(iso, o.map(), to0))
+        return sloppy_set_arguments(iso, js_elements(o), new)
+    }
+    let to = if is_holey_kind(from_kind) { holey_kind(to0) } else { to0 }
+    set_map_and_elements(iso, o, map_transition_elements_to(iso, o.map(), to), new)
+}
+/// JSObject::TransitionElementsKind
+pub fn transition_elements_kind(iso: Iso, o: Val, to0: u8) needs { Rt } {
+    let from = js_elements_kind(o)
+    let to = if is_holey_kind(from) { holey_kind(to0) } else { to0 }
+    if from == to { return }
+    if js_elements(o) == iso.empty_fixed_array() || is_double_kind(from) == is_double_kind(to) { return migrate_to_map(iso, o, map_transition_elements_to(iso, o.map(), to)) }
+    // The capacity stays the same, so this cannot fail.
+    match try grow_and_convert(iso, o, to, fa_len(js_elements(o))) { .Ok(_) => (), .Err(_) => fatal<()>("invalid size when transitioning elements kind") }
+}
+/// JSObject::MakeElementsWritable, EnsureWritableFastElements
+pub fn ensure_writable_elements(iso: Iso, o: Val) needs { Rt } {
+    let e = js_elements(o)
+    if is_cow_array(iso, e) { set_elements(iso, o, copy_fixed_array_with_map(iso, e, iso.root(R_FIXED_ARRAY_MAP))) }
+}
+
+// ---- dictionaries
+
+/// JSObject::RequireSlowElements
+pub fn require_slow_elements(iso: Iso, o: Val, d: Val) needs { Rt } {
+    if num_requires_slow(d) { return }
+    num_set_requires_slow(d)
+    if map_is_prototype(o.map()) { invalidate_prototype_chains(iso, o.map()) }
+}
+/// FastElementsAccessor::NormalizeImpl
+fn elements_to_dictionary(iso: Iso, o: Val) -> Val needs { Rt } {
+    let kind = js_elements_kind(o)
+    if is_smi_or_object_kind(kind) || kind == FAST_STRING_WRAPPER_ELEMENTS || kind == FAST_SLOPPY_ARGUMENTS_ELEMENTS { update_no_elements_protector(iso, o) }
+    let s = backing_store(o, kind)
+    let used = fast_elements_usage(iso, o)
+    let d = new_number_dictionary(iso, used)
+    // V8 forgets here that sealed elements are not configurable: Object.defineProperty(sealed, 0, {writable: false}) makes the others
+    // configurable again, against the specification.
+    let attributes = if is_frozen_kind(kind) { FROZEN } else if is_sealed_kind(kind) { SEALED } else { NONE }
+    let details = dictionary_details(KIND_DATA, attributes, MUTABLE)
+    let done: u64 = 0
+    let i: u64 = 0
+    let last: u64 = 0
+    while done < used {
+        if store_has(iso, s, i) {
+            d = num_add(iso, d, i.to_u32(), store_get(iso, s, i), details)
+            last = i
+            done += 1
+        }
+        i += 1
+    }
+    if last > 0 { num_update_max_key(iso, d, last.to_u32(), o) }
+    if attributes != NONE { require_slow_elements(iso, o, d) }
+    d
+}
+/// JSObject::NormalizeElements. Gives the dictionary.
+pub fn normalize_elements(iso: Iso, o: Val) -> Val needs { Rt } {
+    let kind = js_elements_kind(o)
+    let s = backing_store(o, kind)
+    if instance_type(s) == NUMBER_DICTIONARY_TYPE { return s }
+    let d = elements_to_dictionary(iso, o)
+    let to = if is_sloppy_arguments_kind(kind) { SLOW_SLOPPY_ARGUMENTS_ELEMENTS } else if kind == FAST_STRING_WRAPPER_ELEMENTS { SLOW_STRING_WRAPPER_ELEMENTS } else { DICTIONARY_ELEMENTS }
+    migrate_to_map(iso, o, map_transition_elements_to(iso, o.map(), to))
+    set_backing_store(iso, o, to, d)
+    d
+}
+
+// ---- adding, deleting and reconfiguring
+
+/// The AddImpl functions, for elements that will have the kind `to`
+fn element_add(iso: Iso, o: Val, to: u8, index: u64, v: Val, attributes: u32, capacity: u64) needs { Rt } fails { JsThrow } {
+    if is_slow_kind(to) {
+        let d = normalize_elements(iso, o)
+        let kind = js_elements_kind(o)
+        let r = num_add(iso, d, index.to_u32(), v, dictionary_details(KIND_DATA, attributes, MUTABLE))
+        if r != d { set_backing_store(iso, o, kind, r) }
+        if !is_sloppy_arguments_kind(kind) { num_update_max_key(iso, r, index.to_u32(), o) }
+        if attributes != NONE { require_slow_elements(iso, o, r) }
+        return
+    }
+    let from = js_elements_kind(o)
+    if to == FAST_SLOPPY_ARGUMENTS_ELEMENTS || to == FAST_STRING_WRAPPER_ELEMENTS {
+        if from != to || fa_len(backing_store(o, from)) != capacity { grow_and_convert(iso, o, to, capacity)? }
+        if to == FAST_STRING_WRAPPER_ELEMENTS { ensure_writable_elements(iso, o) }
+        return fa_set(iso, backing_store(o, to), index, v)
+    }
+    if is_dictionary_kind(from) || is_double_kind(from) != is_double_kind(to) || fa_len(js_elements(o)) != capacity {
+        grow_and_convert(iso, o, to, capacity)?
+    } else {
+        if is_fast_kind(from) && from != to { transition_elements_kind(iso, o, to) }
+        if is_smi_or_object_kind(from) { ensure_writable_elements(iso, o) }
+    }
+    if is_double_kind(to) { fda_set_value(iso, js_elements(o), index, v) } else { fa_set(iso, js_elements(o), index, v) }
+}
+/// JSObject::AddDataElement
+pub fn add_data_element(iso: Iso, o: Val, index: u64, v: Val, attributes: u32) needs { Rt } fails { JsThrow } {
+    let array = is_js_array(o)
+    let old_len = if array { js_array_len(o) } else { 0 }
+    let kind = js_elements_kind(o)
+    let s = backing_store(o, kind)
+    let slow = if is_sloppy_arguments_kind(kind) { SLOW_SLOPPY_ARGUMENTS_ELEMENTS } else if is_string_wrapper_kind(kind) { SLOW_STRING_WRAPPER_ELEMENTS } else { DICTIONARY_ELEMENTS }
+    let capacity: u64 = 0
+    if attributes != NONE { kind = slow } else if instance_type(s) == NUMBER_DICTIONARY_TYPE {
+        kind = if new_capacity_if_fast(o, s, index) is .Some(n) {
+            capacity = n
+            best_fitting_fast_kind(iso, o)
+        } else { slow }
+    } else if new_capacity_unless_slow(iso, o, fa_len(s), index) is .Some(n) { capacity = n } else { kind = slow }
+    let to = optimal_elements_kind(iso, v)
+    if is_holey_kind(kind) || !array || index > old_len {
+        to = holey_kind(to)
+        kind = holey_kind(kind)
+    }
+    to = more_general_kind(kind, to)
+    element_add(iso, o, to, index, v, attributes, capacity)?
+    if array && index >= old_len { set_js_array_len(iso, o, index + 1) }
+}
+/// FastElementsAccessor::DeleteAtEnd
+fn delete_at_end(iso: Iso, o: Val, s: Val, entry: u64) needs { Rt } {
+    let n = entry
+    while n > 0 && !store_has(iso, s, n - 1) { n -= 1 }
+    if n == 0 { set_backing_store(iso, o, js_elements_kind(o), iso.empty_fixed_array()) } else { right_trim_array(iso, s, n, fa_len(s)) }
+}
+/// FastElementsAccessor::DeleteImpl and DeleteCommon
+fn delete_fast(iso: Iso, o: Val, entry: u64) needs { Rt } {
+    let kind = js_elements_kind(o)
+    if is_fast_packed_kind(kind) || kind == PACKED_NONEXTENSIBLE_ELEMENTS { transition_elements_kind(iso, o, holey_kind(kind)) }
+    if !is_double_kind(kind) { ensure_writable_elements(iso, o) }
+    let s = js_elements(o)
+    let array = is_js_array(o)
+    let capacity = fa_len(s)
+    if !array && entry == capacity - 1 { return delete_at_end(iso, o, s, entry) }
+    if is_double_kind(kind) { fda_set_bits(s, entry, HOLE_NAN_BITS) } else { fa_set(iso, s, entry, iso.the_hole()) }
+    // If the backing store has not been normalized yet, look for sparseness: only for large ones, and not on every deletion.
+    if capacity < 64 { return }
+    let length = if array { js_array_len(o) } else { capacity }
+    let counter = iso.g(ISO_ELEMENTS_DELETION_COUNTER)
+    if counter < length / 16 { return iso.s(ISO_ELEMENTS_DELETION_COUNTER, counter + 1) }
+    iso.s(ISO_ELEMENTS_DELETION_COUNTER, 0)
+    if !array {
+        let i = entry + 1
+        while i < length && !store_has(iso, s, i) { i += 1 }
+        if i == length { return delete_at_end(iso, o, s, entry) }
+    }
+    let used: u64 = 0
+    for i in 0..capacity {
+        if !store_has(iso, s, i) { continue }
+        used += 1
+        // Bail out if a number dictionary wouldn't be able to save much space.
+        if PREFER_FAST_ELEMENTS_SIZE_FACTOR * compute_hash_capacity(used) * NUMBER_DICTIONARY_ENTRY_SIZE > capacity { return }
+    }
+    let _ = normalize_elements(iso, o)
+}
+/// ElementsAccessor::Delete
+pub fn element_delete(iso: Iso, o: Val, e: u64) needs { Rt } {
+    let kind = js_elements_kind(o)
+    if is_typed_array_or_rab_gsab_kind(kind) { return }
+    check(!is_sealed_kind(kind) && !is_frozen_kind(kind), "deleting an element that cannot be deleted")
+    if is_sloppy_arguments_kind(kind) {
+        let store = js_elements(o)
+        let base = sloppy_mapped_len(store)
+        if kind == FAST_SLOPPY_ARGUMENTS_ELEMENTS { let _ = normalize_elements(iso, o) }
+        if e < base { return sloppy_set_mapped(iso, store, e, iso.the_hole()) }
+        let d = sloppy_arguments(store)
+        let entry = if kind == FAST_SLOPPY_ARGUMENTS_ELEMENTS { num_find(iso, d, (e - base).to_u32()) } else { e - base }
+        return sloppy_set_arguments(iso, store, num_delete(iso, d, entry))
+    }
+    let base = entry_base(o, kind)
+    if e < base { return }
+    if is_slow_kind(kind) { set_elements(iso, o, num_delete(iso, js_elements(o), e - base)) } else { delete_fast(iso, o, e - base) }
+}
+/// DictionaryElementsAccessor::ReconfigureImpl
+fn reconfigure_in_dictionary(iso: Iso, o: Val, d: Val, e: u64, v: Val, attributes: u32) needs { Rt } {
+    if attributes != NONE { require_slow_elements(iso, o, d) }
+    num_set_value(iso, d, e, v)
+    num_set_details(d, e, dictionary_details(KIND_DATA, attributes, MUTABLE).with_index(num_details(d, e).dictionary_index()))
+}
+/// ElementsAccessor::Reconfigure
+pub fn element_reconfigure(iso: Iso, o: Val, e: u64, v: Val, attributes: u32) needs { Rt } {
+    let kind = js_elements_kind(o)
+    check(!is_typed_array_or_rab_gsab_kind(kind), "typed array elements are not reconfigured")
+    let base = entry_base(o, kind)
+    if is_sloppy_arguments_kind(kind) {
+        let store = js_elements(o)
+        let d = normalize_elements(iso, o)
+        if e >= base { return reconfigure_in_dictionary(iso, o, d, if kind == FAST_SLOPPY_ARGUMENTS_ELEMENTS { num_find(iso, d, (e - base).to_u32()) } else { e - base }, v, attributes) }
+        let slot = sloppy_mapped(store, e)
+        ctx_set(iso, sloppy_context(store), slot.usmi(), v)
+        // Redefining attributes of an aliased element destroys fast aliasing. For elements that are still writable we re-establish slow aliasing.
+        sloppy_set_mapped(iso, store, e, iso.the_hole())
+        let stored = if attributes & READ_ONLY == 0 { new_aliased_arguments_entry(iso, slot) } else { v }
+        let r = num_add(iso, d, e.to_u32(), stored, dictionary_details(KIND_DATA, attributes, MUTABLE))
+        require_slow_elements(iso, o, r)
+        return sloppy_set_arguments(iso, store, r)
+    }
+    if e < base { return }
+    if is_slow_kind(kind) { return reconfigure_in_dictionary(iso, o, js_elements(o), e - base, v, attributes) }
+    let d = normalize_elements(iso, o)
+    reconfigure_in_dictionary(iso, o, d, num_find(iso, d, (e - base).to_u32()), v, attributes)
+}
+/// HasAccessors: whether some element is an accessor
+pub fn elements_have_accessors(iso: Iso, o: Val) -> bool needs { std.Unsafe } {
+    let kind = js_elements_kind(o)
+    if !is_slow_kind(kind) { return false }
+    let d = backing_store(o, kind)
+    if !num_requires_slow(d) { return false }
+    for e in 0..hash_table_capacity(d) { if is_number_key(iso, num_key(d, e)) && num_details(d, e).is_accessor() { return true } }
+    false
+}
+/// JSObject::PrototypeHasNoElements
+pub fn prototype_has_no_elements(iso: Iso, o: Val) -> bool needs { std.Unsafe } {
+    let p = map_prototype(o.map())
+    while p != iso.null() {
+        if is_custom_elements_receiver_type(instance_type(p)) { return false }
+        let e = js_elements(p)
+        if e != iso.empty_fixed_array() && e != iso.root(R_EMPTY_SLOW_ELEMENT_DICTIONARY) { return false }
+        p = map_prototype(p.map())
+    }
+    true
+}
+
+// ---- length of arrays
+
+/// ElementsAccessorBase::DecreaseLength
+fn decrease_length(iso: Iso, s: Val, old_len: u64, len: u64) needs { Rt } {
+    let capacity = fa_len(s)
+    // If more than half the elements won't be used, trim the array. Do not trim from short arrays to prevent frequent trimming on repeated pop operations.
+    if 2 * len + MIN_ADDED_ELEMENTS_CAPACITY <= capacity { right_trim_array(iso, s, if len + 1 == old_len { (capacity + len) / 2 } else { len }, capacity) }
+}
+fn fill_store_holes(iso: Iso, s: Val, from: u64, to: u64) needs { Rt } { if from < to { if instance_type(s) == FIXED_DOUBLE_ARRAY_TYPE { fda_fill_holes(s, from, to) } else { fa_fill_holes(iso, s, from, to) } } }
+/// DictionaryElementsAccessor::SetLengthImpl
+fn set_length_in_dictionary(iso: Iso, a: Val, len0: u64) needs { Rt } {
+    let d = js_elements(a)
+    let old = js_array_len(a)
+    let len = len0
+    if len < old {
+        if num_requires_slow(d) {
+            // Find last non-deletable element in range of elements to be deleted and adjust range accordingly.
+            for e in 0..hash_table_capacity(d) {
+                let k = num_key(d, e)
+                if !is_number_key(iso, k) { continue }
+                let n = number_value(k).to_u64()
+                if len <= n && n < old && !num_details(d, e).is_configurable() { len = n + 1 }
+            }
+        }
+        if len == 0 { set_elements(iso, a, map_initial_elements(iso, a.map())) } else {
+            // Remove elements that should be deleted.
+            for e in 0..hash_table_capacity(d) {
+                let k = num_key(d, e)
+                if !is_number_key(iso, k) { continue }
+                let n = number_value(k).to_u64()
+                if len <= n && n < old { num_clear_entry(iso, d, e) }
+            }
+        }
+    }
+    set_js_array_len(iso, a, len)
+}
+/// JSArray::SetLength
+pub fn js_array_set_length(iso: Iso, a: Val, len: u64) needs { Rt } fails { JsThrow } {
+    let kind = js_elements_kind(a)
+    if is_fast_kind(kind) && len > FAST_ARRAY_MAX_LENGTH && new_capacity_unless_slow(iso, a, fa_len(js_elements(a)), len - 1) is .None {
+        let _ = normalize_elements(iso, a)
+        kind = DICTIONARY_ELEMENTS
+    }
+    if is_dictionary_kind(kind) { return set_length_in_dictionary(iso, a, len) }
+    let old = js_array_len(a)
+    if is_any_nonextensible_kind(kind) {
+        if len == old { return }
+        check(!is_frozen_kind(kind), "the length of a frozen array")
+        // Transition to DICTIONARY_ELEMENTS. Convert to dictionary mode.
+        let d = if old == 0 { iso.root(R_EMPTY_SLOW_ELEMENT_DICTIONARY) } else { elements_to_dictionary(iso, a) }
+        let m = map_copy(iso, a.map(), SPECIAL_TRANSITION)
+        map_set_bits3(m, MAP3_IS_EXTENSIBLE, false)
+        map_set_elements_kind(m, DICTIONARY_ELEMENTS)
+        migrate_to_map(iso, a, m)
+        set_elements(iso, a, d)
+        if d != iso.root(R_EMPTY_SLOW_ELEMENT_DICTIONARY) {
+            require_slow_elements(iso, a, d)
+            apply_attributes_to_elements(iso, d, if is_sealed_kind(kind) { SEALED } else { NONE })
+        }
+        return set_length_in_dictionary(iso, a, len)
+    }
+    if old < len && !is_holey_kind(kind) {
+        kind = holey_kind(kind)
+        transition_elements_kind(iso, a, kind)
+    }
+    let s = js_elements(a)
+    let capacity = fa_len(s)
+    old = std.num.min(old, capacity)
+    if len == 0 { set_elements(iso, a, map_initial_elements(iso, a.map())) } else if len <= capacity {
+        if is_smi_or_object_kind(kind) {
+            ensure_writable_elements(iso, a)
+            s = js_elements(a)
+        }
+        decrease_length(iso, s, old, len)
+        fill_store_holes(iso, s, len, std.num.min(old, fa_len(s)))
+    } else { grow_and_convert(iso, a, kind, if capacity == 0 { len } else { std.num.max(len, new_elements_capacity(capacity)) })? }
+    store_init(a, JS_ARRAY_LENGTH, smi_u(len))
+}
+/// JSObject::ApplyAttributesToDictionary, for elements
+pub fn apply_attributes_to_elements(iso: Iso, d: Val, attributes: u32) needs { Rt } {
+    for e in 0..hash_table_capacity(d) {
+        if !is_number_key(iso, num_key(d, e)) { continue }
+        let x = num_details(d, e)
+        // READ_ONLY is an invalid attribute for JS setters/getters.
+        num_set_details(d, e, x.add_attributes(if x.is_accessor() { attributes & 6 } else { attributes }))
+    }
+}

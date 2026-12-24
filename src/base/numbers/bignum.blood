@@ -1,0 +1,398 @@
+/// Port of V8 src/base/numbers/bignum.cc, src/base/numbers/bignum.h
+namespace v8.base.numbers
+
+/// Bits per bigit. 28 leaves room to sum products without a carry per step (Comba multiplication).
+priv const BIGIT_SIZE: u64 = 28
+priv const BIGIT_MASK: u32 = 0x0FFF_FFFF
+/// 3584 bits, enough for 10^1000.
+priv const BIGIT_CAPACITY: u64 = 128
+
+/// Fixed-capacity unsigned integer used by the slow dtoa path. Its value is
+/// `sum(bigits[i] * 2^(28 * (i + exponent)))`. Bigits past `used` are zero.
+pub struct Bignum {
+    priv bigits: [u32; 128]
+    priv used: u64
+    priv exponent: u64
+}
+
+pub fn Bignum.new() -> Bignum { Bignum { bigits: [0u32; 128], used: 0, exponent: 0 } }
+
+priv fn ensure_capacity(size: u64) {
+    assert size <= BIGIT_CAPACITY
+}
+
+priv fn Bignum.zero(mut b: Bignum) {
+    for i in 0..b.used { b.bigits[i] = 0 }
+    b.used = 0
+    b.exponent = 0
+}
+
+priv fn Bignum.clamp(mut b: Bignum) {
+    while b.used > 0 && b.bigits[b.used - 1] == 0 { b.used -= 1 }
+    if b.used == 0 { b.exponent = 0 }
+}
+
+/// Bigits including the zero ones encoded in the exponent.
+priv fn Bignum.bigit_length(b: Bignum) -> u64 { b.used + b.exponent }
+
+priv fn Bignum.bigit_at(b: Bignum, index: u64) -> u32 {
+    if index >= b.bigit_length() || index < b.exponent { return 0 }
+    b.bigits[index - b.exponent]
+}
+
+pub fn Bignum.assign_u16(mut b: Bignum, value: u16) {
+    b.zero()
+    if value == 0 { return }
+    b.bigits[0] = value.to_u32()
+    b.used = 1
+}
+
+pub fn Bignum.assign_u64(mut b: Bignum, value: u64) {
+    b.zero()
+    let v = value
+    for i in 0u64..3 {
+        b.bigits[i] = v.to_u32() & BIGIT_MASK
+        v = v >> BIGIT_SIZE
+    }
+    b.used = 3
+    b.clamp()
+}
+
+pub fn Bignum.assign_bignum(mut b: Bignum, other: Bignum) {
+    b.exponent = other.exponent
+    for i in 0..other.used { b.bigits[i] = other.bigits[i] }
+    let i = other.used
+    while i < b.used {
+        b.bigits[i] = 0
+        i += 1
+    }
+    b.used = other.used
+}
+
+priv fn hex_char_value(c: u8) -> u32 {
+    if c >= '0' && c <= '9' { return (c - '0').to_u32() }
+    if c >= 'a' && c <= 'f' { return (c - 'a').to_u32() + 10 }
+    assert c >= 'A' && c <= 'F'
+    (c - 'A').to_u32() + 10
+}
+
+pub fn Bignum.assign_hex_string(mut b: Bignum, value: [u8]) {
+    b.zero()
+    let n = value.len()
+    ensure_capacity(n * 4 / BIGIT_SIZE + 1)
+    for k in 0..n {
+        let bigit = k / 7
+        b.bigits[bigit] = b.bigits[bigit] | (hex_char_value(value[n - 1 - k]) << (4 * (k % 7)).to_u32())
+    }
+    b.used = n * 4 / BIGIT_SIZE + 1
+    b.clamp()
+}
+
+/// Makes `b`'s exponent at most `other`'s, so that bigits line up.
+priv fn Bignum.align(mut b: Bignum, other: Bignum) {
+    if b.exponent <= other.exponent { return }
+    let zeros = b.exponent - other.exponent
+    ensure_capacity(b.used + zeros)
+    let i = b.used
+    while i > 0 {
+        i -= 1
+        b.bigits[i + zeros] = b.bigits[i]
+    }
+    for j in 0..zeros { b.bigits[j] = 0 }
+    b.used += zeros
+    b.exponent -= zeros
+}
+
+pub fn Bignum.add_bignum(mut b: Bignum, other: Bignum) {
+    b.align(other)
+    ensure_capacity(1 + std.num.max(b.bigit_length(), other.bigit_length()) - b.exponent)
+    let carry: u32 = 0
+    let pos = other.exponent - b.exponent
+    for i in 0..other.used {
+        let sum = b.bigits[pos] + other.bigits[i] + carry
+        b.bigits[pos] = sum & BIGIT_MASK
+        carry = sum >> 28
+        pos += 1
+    }
+    while carry != 0 {
+        let sum = b.bigits[pos] + carry
+        b.bigits[pos] = sum & BIGIT_MASK
+        carry = sum >> 28
+        pos += 1
+    }
+    b.used = std.num.max(pos, b.used)
+}
+
+/// Requires `b >= other`.
+@overflow(wrap)
+pub fn Bignum.subtract_bignum(mut b: Bignum, other: Bignum) {
+    b.align(other)
+    let offset = other.exponent - b.exponent
+    let borrow: u32 = 0
+    let i: u64 = 0
+    while i < other.used {
+        let difference = b.bigits[i + offset] - other.bigits[i] - borrow
+        b.bigits[i + offset] = difference & BIGIT_MASK
+        borrow = difference >> 31
+        i += 1
+    }
+    while borrow != 0 {
+        let difference = b.bigits[i + offset] - borrow
+        b.bigits[i + offset] = difference & BIGIT_MASK
+        borrow = difference >> 31
+        i += 1
+    }
+    b.clamp()
+}
+
+pub fn Bignum.shift_left(mut b: Bignum, amount: u64) {
+    if b.used == 0 { return }
+    b.exponent += amount / BIGIT_SIZE
+    let shift = (amount % BIGIT_SIZE).to_u32()
+    ensure_capacity(b.used + 1)
+    let carry: u32 = 0
+    for i in 0..b.used {
+        let new_carry = b.bigits[i] >> (28 - shift)
+        b.bigits[i] = ((b.bigits[i] << shift) + carry) & BIGIT_MASK
+        carry = new_carry
+    }
+    if carry != 0 {
+        b.bigits[b.used] = carry
+        b.used += 1
+    }
+}
+
+pub fn Bignum.multiply_by_u32(mut b: Bignum, factor: u32) {
+    if factor == 1 { return }
+    if factor == 0 {
+        b.zero()
+        return
+    }
+    let f = factor.to_u64()
+    let carry: u64 = 0
+    for i in 0..b.used {
+        let product = f * b.bigits[i].to_u64() + carry
+        b.bigits[i] = product.to_u32() & BIGIT_MASK
+        carry = product >> BIGIT_SIZE
+    }
+    b.push_carry(carry)
+}
+
+priv fn Bignum.push_carry(mut b: Bignum, c: u64) {
+    let carry = c
+    while carry != 0 {
+        ensure_capacity(b.used + 1)
+        b.bigits[b.used] = carry.to_u32() & BIGIT_MASK
+        b.used += 1
+        carry = carry >> BIGIT_SIZE
+    }
+}
+
+pub fn Bignum.multiply_by_u64(mut b: Bignum, factor: u64) {
+    if factor == 1 { return }
+    if factor == 0 {
+        b.zero()
+        return
+    }
+    let carry: u64 = 0
+    let low = factor & 0xFFFF_FFFF
+    let high = factor >> 32
+    for i in 0..b.used {
+        let digit = b.bigits[i].to_u64()
+        let tmp = (carry & BIGIT_MASK.to_u64()) + low * digit
+        b.bigits[i] = tmp.to_u32() & BIGIT_MASK
+        carry = (carry >> BIGIT_SIZE) + (tmp >> BIGIT_SIZE) + ((high * digit) << 4)
+    }
+    b.push_carry(carry)
+}
+
+pub fn Bignum.times10(mut b: Bignum) { b.multiply_by_u32(10) }
+
+pub fn Bignum.square(mut b: Bignum) {
+    let used = b.used
+    let product_length = 2 * used
+    ensure_capacity(product_length)
+    // The 64-bit accumulator can sum 2^(2 * (32 - 28)) products of 56 bits.
+    assert used < 256
+    let acc: u64 = 0
+    for i in 0..used { b.bigits[used + i] = b.bigits[i] }
+    // Overwriting low bigits is fine: the products read the copy.
+    for i in 0..used {
+        for j in 0..=i {
+            acc += b.bigits[used + i - j].to_u64() * b.bigits[used + j].to_u64()
+        }
+        b.bigits[i] = acc.to_u32() & BIGIT_MASK
+        acc = acc >> BIGIT_SIZE
+    }
+    for i in used..product_length {
+        let j = i - (used - 1)
+        while j < used {
+            acc += b.bigits[used + i - j].to_u64() * b.bigits[used + j].to_u64()
+            j += 1
+        }
+        // Bigit `i` of the copy is not read again: later rounds start at a higher index.
+        b.bigits[i] = acc.to_u32() & BIGIT_MASK
+        acc = acc >> BIGIT_SIZE
+    }
+    assert acc == 0
+    b.used = product_length
+    b.exponent *= 2
+    b.clamp()
+}
+
+/// `b = base ^ power`.
+pub fn Bignum.assign_power_u16(mut b: Bignum, base: u16, power: u64) {
+    assert base != 0
+    if power == 0 {
+        b.assign_u16(1)
+        return
+    }
+    b.zero()
+    // Strip factors of two; they become a shift at the end.
+    let odd = base.to_u64()
+    let shifts: u64 = 0
+    while (odd & 1) == 0 {
+        odd = odd >> 1
+        shifts += 1
+    }
+    let bit_size = 64 - odd.leading_zeros()
+    ensure_capacity(bit_size * power / BIGIT_SIZE + 2)
+    // Left-to-right exponentiation. The top bit is consumed by starting from `odd`.
+    let mask = (1u64 << (64 - power.leading_zeros())) >> 2
+    let this_value = odd
+    let delayed = false
+    while mask != 0 && this_value <= 0xFFFF_FFFF {
+        this_value = this_value * this_value
+        if (power & mask) != 0 {
+            let base_bits_mask = ~((1u64 << (64 - bit_size)) - 1)
+            if (this_value & base_bits_mask) == 0 {
+                this_value *= odd
+            } else {
+                delayed = true
+            }
+        }
+        mask = mask >> 1
+    }
+    b.assign_u64(this_value)
+    if delayed { b.multiply_by_u32(odd.to_u32()) }
+    while mask != 0 {
+        b.square()
+        if (power & mask) != 0 { b.multiply_by_u32(odd.to_u32()) }
+        mask = mask >> 1
+    }
+    b.shift_left(shifts * power)
+}
+
+/// Subtracts `factor * other`; the result must not be negative and the bigits must be aligned.
+@overflow(wrap)
+priv fn Bignum.subtract_times(mut b: Bignum, other: Bignum, factor: u32) {
+    if factor < 3 {
+        for _i in 0..factor { b.subtract_bignum(other) }
+        return
+    }
+    let borrow: u32 = 0
+    let diff = other.exponent - b.exponent
+    for i in 0..other.used {
+        let remove = borrow.to_u64() + factor.to_u64() * other.bigits[i].to_u64()
+        let difference = b.bigits[i + diff] - (remove.to_u32() & BIGIT_MASK)
+        b.bigits[i + diff] = difference & BIGIT_MASK
+        borrow = (difference >> 31) + (remove >> BIGIT_SIZE).to_u32()
+    }
+    let i = other.used + diff
+    while i < b.used {
+        if borrow == 0 { return }
+        let difference = b.bigits[i] - borrow
+        b.bigits[i] = difference & BIGIT_MASK
+        borrow = difference >> 31
+        i += 1
+    }
+    b.clamp()
+}
+
+/// Returns `b / other` and leaves the remainder in `b`. The quotient must fit in 16 bits, and the
+/// run time is linear in it, so callers keep it small.
+pub fn Bignum.divide_modulo_int_bignum(mut b: Bignum, other: Bignum) -> u16 {
+    assert other.used > 0
+    if b.bigit_length() < other.bigit_length() { return 0 }
+    b.align(other)
+    let result: u32 = 0
+    // While `b` has more bigits than `other`, its top bigit is a lower bound for the quotient.
+    while b.bigit_length() > other.bigit_length() {
+        let top = b.bigits[b.used - 1]
+        result += top
+        b.subtract_times(other, top)
+    }
+    if b.bigit_length() < other.bigit_length() { return result.to_u16() }
+    let this_bigit = b.bigits[b.used - 1]
+    let other_bigit = other.bigits[other.used - 1]
+    if other.used == 1 {
+        let quotient = this_bigit / other_bigit
+        b.bigits[b.used - 1] = this_bigit - other_bigit * quotient
+        b.clamp()
+        return (result + quotient).to_u16()
+    }
+    let estimate = this_bigit / (other_bigit + 1)
+    result += estimate
+    b.subtract_times(other, estimate)
+    if other_bigit * (estimate + 1) > this_bigit { return result.to_u16() }
+    while Bignum.compare(other, b) <= 0 {
+        b.subtract_bignum(other)
+        result += 1
+    }
+    result.to_u16()
+}
+
+/// -1, 0 or 1 as `a` is less than, equal to or greater than `b`.
+pub fn Bignum.compare(a: Bignum, b: Bignum) -> i32 {
+    let la = a.bigit_length()
+    let lb = b.bigit_length()
+    if la < lb { return -1 }
+    if la > lb { return 1 }
+    let low = std.num.min(a.exponent, b.exponent)
+    let i = la
+    while i > low {
+        i -= 1
+        let x = a.bigit_at(i)
+        let y = b.bigit_at(i)
+        if x < y { return -1 }
+        if x > y { return 1 }
+    }
+    0
+}
+
+/// `Bignum.compare(a + b, c)` without computing the sum.
+pub fn Bignum.plus_compare(a: Bignum, b: Bignum, c: Bignum) -> i32 {
+    if a.bigit_length() < b.bigit_length() { return Bignum.plus_compare(b, a, c) }
+    if a.bigit_length() + 1 < c.bigit_length() { return -1 }
+    if a.bigit_length() > c.bigit_length() { return 1 }
+    // No overlap between `a` and `b`, so the sum has as many bigits as `a`.
+    if a.exponent >= b.bigit_length() && a.bigit_length() < c.bigit_length() { return -1 }
+    let borrow: u32 = 0
+    let low = std.num.min(a.exponent, std.num.min(b.exponent, c.exponent))
+    let i = c.bigit_length()
+    while i > low {
+        i -= 1
+        let sum = a.bigit_at(i) + b.bigit_at(i)
+        let limit = c.bigit_at(i) + borrow
+        if sum > limit { return 1 }
+        borrow = limit - sum
+        if borrow > 1 { return -1 }
+        borrow = borrow << 28
+    }
+    if borrow == 0 { 0 } else { -1 }
+}
+
+/// Uppercase hexadecimal digits without a prefix; "0" for zero.
+pub fn Bignum.to_hex_string(b: Bignum) -> str {
+    if b.used == 0 { return "0" }
+    let out = std.bytes.Bytes.new()
+    let started = false
+    let i = b.bigit_length() * 7
+    while i > 0 {
+        i -= 1
+        let nibble = ((b.bigit_at(i / 7) >> (4 * (i % 7)).to_u32()) & 0xF).to_u8()
+        if nibble != 0 { started = true }
+        if started { out.push_byte(if nibble < 10 { '0' + nibble } else { 'A' + nibble - 10 }) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}

@@ -1,0 +1,123 @@
+/// The maps of generator and async functions with their prototypes, of arguments objects and of context extension objects.
+/// Port of CreateIteratorMaps, CreateAsyncIteratorMaps, CreateAsyncFunctionMaps, InitializeIteratorFunctions, GetThrowTypeErrorIntrinsic
+/// and the arguments part of Genesis::InitializeGlobal in V8 src/init/bootstrapper.cc. The functions on the prototypes go in with the builtins.
+namespace v8
+
+fn plain_object(iso: Iso, native: Val) -> Val needs { Rt } { new_js_object(iso, ctx_get(native, NC_OBJECT_FUNCTION)) }
+
+/// CreateNonConstructorMap: for generators. It has a slot for the prototype, where the initial map goes.
+fn create_non_constructor_map(iso: Iso, native: Val, mode: u32, empty: Val, prototype: Val) -> Val needs { Rt } {
+    let m = create_function_map(iso, native, mode, empty)
+    map_set_bits1(m, MAP_IS_CONSTRUCTOR, false)
+    map_set_prototype(iso, m, prototype, true)
+    m
+}
+/// The prototypes of generator functions and of generators, which refer to each other, and the maps of both.
+fn create_generator_maps(iso: Iso, native: Val, empty: Val, tags: (str, str), above: Val, object_slot: u64, map_slot: u64, object_map_slot: u64) needs { Rt } {
+    let object_prototype = plain_object(iso, native)
+    let function_prototype_ = plain_object(iso, native)
+    ctx_set(iso, native, object_slot, object_prototype)
+    force_set_prototype(iso, object_prototype, above)
+    force_set_prototype(iso, function_prototype_, empty)
+    install_to_string_tag(iso, function_prototype_, tags.0)
+    add_property(iso, function_prototype_, iso.root(R_PROTOTYPE_STRING), object_prototype, DONT_ENUM | READ_ONLY)
+    add_property(iso, object_prototype, iso.root(R_CONSTRUCTOR_STRING), function_prototype_, DONT_ENUM | READ_ONLY)
+    install_to_string_tag(iso, object_prototype, tags.1)
+    // The "prototype" property is writable, not enumerable and not configurable.
+    ctx_set(iso, native, map_slot, create_non_constructor_map(iso, native, FUNCTION_WITH_WRITABLE_PROTOTYPE, empty, function_prototype_))
+    ctx_set(iso, native, map_slot + 1, create_non_constructor_map(iso, native, FUNCTION_WITH_WRITABLE_PROTOTYPE | FUNCTION_WITH_NAME, empty, function_prototype_))
+    let m = map_create(iso, 0)
+    map_set_prototype(iso, m, object_prototype, true)
+    ctx_set(iso, native, object_map_slot, m)
+}
+/// An object whose map is its own, so that its instance type can differ from that of other objects without properties.
+fn give_own_map(iso: Iso, o: Val) needs { Rt } { migrate_to_map(iso, o, map_copy(iso, o.map(), SPECIAL_TRANSITION)) }
+
+/// CreateIteratorMaps, CreateAsyncIteratorMaps and CreateAsyncFunctionMaps
+fn create_iterator_maps(iso: Iso, native: Val, empty: Val) needs { Rt } {
+    // %IteratorPrototype%. In V8 [Symbol.iterator] gives it a map of its own.
+    let iterator = plain_object(iso, native)
+    give_own_map(iso, iterator)
+    iterator.map().set_u16(MAP_INSTANCE_TYPE, JS_ITERATOR_PROTOTYPE_TYPE)
+    ctx_set(iso, native, NC_INITIAL_ITERATOR_PROTOTYPE, iterator)
+    create_generator_maps(iso, native, empty, ("GeneratorFunction", "Generator"), iterator, NC_INITIAL_GENERATOR_PROTOTYPE, NC_GENERATOR_FUNCTION_MAP, NC_GENERATOR_OBJECT_PROTOTYPE_MAP)
+
+    let async_iterator = plain_object(iso, native)
+    ctx_set(iso, native, NC_INITIAL_ASYNC_ITERATOR_PROTOTYPE, async_iterator)
+    let from_sync = plain_object(iso, native)
+    install_to_string_tag(iso, from_sync, "Async-from-Sync Iterator")
+    force_set_prototype(iso, from_sync, async_iterator)
+    let m = new_js_map(iso, JS_ASYNC_FROM_SYNC_ITERATOR_TYPE, JS_ASYNC_FROM_SYNC_ITERATOR_SIZE, TERMINAL_FAST_ELEMENTS_KIND, 0)
+    map_set_prototype(iso, m, from_sync, true)
+    ctx_set(iso, native, NC_ASYNC_FROM_SYNC_ITERATOR_MAP, m)
+    create_generator_maps(iso, native, empty, ("AsyncGeneratorFunction", "AsyncGenerator"), async_iterator, NC_INITIAL_ASYNC_GENERATOR_PROTOTYPE, NC_ASYNC_GENERATOR_FUNCTION_MAP, NC_ASYNC_GENERATOR_OBJECT_PROTOTYPE_MAP)
+
+    // %AsyncFunctionPrototype%
+    let async_prototype = plain_object(iso, native)
+    force_set_prototype(iso, async_prototype, empty)
+    install_to_string_tag(iso, async_prototype, "AsyncFunction")
+    for (slot, mode) in [(NC_ASYNC_FUNCTION_MAP, 0u32), (NC_ASYNC_FUNCTION_WITH_NAME_MAP, FUNCTION_WITH_NAME)] {
+        let f = create_function_map(iso, native, mode, empty)
+        map_set_prototype(iso, f, async_prototype, true)
+        ctx_set(iso, native, slot, f)
+    }
+}
+/// InitializeIteratorFunctions: GeneratorFunction, AsyncGeneratorFunction and AsyncFunction, which are not global.
+fn install_function_constructors(iso: Iso, native: Val) needs { Rt } {
+    for (name, slot, map_slot) in [
+        ("GeneratorFunction", NC_GENERATOR_FUNCTION_FUNCTION, NC_GENERATOR_FUNCTION_MAP),
+        ("AsyncGeneratorFunction", NC_ASYNC_GENERATOR_FUNCTION_FUNCTION, NC_ASYNC_GENERATOR_FUNCTION_MAP),
+        ("AsyncFunction", NC_ASYNC_FUNCTION_FUNCTION, NC_ASYNC_FUNCTION_MAP),
+    ] {
+        let prototype = map_prototype(ctx_get(native, map_slot))
+        let f = create_constructor(iso, intern(iso, name), JS_FUNCTION_TYPE, JS_FUNCTION_WITH_PROTOTYPE_SIZE, 0, prototype, BUILTIN_ILLEGAL, 1)
+        store_field(iso, f, JS_FUNCTION_WITH_PROTOTYPE_PROTOTYPE_OR_INITIAL_MAP, ctx_get(native, map_slot))
+        install_intrinsic(iso, f, slot)
+        force_set_prototype(iso, f, ctx_get(native, NC_FUNCTION_FUNCTION))
+        add_property(iso, prototype, iso.root(R_CONSTRUCTOR_STRING), f, DONT_ENUM | READ_ONLY)
+        map_set_constructor(iso, ctx_get(native, map_slot), f)
+        map_set_constructor(iso, ctx_get(native, map_slot + 1), f)
+    }
+    // What async functions suspend with. These objects never escape to JavaScript.
+    ctx_set(iso, native, NC_ASYNC_FUNCTION_OBJECT_MAP, new_js_map(iso, JS_ASYNC_FUNCTION_OBJECT_TYPE, JS_ASYNC_FUNCTION_OBJECT_SIZE, TERMINAL_FAST_ELEMENTS_KIND, 0))
+}
+
+/// GetThrowTypeErrorIntrinsic: %ThrowTypeError%. Its builtin is StrictPoisonPillThrower.
+fn create_poison_pill(iso: Iso) -> Val needs { Rt } {
+    let f = create_builtin_function(iso, iso.root(R_EMPTY_STRING), BUILTIN_ILLEGAL, 0, true)
+    // Unlike those of ordinary functions, its name and length are not configurable.
+    let fixed = DONT_ENUM | DONT_DELETE | READ_ONLY
+    let _ = no_throw(iso, try set_own_property(iso, f, key_of_name(iso, iso.root(R_NAME_STRING)), iso.root(R_EMPTY_STRING), fixed))
+    let _ = no_throw(iso, try set_own_property(iso, f, key_of_name(iso, iso.root(R_LENGTH_STRING)), SMI_ZERO, fixed))
+    let _ = no_throw(iso, try prevent_extensions(iso, f, .Throw))
+    migrate_slow_to_fast(iso, f, 0)
+    f
+}
+/// The maps of arguments objects, and the function for context extension objects.
+fn create_arguments_maps(iso: Iso, native: Val) needs { Rt } {
+    let f = builtin_constructor(iso, iso.root(R_CAP_ARGUMENTS_STRING), BUILTIN_ILLEGAL, ctx_get(native, NC_INITIAL_OBJECT_PROTOTYPE), JS_ARGUMENTS_OBJECT_TYPE, JS_ARGUMENTS_SIZE, 2, true, 0)
+    let sloppy = function_initial_map(f)
+    ensure_descriptor_slack(iso, sloppy, 2)
+    map_append_descriptor(iso, sloppy, data_field_descriptor(iso.root(R_LENGTH_STRING), next_free_field_location(sloppy), DONT_ENUM))
+    map_append_descriptor(iso, sloppy, data_field_descriptor(iso.root(R_CALLEE_STRING), next_free_field_location(sloppy), DONT_ENUM))
+    // The @@iterator method is added with the builtins.
+    ctx_set(iso, native, NC_SLOPPY_ARGUMENTS_MAP, sloppy)
+    let fast = map_copy(iso, sloppy, SPECIAL_TRANSITION)
+    map_set_elements_kind(fast, FAST_SLOPPY_ARGUMENTS_ELEMENTS)
+    ctx_set(iso, native, NC_FAST_ALIASED_ARGUMENTS_MAP, fast)
+    let slow = map_copy(iso, fast, SPECIAL_TRANSITION)
+    map_set_elements_kind(slow, SLOW_SLOPPY_ARGUMENTS_ELEMENTS)
+    ctx_set(iso, native, NC_SLOW_ALIASED_ARGUMENTS_MAP, slow)
+
+    let poison = create_poison_pill(iso)
+    let callee = new_accessor_pair(iso, poison, poison)
+    let strict = new_js_map(iso, JS_ARGUMENTS_OBJECT_TYPE, JS_ARGUMENTS_CALLEE, PACKED_ELEMENTS, 1)
+    ensure_descriptor_slack(iso, strict, 2)
+    map_append_descriptor(iso, strict, data_field_descriptor(iso.root(R_LENGTH_STRING), next_free_field_location(strict), DONT_ENUM))
+    map_append_descriptor(iso, strict, accessor_descriptor(iso.root(R_CALLEE_STRING), callee, DONT_ENUM | DONT_DELETE | READ_ONLY))
+    map_set_prototype(iso, strict, ctx_get(native, NC_INITIAL_OBJECT_PROTOTYPE), true)
+    map_set_constructor(iso, strict, f)
+    ctx_set(iso, native, NC_STRICT_ARGUMENTS_MAP, strict)
+
+    ctx_set(iso, native, NC_CONTEXT_EXTENSION_FUNCTION, create_constructor(iso, iso.root(R_EMPTY_STRING), JS_CONTEXT_EXTENSION_OBJECT_TYPE, JS_OBJECT_SIZE, 0, iso.the_hole(), BUILTIN_ILLEGAL, 0))
+}

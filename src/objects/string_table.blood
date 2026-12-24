@@ -1,0 +1,163 @@
+/// The table of internalized strings: off the heap and weak.
+/// Port of V8 src/objects/string-table.cc, src/objects/off-heap-hash-table-inl.h, and InternalizedStringTableCleaner of
+/// src/heap/mark-compact.cc
+namespace v8
+
+const STRING_TABLE_MIN_CAPACITY: u64 = 2048
+const STRING_TABLE_EMPTY: u64 = 0
+const STRING_TABLE_DELETED: u64 = 0x1_0000_0000
+
+pub fn init_string_table(iso: Iso) needs { Rt } {
+    iso.s(ISO_STRING_TABLE, page_map(STRING_TABLE_MIN_CAPACITY * 8))
+    iso.s(ISO_STRING_TABLE_CAPACITY, STRING_TABLE_MIN_CAPACITY)
+}
+pub fn free_string_table(iso: Iso) needs { Rt } { let _ = Sys.munmap(iso.g(ISO_STRING_TABLE), iso.g(ISO_STRING_TABLE_CAPACITY) * 8) }
+
+/// FindEntry: the internalized string with these characters, or NOT_FOUND bits.
+@overflow(wrap)
+fn string_table_find(iso: Iso, c: Chars, raw_hash: u32) -> Val needs { Rt } {
+    let table = iso.g(ISO_STRING_TABLE)
+    let mask = iso.g(ISO_STRING_TABLE_CAPACITY) - 1
+    let e = (raw_hash >> 2).to_u64() & mask
+    let count: u64 = 1
+    while true {
+        let s = Val { bits: ld(table + e * 8) }
+        if s.bits == STRING_TABLE_EMPTY { return SMI_ZERO }
+        if s.bits != STRING_TABLE_DELETED && s.u32_at(NAME_RAW_HASH_FIELD) >> 2 == raw_hash >> 2 && str_len(s) == c.len
+            && chars_equal(flat_chars(s), c) { return s }
+        e = (e + count) & mask
+        count += 1
+    }
+    SMI_ZERO
+}
+
+@overflow(wrap)
+fn string_table_resize(iso: Iso, capacity: u64) needs { Rt } {
+    let old = iso.g(ISO_STRING_TABLE)
+    let old_cap = iso.g(ISO_STRING_TABLE_CAPACITY)
+    let new = page_map(capacity * 8)
+    for i in 0..old_cap {
+        let s = Val { bits: ld(old + i * 8) }
+        if s.is_smi() { continue }
+        let e = (s.u32_at(NAME_RAW_HASH_FIELD) >> 2).to_u64() & (capacity - 1)
+        let count: u64 = 1
+        while ld(new + e * 8) != STRING_TABLE_EMPTY {
+            e = (e + count) & (capacity - 1)
+            count += 1
+        }
+        st(new + e * 8, s.bits)
+    }
+    let _ = Sys.munmap(old, old_cap * 8)
+    iso.s(ISO_STRING_TABLE, new)
+    iso.s(ISO_STRING_TABLE_CAPACITY, capacity)
+    iso.s(ISO_STRING_TABLE_DELETED, 0)
+}
+
+/// StringTable::EnsureCapacity(1), then AddAt or OverwriteDeletedAt. `s` has a hash and is not in the table.
+@overflow(wrap)
+fn string_table_add(iso: Iso, s: Val) needs { Rt } {
+    let nof = iso.g(ISO_STRING_TABLE_COUNT)
+    let cap = iso.g(ISO_STRING_TABLE_CAPACITY)
+    let needed = std.num.max(compute_hash_capacity(nof + 1), STRING_TABLE_MIN_CAPACITY)
+    if (nof + 1 <= cap / 4 && needed < cap) || !ht_has_capacity(cap, nof, iso.g(ISO_STRING_TABLE_DELETED), 1) { string_table_resize(iso, needed) }
+    let table = iso.g(ISO_STRING_TABLE)
+    let mask = iso.g(ISO_STRING_TABLE_CAPACITY) - 1
+    let e = (s.u32_at(NAME_RAW_HASH_FIELD) >> 2).to_u64() & mask
+    let count: u64 = 1
+    while ld(table + e * 8) & 1 == 1 {
+        e = (e + count) & mask
+        count += 1
+    }
+    if ld(table + e * 8) == STRING_TABLE_DELETED { iso.s(ISO_STRING_TABLE_DELETED, iso.g(ISO_STRING_TABLE_DELETED) - 1) }
+    st(table + e * 8, s.bits)
+    iso.s(ISO_STRING_TABLE_COUNT, nof + 1)
+}
+
+/// Factory::InternalizeString for characters in memory outside the heap, or in an object the caller keeps alive.
+pub fn internalize_chars(iso: Iso, c: Chars) -> Val needs { Rt } {
+    if c.len == 1 && c.at(0) <= 0xff && iso.root(R_SINGLE_CHARACTER_STRINGS + 255) != SMI_ZERO {
+        return iso.root(R_SINGLE_CHARACTER_STRINGS + c.at(0).to_u64())
+    }
+    let h = hash_chars(iso, c)
+    let found = string_table_find(iso, c, h)
+    if found != SMI_ZERO { return found }
+    let one_byte = c.only_8_bit()
+    let s = new_raw_string(iso, iso.root(if one_byte { R_INTERNALIZED_ONE_BYTE_STRING_MAP } else { R_INTERNALIZED_TWO_BYTE_STRING_MAP }), c.len, one_byte)
+    copy_chars(seq_string_data(s), one_byte, c)
+    s.set_u32(NAME_RAW_HASH_FIELD, h)
+    string_table_add(iso, s)
+    s
+}
+
+/// Factory::InternalizeUtf8String and InternalizeString for text of the engine itself.
+pub fn intern(iso: Iso, text: str) -> Val needs { Rt } {
+    let b = std.bytes.of_str(text)
+    let ascii = for i in 0..b.len() { if b[i] >= 0x80 { break false } } else { true }
+    if !ascii { return internalize_string(iso, new_string(iso, text)) }
+    let p = scratch(iso, b.len() + 1)
+    let _ = Sys.install(p, b)
+    internalize_chars(iso, Chars { addr: p, len: b.len(), one_byte: true })
+}
+
+/// StringTable::LookupString: the internalized string equal to `s`. `s` itself becomes a thin string or is internalized in place.
+pub fn internalize_string(iso: Iso, s: Val) -> Val needs { Rt } {
+    let t = instance_type(s)
+    if t < NOT_INTERNALIZED_TAG { return s }
+    if t & STRING_REPRESENTATION_MASK == THIN_STRING_TAG { return s.f(THIN_STRING_ACTUAL) }
+    let f = flatten(iso, s)
+    let r = f
+    if !is_internalized(f) {
+        let h = name_raw_hash(iso, f)
+        let c = flat_chars(f)
+        let found = string_table_find(iso, c, h)
+        let ft = instance_type(f)
+        if found != SMI_ZERO {
+            r = found
+        } else if ft & STRING_REPRESENTATION_MASK == SEQ_STRING_TAG && c.one_byte == c.only_8_bit() && !(c.len == 1 && c.at(0) <= 0xff) {
+            // ComputeInternalizationStrategyForString: kInPlace. V8 copies young strings, because they move.
+            store_field(iso, f, 0, iso.root(if c.one_byte { R_INTERNALIZED_ONE_BYTE_STRING_MAP } else { R_INTERNALIZED_TWO_BYTE_STRING_MAP }))
+            string_table_add(iso, f)
+        } else {
+            r = internalize_chars(iso, c)
+        }
+        if f != r { make_thin(iso, f, r) }
+    }
+    if s != r && s != f && str_rep(s) != THIN_STRING_TAG { make_thin(iso, s, r) }
+    keep_alive(f)
+    r
+}
+
+/// String::MakeThin
+fn make_thin(iso: Iso, s: Val, actual: Val) needs { Rt } {
+    let old_size = object_size(s)
+    trim_tail(iso, s, old_size, THIN_STRING_SIZE)
+    store_field(iso, s, 0, iso.root(if str_is_one_byte(actual) { R_THIN_ONE_BYTE_STRING_MAP } else { R_THIN_TWO_BYTE_STRING_MAP }))
+    store_field(iso, s, THIN_STRING_ACTUAL, actual)
+}
+
+/// StringTable::HasString
+pub fn string_table_has(iso: Iso, s: Val) -> bool needs { Rt } {
+    if is_internalized(s) { return true }
+    let f = flatten(iso, s)
+    let h = name_raw_hash(iso, f)
+    string_table_find(iso, flat_chars(f), h) != SMI_ZERO
+}
+
+/// StringTable::NumberOfElements
+pub fn string_table_count(iso: Iso) -> u64 needs { std.Unsafe } { iso.g(ISO_STRING_TABLE_COUNT) }
+
+/// InternalizedStringTableCleaner: drops the strings that were not marked.
+@overflow(wrap)
+fn clear_string_table(iso: Iso) needs { Rt } {
+    let table = iso.g(ISO_STRING_TABLE)
+    let removed: u64 = 0
+    for i in 0..iso.g(ISO_STRING_TABLE_CAPACITY) {
+        let s = Val { bits: ld(table + i * 8) }
+        if s.is_heap() && !is_marked(iso, s) {
+            st(table + i * 8, STRING_TABLE_DELETED)
+            removed += 1
+        }
+    }
+    iso.s(ISO_STRING_TABLE_COUNT, iso.g(ISO_STRING_TABLE_COUNT) - removed)
+    iso.s(ISO_STRING_TABLE_DELETED, iso.g(ISO_STRING_TABLE_DELETED) + removed)
+}

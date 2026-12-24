@@ -1,0 +1,192 @@
+/// Port of LLVM libc src/__support/math/exp_double_eval.h, exp2_double_eval.h, exp10_double_eval.h, exp_utils.h, exp2_accurate_128.h
+namespace v8.third_party.llvm_libc
+
+priv const LOG2_E_HI: f64 = 1.4426950408889634
+/// log2(e) * 2^191 and log2(10) * 2^190
+priv const LOG2_E_192: [u64; 3] = [0xeb57_7aa8_dd69_5a59, 0xbe87_fed0_691d_3e88, 0xb8aa_3b29_5c17_f0bb]
+priv const LOG2_10_192: [u64; 3] = [0xd96c_55fe_37b3_ad4f, 0x492b_f6ff_4daf_db4c, 0xd49a_784b_cd1b_8afe]
+
+/// Added to a number, these leave its nearest integer in bits 32 and up.
+priv const ROUND_BIAS: f64 = 1572864.5000000002
+priv const ROUND_SHIFT: f64 = 1572864.0
+priv const ROUND_MASK: u64 = 0xFFFF_FFFF_0000_0000
+
+/// Parts of -log(2)/128, of which the first has 35 bits.
+priv const MLOG_2_EXP2_HI: f64 = -0.0054152123482253955
+priv const MLOG_2_EXP2_MID: f64 = 1.0082281460997769e-13
+
+/// (exp(u) - 1 - u) / u^2
+@inline(always)
+priv fn exp_poly(u: f64, u2: f64) -> f64 {
+    u2 * (u * 0.008333335849116903 + 0.041666680840917056) + (u * 0.16666666666665889 + 0.49999999999996786)
+}
+
+/// 2^(idx / 16 + u), times 2^127.
+priv fn exp2_eval_frac128(idx: u64, u: U128) -> U128 {
+    let p = u128_polyeval(u, EXP2_POLY_128)
+    let m = u128_at(EXP2_MID_FRAC128, idx)
+    u128_add(m, u128_mul(m, u128_mul(u, p)))
+}
+
+/// 2^z, where `lo` has the next 64 bits of z.
+priv fn exp2_dyadic(z: Dyadic, lo: u64) -> Dyadic {
+    // z = k / 16 + frac * 2^-132
+    let shift = z.exponent + 132
+    let k: i32 = 0
+    let frac = U128 { lo: z.lo, hi: z.hi }
+    if shift > 0 {
+        let shr = (64 - shift).to_u64()
+        let shl = shift.to_u64()
+        k = (z.hi >> shr).to_i32()
+        frac = U128 { lo: (z.lo << shl) | (lo >> shr), hi: (z.hi << shl) | (z.lo >> shr) }
+    } else {
+        frac = u128_shr(frac, (-shift).to_u64())
+    }
+    if z.neg {
+        if (frac.lo | frac.hi) == 0 {
+            k = -k
+        } else {
+            frac = u128_not(frac)
+            k = ~k
+        }
+    }
+    let m = exp2_eval_frac128((k & 15).to_u64(), u128_shr(frac, 4))
+    if shift <= 0 && z.neg { m = u128_add(m, U128 { lo: 5, hi: 0 }) }
+    Dyadic { neg: false, exponent: (k >> 4) - 127, hi: m.hi, lo: m.lo }
+}
+
+/// What the accurate pass computes: 2^x, or b^x given log2(b) * 2^(191 - base_exp).
+@derive(Copy)
+priv enum ExpBase { Two, E, Ten }
+
+@cold
+priv fn exp_accurate(x: f64, base: ExpBase) -> f64 {
+    let bits = x.to_bits()
+    let exp_x = biased_exponent(bits) - EXP_BIAS
+    let mant = ((bits & FRACTION_MASK) | (1u64 << 52)) << 11
+    let neg = (bits >> 63) != 0
+    let (p, base_exp) = match base {
+        .Two => { return dyadic_to_f64(exp2_dyadic(Dyadic { neg, exponent: exp_x - 127, hi: mant, lo: 0 }, 0)) }
+        .E => (mul_3x1(LOG2_E_192, mant), 0i32),
+        .Ten => (mul_3x1(LOG2_10_192, mant), 1i32),
+    }
+    dyadic_to_f64(exp2_dyadic(Dyadic { neg, exponent: exp_x + base_exp - 126, hi: p[3], lo: p[2] }, p[1]))
+}
+
+/// Results beyond the range of normal numbers, and those of tiny numbers.
+@cold
+priv fn exp_exceptional(x: f64) -> f64 {
+    if x.is_nan() { return x }
+    if (x.to_bits() & ~SIGN_MASK) <= 0x3CA0_0000_0000_0000 { return 1.0 + x }
+    if x < 0.0 { 0.0 } else { std.f64.INFINITY }
+}
+
+/// (mid + lo) * 2^hi if that is subnormal and its rounding isn't in doubt, given an error bound.
+priv fn exp_ziv_denorm(hi: i32, mid: f64, lo: f64, err0: f64) -> Option<f64> {
+    let err = err0
+    let scale_up = hi + 1022
+    let mid_hi = add_exponent(mid, scale_up)
+    let lo_scaled = if lo != 0.0 { add_exponent(lo, scale_up) } else { 0.0 }
+    let extra: f64 = 0.0
+    let scale_down: i32 = -1022
+    if 1.0 - mid_hi > lo_scaled {
+        // Adding 1 rounds at the subnormals' last bit.
+        err += 2.220446049250313e-16
+        extra = 1.0
+        scale_down = -1023
+    }
+    let err_scaled = add_exponent(err, scale_up)
+    let upper = extra + (mid_hi + (lo_scaled + err_scaled))
+    let lower = extra + (mid_hi + (lo_scaled - err_scaled))
+    if upper != lower { return .None }
+    let r = add_exponent(upper, scale_down)
+    if r.to_bits() == (1u64 << 52) { return .None }
+    .Some(r)
+}
+
+@cold
+priv fn exp_denorm(x: f64, hi: i32, r_hi: f64, lo_u: f64, err: f64, base: ExpBase) -> f64 {
+    if base is .Two {
+        if hi.to_f64() == x { return f64.from_bits(1u64 << (hi + 1074).to_u64()) }
+    }
+    exp_ziv_denorm(hi, r_hi, lo_u - err, err) ?? exp_accurate(x, base)
+}
+
+/// 2^(hi + idx/128) * exp(u), where u.hi is a multiple of 2^-30.
+@inline
+priv fn exp2_eval(x: f64, u: DoubleDouble, hi: i32, idx: u64, err: f64, base: ExpBase) -> f64 {
+    let mid = dd_at(EXP2_MID, idx)
+    let u_sum = u.hi + u.lo
+    let u2 = u_sum * u_sum
+    let p = exp_poly(u_sum, u2)
+    let m_hi = fp_and(mid.hi, 0xFFFF_FFFF_C000_0000)
+    let m_lo = (mid.hi - m_hi) + mid.lo
+    // Exact
+    let r_hi = m_hi + m_hi * u.hi
+    let poly_lo = u.lo + u2 * p
+    let r_lo = mid.hi * poly_lo + m_lo * (1.0 + u.hi)
+    let lo_u = r_lo + err
+    let lo_l = r_lo - err
+    let upper = r_hi + lo_u
+    let lower = r_hi + lo_l
+    if upper == lower && hi > -1022 { return add_exponent(upper, hi) }
+    if hi <= -1022 { return exp_denorm(x, hi, r_hi, lo_u, err, base) }
+    exp_accurate(x, base)
+}
+
+/// The nearest integer k to `x * scale`, as (k, k >> 7, k & 127).
+@inline(always)
+priv fn exp_reduce(x: f64, scale: f64) -> (f64, i32, u64) {
+    let biased = x * scale + ROUND_BIAS
+    let bits = biased.to_bits()
+    (fp_and(biased, ROUND_MASK) - ROUND_SHIFT, (bits >> 19).to_u32().to_i32() >> 20, (bits >> 32) & 0x7F)
+}
+
+/// Whether `x` isn't in the range `tiny..overflow`, nor between -overflow and `underflow`.
+@inline(always)
+priv fn is_exp_exceptional(x: f64, tiny: u64, overflow: u64, underflow: u64) -> bool {
+    let bits = x.to_bits()
+    if (bits & ~SIGN_MASK).wrapping_sub(tiny) < overflow - tiny { return false }
+    bits < (overflow | SIGN_MASK) || bits >= underflow
+}
+
+pub fn exp(x: f64) -> f64 {
+    if is_exp_exceptional(x, 0x3CA0_0000_0000_0000, 0x4086_2E42_FEFA_39F0, 0xC087_4910_D52D_3052) { return exp_exceptional(x) }
+    let (kd, hi, idx) = exp_reduce(x, 128.0 * LOG2_E_HI)
+    let t1 = kd * MLOG_2_EXP2_HI + x
+    let t2 = kd * MLOG_2_EXP2_MID
+    // Round to a multiple of 2^-30.
+    let u_hi = (t1 + 6291456.0) - 6291456.0
+    let u_lo = (t1 - u_hi) + t2
+    exp2_eval(x, DoubleDouble { lo: u_lo, hi: u_hi }, hi, idx, 2.710505431213761e-19, .E)
+}
+
+pub fn exp2(x: f64) -> f64 {
+    if is_exp_exceptional(x, 0x3C90_0000_0000_0001, 0x4090_0000_0000_0000, 0xC090_CC00_0000_0000) { return exp_exceptional(x) }
+    let (kd, hi, idx) = exp_reduce(x, 128.0)
+    let dx = x - kd * 0.0078125
+    let dx_hi = (dx + 25769803776.0) - 25769803776.0
+    let dx_lo = dx - dx_hi
+    // log(2) in two parts, of which the first has 12 bits
+    let u_hi = dx_hi * 0.693115234375
+    let u_lo = dx_lo * 0.693115234375 + dx * 3.1946184945309415e-05
+    exp2_eval(x, DoubleDouble { lo: u_lo, hi: u_hi }, hi, idx, 5.421010862427522e-20, .Two)
+}
+
+pub fn exp10(x: f64) -> f64 {
+    if is_exp_exceptional(x, 0x3C7B_CB7B_1526_E50F, 0x4073_4413_509F_79FF, 0xC074_39B7_46E3_6B53) { return exp_exceptional(x) }
+    let bits = x.to_bits()
+    if (bits << 16) == 0 && x >= 1.0 && x <= 22.0 && x == x.trunc() { return EXACT_POWERS_OF_TEN[x.to_u64() - 1] }
+    let (kd, hi, idx) = exp_reduce(x, 128.0 * 3.321928094887362)
+    let dx1 = kd * -0.0023517968411397305 + x
+    let dx2 = kd * 1.487744411497209e-14
+    let dx_sum = dx1 + dx2
+    let dx_hi = (dx1 + 25769803776.0) - 25769803776.0
+    let dx_lo = (dx1 - dx_hi) + dx2
+    // log(10) in two parts, of which the first has 12 bits
+    let log_10_hi_12 = 2.302734375
+    let log_10_lo_12 = (2.302585092994046 - log_10_hi_12) + -2.1707562233822494e-16
+    let u_hi = dx_hi * log_10_hi_12
+    let u_lo = dx_lo * log_10_hi_12 + dx_sum * log_10_lo_12
+    exp2_eval(x, DoubleDouble { lo: u_lo, hi: u_hi }, hi, idx, 8.131516293641283e-20, .Ten)
+}

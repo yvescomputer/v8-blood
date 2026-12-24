@@ -1,0 +1,204 @@
+/// Port of V8 src/strings/uri.h, src/strings/uri.cc
+///
+/// Functions over slices: the caller flattens the string, throws the errors and allocates the result.
+namespace v8.strings
+
+/// A result in one byte per character if V8 would allocate it so.
+pub enum UriString { OneByte(Vec<u8>), TwoByte(Vec<u16>) }
+
+priv fn is_reserved_predicate(c: u32) -> bool {
+    c == '#' || c == '$' || c == '&' || c == '+' || c == ',' || c == '/' || c == ':' || c == ';' || c == '=' || c == '?' || c == '@'
+}
+
+/// The value of two hex digits, or -1.
+priv fn two_digit_hex(a: u32, b: u32) -> i32 {
+    let high = hex_value(a)
+    if a > 'f' || high < 0 { return -1 }
+    let low = hex_value(b)
+    if b > 'f' || low < 0 { return -1 }
+    (high << 4) + low
+}
+
+priv fn decode_octets(octets: [u8], mut buffer: Vec<u16>) -> bool {
+    let cursor: u64 = 0
+    let value = utf8_value_of(octets, mut cursor)
+    let is_replacement_character = octets.len() == 3 && octets[0] == 0xEF && octets[1] == 0xBF && octets[2] == 0xBD
+    if value == kBadChar && !is_replacement_character { return false }
+    if value <= kMaxNonSurrogateCharCode {
+        buffer.push(value.to_u16())
+    } else {
+        buffer.push(lead_surrogate(value))
+        buffer.push(trail_surrogate(value))
+    }
+    true
+}
+
+priv fn add_to_buffer<C: Unit + Copy>(decoded: u32, uri: [C], index: u64, is_uri: bool, mut buffer: Vec<u16>) {
+    if is_uri && is_reserved_predicate(decoded) {
+        for k in 0..3u64 { buffer.push(uri[index + k].code().to_u16()) }
+    } else {
+        buffer.push(decoded.to_u16())
+    }
+}
+
+/// `decodeURI` if `is_uri`, else `decodeURIComponent`. `None` is a URIError.
+pub fn uri_decode<C: Unit + Copy>(uri: [C], is_uri: bool) -> Option<UriString> {
+    let buffer: Vec<u16> = Vec.with_capacity(uri.len())
+    // V8 starts a two-byte part at the first character above 0x7F.
+    let one_byte = true
+    let n = uri.len()
+    let k: u64 = 0
+    while k < n {
+        let code = uri[k].code()
+        if code != '%' {
+            if code > kMaxOneByteChar { one_byte = false }
+            buffer.push(code.to_u16())
+            k += 1
+            continue
+        }
+        if k + 2 >= n { return .None }
+        let two_digits = two_digit_hex(uri[k + 1].code(), uri[k + 2].code())
+        if two_digits < 0 { return .None }
+        k += 2
+        let decoded = two_digits.to_u32()
+        if decoded > kMaxOneByteChar {
+            one_byte = false
+            let octets = [decoded.to_u8(), 0, 0, 0]
+            let continuation: u64 = 1
+            while ((decoded << continuation.to_u32()) & 0x80) != 0 {
+                if continuation > 3 || k + 3 >= n { return .None }
+                k += 1
+                if uri[k].code() != '%' { return .None }
+                let d = two_digit_hex(uri[k + 1].code(), uri[k + 2].code())
+                if d < 0 { return .None }
+                k += 2
+                octets[continuation] = d.to_u8()
+                continuation += 1
+            }
+            if !decode_octets(octets[..continuation], mut buffer) { return .None }
+        } else {
+            add_to_buffer(decoded, uri, k - 2, is_uri, mut buffer)
+        }
+        k += 1
+    }
+    .Some(if one_byte { UriString.OneByte(narrow(buffer)) } else { UriString.TwoByte(buffer) })
+}
+
+priv fn narrow(s: [u16]) -> Vec<u8> {
+    let r: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0..s.len() { r.push(s[i].to_u8()) }
+    r
+}
+
+priv fn is_unescape_predicate_in_uri_component(c: u32) -> bool {
+    is_alpha_numeric(c) || c == '!' || c == '\'' || c == '(' || c == ')' || c == '*' || c == '-' || c == '.' || c == '_' || c == '~'
+}
+
+priv fn hex_char_of_value(v: u32) -> u8 { (if v < 10 { '0' + v } else { 'A' + (v - 10) }).to_u8() }
+
+priv fn add_encoded_octet(octet: u32, mut buffer: Vec<u8>) {
+    buffer.push('%')
+    buffer.push(hex_char_of_value(octet >> 4))
+    buffer.push(hex_char_of_value(octet & 0x0F))
+}
+
+/// Why there is no encoded string.
+@derive(Copy, Eq)
+pub enum UriEncodeError { MalformedUri, TooLong }
+
+/// `encodeURI` if `is_uri`, else `encodeURIComponent`, of at most `max_length` characters.
+pub fn uri_encode<C: Unit + Copy>(uri: [C], is_uri: bool, max_length: u64) -> Result<Vec<u8>, UriEncodeError> {
+    let buffer: Vec<u8> = Vec.with_capacity(uri.len())
+    let utf8: Vec<u8> = []
+    let k: u64 = 0
+    while k < uri.len() {
+        let c = uri[k].code()
+        if is_lead_surrogate(c) {
+            k += 1
+            if k >= uri.len() || !is_trail_surrogate(uri[k].code()) { return .Err(.MalformedUri) }
+            c = combine_surrogate_pair(c, uri[k].code())
+        } else if is_trail_surrogate(c) {
+            return .Err(.MalformedUri)
+        }
+        // The separators of a URI are the reserved characters.
+        if is_unescape_predicate_in_uri_component(c) || (is_uri && is_reserved_predicate(c)) {
+            buffer.push(c.to_u8())
+        } else {
+            utf8.clear()
+            utf8_encode(mut utf8, c, kNoPreviousCharacter, false)
+            for i in 0..utf8.len() { add_encoded_octet(utf8[i].to_u32(), mut buffer) }
+        }
+        if buffer.len() > max_length { return .Err(.TooLong) }
+        k += 1
+    }
+    .Ok(buffer)
+}
+
+/// The character at `i`, unescaped, and how many characters it takes.
+priv fn unescape_char<C: Unit + Copy>(s: [C], i: u64) -> (u32, u64) {
+    let c = s[i].code()
+    if c == '%' {
+        if i + 6 <= s.len() && s[i + 1].code() == 'u' {
+            let hi = two_digit_hex(s[i + 2].code(), s[i + 3].code())
+            let lo = two_digit_hex(s[i + 4].code(), s[i + 5].code())
+            if hi > -1 && lo > -1 { return ((hi << 8).to_u32() + lo.to_u32(), 6) }
+        }
+        if i + 3 <= s.len() {
+            let lo = two_digit_hex(s[i + 1].code(), s[i + 2].code())
+            if lo > -1 { return (lo.to_u32(), 3) }
+        }
+    }
+    (c, 1)
+}
+
+/// `unescape`. `None` means the string itself, which has no "%".
+pub fn uri_unescape<C: Unit + Copy>(s: [C]) -> Option<UriString> {
+    let index = Unit.find(s, 0, s.len(), Unit.from_code<C>('%'))
+    if index == s.len() { return .None }
+    let r: Vec<u16> = Vec.with_capacity(s.len())
+    let one_byte = true
+    for i in 0..index {
+        r.push(s[i].code().to_u16())
+        if s[i].code() > 0xFF { one_byte = false }
+    }
+    let i = index
+    while i < s.len() {
+        let (c, step) = unescape_char(s, i)
+        if c > 0xFF { one_byte = false }
+        r.push(c.to_u16())
+        i += step
+    }
+    .Some(if one_byte { UriString.OneByte(narrow(r)) } else { UriString.TwoByte(r) })
+}
+
+priv fn is_not_escaped(c: u32) -> bool {
+    is_alpha_numeric(c) || c == '@' || c == '*' || c == '_' || c == '+' || c == '-' || c == '.' || c == '/'
+}
+
+/// The length of `escape`'s result.
+pub fn uri_escaped_length<C: Unit + Copy>(s: [C]) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let c = s[i].code()
+        n += if c >= 256 { 6 } else if is_not_escaped(c) { 1 } else { 3 }
+    }
+    n
+}
+
+/// `escape`. The string is its own result if the length doesn't change: see [[uri_escaped_length]].
+pub fn uri_escape<C: Unit + Copy>(s: [C]) -> Vec<u8> {
+    let r: Vec<u8> = Vec.with_capacity(uri_escaped_length(s))
+    for i in 0..s.len() {
+        let c = s[i].code()
+        if c >= 256 {
+            r.push('%')
+            r.push('u')
+            for shift in [12u32, 8, 4, 0] { r.push(hex_char_of_value((c >> shift) & 0xF)) }
+        } else if is_not_escaped(c) {
+            r.push(c.to_u8())
+        } else {
+            add_encoded_octet(c, mut r)
+        }
+    }
+    r
+}

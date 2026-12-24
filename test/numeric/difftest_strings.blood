@@ -1,0 +1,115 @@
+/// Operations of the differential driver for src/strings, hashing and random numbers.
+namespace v8.difftest.numeric
+
+priv fn bytes_of_hex(s: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(s.len() / 2)
+    for i in 0..s.len() / 2 { v.push(hex_u64(s[2 * i..2 * i + 2]).to_u8()) }
+    v
+}
+
+pub fn run_strings(op: str, a: [u8], b: [u8], mut out: std.bytes.Bytes) -> bool {
+    if op == "random" {
+        // The sequence of Math.random() under --random-seed.
+        let s = v8.numbers.MathRandomState.empty()
+        let g = v8.base.utils.RandomNumberGenerator.new(1)
+        s.initialize(dec(a).to_i64(), mut g)
+        for _i in 0..dec(b) {
+            push_f64(mut out, s.next())
+            out.push_byte(' ')
+        }
+    } else if op == "rapidhash" {
+        // The bytes, as one-byte units, as two-byte units of one-byte content, and as raw two-byte units.
+        let v = bytes_of_hex(a)
+        let seed = hex_u64(b)
+        let hs = if seed % 16 == 0 { v8.numbers.HashSeed.with_derived_secrets(seed) } else { v8.numbers.HashSeed.new(seed) }
+        let r = v8.third_party.rapidhash.rapidhash(v, true, v.len(), seed, hs.secrets)
+        out.push_hex(hs.secrets[0], 16, .Lower)
+        out.push_byte(' ')
+        out.push_hex(r, 16, .Lower)
+        let wide: Vec<u16> = []
+        for i in 0..v.len() { wide.push(v[i].to_u16()) }
+        if v8.third_party.rapidhash.rapidhash(wide, true, v.len(), seed, hs.secrets) != r { out.push_str(" narrow differs") }
+        if v.len() % 2 == 0 {
+            let raw: Vec<u16> = []
+            for i in 0..v.len() / 2 { raw.push(v[2 * i].to_u16() | (v[2 * i + 1].to_u16() << 8)) }
+            if v8.third_party.rapidhash.rapidhash(raw, false, v.len(), seed, hs.secrets) != r { out.push_str(" two-byte differs") }
+        }
+        if v8.strings.hash_sequential_string(v, hs) != v8.strings.hash_sequential_string(wide, hs) { out.push_str(" string hash differs") }
+    } else if op == "search" {
+        // The start index in 8 digits and the pattern, for all four combinations of representations.
+        let start = hex_u64(b[0..8])
+        let subject = units(a)
+        let pattern = units(b[8..])
+        let r = v8.strings.search_string(subject, pattern, start)
+        if latin1(subject) is .Some(s8) {
+            if v8.strings.search_string(s8, pattern, start) != r { out.push_str("1/2 differs ") }
+            if latin1(pattern) is .Some(p8) {
+                if v8.strings.search_string(s8, p8, start) != r { out.push_str("1/1 differs ") }
+            }
+        }
+        if latin1(pattern) is .Some(p8) {
+            if v8.strings.search_string(subject, p8, start) != r { out.push_str("2/1 differs ") }
+        }
+        if r is .Some(i) { out.push_u64(i) } else { out.push_str("-1") }
+    } else if op == "encodeURI" || op == "encodeURIComponent" {
+        let s = units(a)
+        let r = v8.strings.uri_encode(s, op == "encodeURI", 0x1FFF_FFE8)
+        if latin1(s) is .Some(l) {
+            if v8.strings.uri_encode(l, op == "encodeURI", 0x1FFF_FFE8) != r { out.push_str("one-byte differs ") }
+        }
+        if r is .Ok(v) { push_units(mut out, v) } else { out.push_str("error") }
+    } else if op == "decodeURI" || op == "decodeURIComponent" {
+        let s = units(a)
+        push_uri(mut out, v8.strings.uri_decode(s, op == "decodeURI"))
+        if latin1(s) is .Some(l) {
+            out.push_byte(' ')
+            push_uri(mut out, v8.strings.uri_decode(l, op == "decodeURI"))
+        }
+    } else if op == "unescape" {
+        push_uri(mut out, v8.strings.uri_unescape(units(a)))
+    } else if op == "escape" {
+        let s = units(a)
+        let r = v8.strings.uri_escape(s)
+        if r.len() != v8.strings.uri_escaped_length(s) { out.push_str("length differs ") }
+        push_units(mut out, r)
+    } else if op == "utf8" {
+        // Lossy and strict decoding, and whether the bytes are valid.
+        let v = bytes_of_hex(a)
+        let d = v8.strings.Utf8Decoder.new(v, .Lossy)
+        push_units(mut out, d.decode_utf16(v))
+        let strict = v8.strings.Utf8Decoder.new(v, .Strict)
+        out.push_byte(' ')
+        out.push_byte(if strict.is_invalid() { '0' } else { '1' })
+        out.push_byte(if v8.strings.utf8_validate_encoding(v) { '1' } else { '0' })
+    } else if op == "toutf8" {
+        let s = units(a)
+        let r = v8.strings.utf16_to_utf8(s, true)
+        for i in 0..r.len() { out.push_hex(r[i].to_u64(), 2, .Lower) }
+        out.push_byte(if v8.strings.has_unpaired_surrogate(s) { '0' } else { '1' })
+    } else if op == "case" {
+        // Lower and upper case of ASCII.
+        let v = bytes_of_hex(a)
+        for lower in [true, false] {
+            let r: Vec<u8> = []
+            let n = v8.strings.fast_ascii_convert(mut r, v, lower)
+            if n != v.len() { out.push_str("short ") }
+            push_units(mut out, r)
+            out.push_byte(' ')
+        }
+    } else {
+        return false
+    }
+    true
+}
+
+priv fn push_units<C: v8.strings.Unit + Copy>(mut out: std.bytes.Bytes, s: [C]) {
+    for i in 0..s.len() { out.push_hex(s[i].code().to_u64(), 4, .Lower) }
+}
+
+priv fn push_uri(mut out: std.bytes.Bytes, r: Option<v8.strings.UriString>) {
+    match r {
+        .None => out.push_str("none"),
+        .Some(.OneByte(s)) => push_units(mut out, s),
+        .Some(.TwoByte(s)) => push_units(mut out, s),
+    }
+}

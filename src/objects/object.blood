@@ -1,0 +1,411 @@
+/// Operations on any JavaScript value: conversions, comparison, `+`, `instanceof`, `typeof`.
+/// Port of the value operations of V8 src/objects/objects.cc and src/objects/objects-inl.h.
+namespace v8
+
+/// Throws a TypeError from an expression of any type.
+pub fn type_error<T>(iso: Iso, template: v8.common.MessageTemplate, args: [Val]) -> T needs { Rt } fails { JsThrow } {
+    throw_type_error(iso, template, args)?
+    fail JsThrow {}
+}
+pub fn range_error<T>(iso: Iso, template: v8.common.MessageTemplate, args: [Val]) -> T needs { Rt } fails { JsThrow } {
+    throw_range_error(iso, template, args)?
+    fail JsThrow {}
+}
+
+// ---- primitives
+
+/// ToPrimitiveHint
+@derive(Copy, Eq)
+pub enum Hint {
+    Default
+    Number
+    String
+}
+/// Object::ToPrimitive
+pub fn to_primitive(iso: Iso, v: Val, hint: Hint) -> Val needs { Rt } fails { JsThrow } { if is_js_receiver(v) { receiver_to_primitive(iso, v, hint)? } else { v } }
+/// JSReceiver::ToPrimitive
+pub fn receiver_to_primitive(iso: Iso, o: Val, hint: Hint) -> Val needs { Rt } fails { JsThrow } {
+    let exotic = get_method(iso, o, iso.root(R_TO_PRIMITIVE_SYMBOL))?
+    if exotic == iso.undefined() { return ordinary_to_primitive(iso, o, hint == .String)? }
+    let name = iso.root(match hint {
+        .Default => R_DEFAULT_STRING,
+        .Number => R_NUMBER_STRING,
+        .String => R_STRING_STRING,
+    })
+    let r = call(iso, exotic, o, [name])?
+    if is_primitive(r) { return r }
+    type_error<Val>(iso, .CannotConvertToPrimitive, [])?
+}
+/// JSReceiver::OrdinaryToPrimitive
+pub fn ordinary_to_primitive(iso: Iso, o: Val, string_first: bool) -> Val needs { Rt } fails { JsThrow } {
+    for i in 0..2 {
+        let name = iso.root(if (i == 0) == string_first { R_TOSTRING_STRING } else { R_VALUEOF_STRING })
+        let method = get_property(iso, o, key_of_name(iso, name))?
+        if is_callable(method) {
+            let r = call(iso, method, o, [])?
+            if is_primitive(r) { return r }
+        }
+    }
+    type_error<Val>(iso, .CannotConvertToPrimitive, [])?
+}
+
+/// String::ToNumber
+pub fn string_to_number(iso: Iso, s0: Val) -> Val needs { Rt } {
+    let index = string_as_array_index(iso, s0)
+    if index != NOT_FOUND { return number_from_u64(iso, index) }
+    let s = flatten(iso, s0)
+    let c = flat_chars(s)
+    let x = if str_is_one_byte(s) { v8.numbers.string_to_double(c.to_bytes().view_of(), .AllowNonDecimalPrefix, 0.0) } else { v8.numbers.string_to_double(c.to_units().view_of(), .AllowNonDecimalPrefix, 0.0) }
+    keep_alive(s)
+    new_number(iso, x)
+}
+/// Object::ToNumber
+pub fn to_number(iso: Iso, v0: Val) -> Val needs { Rt } fails { JsThrow } {
+    let v = to_numeric(iso, v0)?
+    if is_bigint(v) { return type_error<Val>(iso, .BigIntToNumber, [])? }
+    v
+}
+/// Object::ToNumeric
+pub fn to_numeric(iso: Iso, v0: Val) -> Val needs { Rt } fails { JsThrow } {
+    let v = v0
+    while true {
+        if is_number(v) || is_bigint(v) { return v }
+        if is_string(v) { return string_to_number(iso, v) }
+        if has_type(v, ODDBALL_TYPE) { return v.f(ODDBALL_TO_NUMBER) }
+        if is_symbol(v) { return type_error<Val>(iso, .SymbolToNumber, [])? }
+        v = receiver_to_primitive(iso, v, .Number)?
+    }
+    v
+}
+pub fn to_number_f64(iso: Iso, v: Val) -> f64 needs { Rt } fails { JsThrow } { number_value(to_number(iso, v)?) }
+/// Object::ToInteger
+pub fn to_integer(iso: Iso, v: Val) -> Val needs { Rt } fails { JsThrow } {
+    let n = to_number(iso, v)?
+    if n.is_smi() { n } else { new_number(iso, v8.numbers.double_to_integer(number_value(n))) }
+}
+/// Object::ToInt32
+pub fn to_int32(iso: Iso, v: Val) -> i32 needs { Rt } fails { JsThrow } {
+    let n = to_number(iso, v)?
+    if n.is_smi() { n.smi() } else { v8.numbers.double_to_int32(number_value(n)) }
+}
+/// Object::ToUint32
+pub fn to_uint32(iso: Iso, v: Val) -> u32 needs { Rt } fails { JsThrow } { to_int32(iso, v)?.to_u32() }
+/// Object::ToLength
+pub fn to_length(iso: Iso, v: Val) -> u64 needs { Rt } fails { JsThrow } {
+    let n = to_number(iso, v)?
+    if n.is_smi() { return if n.smi() < 0 { 0 } else { n.usmi() } }
+    let x = v8.numbers.double_to_integer(number_value(n))
+    if x <= 0.0 { 0 } else if x >= 9007199254740991.0 { 9007199254740991 } else { x.to_u64() }
+}
+/// Object::ToIndex: throws a RangeError with the template when the value is not an index.
+pub fn to_index(iso: Iso, v: Val, template: v8.common.MessageTemplate) -> u64 needs { Rt } fails { JsThrow } {
+    if v == iso.undefined() { return 0 }
+    let n = to_number(iso, v)?
+    let x = v8.numbers.double_to_integer(number_value(n))
+    if x < 0.0 || x > 9007199254740991.0 { return range_error<u64>(iso, template, [new_number(iso, x)])? }
+    x.to_u64()
+}
+/// Object::ToString
+pub fn to_string(iso: Iso, v0: Val) -> Val needs { Rt } fails { JsThrow } {
+    let v = v0
+    while true {
+        if is_string(v) { return v }
+        if is_number(v) { return number_to_string(iso, v) }
+        if has_type(v, ODDBALL_TYPE) { return v.f(ODDBALL_TO_STRING) }
+        if is_symbol(v) { return type_error<Val>(iso, .SymbolToString, [])? }
+        if is_bigint(v) { return bigint_to_string(iso, v, 10) }
+        v = receiver_to_primitive(iso, v, .String)?
+    }
+    v
+}
+/// Object::ToName
+pub fn to_name(iso: Iso, v: Val) -> Val needs { Rt } fails { JsThrow } {
+    let p = to_primitive(iso, v, .String)?
+    if is_name(p) { p } else { to_string(iso, p)? }
+}
+/// Object::ToPropertyKey: a Name, or a Smi for a small index.
+pub fn to_property_key(iso: Iso, v: Val) -> Val needs { Rt } fails { JsThrow } {
+    let p = to_primitive(iso, v, .String)?
+    if is_symbol(p) || p.is_smi() { return p }
+    if is_heap_number(p) {
+        let i = number_as_array_index(p)
+        if i != NOT_FOUND && i <= 0x7fff_ffff { return smi_u(i) }
+    }
+    to_string(iso, p)?
+}
+/// The function whose instances wrap a primitive value, or NOT_FOUND for null and undefined: Map::GetConstructorFunctionIndex
+fn wrapper_function_slot(iso: Iso, v: Val) -> u64 needs { std.Unsafe } {
+    if is_number(v) { return NC_NUMBER_FUNCTION }
+    if is_string(v) { return NC_STRING_FUNCTION }
+    if is_symbol(v) { return NC_SYMBOL_FUNCTION }
+    if is_bigint(v) { return NC_BIGINT_FUNCTION }
+    if v == iso.root(R_TRUE_VALUE) || v == iso.root(R_FALSE_VALUE) { return NC_BOOLEAN_FUNCTION }
+    NOT_FOUND
+}
+/// Object::ToObject. `method` names the builtin in the error message, or is NO_VAL.
+pub fn to_object(iso: Iso, v: Val, method: Val) -> Val needs { Rt } fails { JsThrow } {
+    if is_js_receiver(v) { return v }
+    let slot = wrapper_function_slot(iso, v)
+    if slot == NOT_FOUND {
+        if method != NO_VAL { return type_error<Val>(iso, .CalledOnNullOrUndefined, [method])? }
+        return type_error<Val>(iso, .UndefinedOrNullToObject, [])?
+    }
+    wrap_primitive(iso, v, slot)
+}
+fn wrap_primitive(iso: Iso, v: Val, slot: u64) -> Val needs { Rt } {
+    let o = new_js_object(iso, nc(iso, slot))
+    store_field(iso, o, JS_PRIMITIVE_WRAPPER_VALUE, v)
+    o
+}
+/// Object::ConvertReceiver: the receiver of a sloppy function.
+pub fn convert_receiver(iso: Iso, v: Val) -> Val needs { Rt } fails { JsThrow } {
+    if is_js_receiver(v) { return v }
+    if is_null_or_undefined(iso, v) { return nc(iso, NC_GLOBAL_PROXY) }
+    to_object(iso, v, NO_VAL)?
+}
+/// Object::ToInt32(obj, value): the value when it is an integer of 32 bits already
+pub fn as_int32(v: Val) -> Option<i32> needs { std.Unsafe } {
+    if v.is_smi() { return .Some(v.smi()) }
+    if !is_heap_number(v) { return .None }
+    let x = number_value(v)
+    if x >= -2147483648.0 && x <= 2147483647.0 && x.to_i32().to_f64() == x { .Some(x.to_i32()) } else { .None }
+}
+
+// ---- comparison
+
+/// ComparisonResult
+@derive(Copy, Eq)
+pub enum Order {
+    Less
+    Equal
+    Greater
+    /// At least one side was NaN.
+    Undefined
+}
+pub fn Order.reverse(o: Order) -> Order {
+    match o {
+        .Less => .Greater,
+        .Greater => .Less,
+        _ => o,
+    }
+}
+/// StrictNumberCompare
+pub fn compare_f64(x: f64, y: f64) -> Order { if x != x || y != y { .Undefined } else if x < y { .Less } else if x > y { .Greater } else { .Equal } }
+fn order_of(x: i32) -> Order { if x < 0 { .Less } else if x > 0 { .Greater } else { .Equal } }
+/// Object::Compare
+pub fn compare(iso: Iso, x0: Val, y0: Val) -> Order needs { Rt } fails { JsThrow } {
+    let x = to_primitive(iso, x0, .Number)?
+    let y = to_primitive(iso, y0, .Number)?
+    if is_string(x) && is_string(y) { return order_of(string_compare(iso, x, y)) }
+    if is_bigint(x) && is_string(y) { return bigint_compare_to_string(iso, x, y) }
+    if is_string(x) && is_bigint(y) { return bigint_compare_to_string(iso, y, x).reverse() }
+    x = to_numeric(iso, x)?
+    y = to_numeric(iso, y)?
+    if is_number(x) && is_number(y) { return compare_f64(number_value(x), number_value(y)) }
+    if is_bigint(x) && is_bigint(y) { return bigint_compare(x, y) }
+    if is_number(x) { return bigint_compare_to_number(y, number_value(x)).reverse() }
+    bigint_compare_to_number(x, number_value(y))
+}
+/// Object::Equals
+pub fn loose_equals(iso: Iso, x0: Val, y0: Val) -> bool needs { Rt } fails { JsThrow } {
+    let x = x0
+    let y = y0
+    while true {
+        let yr = is_js_receiver(y)
+        if is_js_receiver(x) {
+            if yr { return x == y }
+            if is_undetectable(iso, y) { return is_undetectable(iso, x) }
+            if is_boolean(iso, y) { y = y.f(ODDBALL_TO_NUMBER) } else { x = receiver_to_primitive(iso, x, .Default)? }
+            continue
+        }
+        if is_undetectable(iso, x) { return is_undetectable(iso, y) }
+        if yr {
+            y = receiver_to_primitive(iso, y, .Default)?
+            if is_boolean(iso, x) { x = x.f(ODDBALL_TO_NUMBER) }
+            continue
+        }
+        if is_undetectable(iso, y) { return false }
+        if is_symbol(x) || is_symbol(y) { return x == y }
+        if is_boolean(iso, x) {
+            if is_boolean(iso, y) { return x == y }
+            x = x.f(ODDBALL_TO_NUMBER)
+        }
+        if is_boolean(iso, y) { y = y.f(ODDBALL_TO_NUMBER) }
+        // Numbers, strings and BigInts are left.
+        if is_bigint(y) && !is_bigint(x) {
+            let t = x
+            x = y
+            y = t
+        }
+        if is_bigint(x) {
+            if is_bigint(y) { return bigint_equal(x, y) }
+            if is_number(y) { return bigint_compare_to_number(x, number_value(y)) == .Equal }
+            return bigint_compare_to_string(iso, x, y) == .Equal
+        }
+        if is_string(x) && is_string(y) { return string_equals(iso, x, y) }
+        let a = if is_string(x) { string_to_number(iso, x) } else { x }
+        let b = if is_string(y) { string_to_number(iso, y) } else { y }
+        return number_value(a) == number_value(b)
+    }
+    false
+}
+pub fn is_boolean(iso: Iso, v: Val) -> bool needs { std.Unsafe } { v == iso.root(R_TRUE_VALUE) || v == iso.root(R_FALSE_VALUE) }
+/// IsUndetectable: null, undefined and document.all
+pub fn is_undetectable(iso: Iso, v: Val) -> bool needs { std.Unsafe } { !v.is_smi() && map_bits1(v.map(), MAP_IS_UNDETECTABLE) }
+/// Object::TypeOf
+pub fn type_of(iso: Iso, v: Val) -> Val needs { std.Unsafe } {
+    if is_number(v) { return iso.root(R_NUMBER_STRING) }
+    if has_type(v, ODDBALL_TYPE) { return v.f(ODDBALL_TYPE_OF) }
+    iso.root(if is_undetectable(iso, v) { R_UNDEFINED_STRING } else if is_string(v) { R_STRING_STRING } else if is_symbol(v) { R_SYMBOL_STRING } else if is_bigint(v) { R_BIGINT_STRING } else if is_callable(v) { R_FUNCTION_STRING } else { R_OBJECT_STRING })
+}
+/// Object::Add. As in V8's C++ slow path, BigInts are the caller's business and throw here.
+pub fn add_values(iso: Iso, a: Val, b: Val) -> Val needs { Rt } fails { JsThrow } {
+    if is_number(a) && is_number(b) { return new_number(iso, number_value(a) + number_value(b)) }
+    if is_string(a) && is_string(b) { return string_concat(iso, a, b)? }
+    let x = to_primitive(iso, a, .Default)?
+    let y = to_primitive(iso, b, .Default)?
+    if is_string(x) || is_string(y) {
+        let t = to_string(iso, y)?
+        return string_concat(iso, to_string(iso, x)?, t)?
+    }
+    let n = to_number(iso, y)?
+    new_number(iso, to_number_f64(iso, x)? + number_value(n))
+}
+
+// ---- objects
+
+/// Object::OrdinaryHasInstance
+pub fn ordinary_has_instance(iso: Iso, callable: Val, v: Val) -> bool needs { Rt } fails { JsThrow } {
+    if !is_callable(callable) { return false }
+    if has_type(callable, JS_BOUND_FUNCTION_TYPE) {
+        stack_check(iso)?
+        return instance_of(iso, v, callable.f(JS_BOUND_FUNCTION_BOUND_TARGET_FUNCTION))?
+    }
+    if !is_js_receiver(v) { return false }
+    let prototype = get_named(iso, callable, iso.root(R_PROTOTYPE_STRING))?
+    if !is_js_receiver(prototype) { return type_error<bool>(iso, .InstanceofNonobjectProto, [prototype])? }
+    has_in_prototype_chain(iso, v, prototype)?
+}
+/// Object::InstanceOf
+pub fn instance_of(iso: Iso, v: Val, callable: Val) -> bool needs { Rt } fails { JsThrow } {
+    if !is_js_receiver(callable) { return type_error<bool>(iso, .NonObjectInInstanceOfCheck, [])? }
+    let handler = get_method(iso, callable, iso.root(R_HAS_INSTANCE_SYMBOL))?
+    if handler != iso.undefined() { return boolean_value(iso, call(iso, handler, callable, [v])?) }
+    if !is_callable(callable) { return type_error<bool>(iso, .NonCallableInInstanceOfCheck, [])? }
+    ordinary_has_instance(iso, callable, v)?
+}
+/// JSReceiver::HasInPrototypeChain
+pub fn has_in_prototype_chain(iso: Iso, o: Val, prototype: Val) -> bool needs { Rt } fails { JsThrow } {
+    let p = o
+    while true {
+        p = get_prototype(iso, p)?
+        if p == iso.null() { return false }
+        if p == prototype { return true }
+    }
+    false
+}
+/// Object::GetMethod for a receiver; `undefined` when there is none.
+pub fn get_method(iso: Iso, o: Val, name: Val) -> Val needs { Rt } fails { JsThrow } {
+    if is_null_or_undefined(iso, o) { return type_error<Val>(iso, .NonObjectPropertyLoadWithProperty, [o, name])? }
+    let f = get_named(iso, o, name)?
+    if is_null_or_undefined(iso, f) { return iso.undefined() }
+    if !is_callable(f) { return type_error<Val>(iso, .PropertyNotFunction, [f, name, o])? }
+    f
+}
+/// Object::GetLengthFromArrayLike
+pub fn length_of_array_like(iso: Iso, o: Val) -> u64 needs { Rt } fails { JsThrow } { to_length(iso, get_named(iso, o, iso.root(R_LENGTH_STRING))?)? }
+/// Object::CreateListFromArrayLike: a FixedArray; `names_only` is ElementTypes::kStringAndSymbol.
+pub fn create_list_from_array_like(iso: Iso, o: Val, names_only: bool) -> Val needs { Rt } fails { JsThrow } {
+    if !names_only {
+        if is_js_array(o) && has_array_prototype(iso, o) && is_fast_kind(js_elements_kind(o)) && prototype_has_no_elements(iso, o) { return create_list_from_elements(iso, o, js_array_len(o)) }
+        if is_js_typed_array(o) {
+            let n = typed_length_or_out_of_bounds(o)
+            if n != NOT_FOUND && n <= MAX_FIXED_ARRAY_CAPACITY { return create_list_from_elements(iso, o, n) }
+        }
+    }
+    if !is_js_receiver(o) { return type_error<Val>(iso, .CalledOnNonObject, [new_string(iso, "CreateListFromArrayLike")])? }
+    let n = length_of_array_like(iso, o)?
+    if n > MAX_FIXED_ARRAY_CAPACITY { return range_error<Val>(iso, .InvalidArrayLength, [])? }
+    let list = new_fixed_array(iso, n)
+    for i in 0..n {
+        let v = get_property(iso, o, key_of_index(i))?
+        if names_only {
+            if !is_name(v) { return type_error<Val>(iso, .NotPropertyName, [v])? }
+            v = unique_name(iso, v)
+        }
+        fa_set(iso, list, i, v)
+    }
+    list
+}
+/// ElementsAccessor::CreateListFromArrayLike for fast elements and typed arrays
+fn create_list_from_elements(iso: Iso, o: Val, n: u64) -> Val needs { Rt } {
+    let list = new_fixed_array(iso, n)
+    for i in 0..n {
+        let e = element_entry(iso, o, i)
+        if e != NOT_FOUND { fa_set(iso, list, i, element_get(iso, o, e)) }
+    }
+    list
+}
+/// Object::IsArray
+pub fn is_array(iso: Iso, v0: Val) -> bool needs { Rt } fails { JsThrow } {
+    let v = v0
+    // JSProxy::IsArray
+    for _ in 0..100_000 {
+        if !is_js_proxy(v) { return is_js_array(v) }
+        if proxy_is_revoked(v) { return type_error<bool>(iso, .ProxyRevoked, [new_string(iso, "IsArray")])? }
+        v = v.f(JS_PROXY_TARGET)
+    }
+    throw_stack_overflow(iso)?
+    false
+}
+/// JSArray::HasArrayPrototype
+pub fn has_array_prototype(iso: Iso, a: Val) -> bool needs { std.Unsafe } { map_prototype(a.map()) == nc(iso, NC_INITIAL_ARRAY_PROTOTYPE) }
+/// Object::ArraySpeciesConstructor
+pub fn array_species_constructor(iso: Iso, original: Val) -> Val needs { Rt } fails { JsThrow } {
+    let default = nc(iso, NC_ARRAY_FUNCTION)
+    if is_js_array(original) && has_array_prototype(iso, original) && is_protector_intact(iso, R_ARRAY_SPECIES_PROTECTOR) { return default }
+    if !is_array(iso, original)? { return default }
+    let c = get_named(iso, original, iso.root(R_CONSTRUCTOR_STRING))?
+    if is_constructor(c) {
+        let realm = function_realm(iso, c)?
+        if realm != native_context(iso) && c == ctx_get(realm, NC_ARRAY_FUNCTION) { c = iso.undefined() }
+    }
+    if is_js_receiver(c) {
+        c = get_named(iso, c, iso.root(R_SPECIES_SYMBOL))?
+        if c == iso.null() { c = iso.undefined() }
+    }
+    if c == iso.undefined() { return default }
+    if !is_constructor(c) { return type_error<Val>(iso, .SpeciesNotConstructor, [])? }
+    c
+}
+/// Object::SpeciesConstructor
+pub fn species_constructor(iso: Iso, o: Val, default: Val) -> Val needs { Rt } fails { JsThrow } {
+    let c = get_named(iso, o, iso.root(R_CONSTRUCTOR_STRING))?
+    if c == iso.undefined() { return default }
+    if !is_js_receiver(c) { return type_error<Val>(iso, .ConstructorNotReceiver, [])? }
+    let s = get_named(iso, c, iso.root(R_SPECIES_SYMBOL))?
+    if is_null_or_undefined(iso, s) { return default }
+    if !is_constructor(s) { return type_error<Val>(iso, .SpeciesNotConstructor, [])? }
+    s
+}
+/// JSReceiver::GetFunctionRealm: the native context a function belongs to
+pub fn function_realm(iso: Iso, o0: Val) -> Val needs { Rt } fails { JsThrow } {
+    let o = o0
+    while true {
+        let t = instance_type(o)
+        if t == JS_PROXY_TYPE {
+            if proxy_is_revoked(o) { return type_error<Val>(iso, .ProxyRevoked, [new_string(iso, "GetFunctionRealm")])? }
+            o = o.f(JS_PROXY_TARGET)
+        } else if t == JS_BOUND_FUNCTION_TYPE { o = o.f(JS_BOUND_FUNCTION_BOUND_TARGET_FUNCTION) } else if t == JS_WRAPPED_FUNCTION_TYPE { o = o.f(JS_WRAPPED_FUNCTION_WRAPPED_TARGET_FUNCTION) } else if is_js_function_type(t) { return context_native_context(o.f(JS_FUNCTION_CONTEXT)) } else { return map_native_context(o.map()) }
+    }
+    o
+}
+/// Object::IterationHasObservableEffects
+pub fn iteration_has_observable_effects(iso: Iso, v: Val) -> bool needs { std.Unsafe } {
+    if !is_js_array(v) { return true }
+    if map_prototype(v.map()) != ctx_get(map_native_context(v.map()), NC_INITIAL_ARRAY_PROTOTYPE) { return true }
+    if !is_protector_intact(iso, R_ARRAY_ITERATOR_PROTECTOR) { return true }
+    let kind = js_elements_kind(v)
+    if is_fast_kind(kind) && !is_holey_kind(kind) { return false }
+    !(is_holey_kind(kind) && is_protector_intact(iso, R_NO_ELEMENTS_PROTECTOR))
+}

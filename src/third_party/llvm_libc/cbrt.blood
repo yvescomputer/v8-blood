@@ -1,0 +1,85 @@
+/// Port of LLVM libc src/__support/math/cbrt.h
+namespace v8.third_party.llvm_libc
+
+/// An approximation of x^(-2/3) on [1, 2) with an error below 2^-10.
+@inline
+priv fn cbrt_initial(x: f64) -> f64 {
+    let sq = x * x
+    let c0 = x * -6.830810247982458 + 3.471273287514779
+    let c1 = x * -7.471540905640615 + 8.92351619384915
+    let c2 = x * -1.3494228382831837 + 4.0208001193431615
+    let c3 = x * -0.021382296276922758 + 0.2575661358537974
+    let x4 = sq * sq
+    let d0 = sq * c1 + c0
+    let d1 = sq * c3 + c2
+    x4 * d1 + d0
+}
+
+/// x^3 * a^2 - 1
+@inline
+priv fn cbrt_error(x_3: DoubleDouble, a_sq: DoubleDouble) -> f64 {
+    let p = quick_mult(a_sq, x_3)
+    (p.hi - 1.0) + p.lo
+}
+
+/// Replaces the exponent of `r`, which is in [1, 2), by `out_e`.
+@inline(always)
+priv fn cbrt_scale(r: f64, out_e: u64) -> f64 { f64.from_bits(r.to_bits().wrapping_sub(0x3FF0_0000_0000_0000).wrapping_add(out_e << 52)) }
+
+pub fn cbrt(x0: f64) -> f64 {
+    let x = x0
+    let x_abs = x.to_bits() & ~SIGN_MASK
+    let correction: u64 = 682
+    if x_abs < (1u64 << 52) || x_abs >= INF_BITS {
+        if x == 0.0 || x_abs >= INF_BITS { return x }
+        x *= 1.152921504606847e+18
+        correction -= 20
+    }
+    let bits = x.to_bits()
+    let x_e = (bits >> 52) & 0x7FF
+    let out_e = x_e / 3 + correction
+    let shift_e = x_e % 3
+    let x_r = f64.from_bits((bits & FRACTION_MASK) | 0x3FF0_0000_0000_0000)
+    // x = a * 2^(3n) with 1 <= |a| < 8
+    let a = f64.from_bits((bits & (FRACTION_MASK | SIGN_MASK)) | ((shift_e + 1023) << 52))
+    let scale = if shift_e == 0 { 1.0 } else if shift_e == 1 { 0.6299605249474366 } else { 0.3968502629920499 }
+    // cbrt(a) = a * a^(-2/3): improve the approximation y0 of a^(-2/3) by h0 = y0^3 * a^2 - 1.
+    let y0 = scale * cbrt_initial(x_r)
+    let a_sq = exact_mult(a, a)
+    let h0 = cbrt_error(quick_mult_f(y0, exact_mult(y0, y0)), a_sq)
+    let rel_error = 4.440892098500626e-16
+    let e0 = h0 * (h0 * -0.1728395061728395 + 0.2222222222222222) + (-0.3333333333333333 - rel_error)
+    let y0_h0 = y0 * h0
+    let y1_dd = DoubleDouble { lo: y0_h0 * e0, hi: y0 }
+    let r1 = quick_mult_f(a, y1_dd)
+    let r1_lower = r1.hi + r1.lo
+    let r1_upper = r1.hi + (y0_h0 * (2.0 * rel_error * a) + r1.lo)
+    if r1_upper == r1_lower { return cbrt_scale(r1_lower, out_e) }
+    cbrt_accurate(a, a_sq, y0 + (e0 + rel_error) * y0_h0, out_e)
+}
+
+/// Continues from the better approximation `y1` of a^(-2/3).
+@cold
+priv fn cbrt_accurate(a: f64, a_sq: DoubleDouble, y1: f64, out_e: u64) -> f64 {
+    let h1 = cbrt_error(quick_mult_f(y1, exact_mult(y1, y1)), a_sq)
+    let y2 = exact_add(y1, h1 * (y1 * -0.3333333333333333))
+    let r2 = quick_mult_f(a, y2)
+    let r2_upper = r2.hi + (a * 1.9721522630525295e-31 + r2.lo)
+    let r2_lower = r2.hi + (r2.lo - a * 1.9721522630525295e-31)
+    if r2_upper == r2_lower { return cbrt_scale(r2_upper, out_e) }
+    let af = dyadic(a)
+    let y2f = quick_add(dyadic(y2.hi), dyadic(y2.lo))
+    let y2_3 = quick_mul(quick_mul(y2f, y2f), y2f)
+    let h2 = dyadic_to_f64(quick_add(quick_mul(y2_3, quick_mul(af, af)), dyadic(-1.0)))
+    let t2 = quick_add(dyadic(1.0), dyadic(h2 * -0.3333333333333333))
+    let r3 = quick_mul(af, quick_mul(y2f, t2))
+    // Exact results come out with a tiny error; remove it.
+    let mid = r3.hi & 0x3FF
+    if mid == 0 && r3.lo < 15 {
+        r3.lo = 0
+    } else if mid == 0x3FF && r3.lo >= 0xFFFF_FFFF_FFFF_FFF0 {
+        r3.lo = r3.lo & 0xFFFF_FFFF_FFFF_FFF0
+        r3 = quick_add(r3, Dyadic { neg: r3.neg, exponent: r3.exponent - 123, hi: SIGN_MASK, lo: 0 })
+    }
+    cbrt_scale(dyadic_to_f64(r3), out_e)
+}

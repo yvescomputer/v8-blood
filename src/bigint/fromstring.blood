@@ -1,0 +1,260 @@
+/// Port of V8 src/bigint/fromstring.cc, src/bigint/bigint-inl.h (FromStringAccumulator)
+namespace v8.bigint
+
+priv const INVALID_CHAR: u64 = 255
+
+/// The numerical value of a digit or letter, `INVALID_CHAR` for others.
+@inline
+priv fn char_value(c: u32) -> u64 {
+    if c >= '0' && c <= '9' { return (c - '0').to_u64() }
+    let l = c | 0x20
+    if l >= 'a' && l <= 'z' && c <= 127 { return (l - 'a').to_u64() + 10 }
+    INVALID_CHAR
+}
+
+/// Strings of up to this many characters are at most `STACK_PARTS` digits in any radix.
+priv const STACK_PARTS: u64 = 8
+priv const INLINE_THRESHOLD: u64 = STACK_PARTS * DIGIT_BITS * 100 / 517
+
+/// The digits of a string, cut into parts that fit a register: parse with `parse`, then allocate
+/// `result_length` digits and call `Processor.from_string`.
+pub struct FromStringAccumulator {
+    parts: Vec<u64>
+    max_digits: u64
+    radix: u64
+    /// Whether `parts` is the result already.
+    inline_everything: bool
+    /// The factor between parts other than the last two.
+    max_multiplier: u64
+    /// That of the last part; for power-of-two radixes, its number of unused bits.
+    last_multiplier: u64
+    /// Whether the string is too long.
+    max_size_exceeded: bool
+}
+
+/// An accumulator that refuses more than `max_digits` parts.
+pub fn FromStringAccumulator.new(max_digits: u64) -> FromStringAccumulator {
+    FromStringAccumulator {
+        parts: [], max_digits: std.num.max(max_digits, STACK_PARTS), radix: 0, inline_everything: false, max_multiplier: 0,
+        last_multiplier: 0, max_size_exceeded: false,
+    }
+}
+
+/// The number of digits to allocate for the result.
+pub fn FromStringAccumulator.result_length(a: FromStringAccumulator) -> u64 { a.parts.len() }
+
+pub fn FromStringAccumulator.max_size_exceeded(a: FromStringAccumulator) -> bool { a.max_size_exceeded }
+
+priv fn FromStringAccumulator.add_part(mut a: FromStringAccumulator, part: u64) -> bool {
+    if a.parts.len() >= a.max_digits {
+        a.max_size_exceeded = true
+        return false
+    }
+    a.parts.push(part)
+    true
+}
+
+/// Reads characters from `s`, which isn't empty, and returns the index of the first one that is no
+/// digit in `radix`, 2 to 36, or the end.
+pub fn FromStringAccumulator.parse<C: v8.strings.Unit + Copy>(mut a: FromStringAccumulator, s: [C], radix: u64) -> u64 {
+    assert radix >= 2 && radix <= 36 && s.len() > 0
+    a.radix = radix
+    a.inline_everything = s.len() <= INLINE_THRESHOLD
+    if !a.inline_everything && (radix & (radix - 1)) == 0 { return a.parse_power_two(s, radix) }
+    let n = s.len()
+    let i: u64 = 0
+    let max_multiplier = ~0u64 / radix
+    while true {
+        let multiplier: u64 = 1
+        let part: u64 = 0
+        let done = false
+        while true {
+            let d = char_value(s[i].code())
+            if d >= radix {
+                done = true
+                break
+            }
+            if multiplier > max_multiplier { break }
+            multiplier *= radix
+            part = part * radix + d
+            i += 1
+            if i == n {
+                done = true
+                break
+            }
+        }
+        if a.inline_everything {
+            let high = multiply_single_add_assign(mut a.parts, multiplier, part)
+            if high != 0 { a.parts.push(high) }
+        } else {
+            if done { a.last_multiplier = multiplier } else { a.max_multiplier = multiplier }
+            if !a.add_part(part) { return i }
+        }
+        if done { return i }
+    }
+    i
+}
+
+priv fn FromStringAccumulator.parse_power_two<C: v8.strings.Unit + Copy>(mut a: FromStringAccumulator, s: [C], radix: u64) -> u64 {
+    let n = s.len()
+    let char_bits = radix.trailing_zeros()
+    let i: u64 = 0
+    while true {
+        let part: u64 = 0
+        let bits_left = DIGIT_BITS
+        let done = false
+        while true {
+            let d = char_value(s[i].code())
+            if d >= radix {
+                done = true
+                break
+            }
+            if bits_left < char_bits { break }
+            bits_left -= char_bits
+            part = (part << char_bits) | d
+            i += 1
+            if i == n {
+                done = true
+                break
+            }
+        }
+        if !a.add_part(part) { return i }
+        if done {
+            a.last_multiplier = bits_left
+            return i
+        }
+    }
+    i
+}
+
+/// Writes the parsed number to `z`, of at least `result_length` digits.
+pub fn Processor.from_string(mut p: Processor, mut z: [u64], mut a: FromStringAccumulator) -> Status {
+    if a.inline_everything || a.parts.len() == 0 {
+        copy(mut z, a.parts)
+    } else if (a.radix & (a.radix - 1)) == 0 {
+        from_string_base_power_of_two(mut z, a)
+    } else if a.parts.len() < FROM_STRING_LARGE_THRESHOLD {
+        from_string_classic(mut z, a)
+    } else {
+        from_string_large(mut p, mut z, mut a)
+    }
+    get_and_clear_status(mut p)
+}
+
+/// Multiplies the number so far by each part's multiplier and adds the part. O(n^2).
+priv fn from_string_classic(mut z: [u64], a: FromStringAccumulator) {
+    clear(mut z)
+    z[0] = a.parts[0]
+    let last = a.parts.len() - 1
+    for i in 1..last + 1 {
+        let m = if i == last { a.last_multiplier } else { a.max_multiplier }
+        z[i] = multiply_single_add_assign(mut z[0..i], m, a.parts[i])
+    }
+}
+
+/// Combines neighboring parts and their multipliers in rounds, like a balanced binary tree, so that
+/// multiplications have inputs of similar sizes:
+///
+///     parts:       12    34    56    78    90    12    34    5
+///     multipliers:      100   100   100   100   100   100   10
+///     parts:       1234        5678        9012        345
+///     multipliers:            10000       10000       1000
+///
+/// A round reads `parts` and `multipliers`; it writes new parts to `temp`, and new multipliers over
+/// the parts it is done with. Each chunk of a round takes the space of two of the previous one.
+priv fn from_string_large(mut p: Processor, mut z: [u64], mut a: FromStringAccumulator) {
+    let parts = std.mem.take(mut a.parts)
+    let size = parts.len()
+    let count = size
+    let multipliers = Vec.filled(size, 0u64)
+    let temp = Vec.filled(size, 0u64)
+    // The first round, on single digits.
+    let i: u64 = 0
+    while i + 1 < count {
+        let m2 = if i == count - 2 { a.last_multiplier } else { a.max_multiplier }
+        let w = parts[i].mul_wide(m2)
+        let (s, c) = digit_add2(w.lo, parts[i + 1])
+        temp[i] = s
+        temp[i + 1] = w.hi + c
+        if i > 0 {
+            let m = a.max_multiplier.mul_wide(m2)
+            parts[i] = m.lo
+            parts[i + 1] = m.hi
+        }
+        i += 2
+    }
+    if i < count {
+        temp[i] = parts[i]
+        parts[i] = a.last_multiplier
+        i += 2
+    }
+    count = i >> 1
+    add_work_estimate(mut p, count)
+    let old = std.mem.replace(mut multipliers, move parts)
+    parts = std.mem.replace(mut temp, move old)
+    let part_len: u64 = 2
+    while count > 1 {
+        let new_len = part_len * 2
+        i = 0
+        while i + 1 < count {
+            let start = i * part_len
+            let middle = start + part_len
+            let end = std.num.min(start + new_len, size)
+            // p[j] = p[i] * m[i + 1] + p[i + 1]
+            multiply_impl(mut p, mut temp[start..end], parts[start..middle], multipliers[middle..end])
+            if p.interrupted { return }
+            let overflow = add_and_return_overflow(mut temp[start..end], parts[middle..end])
+            assert overflow == 0
+            // m[j] = m[i] * m[i + 1], which mostly equals the previous one.
+            if i > 0 {
+                let previous = std.num.max(start, new_len) - new_len
+                if i > 2 && end - start == new_len && std.slice.eq(multipliers[start..end], multipliers[previous..previous + new_len]) {
+                    parts.copy_within(start, previous, new_len)
+                } else {
+                    multiply_impl(mut p, mut parts[start..end], multipliers[start..middle], multipliers[middle..end])
+                    if p.interrupted { return }
+                }
+            }
+            i += 2
+        }
+        if i < count {
+            let start = i * part_len
+            let middle = std.num.min(start + part_len, size)
+            let end = std.num.min(start + new_len, size)
+            copy(mut temp[start..end], parts[start..middle])
+            copy(mut parts[start..end], multipliers[start..middle])
+            i += 2
+        }
+        count = i >> 1
+        part_len = new_len
+        old = std.mem.replace(mut multipliers, move parts)
+        parts = std.mem.replace(mut temp, move old)
+    }
+    copy(mut z, normalized(parts))
+}
+
+/// For power-of-two radixes, the parts hold correct bit sequences to be joined, in reverse order.
+/// All but the last hold the largest multiple of the bits per character that fits a digit:
+///
+///     parts[0] -> [xxABCDEF][xxGHIJKL][xxMNOPQR][xxxxxSTU] <- parts[3]
+///         z[0] -> [NOPQRSTU][FGHIJKLM][xxxABCDE] <- z[2]
+priv fn from_string_base_power_of_two(mut z: [u64], a: FromStringAccumulator) {
+    let char_bits = a.radix.trailing_zeros()
+    let part_bits = DIGIT_BITS - DIGIT_BITS % char_bits
+    clear(mut z)
+    // Append each part above the bits that are there.
+    let at: u64 = 0
+    let i = a.parts.len()
+    while i > 0 {
+        i -= 1
+        let part = a.parts[i]
+        let bits = if i + 1 == a.parts.len() { DIGIT_BITS - a.last_multiplier } else { part_bits }
+        let digit = at / DIGIT_BITS
+        let shift = at % DIGIT_BITS
+        if part != 0 {
+            z[digit] = z[digit] | (part << shift)
+            if shift != 0 && (part >> (DIGIT_BITS - shift)) != 0 { z[digit + 1] = part >> (DIGIT_BITS - shift) }
+        }
+        at += bits
+    }
+}

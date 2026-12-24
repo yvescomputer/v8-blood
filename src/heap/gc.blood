@@ -1,0 +1,347 @@
+/// The collector: full and young collections, weak processing, sweeping.
+/// Port of V8 src/heap/heap.cc (CollectGarbage), src/heap/mark-compact.cc (CollectGarbage, ClearNonLiveReferences, ClearWeakCollections,
+/// ClearNonTrivialWeakReferences, ProcessJSWeakRefs), src/heap/sweeper.cc (RawSweep), src/heap/array-buffer-sweeper.cc
+namespace v8
+
+/// Heap::CollectGarbage. GC_MINOR keeps everything that survived an earlier collection; GC_FULL starts over.
+@inline(never)
+pub fn collect_garbage(iso: Iso, kind: u64) needs { Rt } {
+    if iso.g(ISO_NO_GC_DEPTH) != 0 { return }
+    check(iso.g(ISO_IN_GC) == 0, "nested garbage collection")
+    iso.s(ISO_GC_KIND, kind)
+    // The stub saves callee-saved registers on the stack and passes its stack pointer.
+    let _ = Sys.call2(iso.g(ISO_STUBS), iso.g(ISO_GC_ENTRY), iso.addr)
+}
+
+/// A full collection from a point where no Blood frame below holds a Val: d8's top-level loop.
+pub fn collect_garbage_without_stack(iso: Iso) needs { Rt } {
+    iso.s(ISO_SKIP_STACK, 1)
+    collect_garbage(iso, GC_FULL)
+    iso.s(ISO_SKIP_STACK, 0)
+}
+
+@c_fn("v8b_gc_entry")
+pub fn gc_entry(sp: u64, iso: u64) -> u64 {
+    provide { std.Unsafe } { provide { Sys } { perform_gc(Iso { addr: iso }, sp) } }
+    0
+}
+
+fn perform_gc(iso: Iso, sp: u64) needs { Rt } {
+    free_linear_area(iso)
+    let full = iso.g(ISO_GC_KIND) == GC_FULL
+    let verify = iso.g(ISO_VERIFY_HEAP) != 0
+    if verify { verify_heap(iso, !full) }
+    iso.s(ISO_IN_GC, 1)
+    if full {
+        clear_mark_bits(iso)
+        clear_remembered_set(iso)
+        iso.s(ISO_FULL_GCS, iso.g(ISO_FULL_GCS) + 1)
+    } else {
+        mark_from_remembered_set(iso)
+        iso.s(ISO_MINOR_GCS, iso.g(ISO_MINOR_GCS) + 1)
+    }
+    mark_roots(iso)
+    if iso.g(ISO_SKIP_STACK) == 0 { mark_from_stack(iso, sp) }
+    mark_transitive_closure(iso)
+    clear_non_live_references(iso)
+    clear_remembered_set(iso)
+    sweep(iso, full)
+    iso.s(ISO_GC_EPOCH, iso.g(ISO_GC_EPOCH) + 1)
+    iso.s(ISO_YOUNG_BYTES, 0)
+    if full {
+        // MemoryController::BoundAllocationLimit with a fixed growing factor of 2: V8 derives it from mutator and collector speed.
+        let live = iso.g(ISO_LIVE_BYTES) + iso.g(ISO_EXTERNAL_BYTES)
+        iso.s(ISO_OLD_LIMIT, if live * 2 > INITIAL_OLD_LIMIT { live * 2 } else { INITIAL_OLD_LIMIT })
+    }
+    iso.s(ISO_IN_GC, 0)
+    if verify { verify_heap(iso, false) }
+}
+
+fn clear_mark_bits(iso: Iso) needs { std.Unsafe } {
+    for p in 0..iso.g(ISO_PAGES_END) {
+        let m = pm(iso, p)
+        let kind = ld(m + PM_KIND)
+        if ld(m + PM_SEALED) == 0 && (kind == PAGE_NORMAL || kind == PAGE_LARGE) { fill_words(mark_words(iso, p), 0, PAGE_SIZE / 512) }
+    }
+}
+
+// ---- weak processing
+
+/// ClearNonLiveReferences
+fn clear_non_live_references(iso: Iso) needs { Rt } {
+    clear_string_table(iso)
+    clear_full_map_transitions(iso)
+    clear_weak_slots(iso)
+    clear_ephemeron_tables(iso)
+    process_js_weak_refs(iso)
+    sweep_backing_stores(iso)
+}
+
+/// ClearNonTrivialWeakReferences
+fn clear_weak_slots(iso: Iso) needs { Rt } {
+    let list = iso.addr + ISO_WEAK_SLOTS
+    while rv_len(list) != 0 {
+        let slot = rv_pop(list)
+        let host = Val { bits: rv_pop(list) }
+        let m = MaybeVal { bits: ld(slot) }
+        if m.is_weak() && !is_marked(iso, m.val()) {
+            let dead = m.val()
+            if dead.map().u16_at(MAP_INSTANCE_TYPE) == MAP_TYPE {
+                clear_potential_simple_map_transition(iso, dead)
+                if host.map().u16_at(MAP_INSTANCE_TYPE) == DESCRIPTOR_ARRAY_TYPE {
+                    // SpecialClearMapSlot: a field type whose map died.
+                    st(slot, if map_is_stable(dead) { FIELD_TYPE_NONE.bits } else { FIELD_TYPE_ANY.bits })
+                    continue
+                }
+            }
+            st(slot, CLEARED.bits)
+        }
+    }
+}
+
+/// ClearWeakCollections
+fn clear_ephemeron_tables(iso: Iso) needs { Rt } {
+    let list = iso.addr + ISO_EPHEMERON_TABLES
+    let hole = iso.the_hole()
+    while rv_len(list) != 0 {
+        let table = Val { bits: rv_pop(list) }
+        let n = hash_table_capacity(table)
+        for i in 0..n {
+            let off = FIXED_ARRAY_BASE_SIZE + (HASH_TABLE_ELEMENTS_START_INDEX + i * 2) * 8
+            if !is_marked(iso, table.f(off)) {
+                store_init(table, off, hole)
+                store_init(table, off + 8, hole)
+                hash_table_element_removed(table)
+            }
+        }
+    }
+}
+
+/// ProcessJSWeakRefs
+fn process_js_weak_refs(iso: Iso) needs { Rt } {
+    let refs = iso.addr + ISO_JS_WEAK_REFS
+    while rv_len(refs) != 0 {
+        let r = Val { bits: rv_pop(refs) }
+        if !is_marked(iso, r.f(JS_WEAK_REF_TARGET)) { store_init(r, JS_WEAK_REF_TARGET, iso.undefined()) }
+    }
+    let cells = iso.addr + ISO_WEAK_CELLS
+    while rv_len(cells) != 0 {
+        let cell = Val { bits: rv_pop(cells) }
+        let registry = cell.f(WEAK_CELL_FINALIZATION_REGISTRY)
+        if !is_marked(iso, cell.f(WEAK_CELL_TARGET)) {
+            if !finalization_registry_scheduled(registry) { enqueue_dirty_finalization_registry(iso, registry) }
+            weak_cell_nullify(iso, cell)
+        }
+        let token = cell.f(WEAK_CELL_UNREGISTER_TOKEN)
+        if !is_marked(iso, token) { finalization_registry_remove_unregister_token(iso, registry, token, true) }
+    }
+}
+
+// ---- sweeping
+
+/// Sweeps every page that can hold garbage: all of them after a full marking, those with young objects after a minor one.
+fn sweep(iso: Iso, full: bool) needs { Rt } {
+    let live: u64 = 0
+    let zap = iso.g(ISO_VERIFY_HEAP) != 0
+    let p: u64 = 0
+    while p < iso.g(ISO_PAGES_END) {
+        let m = pm(iso, p)
+        let kind = ld(m + PM_KIND)
+        if kind == PAGE_LARGE {
+            let n = ld(m + PM_LARGE_PAGES)
+            if !is_marked(iso, at(page_start(iso, p))) {
+                if zap { fill_words(page_start(iso, p), ZAP_VALUE, 64) }
+                release_pages(iso, p, n, true)
+            } else {
+                st(m + PM_YOUNG, 0)
+                live += ld(m + PM_LARGE_SIZE)
+            }
+            p += n
+            continue
+        }
+        if kind == PAGE_NORMAL {
+            if ld(m + PM_SEALED) == 0 && (full || ld(m + PM_YOUNG) != 0) { sweep_page(iso, p, full, zap) }
+            live += ld(m + PM_ALLOCATED)
+        }
+        p += 1
+    }
+    iso.s(ISO_LIVE_BYTES, live)
+}
+
+pub const ZAP_VALUE: u64 = 0xdead_beed_dead_beec
+
+/// RawSweep: frees the gaps between marked objects.
+@overflow(wrap)
+priv fn sweep_page(iso: Iso, page: u64, full: bool, zap: bool) needs { Rt } {
+    let m = pm(iso, page)
+    st(m + PM_YOUNG, 0)
+    st(m + PM_WASTED, 0)
+    evict_free_list_items(iso, page)
+    let start = page_start(iso, page)
+    let words = mark_words(iso, page)
+    let free_start = start
+    let live: u64 = 0
+    for i in 0..PAGE_SIZE / 512 {
+        let w = ld(words + i * 8)
+        while w != 0 {
+            let o = start + (i * 64 + trailing_zeros(w)) * 8
+            w = w & (w - 1)
+            if o > free_start { sweep_gap(iso, free_start, o - free_start, zap) }
+            let size = object_size(at(o))
+            live += size
+            free_start = o + size
+        }
+    }
+    st(m + PM_ALLOCATED, live)
+    if live == 0 {
+        if zap { fill_words(start, ZAP_VALUE, PAGE_SIZE / 8) }
+        release_pages(iso, page, 1, full && !zap)
+        return
+    }
+    if free_start < start + PAGE_SIZE { sweep_gap(iso, free_start, start + PAGE_SIZE - free_start, zap) }
+}
+
+fn sweep_gap(iso: Iso, addr: u64, size: u64, zap: bool) needs { std.Unsafe } {
+    if zap { fill_words(addr, ZAP_VALUE, size / 8) }
+    free_block(iso, addr, size)
+}
+
+/// Makes everything allocated so far read-only: always live, never traced again. It may only point to other sealed objects.
+pub fn seal_read_only_heap(iso: Iso) needs { Rt } {
+    free_linear_area(iso)
+    for p in 0..iso.g(ISO_PAGES_END) {
+        let m = pm(iso, p)
+        check(ld(m + PM_KIND) == PAGE_NORMAL, "no large objects in the read-only heap")
+        evict_free_list_items(iso, p)
+        st(m + PM_SEALED, 1)
+        st(m + PM_YOUNG, 0)
+        let o = page_start(iso, p)
+        let end = o + PAGE_SIZE
+        while o < end {
+            let v = at(o)
+            let t = v.map().u16_at(MAP_INSTANCE_TYPE)
+            if t != FREE_SPACE_TYPE && t != FILLER_TYPE { let _ = try_mark(iso, v) }
+            o += object_size(v)
+        }
+    }
+    iso.s(ISO_SEALED_PAGES, iso.g(ISO_PAGES_END))
+    iso.s(ISO_YOUNG_BYTES, 0)
+}
+
+/// HeapLayout::InReadOnlySpace
+@inline(always)
+pub fn in_read_only_space(iso: Iso, v: Val) -> bool needs { std.Unsafe } { page_of(iso, v.bits) < iso.g(ISO_SEALED_PAGES) }
+
+// ---- trimming
+
+/// Heap::RightTrimArray for arrays of 8-byte elements with a u32 length at +8: drops the elements from `new_len` on.
+pub fn right_trim_array(iso: Iso, array: Val, new_len: u64, old_len: u64) needs { Rt } {
+    check(new_len < old_len, "right_trim_array shrinks")
+    let header = object_size(array) - old_len * 8
+    trim_tail(iso, array, header + old_len * 8, header + new_len * 8)
+    array.set_u32(FIXED_ARRAY_BASE_LENGTH, new_len.to_u32())
+}
+
+/// Turns the bytes [new_size, old_size) of `v` into a filler. The caller then updates whatever its size is computed from.
+pub fn trim_tail(iso: Iso, v: Val, old_size: u64, new_size: u64) needs { Rt } {
+    if new_size == old_size { return }
+    let page = page_of(iso, v.addr())
+    let m = pm(iso, page)
+    if ld(m + PM_KIND) == PAGE_LARGE {
+        // The tail of a large page is never walked.
+        st(m + PM_LARGE_SIZE, new_size)
+    } else {
+        create_filler(iso, v.addr() + new_size, old_size - new_size)
+    }
+}
+
+// ---- memory outside the heap that heap objects own
+
+/// Registers `bytes` at `store` (from allocate_backing_store) as owned by `owner`, and by whoever else registers it.
+pub fn register_backing_store(iso: Iso, owner: Val, store: u64) needs { Rt } {
+    let list = iso.addr + ISO_BACKING_STORES
+    st(store - 16, ld(store - 16) + 1)
+    rv_push(list, owner.bits)
+    rv_push(list, store)
+    iso.s(ISO_EXTERNAL_BYTES, iso.g(ISO_EXTERNAL_BYTES) + ld(store - 8))
+}
+
+/// Zeroed memory with a reference count (0 until registered) and its size in front. 0 if there is none left.
+pub fn allocate_backing_store(bytes: u64) -> u64 needs { Rt } {
+    let p = Sys.calloc(1, bytes + 16)
+    if p == 0 { return 0 }
+    st(p + 8, bytes)
+    p + 16
+}
+
+/// ArrayBufferSweeper::Detach: `owner` gives the store up without freeing it.
+pub fn detach_backing_store(iso: Iso, owner: Val, store: u64) needs { Rt } {
+    let list = iso.addr + ISO_BACKING_STORES
+    let i: u64 = 0
+    while i < rv_len(list) {
+        if rv_get(list, i) == owner.bits && rv_get(list, i + 1) == store {
+            remove_store_entry(iso, i)
+            st(store - 16, ld(store - 16) - 1)
+            return
+        }
+        i += 2
+    }
+}
+
+/// Heap::ResizeArrayBufferExtension: sets the size that counts for `store`, for all that registered it.
+pub fn resize_backing_store(iso: Iso, store: u64, bytes: u64) needs { Rt } {
+    let refs = ld(store - 16)
+    iso.s(ISO_EXTERNAL_BYTES, iso.g(ISO_EXTERNAL_BYTES) + bytes * refs - ld(store - 8) * refs)
+    st(store - 8, bytes)
+}
+pub fn free_backing_store(store: u64) needs { Rt } { Sys.free(store - 16) }
+
+fn remove_store_entry(iso: Iso, i: u64) needs { Rt } {
+    let list = iso.addr + ISO_BACKING_STORES
+    iso.s(ISO_EXTERNAL_BYTES, iso.g(ISO_EXTERNAL_BYTES) - ld(rv_get(list, i + 1) - 8))
+    let s = rv_pop(list)
+    let o = rv_pop(list)
+    if i < rv_len(list) {
+        rv_set(list, i, o)
+        rv_set(list, i + 1, s)
+    }
+}
+
+fn sweep_backing_stores(iso: Iso) needs { Rt } {
+    let list = iso.addr + ISO_BACKING_STORES
+    let i: u64 = 0
+    while i < rv_len(list) {
+        if is_marked(iso, Val { bits: rv_get(list, i) }) {
+            i += 2
+        } else {
+            let store = rv_get(list, i + 1)
+            remove_store_entry(iso, i)
+            let refs = ld(store - 16) - 1
+            st(store - 16, refs)
+            if refs == 0 { free_backing_store(store) }
+        }
+    }
+}
+
+/// Heap::TearDown
+pub fn free_heap(iso: Iso) needs { Rt } {
+    let stores = iso.addr + ISO_BACKING_STORES
+    while rv_len(stores) > 0 {
+        let store = rv_pop(stores)
+        let _ = rv_pop(stores)
+        let refs = ld(store - 16) - 1
+        st(store - 16, refs)
+        if refs == 0 { free_backing_store(store) }
+    }
+    let lists = iso.addr + ISO_ROOT_LISTS
+    for i in 0..rv_len(lists) {
+        rv_free(rv_get(lists, i))
+        let _ = Sys.munmap(rv_get(lists, i), 4096)
+    }
+    let v = iso.addr + ISO_WORKLIST
+    while v <= stores {
+        rv_free(v)
+        v += 24
+    }
+    free_region(iso)
+}

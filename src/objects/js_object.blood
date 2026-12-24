@@ -1,0 +1,509 @@
+/// JavaScript objects: making them, their fields, moving them between maps, normalizing, and prototypes' bookkeeping.
+/// Port of the migration and prototype parts of V8 src/objects/js-objects.cc, js-objects-inl.h, src/objects/field-index-inl.h,
+/// PrototypeUsers (src/objects/objects.cc) and the object functions of src/heap/factory.cc
+namespace v8
+
+const PROTOTYPE_USERS_EMPTY_SLOT: u64 = 0
+const PROTOTYPE_USERS_FIRST: u64 = 1
+
+pub fn js_elements(o: Val) -> Val needs { std.Unsafe } { o.f(JS_OBJECT_ELEMENTS) }
+pub fn set_elements(iso: Iso, o: Val, e: Val) needs { Rt } { store_field(iso, o, JS_OBJECT_ELEMENTS, e) }
+pub fn js_elements_kind(o: Val) -> u8 needs { std.Unsafe } { map_elements_kind(o.map()) }
+pub fn has_fast_properties(o: Val) -> bool needs { std.Unsafe } { !map_is_dictionary(o.map()) }
+pub fn is_js_global_object(v: Val) -> bool needs { std.Unsafe } { has_type(v, JS_GLOBAL_OBJECT_TYPE) }
+pub fn is_js_global_proxy(v: Val) -> bool needs { std.Unsafe } { has_type(v, JS_GLOBAL_PROXY_TYPE) }
+pub fn global_dictionary(o: Val) -> Val needs { std.Unsafe } { o.f(JS_RECEIVER_PROPERTIES_OR_HASH) }
+
+/// Sets the map of an object, as HeapObject::set_map with a write barrier.
+pub fn set_map(iso: Iso, o: Val, m: Val) needs { Rt } { store_field(iso, o, 0, m) }
+
+// ---- making objects
+
+/// Factory::NewJSObjectFromMap. Fields after the header that hold raw words are for the caller to set.
+pub fn new_js_object_from_map(iso: Iso, m: Val) -> Val needs { Rt } {
+    let size = map_instance_size(m)
+    let elements = map_initial_elements(iso, m)
+    let o = allocate_raw(iso, size)
+    store_init(o, 0, m)
+    store_init(o, JS_RECEIVER_PROPERTIES_OR_HASH, iso.empty_fixed_array())
+    store_init(o, JS_OBJECT_ELEMENTS, elements)
+    let words = (size - JS_OBJECT_SIZE) / 8
+    // Unused fields of objects whose size may still shrink are free space already.
+    let fillers = if map_construction_counter(m) != NO_SLACK_TRACKING { map_unused_property_fields(m) } else { 0 }
+    fill_words(o.addr() + JS_OBJECT_SIZE, iso.undefined().bits, words - fillers)
+    if fillers != 0 { fill_words(o.addr() + size - fillers * 8, iso.root(R_ONE_POINTER_FILLER_MAP).bits, fillers) }
+    if map_construction_counter(m) != NO_SLACK_TRACKING { slack_tracking_step(iso, map_find_root(m)) }
+    o
+}
+/// Factory::NewSlowJSObjectFromMap
+pub fn new_slow_js_object_from_map(iso: Iso, m: Val, capacity: u64) -> Val needs { Rt } {
+    let d = new_name_dictionary(iso, capacity)
+    let o = new_js_object_from_map(iso, m)
+    store_field(iso, o, JS_RECEIVER_PROPERTIES_OR_HASH, d)
+    o
+}
+/// Factory::NewJSObject for a constructor that has its initial map
+pub fn new_js_object(iso: Iso, constructor: Val) -> Val needs { Rt } { new_js_object_from_map(iso, ensure_initial_map(iso, constructor)) }
+/// JSObject::ObjectCreate
+pub fn object_create(iso: Iso, prototype: Val) -> Val needs { Rt } {
+    let m = get_object_create_map(iso, prototype)
+    if map_is_dictionary(m) { new_slow_js_object_from_map(iso, m, 2) } else { new_js_object_from_map(iso, m) }
+}
+/// Factory::CopyJSObject
+pub fn copy_js_object(iso: Iso, o: Val) -> Val needs { Rt } {
+    let m = o.map()
+    let size = map_instance_size(m)
+    let r = allocate_raw(iso, size)
+    copy_words(r.addr(), o.addr(), size / 8)
+    let e = js_elements(o)
+    if fa_len(e) > 0 && !is_cow_array(iso, e) { set_elements(iso, r, copy_elements_store(iso, e)) }
+    let p = o.f(JS_RECEIVER_PROPERTIES_OR_HASH)
+    store_init(r, JS_RECEIVER_PROPERTIES_OR_HASH, iso.empty_fixed_array())
+    if !map_is_dictionary(m) {
+        let a = property_array(iso, o)
+        if pa_len(a) > 0 {
+            let b = new_property_array(iso, pa_len(a))
+            for i in 0..pa_len(a) { pa_set(iso, b, i, pa_get(a, i)) }
+            store_field(iso, r, JS_RECEIVER_PROPERTIES_OR_HASH, b)
+        }
+        // Heap number fields are mutable boxes, so every object needs its own.
+        let d = map_descriptors(m)
+        for i in 0..map_own_descriptors(m) {
+            let x = da_details(d, i)
+            if x.location() == LOCATION_FIELD && x.representation() == REP_DOUBLE { set_raw_field(iso, r, x, copy_double_box(iso, raw_field(iso, o, x))) }
+        }
+    } else {
+        let c = copy_fixed_array_with_map(iso, p, p.map())
+        dict_set_hash(c, NO_HASH_SENTINEL)
+        store_field(iso, r, JS_RECEIVER_PROPERTIES_OR_HASH, c)
+    }
+    r
+}
+fn copy_double_box(iso: Iso, box: Val) -> Val needs { Rt } {
+    let r = new_heap_number(iso, box.f64_at(HEAP_NUMBER_VALUE))
+    store_init(r, 0, box.map())
+    r
+}
+/// The backing store copy for the elements of a cloned object
+fn copy_elements_store(iso: Iso, e: Val) -> Val needs { Rt } {
+    if instance_type(e) != FIXED_DOUBLE_ARRAY_TYPE { return copy_fixed_array_with_map(iso, e, e.map()) }
+    let r = new_fixed_double_array(iso, fa_len(e))
+    for i in 0..fa_len(e) { fda_set_bits(r, i, fda_bits(e, i)) }
+    r
+}
+
+// ---- fields
+
+/// JSObject::RawFastPropertyAt: double fields give their box.
+@inline(always)
+pub fn raw_field(iso: Iso, o: Val, x: Details) -> Val needs { std.Unsafe } {
+    if x.is_in_object() { o.f(x.offset_in_words() * 8) } else { pa_get(o.f(JS_RECEIVER_PROPERTIES_OR_HASH), x.offset_in_words() - FIRST_OUT_OF_OBJECT_OFFSET_IN_WORDS) }
+}
+/// JSObject::FastPropertyAtPut
+@inline(always)
+pub fn set_raw_field(iso: Iso, o: Val, x: Details, v: Val) needs { Rt } {
+    if x.is_in_object() { store_field(iso, o, x.offset_in_words() * 8, v) } else { pa_set(iso, o.f(JS_RECEIVER_PROPERTIES_OR_HASH), x.offset_in_words() - FIRST_OUT_OF_OBJECT_OFFSET_IN_WORDS, v) }
+}
+/// JSObject::FastPropertyAt: a number of its own for a double field.
+pub fn field_value(iso: Iso, o: Val, x: Details) -> Val needs { Rt } {
+    let v = raw_field(iso, o, x)
+    if x.representation() == REP_DOUBLE { new_heap_number(iso, v.f64_at(HEAP_NUMBER_VALUE)) } else { v }
+}
+fn new_uninitialized_double(iso: Iso) -> Val needs { Rt } {
+    let r = new_heap_number(iso, 0.0)
+    store_init(r, 0, iso.root(R_UNINITIALIZED_HEAP_NUMBER_MAP))
+    r
+}
+fn is_uninitialized_double(iso: Iso, v: Val) -> bool needs { std.Unsafe } { v.is_heap() && v.map() == iso.root(R_UNINITIALIZED_HEAP_NUMBER_MAP) }
+/// What a field holds before its first store.
+fn uninitialized_field(iso: Iso, x: Details) -> Val needs { Rt } { if x.representation() == REP_DOUBLE { new_uninitialized_double(iso) } else { iso.root(R_UNINITIALIZED_VALUE) } }
+/// JSObject::WriteToField
+pub fn write_to_field(iso: Iso, o: Val, x: Details, v: Val) needs { Rt } {
+    if x.representation() != REP_DOUBLE { return set_raw_field(iso, o, x, v) }
+    let box = raw_field(iso, o, x)
+    if v == iso.root(R_UNINITIALIZED_VALUE) { return }
+    box.set_f64(HEAP_NUMBER_VALUE, number_value(v))
+    store_init(box, 0, iso.root(R_HEAP_NUMBER_MAP))
+}
+/// FieldIndex::GetLoadByFieldIndex: how compiled for-in loops name fields.
+pub fn load_by_field_index(m: Val, x: Details) -> Val needs { std.Unsafe } {
+    let i = if x.is_in_object() { x.offset_in_words().to_i64() - (JS_OBJECT_SIZE / 8).to_i64() } else { FIRST_OUT_OF_OBJECT_OFFSET_IN_WORDS.to_i64() - x.offset_in_words().to_i64() - 1 }
+    smi((i * 2 + (if x.representation() == REP_DOUBLE { 1 } else { 0 })).to_i32())
+}
+
+// ---- moving objects between maps
+
+/// JSObject::NotifyMapChange
+fn notify_map_change(iso: Iso, old: Val, new: Val) needs { Rt } {
+    if !map_is_prototype(old) { return }
+    invalidate_prototype_chains(iso, old)
+    // JSObject::UpdatePrototypeUserRegistration
+    let was_registered = unregister_prototype_user(iso, old)
+    let info = map_prototype_info(old)
+    if old.map() != new.map() && info.is_heap() && info.f(PROTOTYPE_INFO_DERIVED_MAPS) != iso.undefined() { wal_set(iso, info.f(PROTOTYPE_INFO_DERIVED_MAPS), 0, MaybeVal { bits: CLEARED_WEAK }) }
+    store_field(iso, new, MAP_TRANSITIONS_OR_PROTOTYPE_INFO, old.f(MAP_TRANSITIONS_OR_PROTOTYPE_INFO))
+    store_init(old, MAP_TRANSITIONS_OR_PROTOTYPE_INFO, SMI_ZERO)
+    if was_registered {
+        // The new map isn't registered with its prototype yet; reflect this fact in the PrototypeInfo it just inherited from the old map.
+        let i = map_prototype_info(new)
+        if i.is_heap() { store_init(i, PROTOTYPE_INFO_REGISTRY_SLOT, PROTOTYPE_UNREGISTERED) }
+        lazy_register_prototype_user(iso, new)
+    }
+}
+/// Gives back the end of an object that gets a smaller map.
+fn shrink_js_object(iso: Iso, o: Val, old: Val, new: Val) needs { Rt } {
+    let a = map_instance_size(old)
+    let b = map_instance_size(new)
+    check(a >= b, "an object grows in place")
+    if a > b { trim_tail(iso, o, a, b) }
+}
+
+/// MigrateFastToFast
+fn migrate_fast_to_fast(iso: Iso, o: Val, new: Val) needs { Rt } {
+    let old = o.map()
+    let nd = map_descriptors(new)
+    let old_count = map_own_descriptors(old)
+    let new_count = map_own_descriptors(new)
+    // In case of a regular transition.
+    if map_back_pointer(new) == old {
+        // If the map does not add named properties, simply set the map.
+        if old_count == new_count { return set_map(iso, o, new) }
+        let x = da_details(nd, new_count - 1)
+        if x.location() == LOCATION_DESCRIPTOR { return set_map(iso, o, new) }
+        // Check if we still have space in the {object}, in which case we can also simply set the map (modulo a special case for mutable double boxes).
+        let pa = property_array(iso, o)
+        if x.is_in_object() || x.offset_in_words() - FIRST_OUT_OF_OBJECT_OFFSET_IN_WORDS < pa_len(pa) {
+            if x.representation() == REP_DOUBLE { set_raw_field(iso, o, x, new_uninitialized_double(iso)) }
+            return set_map(iso, o, new)
+        }
+        // This migration is a transition from a map that has run out of property space. Extend the backing store.
+        let value = uninitialized_field(iso, x)
+        let grown = copy_property_array_and_grow(iso, pa, map_unused_property_fields(new) + 1)
+        pa_set(iso, grown, x.offset_in_words() - FIRST_OUT_OF_OBJECT_OFFSET_IN_WORDS, value)
+        set_properties(iso, o, grown)
+        return set_map(iso, o, new)
+    }
+    // If the map does not need rewriting, just set it.
+    if !instances_need_rewriting(old, new) { return set_map(iso, o, new) }
+    let fields = map_number_of_fields(new)
+    let inobject = map_inobject_properties(new)
+    let total = fields + map_unused_property_fields(new)
+    let array = new_property_array(iso, total - inobject)
+    let inside = new_fixed_array(iso, inobject)
+    let od = map_descriptors(old)
+    let start = map_inobject_start_in_words(new)
+    for i in 0..new_count {
+        let x = da_details(nd, i)
+        if x.location() != LOCATION_FIELD { continue }
+        let v = SMI_ZERO
+        if i >= old_count {
+            v = uninitialized_field(iso, x)
+        } else {
+            let y = da_details(od, i)
+            let to_double = x.representation() == REP_DOUBLE
+            if y.location() == LOCATION_DESCRIPTOR {
+                v = if y.is_accessor() { uninitialized_field(iso, x) } else { da_strong_value(od, i) }
+            } else {
+                v = raw_field(iso, o, y)
+                let from_double = y.representation() == REP_DOUBLE
+                if to_double && !from_double {
+                    // Object::NewStorageFor
+                    v = if v == iso.root(R_UNINITIALIZED_VALUE) { new_uninitialized_double(iso) } else { new_heap_number(iso, number_value(v)) }
+                } else if from_double && !to_double {
+                    v = if is_uninitialized_double(iso, v) { iso.root(R_UNINITIALIZED_VALUE) } else { new_heap_number(iso, v.f64_at(HEAP_NUMBER_VALUE)) }
+                }
+            }
+        }
+        if x.is_in_object() { fa_set(iso, inside, x.offset_in_words() - start, v) } else { pa_set(iso, array, x.offset_in_words() - FIRST_OUT_OF_OBJECT_OFFSET_IN_WORDS, v) }
+    }
+    // From here on we cannot fail and we shouldn't GC anymore.
+    for i in 0..std.num.min(inobject, fields) { store_field(iso, o, (start + i) * 8, fa_get(inside, i)) }
+    set_properties(iso, o, array)
+    shrink_js_object(iso, o, old, new)
+    set_map(iso, o, new)
+    keep_alive(inside)
+}
+/// MigrateFastToSlow
+fn migrate_fast_to_slow(iso: Iso, o: Val, new: Val, expected: u64) needs { Rt } {
+    let old = o.map()
+    let count = map_own_descriptors(old)
+    let d = new_name_dictionary(iso, count + if expected > 0 { expected } else { 2 })
+    let ds = map_descriptors(old)
+    for i in 0..count {
+        let x = da_details(ds, i)
+        let v = da_strong_value(ds, i)
+        if x.location() == LOCATION_FIELD {
+            v = raw_field(iso, o, x)
+            if x.representation() == REP_DOUBLE { v = if is_uninitialized_double(iso, v) { iso.root(R_UNINITIALIZED_VALUE) } else { new_heap_number(iso, v.f64_at(HEAP_NUMBER_VALUE)) } }
+        }
+        d = nd_add(iso, d, da_key(ds, i), v, dictionary_details(x.kind(), x.attributes(), x.constness()))
+    }
+    nd_set_may_have_interesting(d, map_bits3(old, MAP3_MAY_HAVE_INTERESTING_PROPERTIES))
+    shrink_js_object(iso, o, old, new)
+    set_map(iso, o, new)
+    set_properties(iso, o, d)
+    // Ensure that in-object space of slow-mode object does not contain random garbage.
+    for i in 0..map_inobject_properties(new) { store_init(o, map_inobject_property_offset(new, i), SMI_ZERO) }
+}
+/// JSObject::MigrateToMap. `expected` is how many properties will be added to a new dictionary.
+pub fn migrate_to_map_expecting(iso: Iso, o: Val, new: Val, expected: u64) needs { Rt } {
+    let old = o.map()
+    if old == new { return }
+    notify_map_change(iso, old, new)
+    if map_is_dictionary(old) {
+        // For slow-to-fast migrations JSObject::MigrateSlowToFast() must be used instead.
+        check(map_is_dictionary(new), "a slow object gets a fast map")
+        return set_map(iso, o, new)
+    }
+    if map_is_dictionary(new) { migrate_fast_to_slow(iso, o, new, expected) } else { migrate_fast_to_fast(iso, o, new) }
+    // Clear out the old descriptor array to avoid problems to sharing the descriptor array without using an explicit.
+    if map_is_prototype(old) { map_set_bits3(old, MAP3_OWNS_DESCRIPTORS, false) }
+}
+pub fn migrate_to_map(iso: Iso, o: Val, new: Val) needs { Rt } { migrate_to_map_expecting(iso, o, new, 0) }
+
+/// JSObject::MigrateInstance: moves an object with a deprecated map to the current one.
+pub fn migrate_instance(iso: Iso, o: Val) needs { Rt } {
+    let m = map_update(iso, o.map())
+    map_set_bits3(m, MAP3_IS_MIGRATION_TARGET, true)
+    migrate_to_map(iso, o, m)
+}
+/// JSObject::TryMigrateInstance
+pub fn try_migrate_instance(iso: Iso, o: Val) -> bool needs { Rt } {
+    let m = map_try_update(iso, o.map())
+    if m == NO_MAP { return false }
+    migrate_to_map(iso, o, m)
+    true
+}
+/// JSObject::ForceSetPrototype
+pub fn force_set_prototype(iso: Iso, o: Val, prototype: Val) needs { Rt } {
+    let m = map_copy(iso, o.map(), SPECIAL_TRANSITION)
+    map_set_prototype(iso, m, prototype, true)
+    migrate_to_map(iso, o, m)
+}
+/// JSObject::AllocateStorageForMap: gives a new object the shape of `m0`, a map another object of its kind has.
+pub fn allocate_storage_for_map(iso: Iso, o: Val, m0: Val) needs { Rt } {
+    let m = m0
+    let from = js_elements_kind(o)
+    if map_elements_kind(m) != from {
+        let to = if is_dictionary_kind(from) { from } else { more_general_kind(map_elements_kind(m), from) }
+        if is_dictionary_kind(to) { let _ = normalize_elements(iso, o) } else { transition_elements_kind(iso, o, to) }
+        let u = MapUpdater.new(iso, m)
+        m = u.reconfigure_elements_kind(to)
+    }
+    let array = new_property_array(iso, map_number_of_fields(m) + map_unused_property_fields(m) - map_inobject_properties(m))
+    let inside = new_fixed_array(iso, map_inobject_properties(m))
+    let d = map_descriptors(m)
+    for i in 0..map_own_descriptors(m) {
+        let x = da_details(d, i)
+        if x.location() != LOCATION_FIELD || x.representation() != REP_DOUBLE { continue }
+        let box = new_uninitialized_double(iso)
+        if x.is_in_object() { fa_set(iso, inside, x.offset_in_words() - map_inobject_start_in_words(m), box) } else { pa_set(iso, array, x.offset_in_words() - FIRST_OUT_OF_OBJECT_OFFSET_IN_WORDS, box) }
+    }
+    set_properties(iso, o, array)
+    for i in 0..map_inobject_properties(m) { store_field(iso, o, map_inobject_property_offset(m, i), fa_get(inside, i)) }
+    set_map(iso, o, m)
+    keep_alive(inside)
+}
+
+/// JSObject::NormalizeProperties
+pub fn normalize_properties(iso: Iso, o: Val, mode: u32, expected: u64, use_cache: bool) needs { Rt } {
+    let m = o.map()
+    if map_is_dictionary(m) { return }
+    migrate_to_map_expecting(iso, o, map_normalize(iso, m, map_type(m), map_elements_kind(m), SAME_PROTOTYPE, mode, use_cache), expected)
+}
+
+/// JSObject::MigrateSlowToFast
+pub fn migrate_slow_to_fast(iso: Iso, o: Val, unused0: u64) needs { Rt } {
+    if has_fast_properties(o) { return }
+    let d = property_dictionary(iso, o)
+    // Make sure we preserve dictionary representation if there are too many descriptors.
+    let n = ht_nof(d)
+    if n > MAX_NUMBER_OF_DESCRIPTORS { return }
+    let order = iteration_order(iso, d, false)
+    let fields: u64 = 0
+    for e in order { if !nd_details(d, e).is_accessor() { fields += 1 } }
+    let old = o.map()
+    let inobject = map_inobject_properties(old)
+    // Allocate new map.
+    let m = map_copy_drop_descriptors(iso, old)
+    map_set_interesting(m, map_bits1(m, MAP_HAS_NAMED_INTERCEPTOR | MAP_IS_ACCESS_CHECK_NEEDED))
+    map_set_is_dictionary(m, false)
+    notify_map_change(iso, old, m)
+    if n == 0 {
+        map_set_inobject_unused(m, inobject)
+        set_map(iso, o, m)
+        // Check that it really works.
+        return set_properties(iso, o, iso.empty_fixed_array())
+    }
+    let ds = new_descriptor_array(iso, 0, n)
+    let unused = unused0
+    let outside: u64 = 0
+    if fields + unused < inobject { unused = inobject - fields } else { outside = fields + unused - inobject }
+    let array = new_property_array(iso, outside)
+    let constness = if is_transitionable_fast_kind(map_elements_kind(old)) { MUTABLE } else { CONST }
+    let l = first_field_location(m)
+    for e in order {
+        let k = nd_key(d, e)
+        let v = nd_value(d, e)
+        let x = nd_details(d, e)
+        check(is_unique_name(k), "property names are unique names")
+        map_add_interesting_name(iso, m, k)
+        if x.is_accessor() {
+            da_append(iso, ds, Descriptor { key: k, value: v.strong(), details: descriptor_details(KIND_ACCESSOR, x.attributes(), CONST, REP_TAGGED) })
+            continue
+        }
+        // Ensure that we make constant field only when elements kind is not transitionable.
+        let y = field_details(KIND_DATA, x.attributes(), constness, REP_TAGGED, l.offset, l.in_object)
+        if l.in_object { store_field(iso, o, l.offset * 8, v) } else { pa_set(iso, array, l.offset - FIRST_OUT_OF_OBJECT_OFFSET_IN_WORDS, v) }
+        da_append(iso, ds, Descriptor { key: k, value: FIELD_TYPE_ANY.strong(), details: y })
+        l = l.next(map_instance_size_in_words(m))
+    }
+    map_initialize_descriptors(iso, m, ds)
+    if outside == 0 { map_set_inobject_unused(m, unused) } else { map_set_out_of_object_unused(m, unused) }
+    set_map(iso, o, m)
+    set_properties(iso, o, array)
+}
+
+// ---- prototypes
+
+/// JSObject::MakePrototypesFast. `o` itself is left out unless `from_receiver`.
+pub fn make_prototypes_fast(iso: Iso, o: Val, from_receiver: bool) needs { Rt } {
+    if !is_js_receiver(o) { return }
+    let p = if from_receiver { o } else { map_prototype(o.map()) }
+    while p.is_heap() && p != iso.null() {
+        if !is_js_object(p) { return }
+        let m = p.map()
+        if map_is_prototype(m) {
+            // If the map is already marked as should be fast, we're done. Its prototypes will have been marked already as well.
+            if should_be_fast_prototype_map(m) { return }
+            set_should_be_fast_prototype_map(iso, m, true)
+            optimize_as_prototype(iso, p, true)
+        }
+        p = map_prototype(p.map())
+    }
+}
+fn benefits_from_normalization(iso: Iso, o: Val) -> bool needs { std.Unsafe } {
+    has_fast_properties(o) && !is_js_global_proxy(o) && !is_bootstrapping(iso) && (!map_is_prototype(o.map()) || !should_be_fast_prototype_map(o.map()))
+}
+/// JSObject::OptimizeAsPrototype
+pub fn optimize_as_prototype(iso: Iso, o: Val, setup_mode: bool) needs { Rt } {
+    if is_js_global_object(o) { return }
+    let normalize = setup_mode && benefits_from_normalization(iso, o)
+    if map_is_prototype(o.map()) {
+        // First normalize to ensure all JSFunctions are DATA_CONSTANT.
+        if normalize { normalize_properties(iso, o, KEEP_INOBJECT_PROPERTIES, 0, true) }
+        if should_be_fast_prototype_map(o.map()) && !has_fast_properties(o) { migrate_slow_to_fast(iso, o, 0) }
+        return
+    }
+    let m = SMI_ZERO
+    if normalize {
+        normalize_properties(iso, o, KEEP_INOBJECT_PROPERTIES, 0, false)
+        // A new map was created and `o` has it, but it is not marked as a prototype map yet.
+        m = o.map()
+    } else { m = map_copy(iso, o.map(), SPECIAL_TRANSITION) }
+    map_set_bits3(m, MAP3_IS_PROTOTYPE_MAP, true)
+    // Replace the pointer to the exact constructor with the Object function from the same context if undetectable from JS.
+    let c = m.f(MAP_CONSTRUCTOR_OR_BACK_POINTER)
+    if is_js_function(c) { map_set_constructor(iso, m, ctx_get(context_native_context(c.f(JS_FUNCTION_CONTEXT)), NC_OBJECT_FUNCTION)) }
+    migrate_to_map(iso, o, m)
+}
+/// JSObject::ReoptimizeIfPrototype
+pub fn reoptimize_if_prototype(iso: Iso, o: Val) needs { Rt } { if should_be_fast_prototype_map(o.map()) { optimize_as_prototype(iso, o, true) } }
+
+/// PrototypeUsers::Add. Returns the list; the slot is in `slot_of`.
+@derive(Copy)
+struct UserSlot { list: Val, slot: u64 }
+fn prototype_users_add(iso: Iso, list0: Val, user: Val) -> UserSlot needs { Rt } {
+    let list = list0
+    let n = al_len(list)
+    if n == 0 {
+        // Uninitialized WeakArrayList; need to initialize empty_slot_index.
+        list = weak_list_ensure_space(iso, list, PROTOTYPE_USERS_FIRST + 1)
+        al_set_len(list, PROTOTYPE_USERS_FIRST + 1)
+        wal_set(iso, list, PROTOTYPE_USERS_EMPTY_SLOT, SMI_ZERO.strong())
+        wal_set(iso, list, PROTOTYPE_USERS_FIRST, user.weak())
+        return UserSlot { list: list, slot: PROTOTYPE_USERS_FIRST }
+    }
+    if n == al_capacity(list) {
+        // If there are empty slots, use one of them.
+        let empty = wal_get(list, PROTOTYPE_USERS_EMPTY_SLOT).val().usmi()
+        if empty == 0 {
+            // GCs might have cleared some references, rescan the array for empty slots.
+            for i in PROTOTYPE_USERS_FIRST..n { if wal_get(list, i).is_cleared() { prototype_users_mark_empty(iso, list, i) } }
+            empty = wal_get(list, PROTOTYPE_USERS_EMPTY_SLOT).val().usmi()
+        }
+        if empty != 0 {
+            wal_set(iso, list, PROTOTYPE_USERS_EMPTY_SLOT, wal_get(list, empty))
+            wal_set(iso, list, empty, user.weak())
+            return UserSlot { list: list, slot: empty }
+        }
+        // Array full and no empty slots. Grow the array.
+        list = weak_list_ensure_space(iso, list, n + 1)
+    }
+    al_set_len(list, n + 1)
+    wal_set(iso, list, n, user.weak())
+    UserSlot { list: list, slot: n }
+}
+/// PrototypeUsers::MarkSlotEmpty: empty slots form a linked list of Smis, ended by 0.
+fn prototype_users_mark_empty(iso: Iso, list: Val, i: u64) needs { Rt } {
+    wal_set(iso, list, i, wal_get(list, PROTOTYPE_USERS_EMPTY_SLOT))
+    wal_set(iso, list, PROTOTYPE_USERS_EMPTY_SLOT, smi_u(i).strong())
+}
+/// JSObject::LazyRegisterPrototypeUser: `user` hears of changes to its prototype chain from here on.
+pub fn lazy_register_prototype_user(iso: Iso, user: Val) needs { Rt } {
+    // Contract: In line with InvalidatePrototypeChains()'s requirements, leaf maps don't need to register as users, only prototypes do.
+    let current = user
+    let info = get_or_create_prototype_info(iso, user)
+    let p = map_prototype(user)
+    // Walk up the prototype chain as far as links haven't been registered yet.
+    while p != iso.null() {
+        if info.f(PROTOTYPE_INFO_REGISTRY_SLOT) != PROTOTYPE_UNREGISTERED { return }
+        if is_js_object(p) {
+            let pi = get_or_create_prototype_info(iso, p.map())
+            let old = pi.f(PROTOTYPE_INFO_PROTOTYPE_USERS)
+            let r = prototype_users_add(iso, if old.is_smi() { iso.root(R_EMPTY_WEAK_ARRAY_LIST) } else { old }, current)
+            store_init(info, PROTOTYPE_INFO_REGISTRY_SLOT, smi_u(r.slot))
+            if r.list != old { store_field(iso, pi, PROTOTYPE_INFO_PROTOTYPE_USERS, r.list) }
+            current = p.map()
+            info = pi
+        }
+        p = if is_js_proxy(p) { iso.null() } else { map_prototype(p.map()) }
+    }
+}
+/// JSObject::UnregisterPrototypeUser. Can be called regardless of whether {user} was actually registered with {prototype}.
+fn unregister_prototype_user(iso: Iso, user: Val) -> bool needs { Rt } {
+    let info = map_prototype_info(user)
+    // If it doesn't have a PrototypeInfo, it was never registered.
+    if !info.is_heap() { return false }
+    let p = map_prototype(user)
+    // If it had no prototype before, see if it had users that might expect registration.
+    if !is_js_object(p) { return info.f(PROTOTYPE_INFO_PROTOTYPE_USERS).is_heap() }
+    let slot = info.f(PROTOTYPE_INFO_REGISTRY_SLOT)
+    if slot == PROTOTYPE_UNREGISTERED { return false }
+    let users = map_prototype_info(p.map()).f(PROTOTYPE_INFO_PROTOTYPE_USERS)
+    check(wal_get(users, slot.usmi()) == user.weak(), "a prototype user is in its slot")
+    prototype_users_mark_empty(iso, users, slot.usmi())
+    true
+}
+/// InvalidateOnePrototypeValidityCellInternal
+pub fn invalidate_validity_cell(iso: Iso, m: Val) needs { Rt } {
+    let c = m.f(MAP_PROTOTYPE_VALIDITY_CELL)
+    if c != NO_VALIDITY_CELL { store_maybe_weak_field(iso, c, CELL_MAYBE_VALUE, MaybeVal { bits: CLEARED_WEAK }) }
+    let info = map_prototype_info(m)
+    if info.is_heap() {
+        store_init(info, PROTOTYPE_INFO_PROTOTYPE_CHAIN_ENUM_CACHE, SMI_ZERO)
+        for i in 0..4u64 { store_init(info, PROTOTYPE_INFO_CACHED_HANDLER0 + i * 8, SMI_ZERO) }
+    }
+}
+/// JSObject::InvalidatePrototypeChains: for the map of an object that changed, and all prototypes that inherit from it.
+pub fn invalidate_prototype_chains(iso: Iso, m: Val) needs { Rt } {
+    invalidate_validity_cell(iso, m)
+    let info = map_prototype_info(m)
+    if !info.is_heap() { return }
+    let users = info.f(PROTOTYPE_INFO_PROTOTYPE_USERS)
+    if users.is_smi() { return }
+    for i in PROTOTYPE_USERS_FIRST..al_len(users) {
+        let u = wal_get(users, i)
+        if u.is_weak() && is_map(u.val()) { invalidate_prototype_chains(iso, u.val()) }
+    }
+}

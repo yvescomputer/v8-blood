@@ -1,0 +1,544 @@
+/// The transition tree between maps, stored in each map's `transitions` slot: nothing, a weak reference to the only child
+/// (a "simple" transition), a TransitionArray, a strong migration target, or a prototype map's info.
+/// Port of V8 src/objects/transitions.h, src/objects/transitions-inl.h, src/objects/transitions.cc,
+/// and of the transition clearing in src/heap/mark-compact.cc
+namespace v8
+
+pub const TRANSITIONS_PROTOTYPE_INFO: u32 = 0
+pub const TRANSITIONS_UNINITIALIZED: u32 = 1
+pub const TRANSITIONS_MIGRATION_TARGET: u32 = 2
+pub const TRANSITIONS_WEAK_REF: u32 = 3
+pub const TRANSITIONS_FULL: u32 = 4
+pub const TRANSITIONS_SHARED_CLOSURE_INFO: u32 = 5
+
+pub const MAX_NUMBER_OF_TRANSITIONS: u64 = 1536
+const TRANSITIONS_FIRST_INDEX: u64 = 3
+const MAX_CACHED_PROTOTYPE_TRANSITIONS: u64 = 256
+
+/// No map: V8's null Tagged<Map>.
+pub const NO_MAP: Val = Val { bits: 0 }
+
+/// TransitionKindFlag
+pub const SIMPLE_PROPERTY_TRANSITION: u32 = 0
+pub const PROPERTY_TRANSITION: u32 = 1
+pub const SPECIAL_TRANSITION: u32 = 2
+
+@inline(always)
+pub fn map_raw_transitions(m: Val) -> MaybeVal needs { std.Unsafe } { m.mf(MAP_TRANSITIONS_OR_PROTOTYPE_INFO) }
+pub fn map_set_raw_transitions(iso: Iso, m: Val, t: MaybeVal) needs { Rt } { store_maybe_weak_field(iso, m, MAP_TRANSITIONS_OR_PROTOTYPE_INFO, t) }
+
+/// TransitionsAccessor::GetEncoding
+pub fn transitions_encoding(m: Val) -> u32 needs { std.Unsafe } {
+    let raw = map_raw_transitions(m)
+    if raw.is_smi() || raw.is_cleared() { return TRANSITIONS_UNINITIALIZED }
+    if raw.is_weak() { return TRANSITIONS_WEAK_REF }
+    match instance_type(raw.val()) {
+        TRANSITION_ARRAY_TYPE => TRANSITIONS_FULL,
+        PROTOTYPE_INFO_TYPE => TRANSITIONS_PROTOTYPE_INFO,
+        PROTOTYPE_SHARED_CLOSURE_INFO_TYPE => TRANSITIONS_SHARED_CLOSURE_INFO,
+        _ => TRANSITIONS_MIGRATION_TARGET,
+    }
+}
+
+// ---- transition arrays: prototype transitions, side step transitions, the number of transitions, then keys and weak targets
+
+/// TransitionArray::number_of_transitions
+pub fn ta_len(a: Val) -> u64 needs { std.Unsafe } { if fa_len(a) < TRANSITIONS_FIRST_INDEX { 0 } else { fa_get(a, 2).usmi() } }
+fn ta_set_len(a: Val, n: u64) needs { std.Unsafe } { fa_init(a, 2, smi_u(n)) }
+fn ta_capacity(a: Val) -> u64 needs { std.Unsafe } { let n = fa_len(a); if n <= TRANSITIONS_FIRST_INDEX { 0 } else { (n - TRANSITIONS_FIRST_INDEX) / 2 } }
+pub fn ta_key(a: Val, i: u64) -> Val needs { std.Unsafe } { fa_get(a, TRANSITIONS_FIRST_INDEX + i * 2) }
+fn ta_raw_target(a: Val, i: u64) -> MaybeVal needs { std.Unsafe } { wfa_get(a, TRANSITIONS_FIRST_INDEX + i * 2 + 1) }
+pub fn ta_target(a: Val, i: u64) -> Val needs { std.Unsafe } { ta_raw_target(a, i).val() }
+fn ta_set(iso: Iso, a: Val, i: u64, key: Val, target: MaybeVal) needs { Rt } {
+    fa_set(iso, a, TRANSITIONS_FIRST_INDEX + i * 2, key)
+    wfa_set(iso, a, TRANSITIONS_FIRST_INDEX + i * 2 + 1, target)
+}
+
+/// Factory::NewTransitionArray
+pub fn new_transition_array(iso: Iso, n: u64, slack: u64) -> Val needs { Rt } {
+    let len = TRANSITIONS_FIRST_INDEX + (n + slack) * 2
+    let a = allocate_raw(iso, FIXED_ARRAY_BASE_SIZE + len * 8)
+    store_init(a, 0, iso.root(R_TRANSITION_ARRAY_MAP))
+    a.set_u64(FIXED_ARRAY_BASE_LENGTH, len)
+    fill_words(a.addr() + FIXED_ARRAY_BASE_SIZE, iso.undefined().bits, len)
+    fa_init(a, 0, SMI_ZERO)
+    fa_init(a, 1, SMI_ZERO)
+    ta_set_len(a, n)
+    a
+}
+
+/// The attributes and kind of the last property `target` added.
+fn target_details(target: Val) -> Details needs { std.Unsafe } { da_details(map_descriptors(target), map_own_descriptors(target) - 1) }
+fn simple_transition_key(target: Val) -> Val needs { std.Unsafe } { da_key(map_descriptors(target), map_own_descriptors(target) - 1) }
+
+/// TransitionsAccessor::IsSpecialTransition
+pub fn is_special_transition(iso: Iso, name: Val) -> bool needs { std.Unsafe } {
+    name == iso.root(R_NONEXTENSIBLE_SYMBOL) || name == iso.root(R_SEALED_SYMBOL) || name == iso.root(R_FROZEN_SYMBOL) ||
+        name == iso.root(R_ELEMENTS_TRANSITION_SYMBOL) || name == iso.root(R_DETACHED_SYMBOL)
+}
+
+/// Where a search ended: the entry if `found`, else where it belongs.
+@derive(Copy)
+struct TransitionSlot { found: bool, index: u64 }
+
+/// TransitionArray::SearchName: entries are sorted by hash once there are more than 32.
+fn ta_search_name(iso: Iso, a: Val, name: Val) -> TransitionSlot needs { Rt } {
+    let n = ta_len(a)
+    if n <= MAX_LINEAR_SEARCH {
+        for i in 0..n { if ta_key(a, i) == name { return TransitionSlot { found: true, index: i } } }
+        return TransitionSlot { found: false, index: n }
+    }
+    let hash = name_hash(iso, name)
+    let lo: u64 = 0
+    let hi = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if name_hash(iso, ta_key(a, mid)) < hash { lo = mid + 1 } else { hi = mid }
+    }
+    for i in lo..n {
+        let entry = ta_key(a, i)
+        if entry == name { return TransitionSlot { found: true, index: i } }
+        if name_hash(iso, entry) != hash { return TransitionSlot { found: false, index: i } }
+    }
+    TransitionSlot { found: false, index: n }
+}
+
+/// CompareDetails: below, equal to or above zero as 0, 1, 2.
+fn compare_details(kind1: u32, attributes1: u32, kind2: u32, attributes2: u32) -> u32 {
+    if kind1 != kind2 { return if kind1 < kind2 { 0 } else { 2 } }
+    if attributes1 == attributes2 { return 1 }
+    if attributes1 < attributes2 { 0 } else { 2 }
+}
+
+/// TransitionArray::Search
+fn ta_search(iso: Iso, a: Val, name: Val, kind: u32, attributes: u32) -> TransitionSlot needs { Rt } {
+    let r = ta_search_name(iso, a, name)
+    if !r.found { return r }
+    let i = r.index
+    while i < ta_len(a) && ta_key(a, i) == name {
+        let d = target_details(ta_target(a, i))
+        let c = compare_details(kind, attributes, d.kind(), d.attributes())
+        if c == 1 { return TransitionSlot { found: true, index: i } }
+        if c == 0 { break }
+        i += 1
+    }
+    TransitionSlot { found: false, index: i }
+}
+
+/// TransitionArray::Sort: insertion sort by hash, then kind and attributes.
+fn ta_sort(iso: Iso, a: Val) needs { Rt } {
+    let n = ta_len(a)
+    if n <= MAX_LINEAR_SEARCH { return }
+    for i in 1..n {
+        let key = ta_key(a, i)
+        let target = ta_raw_target(a, i)
+        let hash = name_hash(iso, key)
+        let kind = KIND_DATA
+        let attributes = NONE
+        if !is_special_transition(iso, key) {
+            let d = target_details(target.val())
+            kind = d.kind()
+            attributes = d.attributes()
+        }
+        let j = i
+        while j > 0 {
+            let k = ta_key(a, j - 1)
+            let t = ta_raw_target(a, j - 1)
+            let greater = if k != key { name_hash(iso, k) > hash } else {
+                let d = if is_special_transition(iso, k) { Details { bits: 0 } } else { target_details(t.val()) }
+                compare_details(d.kind(), d.attributes(), kind, attributes) == 2
+            }
+            if !greater { break }
+            ta_set(iso, a, j, k, t)
+            j -= 1
+        }
+        ta_set(iso, a, j, key, target)
+    }
+}
+
+// ---- TransitionsAccessor
+
+/// TransitionsAccessor::InsertHelper: adds the transition map -> target for `name` and makes `map` the target's back pointer.
+pub fn insert_transition(iso: Iso, map: Val, name: Val, target: Val, flag: u32) needs { Rt } {
+    map_set_back_pointer(iso, target, map)
+    let encoding = transitions_encoding(map)
+    if encoding == TRANSITIONS_UNINITIALIZED || encoding == TRANSITIONS_MIGRATION_TARGET {
+        if flag == SIMPLE_PROPERTY_TRANSITION {
+            map_set_raw_transitions(iso, map, target.weak())
+            return
+        }
+        let result = new_transition_array(iso, 1, 0)
+        ta_set(iso, result, 0, name, target.weak())
+        map_set_raw_transitions(iso, map, result.strong())
+        return
+    }
+    let details = if flag == SPECIAL_TRANSITION { Details { bits: 0 } } else { target_details(target) }
+    if encoding == TRANSITIONS_WEAK_REF {
+        let simple = map_raw_transitions(map).val()
+        if flag == SIMPLE_PROPERTY_TRANSITION {
+            let old = target_details(simple)
+            if simple_transition_key(simple) == name && old.kind() == details.kind() && old.attributes() == details.attributes() {
+                map_set_raw_transitions(iso, map, target.weak())
+                return
+            }
+        }
+        let result = new_transition_array(iso, 1, 1)
+        // A collection in between can have cleared the transition. `simple` on the stack keeps it alive, but re-read anyway.
+        let raw = map_raw_transitions(map)
+        if !raw.is_weak() {
+            ta_set(iso, result, 0, name, target.weak())
+            map_set_raw_transitions(iso, map, result.strong())
+            return
+        }
+        simple = raw.val()
+        let simple_key = simple_transition_key(simple)
+        ta_set(iso, result, 0, simple_key, simple.weak())
+        let at_index = transition_slot(iso, result, name, details, flag)
+        check(!at_index.found, "transition exists")
+        ta_set_len(result, 2)
+        if at_index.index == 0 { ta_set(iso, result, 1, simple_key, simple.weak()) }
+        ta_set(iso, result, at_index.index, name, target.weak())
+        map_set_raw_transitions(iso, map, result.strong())
+        return
+    }
+    check(encoding == TRANSITIONS_FULL, "transitions on a prototype map")
+    let array = map_raw_transitions(map).val()
+    let n = ta_len(array)
+    let slot = transition_slot(iso, array, name, details, flag)
+    if slot.found {
+        wfa_set(iso, array, TRANSITIONS_FIRST_INDEX + slot.index * 2 + 1, target.weak())
+        return
+    }
+    check(n + 1 <= MAX_NUMBER_OF_TRANSITIONS, "too many transitions")
+    if n + 1 <= ta_capacity(array) {
+        ta_set_len(array, n + 1)
+        let i = n
+        while i > slot.index {
+            ta_set(iso, array, i, ta_key(array, i - 1), ta_raw_target(array, i - 1))
+            i -= 1
+        }
+        ta_set(iso, array, slot.index, name, target.weak())
+        if n + 1 == MAX_LINEAR_SEARCH + 1 { ta_sort(iso, array) }
+        return
+    }
+    // There is no room: a new, larger array. The allocation can compact the old one, so look again.
+    let result = new_transition_array(iso, n + 1, slack_for_array_size(n, MAX_NUMBER_OF_TRANSITIONS))
+    array = map_raw_transitions(map).val()
+    if ta_len(array) != n {
+        slot = transition_slot(iso, array, name, details, flag)
+        n = ta_len(array)
+        ta_set_len(result, n + 1)
+    }
+    fa_set(iso, result, 0, fa_get(array, 0))
+    fa_set(iso, result, 1, fa_get(array, 1))
+    for i in 0..slot.index { ta_set(iso, result, i, ta_key(array, i), ta_raw_target(array, i)) }
+    ta_set(iso, result, slot.index, name, target.weak())
+    for i in slot.index..n { ta_set(iso, result, i + 1, ta_key(array, i), ta_raw_target(array, i)) }
+    if n + 1 == MAX_LINEAR_SEARCH + 1 { ta_sort(iso, result) }
+    map_set_raw_transitions(iso, map, result.strong())
+}
+
+fn transition_slot(iso: Iso, a: Val, name: Val, details: Details, flag: u32) -> TransitionSlot needs { Rt } {
+    if flag == SPECIAL_TRANSITION { ta_search_name(iso, a, name) } else { ta_search(iso, a, name, details.kind(), details.attributes()) }
+}
+
+/// TransitionsAccessor::SearchTransition. NO_MAP if there is none.
+pub fn search_transition(iso: Iso, map: Val, name: Val, kind: u32, attributes: u32) -> Val needs { Rt } {
+    match transitions_encoding(map) {
+        TRANSITIONS_WEAK_REF => {
+            let target = map_raw_transitions(map).val()
+            if simple_transition_key(target) != name { return NO_MAP }
+            let d = target_details(target)
+            if d.kind() == kind && d.attributes() == attributes { target } else { NO_MAP }
+        }
+        TRANSITIONS_FULL => {
+            let a = map_raw_transitions(map).val()
+            let r = ta_search(iso, a, name, kind, attributes)
+            if r.found { ta_target(a, r.index) } else { NO_MAP }
+        }
+        _ => NO_MAP,
+    }
+}
+/// TransitionsAccessor::SearchSpecial
+pub fn search_special_transition(iso: Iso, map: Val, name: Val) -> Val needs { Rt } {
+    if transitions_encoding(map) != TRANSITIONS_FULL { return NO_MAP }
+    let a = map_raw_transitions(map).val()
+    let r = ta_search_name(iso, a, name)
+    if r.found { ta_target(a, r.index) } else { NO_MAP }
+}
+/// TransitionsAccessor::FindTransitionToField
+pub fn find_transition_to_field(iso: Iso, map: Val, name: Val) -> Val needs { Rt } {
+    let t = search_transition(iso, map, name, KIND_DATA, NONE)
+    if t == NO_MAP || target_details(t).location() != LOCATION_FIELD { NO_MAP } else { t }
+}
+
+/// TransitionsAccessor::NumberOfTransitions
+pub fn number_of_transitions(map: Val) -> u64 needs { std.Unsafe } {
+    match transitions_encoding(map) {
+        TRANSITIONS_WEAK_REF => 1,
+        TRANSITIONS_FULL => ta_len(map_raw_transitions(map).val()),
+        _ => 0,
+    }
+}
+/// The key and target of transition `i` of `map`.
+pub fn transition_key(map: Val, i: u64) -> Val needs { std.Unsafe } {
+    let raw = map_raw_transitions(map)
+    if raw.is_weak() { simple_transition_key(raw.val()) } else { ta_key(raw.val(), i) }
+}
+pub fn transition_target(map: Val, i: u64) -> Val needs { std.Unsafe } {
+    let raw = map_raw_transitions(map)
+    if raw.is_weak() { raw.val() } else { ta_target(raw.val(), i) }
+}
+
+/// TransitionsAccessor::CanHaveMoreTransitions
+pub fn can_have_more_transitions(map: Val) -> bool needs { std.Unsafe } {
+    if map_is_dictionary(map) { return false }
+    if transitions_encoding(map) == TRANSITIONS_FULL { ta_len(map_raw_transitions(map).val()) < MAX_NUMBER_OF_TRANSITIONS } else { true }
+}
+
+/// TransitionsAccessor::SetMigrationTarget
+pub fn set_migration_target(iso: Iso, map: Val, target: Val) needs { Rt } {
+    if transitions_encoding(map) == TRANSITIONS_UNINITIALIZED { map_set_raw_transitions(iso, map, target.strong()) }
+}
+/// TransitionsAccessor::GetMigrationTarget
+pub fn migration_target(map: Val) -> Val needs { std.Unsafe } {
+    if transitions_encoding(map) == TRANSITIONS_MIGRATION_TARGET { map_raw_transitions(map).val() } else { NO_MAP }
+}
+
+/// TransitionsAccessor::EnsureHasFullTransitionArray
+fn ensure_full_transition_array(iso: Iso, map: Val) -> Val needs { Rt } {
+    let encoding = transitions_encoding(map)
+    if encoding == TRANSITIONS_FULL { return map_raw_transitions(map).val() }
+    let result = new_transition_array(iso, if encoding == TRANSITIONS_WEAK_REF { 1 } else { 0 }, 0)
+    if encoding == TRANSITIONS_WEAK_REF {
+        let raw = map_raw_transitions(map)
+        if raw.is_weak() { ta_set(iso, result, 0, simple_transition_key(raw.val()), raw) } else { ta_set_len(result, 0) }
+    }
+    map_set_raw_transitions(iso, map, result.strong())
+    result
+}
+
+// ---- prototype transitions: a WeakFixedArray of [count, map...]
+
+fn prototype_transitions(iso: Iso, map: Val) -> Val needs { std.Unsafe } {
+    if transitions_encoding(map) == TRANSITIONS_FULL {
+        let p = fa_get(map_raw_transitions(map).val(), 0)
+        if p != SMI_ZERO { return p }
+    }
+    iso.root(R_EMPTY_WEAK_FIXED_ARRAY)
+}
+fn prototype_transition_count(cache: Val) -> u64 needs { std.Unsafe } { if fa_len(cache) == 0 { 0 } else { fa_get(cache, 0).usmi() } }
+
+/// TransitionArray::CompactPrototypeTransitionArray
+fn compact_prototype_transitions(iso: Iso, cache: Val) -> bool needs { Rt } {
+    let n = prototype_transition_count(cache)
+    if n == 0 { return false }
+    let kept: u64 = 0
+    for i in 0..n {
+        let t = wfa_get(cache, 1 + i)
+        if !t.is_cleared() {
+            if kept != i { wfa_set(iso, cache, 1 + kept, t) }
+            kept += 1
+        }
+    }
+    for i in kept..n { fa_init(cache, 1 + i, iso.undefined()) }
+    fa_init(cache, 0, smi_u(kept))
+    kept < n
+}
+
+/// TransitionsAccessor::PutPrototypeTransition
+pub fn put_prototype_transition(iso: Iso, map: Val, target: Val) -> bool needs { Rt } {
+    if map_is_prototype(map) || map_is_dictionary(map) { return false }
+    let cache = prototype_transitions(iso, map)
+    let len = fa_len(cache)
+    let capacity = if len >= 1 { len - 1 } else { 0 }
+    let n = prototype_transition_count(cache) + 1
+    if n > capacity && !compact_prototype_transitions(iso, cache) {
+        if capacity == MAX_CACHED_PROTOTYPE_TRANSITIONS { return false }
+        // GrowPrototypeTransitionArray
+        let grown = new_weak_fixed_array(iso, 1 + std.num.min(2 * n, MAX_CACHED_PROTOTYPE_TRANSITIONS))
+        fa_init(grown, 0, SMI_ZERO)
+        for i in 0..len { wfa_set(iso, grown, i, wfa_get(cache, i)) }
+        cache = grown
+        let full = ensure_full_transition_array(iso, map)
+        fa_set(iso, full, 0, cache)
+    }
+    map_set_back_pointer(iso, target, map)
+    let last = prototype_transition_count(cache)
+    wfa_set(iso, cache, 1 + last, target.weak())
+    fa_init(cache, 0, smi_u(last + 1))
+    true
+}
+
+/// TransitionsAccessor::GetPrototypeTransition
+pub fn get_prototype_transition(iso: Iso, map: Val, prototype: Val) -> Val needs { std.Unsafe } {
+    let cache = prototype_transitions(iso, map)
+    for i in 0..prototype_transition_count(cache) {
+        let t = wfa_get(cache, 1 + i)
+        if t.is_weak() && map_prototype(t.val()) == prototype { return t.val() }
+    }
+    NO_MAP
+}
+
+// ---- side step transitions: caches of Object.assign and object spread
+
+pub const SIDE_STEP_CLONE_OBJECT: u64 = 0
+pub const SIDE_STEP_OBJECT_ASSIGN: u64 = 1
+pub const SIDE_STEP_OBJECT_ASSIGN_VALIDITY_CELL: u64 = 2
+pub const SIDE_STEP_EMPTY: Val = SMI_ZERO
+pub const SIDE_STEP_UNREACHABLE: Val = Val { bits: 0x1_0000_0000 }
+
+pub fn has_side_step_transitions(map: Val) -> bool needs { std.Unsafe } {
+    transitions_encoding(map) == TRANSITIONS_FULL && fa_get(map_raw_transitions(map).val(), 1) != SMI_ZERO
+}
+/// EnsureHasSideStepTransitions
+pub fn ensure_side_step_transitions(iso: Iso, map: Val) needs { Rt } {
+    let full = ensure_full_transition_array(iso, map)
+    if fa_get(full, 1) != SMI_ZERO { return }
+    let s = new_weak_fixed_array(iso, 3)
+    for i in 0..3u64 { fa_init(s, i, SIDE_STEP_EMPTY) }
+    fa_set(iso, full, 1, s)
+}
+/// GetSideStepTransition
+pub fn side_step_transition(map: Val, kind: u64) -> Val needs { std.Unsafe } {
+    let r = wfa_get(fa_get(map_raw_transitions(map).val(), 1), kind)
+    if r.is_smi() || r.is_weak() { r.val() } else { SIDE_STEP_EMPTY }
+}
+pub fn set_side_step_transition(iso: Iso, map: Val, kind: u64, v: Val) needs { Rt } {
+    wfa_set(iso, fa_get(map_raw_transitions(map).val(), 1), kind, v.weak())
+}
+
+/// TransitionsAccessor::HasIntegrityLevelTransitionTo: the level (FROZEN, SEALED or NONE) and symbol `map` reaches `to` by.
+@derive(Copy)
+pub struct IntegrityTransition { pub found: bool, pub symbol: Val, pub level: u32 }
+pub fn integrity_level_transition_to(iso: Iso, map: Val, to: Val) -> IntegrityTransition needs { Rt } {
+    let frozen = iso.root(R_FROZEN_SYMBOL)
+    let sealed = iso.root(R_SEALED_SYMBOL)
+    let nonextensible = iso.root(R_NONEXTENSIBLE_SYMBOL)
+    if search_special_transition(iso, map, frozen) == to { return IntegrityTransition { found: true, symbol: frozen, level: FROZEN } }
+    if search_special_transition(iso, map, sealed) == to { return IntegrityTransition { found: true, symbol: sealed, level: SEALED } }
+    if search_special_transition(iso, map, nonextensible) == to { return IntegrityTransition { found: true, symbol: nonextensible, level: NONE } }
+    IntegrityTransition { found: false, symbol: SMI_ZERO, level: NONE }
+}
+
+/// TransitionsAccessor::ForEachTransition without side steps: adds all targets of transitions of `m`, prototype ones too.
+pub fn push_transitions(iso: Iso, m: Val, mut out: Vec<Val>) needs { Rt } {
+    match transitions_encoding(m) {
+        TRANSITIONS_WEAK_REF => out.push(map_raw_transitions(m).val()),
+        TRANSITIONS_FULL => {
+            let cache = prototype_transitions(iso, m)
+            for i in 0..prototype_transition_count(cache) {
+                let t = wfa_get(cache, 1 + i)
+                if t.is_weak() { out.push(t.val()) }
+            }
+            let a = map_raw_transitions(m).val()
+            for i in 0..ta_len(a) { out.push(ta_target(a, i)) }
+        }
+        _ => (),
+    }
+}
+/// TransitionsAccessor::TraverseTransitionTree: calls `f` for `map` and everything below it. `f` must not allocate.
+pub fn traverse_transition_tree(iso: Iso, map: Val, f: (Val) -> ()) needs { Rt } {
+    let stack: Vec<Val> = [map]
+    while stack.try_pop() is .Some(m) {
+        f(m)
+        push_transitions(iso, m, mut stack)
+    }
+}
+
+// ---- garbage collection
+
+/// MarkCompactCollector::ClearFullMapTransitions
+fn clear_full_map_transitions(iso: Iso) needs { Rt } {
+    let list = iso.addr + ISO_TRANSITION_ARRAYS
+    while rv_len(list) != 0 {
+        let a = Val { bits: rv_pop(list) }
+        let n = ta_len(a)
+        if n == 0 { continue }
+        let first = ta_raw_target(a, 0)
+        // The array may contain "undefined" elements if it was not completely initialized.
+        if !first.is_weak() { continue }
+        let parent = first.val().f(MAP_CONSTRUCTOR_OR_BACK_POINTER)
+        if parent.is_smi() { continue }
+        let descriptors = if is_marked(iso, parent) { map_descriptors(parent) } else { SMI_ZERO }
+        if compact_transition_array(iso, a, n, descriptors) { trim_descriptor_array(iso, parent, descriptors) }
+    }
+}
+
+/// MarkCompactCollector::CompactTransitionArray
+fn compact_transition_array(iso: Iso, a: Val, n: u64, descriptors: Val) -> bool needs { Rt } {
+    let kept: u64 = 0
+    let owner_died = false
+    // TransitionArrayNeedsCompaction
+    for i in 0..n {
+        let t = ta_raw_target(a, i)
+        if !t.is_weak() { return false }
+        if is_marked(iso, t.val()) { kept += 1 }
+    }
+    if kept == n { return false }
+    kept = 0
+    for i in 0..n {
+        let target = ta_target(a, i)
+        if !is_marked(iso, target) {
+            if descriptors != SMI_ZERO && map_descriptors(target) == descriptors { owner_died = true }
+            continue
+        }
+        if i != kept { ta_set(iso, a, kept, ta_key(a, i), ta_raw_target(a, i)) }
+        kept += 1
+    }
+    right_trim_array(iso, a, TRANSITIONS_FIRST_INDEX + kept * 2, fa_len(a))
+    ta_set_len(a, kept)
+    owner_died
+}
+
+/// MarkCompactCollector::ClearPotentialSimpleMapTransition
+fn clear_potential_simple_map_transition(iso: Iso, dead: Val) needs { Rt } {
+    let parent = dead.f(MAP_CONSTRUCTOR_OR_BACK_POINTER)
+    if !is_map(parent) || !is_marked(iso, parent) { return }
+    let raw = map_raw_transitions(parent)
+    if !raw.is_weak() || raw.val() != dead { return }
+    let d = map_descriptors(parent)
+    if d == map_descriptors(dead) && map_own_descriptors(parent) > 0 { trim_descriptor_array(iso, parent, d) }
+}
+
+/// MarkCompactCollector::TrimDescriptorArray. The array itself never shrinks: V8 only does that without a stack to scan.
+fn trim_descriptor_array(iso: Iso, map: Val, d: Val) needs { Rt } {
+    let own = map_own_descriptors(map)
+    if own == 0 { return }
+    let all = da_len_all(d)
+    if all > own {
+        d.set_u16(DESCRIPTOR_ARRAY_NUMBER_OF_DESCRIPTORS, own.to_u16())
+        fill_words(d.addr() + da_off(own), iso.undefined().bits, (all - own) * 3)
+        // V8 drops the lookup table of short arrays. It is kept here so that appending can go past 32 descriptors again.
+        da_rebuild_lookup_table(iso, d, own)
+        trim_enum_cache(iso, map, d)
+    }
+    map_set_bits3(map, MAP3_OWNS_DESCRIPTORS, true)
+}
+
+/// TrimEnumCache
+fn trim_enum_cache(iso: Iso, map: Val, d: Val) needs { Rt } {
+    let live = map_enum_length(map)
+    if live == INVALID_ENUM_CACHE_SENTINEL { live = map_number_of_enumerable_properties(map) }
+    if live == 0 {
+        store_init(d, DESCRIPTOR_ARRAY_ENUM_CACHE, iso.root(R_EMPTY_ENUM_CACHE))
+        return
+    }
+    let c = da_enum_cache(d)
+    let keys = c.f(ENUM_CACHE_KEYS)
+    if live >= fa_len(keys) { return }
+    right_trim_array(iso, keys, live, fa_len(keys))
+    let indices = c.f(ENUM_CACHE_INDICES)
+    if live >= fa_len(indices) { return }
+    right_trim_array(iso, indices, live, fa_len(indices))
+}
+
+/// Map::NumberOfEnumerableProperties
+pub fn map_number_of_enumerable_properties(map: Val) -> u64 needs { std.Unsafe } {
+    let d = map_descriptors(map)
+    let n: u64 = 0
+    for i in 0..map_own_descriptors(map) {
+        if !da_details(d, i).is_dont_enum() && !is_symbol(da_key(d, i)) { n += 1 }
+    }
+    n
+}

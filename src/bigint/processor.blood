@@ -1,0 +1,173 @@
+/// Port of V8 src/bigint/bigint.h (Processor, Platform), src/bigint/bigint-internal.cc, src/bigint/bigint-internal.h
+namespace v8.bigint
+
+/// What long operations return: `.Interrupted` means the output is garbage, because the embedder
+/// asked for the operation to stop.
+@derive(Copy, Eq)
+pub enum Status { Ok, Interrupted }
+
+/// Each unit is about one multiply instruction, so this checks for interrupts every 10 to 100 ms.
+priv const WORK_ESTIMATE_THRESHOLD: u64 = 5000000
+
+/// The divisor length up to which `cached_mod` works.
+pub const MAX_CACHED_MOD_DIVISOR_SIZE: u64 = 32
+
+/// State shared by BigInt operations: scratch memory, the interrupt check and the cached divisor.
+/// One per isolate.
+pub struct Processor {
+    /// Asked with `platform` now and then whether to stop a long operation, like V8's
+    /// `Platform::InterruptRequested`.
+    pub interrupt_requested: fn(u64) -> bool
+    pub platform: u64
+    interrupted: bool
+    ignore_interrupts: bool
+    work_estimate: u64
+    scratch_u: Vec<u64>
+    scratch_b: Vec<u64>
+    cached_divisor: Vec<u64>
+    cached_inverse: Vec<u64>
+    cached_mod_fold_factor: u64
+    divisor_count: i32
+}
+
+priv fn never_interrupt(_platform: u64) -> bool { false }
+
+pub fn Processor.new() -> Processor {
+    Processor {
+        interrupt_requested: never_interrupt, platform: 0, interrupted: false, ignore_interrupts: false, work_estimate: 0, scratch_u: [], scratch_b: [],
+        cached_divisor: [], cached_inverse: [], cached_mod_fold_factor: 0, divisor_count: 0,
+    }
+}
+
+/// While set, operations run to completion.
+pub fn Processor.set_ignore_interrupts(mut p: Processor, on: bool) -> bool {
+    let previous = p.ignore_interrupts
+    p.ignore_interrupts = on
+    previous
+}
+
+/// Counts uses of the same divisor, for the decision when to cache its inverse.
+pub fn Processor.inc_divisor_count(mut p: Processor) -> i32 {
+    p.divisor_count += 1
+    p.divisor_count
+}
+
+pub fn Processor.reset_divisor_count(mut p: Processor) { p.divisor_count = 1 }
+
+/// The divisor `cached_mod` divides by.
+pub fn Processor.get_cached_divisor(p: Processor) -> [u64] { p.cached_divisor.view_of() }
+
+@inline
+priv fn add_work_estimate(mut p: Processor, estimate: u64) {
+    if p.ignore_interrupts { return }
+    p.work_estimate += estimate
+    if p.work_estimate >= WORK_ESTIMATE_THRESHOLD { check_interrupt(mut p) }
+}
+
+@cold
+priv fn check_interrupt(mut p: Processor) {
+    p.work_estimate = 0
+    let requested = p.interrupt_requested
+    if requested(p.platform) { p.interrupted = true }
+}
+
+priv fn get_and_clear_status(mut p: Processor) -> Status {
+    let r: Status = if p.interrupted { .Interrupted } else { .Ok }
+    p.interrupted = false
+    r
+}
+
+/// `z = x * y`; `z` needs `multiply_result_length` digits.
+pub fn Processor.multiply(mut p: Processor, mut z: [u64], x: [u64], y: [u64]) -> Status {
+    multiply_impl(mut p, mut z, x, y)
+    get_and_clear_status(mut p)
+}
+
+priv fn multiply_impl(mut p: Processor, mut z: [u64], x0: [u64], y0: [u64]) {
+    let x = normalized(x0)
+    let y = normalized(y0)
+    if x.len() < y.len() { return multiply_ordered(mut p, mut z, y, x) }
+    multiply_ordered(mut p, mut z, x, y)
+}
+
+/// Multiplies normalized numbers with `x.len() >= y.len()`.
+priv fn multiply_ordered(mut p: Processor, mut z: [u64], x: [u64], y: [u64]) {
+    let n = y.len()
+    if n == 0 { return clear(mut z) }
+    if n == 1 {
+        multiply_single(mut z, x, y[0])
+        add_work_estimate(mut p, x.len())
+        return
+    }
+    if n < KARATSUBA_THRESHOLD {
+        multiply_schoolbook(mut z, x, y)
+        add_work_estimate(mut p, x.len() * n)
+        return
+    }
+    assert x.len() <= MAX_NUM_DIGITS
+    if n < TOOM_THRESHOLD { return multiply_karatsuba(mut p, mut z, x, y) }
+    if n < FFT_THRESHOLD { return multiply_toom_cook(mut p, mut z, x, y) }
+    multiply_fft(mut p, mut z, x, y)
+}
+
+/// `q = a / b` for normalized numbers, `b` nonzero, truncating. `q` needs `divide_result_length`
+/// digits if `a.len() >= b.len()`.
+pub fn Processor.divide(mut p: Processor, mut q: [u64], a: [u64], b: [u64]) -> Status {
+    assert b.len() > 0
+    let cmp = compare_no_normalize(a, b)
+    if cmp <= 0 {
+        clear(mut q)
+        if cmp == 0 { q[0] = 1 }
+        return .Ok
+    }
+    if b.len() == 1 {
+        divide_single(mut q, a, b[0])
+        return .Ok
+    }
+    let none: Vec<u64> = []
+    if b.len() < BURNIKEL_THRESHOLD {
+        divide_schoolbook(mut p, mut q, mut none, a, b)
+    } else {
+        assert a.len() <= MAX_NUM_DIGITS
+        if b.len() < BARRETT_THRESHOLD || a.len() == b.len() {
+            divide_burnikel_ziegler(mut p, mut q, mut none, a, b)
+        } else {
+            let r = Vec.filled(b.len(), 0u64)
+            divide_barrett(mut p, mut q, mut r, a, b)
+        }
+    }
+    get_and_clear_status(mut p)
+}
+
+/// `r = a % b` for normalized numbers, `b` nonzero. `r` needs `b.len()` digits, or `a.len()` if
+/// that is smaller.
+pub fn Processor.modulo(mut p: Processor, mut r: [u64], a: [u64], b: [u64]) -> Status {
+    assert b.len() > 0
+    let cmp = compare_no_normalize(a, b)
+    if cmp < 0 {
+        copy(mut r, a)
+        return .Ok
+    }
+    if cmp == 0 {
+        clear(mut r)
+        return .Ok
+    }
+    if b.len() == 1 {
+        clear(mut r)
+        r[0] = mod_single(a, b[0])
+        return .Ok
+    }
+    if b.len() < BURNIKEL_THRESHOLD {
+        let none: Vec<u64> = []
+        divide_schoolbook(mut p, mut none, mut r, a, b)
+        return get_and_clear_status(mut p)
+    }
+    assert a.len() < MAX_NUM_DIGITS
+    let q = Vec.filled(divide_result_length(a.len(), b.len()), 0u64)
+    if b.len() < BARRETT_THRESHOLD || a.len() == b.len() {
+        divide_burnikel_ziegler(mut p, mut q, mut r, a, b)
+    } else {
+        divide_barrett(mut p, mut q, mut r, a, b)
+    }
+    get_and_clear_status(mut p)
+}

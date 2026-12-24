@@ -10,30 +10,55 @@ re-enter it by nesting `provide { std.Unsafe } { provide { Sys } { .. } }`; raw 
 `std.ffi.Ptr/MutPtr` in a `match`-dispatched loop runs ~1.2G ops/s; `f64.to_bits` / `std.f64.from_bits` work.
 
 ## Layout of the repo
-One package `v8`. `src/<v8 dir>/` mirrors V8's `src/`; namespace `v8.<dir>`. Tests sit beside code in `*_tests.blood`.
+One package `v8`. `src/<v8 dir>/` mirrors V8's `src/`; namespace `v8.<dir>`, with one exception: the runtime core
+(`src/execution`, `src/heap`, `src/objects`, `src/base/memory.blood`) is the single namespace `v8`, because Blood has no
+imports or type aliases and dispatches methods only from a type's home namespace. So it is `v8.Val`, `v8.Iso`,
+`v8.JsThrow`, `v8.Rt` (the effect bundle `{ std.Unsafe, v8.Sys }`), and later stages call `v8.object_get(iso, ...)`. Tests sit beside code in `*_tests.blood`.
 Every ported file starts with `/// Port of V8 src/<path>[, src/<path>...]`. No C, C++ or other-language engine code.
 
 ## Values (no pointer compression, 64-bit)
-- `v8.objects.Val` = `@repr(transparent) @derive(Copy, Eq)` over u64. Smi: low 32 bits zero, signed 32-bit payload in the
-  high half. Heap object: address | 1. Everything not Smi and not |1 is a bug.
+- `v8.Val` = `@repr(transparent) @derive(Copy, Eq)` over u64. Smi: low 32 bits zero, signed 32-bit payload in the
+  high half. Heap object: address | 1. A `Val` never has bit 1 set.
+- `v8.MaybeVal` is a slot that may be weak: Smi, strong (`01`), weak (`11`), or cleared (exactly 3). It only comes from
+  maybe-weak accessors, and turns into a `Val` through `get_heap_object` / `is_cleared`.
 - Heap objects are 8-byte aligned, word 0 is the tagged Map. Doubles outside Smi range, and -0, are HeapNumbers.
 - `Undefined, Null, True, False, TheHole, Exception, ...` are Oddball/Hole objects in the read-only root table.
 
 ## Isolate
-`v8.execution.Iso` = Copy wrapper over the address of an mmap'd block (roots table, builtin entry table, pending
-exception, heap state, register-stack bounds). It is passed explicitly as the first parameter. No global state.
+`v8.Iso` = Copy wrapper over the address of an mmap'd block (roots table, builtin entry table, pending exception and message,
+heap state, register-stack bounds, native stack limit). It is passed explicitly as the first parameter. No global state. An
+isolate is used only on the thread that entered it; entering records that thread's real stack start.
+- Both stacks are checked: `v8.stack_check(iso)` (native, throws RangeError) in every natively recursive function and every
+  builtin that can call JS, and the register-stack limit on every JS frame push. Heap-free code (parser, regexp compiler)
+  takes the limit as a parameter and reports `kStackOverflow` itself.
+- A Blood trap kills the isolate. An embedder entry point returns its status separately from its value, since 0 is Smi 0.
 
 ## Heap and rooting
-- Mark-sweep, non-moving, segregated free lists in 256 KiB pages plus large-object space; generational via V8's MinorMS
-  scheme (young pages, mark bits, remembered set, write barrier). Compaction is a later stage, with pinning.
-- The native stack is scanned CONSERVATIVELY (V8 has the same mode: conservative stack scanning). A generated stub spills
-  callee-saved registers first. So `Val`s may live in Blood locals and params with no handles. They must NOT be stored in Blood
-  `Vec`/`Map`/`Box` across an allocation; use a FixedArray, or a registered `RootList`.
-- Interior pointers from the native stack keep their object alive. The JS register stack is scanned precisely.
-- Every tagged store into a heap object goes through `v8.heap.store_field(iso, obj, off, val)` (write barrier).
+- Mark-sweep, non-moving, V8's 24 segregated free lists, in 256 KiB pages plus a large-object space. One reserved address
+  region per isolate, so address -> page is arithmetic; page headers and mark bitmaps are side tables, never in the page.
+- Generational by sticky mark bits: a minor GC keeps the marks, so marked = old, and traces from roots plus the remembered
+  set. The pinned V8 only has a copying scavenger, which conservative pinning defeats. No compaction.
+- Pages are iterable at every point where a GC can start: gap-free objects, FreeSpace or fillers, each with a valid map. A
+  caller of a raw allocator writes the map and every tagged field before the next allocation. Trimming leaves fillers.
+- The native stack is scanned CONSERVATIVELY (V8 has the same mode), from a stub that spills callee-saved registers up to the
+  thread's stack start. So `Val`s may live in Blood locals, params and `[u64; N]` locals with no handles. They must NOT be kept
+  in Blood `Vec`/`Map`/`Box` across an allocation: use a FixedArray or a registered `RootList`.
+- A pointer into an object keeps it alive only if it lies in [start, end]. Do not hold a computed address outside that, and do
+  not use memory an object owns off-heap, after the last use of the object: end with `v8.keep_alive(val)`.
+- String characters are only viewed by code that cannot allocate, internalize or call JS; re-derive after such a call. Re-read
+  an object's map after any call that can run JS or transition it. Object addresses never change.
+- The JS register stack is scanned precisely.
+- Tagged stores into heap objects: `v8.store_field` (strong), `store_maybe_weak_field`, `store_ephemeron_key`, and
+  `barrier_range` after a bulk copy. `store_init` skips the barrier, and is only for an object allocated since the last
+  possible GC. JIT code emits the same barrier.
+- Ephemerons run to a fixpoint, then WeakRef, WeakCell and weak slots are cleared, then dirty FinalizationRegistries are
+  queued as a host task. `weak_refs_keep_during_job` is a root the microtask checkpoint clears.
+- d8's `gc({execution: 'async'})` runs from the top-level loop, where the native stack is not scanned.
 
 ## Exceptions
-Throwing functions are `fails { v8.execution.JsThrow }` (unit struct); the value sits in the isolate's pending exception.
+Throwing functions are `fails { v8.JsThrow }` (unit struct); the value sits in the isolate's pending exception.
+Code that swallows a throw goes through `v8.take_exception(iso)`, which rethrows termination. Handler lookup skips termination.
+Fallible runtime functions return one word (`Val`, `u64`, `()`): a tuple with `fails` is returned through memory.
 At `@c_fn` boundaries a throw becomes the `Exception` sentinel return value. Internal invariant failures trap.
 
 ## Execution
@@ -43,9 +68,10 @@ At `@c_fn` boundaries a throw becomes the `Exception` sentinel return value. Int
 - Builtins: `@c_fn("v8b_<Name>") fn(iso: u64, argc: u64, args: u64) -> u64`; args points at receiver, then arguments;
   new.target and target are in isolate slots. Called through the isolate's builtin entry table.
 - Maps with transitions, descriptor arrays, dictionary mode, elements kinds, feedback vectors and ICs as in V8.
-- Tiers: Ignition, Sparkplug, Maglev, Turboshaft/TurboFan. JIT frames keep the interpreter's register-stack layout, so
-  tier-up, OSR and deopt exchange a frame without translation except for values held in machine registers. x64 first; other
-  backends follow behind the same assembler interface.
+- Tiers: Ignition, Sparkplug, Maglev, Turboshaft/TurboFan. Sparkplug keeps the interpreter's register-stack frame, so it
+  tiers up and OSRs without translation. Maglev and Turboshaft spill to the native stack (scanned conservatively) and carry
+  V8's deopt frame translations. JIT code returns to the dispatcher for calls into other tiers: Blood has no guaranteed tail
+  calls. x64 first; other backends follow behind the same assembler interface.
 
 ## Front end (independent of the heap)
 - `v8.parsing` turns source (`view [u16]` or Latin-1 `view [u8]`) into `v8.ast.Ast`: nodes in `Vec`s addressed by u32 ids,
@@ -56,6 +82,11 @@ At `@c_fn` boundaries a throw becomes the `Exception` sentinel return value. Int
 ## Code rules
 - `std.Map` has a predictable hash: use `std.SecureMap` for keys that scripts control.
 - `@overflow(wrap)` only where JS or V8 semantics wrap. Do not silence traps to get a test green.
+- Accessors on hot paths are `@inline(always)` (`@inline` is a hint); slow halves are `@cold`.
+- No function over ~500 statements; the interpreter loop stays under ~2000 lines, with Wide and ExtraWide in their own
+  functions and only fast paths in its arms. Constant tables over 10,000 rows become parallel scalar arrays.
+- Run blood under `ulimit -s 65536`. Conformance runs use a release d8. Heap, objects, builtins and interpreter tests must pass
+  both in `blood test` and `blood test --release`, and under GC stress with the verifier on, before a file is `done`.
 - No stubs that pretend: unimplemented paths trap with `unimplemented: <what>` and are listed as such in the ledger.
 - `docs/LEDGER.tsv` tracks every V8 source file: `path lines status blood_file note`; status is
   `todo | partial | done | n/a`. `done` means every behaviour of the file is ported and tested.

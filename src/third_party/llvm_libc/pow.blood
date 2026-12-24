@@ -1,0 +1,235 @@
+/// Port of LLVM libc src/__support/math/pow.h, pow_utils.h
+namespace v8.third_party.llvm_libc
+
+/// Beyond these, |y| makes the result overflow or underflow, or round to 1.
+priv const POW_Y_UPPER_BOUND: u64 = 0x43D7_4910_D52D_3052
+priv const POW_Y_LOWER_BOUND: u64 = 0x3BEE_829F_39AE_F509
+
+priv fn is_integer(x: f64) -> bool { x.is_finite() && x == x.trunc() }
+
+priv fn is_odd_integer(x: f64) -> bool { is_integer(x) && x.abs() < 9007199254740992.0 && (x.abs().to_u64() & 1) == 1 }
+
+/// Special cases among x with few bits and y that are powers of two or have no fraction bits.
+priv fn pow_special_inputs(x: f64, y: f64) -> Option<f64> {
+    let x_bits = x.to_bits()
+    let x_neg = (x_bits >> 63) != 0
+    let y_neg = (y.to_bits() >> 63) != 0
+    if x == 1.0 || y == 0.0 { return .Some(1.0) }
+    if x == 0.0 {
+        if y.is_nan() { return .Some(y) }
+        if y.is_infinite() { return .Some(if y_neg { std.f64.INFINITY } else { 0.0 }) }
+        let r: f64 = if y_neg { std.f64.INFINITY } else { 0.0 }
+        return .Some(if x_neg && is_odd_integer(y) { -r } else { r })
+    }
+    if y == 1.0 { return .Some(x) }
+    if y == 2.0 { return .Some(x * x) }
+    if y == 0.5 && !x_neg { return .Some(x.sqrt()) }
+    if x == 2.0 { return .Some(exp2(y)) }
+    if x == 10.0 { return .Some(exp10(y)) }
+    let y_abs = y.to_bits() & ~SIGN_MASK
+    let x_exp = biased_exponent(x_bits)
+    if !x_neg && x_exp != 0 && x_exp != 0x7FF && (x_bits & FRACTION_MASK) == 0 && y_abs > POW_Y_LOWER_BOUND && y_abs < POW_Y_UPPER_BOUND {
+        // x = 2^e
+        let e = x_exp - EXP_BIAS
+        let abs_e = e.abs()
+        if (abs_e & (abs_e - 1)) == 0 {
+            let hi = e.to_f64() * y
+            if hi >= 1024.0 { return .Some(std.f64.INFINITY) }
+            if hi < -1075.0 { return .Some(0.0) }
+            if hi >= -1022.0 { return .Some(exp2(hi)) }
+        }
+    }
+    .None
+}
+
+/// The numbers after the exceptional ones are gone: |x| = 2^e * (1 + mant * 2^-52).
+@derive(Copy)
+priv struct PowArgs { y: f64, e: i32, mant: u64, is_neg: bool }
+
+/// Either the result, or `a` normalized.
+@cold
+priv fn pow_exceptional(x: f64, mut a: PowArgs) -> Option<f64> {
+    let y_abs = a.y.to_bits() & ~SIGN_MASK
+    let x_abs = x.to_bits() & ~SIGN_MASK
+    let one: u64 = 0x3FF0_0000_0000_0000
+    let y_neg = (a.y.to_bits() >> 63) != 0
+    let x_neg = (x.to_bits() >> 63) != 0
+    if y_abs > POW_Y_UPPER_BOUND {
+        if y_abs > INF_BITS { return .Some(a.y) }
+        if y_abs == INF_BITS {
+            if x.is_nan() { return .Some(x) }
+            if x_abs == one { return .Some(1.0) }
+            return .Some(if (x_abs < one) == y_neg { std.f64.INFINITY } else { 0.0 })
+        }
+        a.y = if y_neg { -1.2676506002282294e+30 } else { 1.2676506002282294e+30 }
+    }
+    if x_abs > INF_BITS { return .Some(x) }
+    if x_neg {
+        if is_integer(a.y) {
+            a.is_neg = is_odd_integer(a.y)
+        } else if x != 0.0 && x_abs < INF_BITS {
+            return .Some(std.f64.NAN)
+        }
+    }
+    if x_abs == INF_BITS {
+        let r: f64 = if y_neg { 0.0 } else { std.f64.INFINITY }
+        return .Some(if a.is_neg { -r } else { r })
+    }
+    if y_abs <= POW_Y_LOWER_BOUND { return .Some(1.0) }
+    if x_abs < (1u64 << 52) {
+        let norm = (x * 1.8446744073709552e+19).to_bits()
+        a.e = biased_exponent(norm) - EXP_BIAS - 64
+        a.mant = norm & FRACTION_MASK
+    }
+    .None
+}
+
+/// (mid + lo) * 2^hi if that is subnormal and its rounding isn't in doubt.
+priv fn pow_ziv_denorm(hi: i32, mid: f64, lo: f64, err0: f64, is_neg: bool) -> Option<f64> {
+    let err = err0
+    let scale = f64.from_bits((hi + 2045).to_u64() << 52)
+    let mid_hi = mid * scale
+    let lo_scaled = lo * scale
+    let extra: f64 = 0.0
+    let scale_down: u64 = 1022
+    if (is_neg && -1.0 - mid_hi < lo_scaled) || (!is_neg && 1.0 - mid_hi > lo_scaled) {
+        extra = if is_neg { -1.0 } else { 1.0 }
+        scale_down = 1023
+        err += 2.220446049250313e-16
+    }
+    let err_scaled = err * scale
+    let upper = extra + (mid_hi + (lo_scaled + err_scaled))
+    let lower = extra + (mid_hi + (lo_scaled - err_scaled))
+    if upper != lower { return .None }
+    let r = f64.from_bits(upper.to_bits().wrapping_sub(scale_down << 52))
+    if (r.to_bits() & ~SIGN_MASK) == (1u64 << 52) { return .None }
+    .Some(r)
+}
+
+/// x^y with the sign that `a` says. Unlike ECMAScript, 1^y is 1 for all y.
+pub fn pow(x: f64, y0: f64) -> f64 {
+    let x_bits = x.to_bits()
+    let y_bits = y0.to_bits()
+    let y_abs = y_bits & ~SIGN_MASK
+    if (x_bits & 0x0003_FFFF_FFFF_FFFF) == 0 || (y_bits & FRACTION_MASK) == 0 {
+        if pow_special_inputs(x, y0) is .Some(r) { return r }
+    }
+    let a = PowArgs { y: y0, e: biased_exponent(x_bits) - EXP_BIAS, mant: x_bits & FRACTION_MASK, is_neg: false }
+    if y_abs <= POW_Y_LOWER_BOUND || y_abs >= POW_Y_UPPER_BOUND || x_bits >= INF_BITS || x_bits < (1u64 << 52) {
+        if pow_exceptional(x, mut a) is .Some(r) { return r }
+    }
+    let y = a.y
+    let idx_x = a.mant >> 45
+    let m_x = f64.from_bits(a.mant | 0x3FF0_0000_0000_0000)
+    // log2(x) = e + log2(r) + log2(1 + dx)
+    let dx = RD[idx_x] * (m_x - fp_and(m_x, 0x3FFF_E000_0000_0000)) + CD[idx_x]
+    let dx_c2 = exact_mult(dx, -0.7213475204444817)
+    let r_sum = exact_add(1.4426950408889634, dx_c2.hi)
+    let r_lo = r_sum.lo + dx_c2.lo
+    let lo_tail = dx * 1.5240898915680242e-15 + -1.0177636870465517e-17
+    let lo_poly = dx * lo_tail + (2.0355273740931033e-17 + r_lo)
+    let dx2 = dx * dx
+    let c0 = dx * 0.28853900817761663 + -0.3606737602222408
+    let c1 = dx * 0.20609932763743805 + -0.2404491735197775
+    let c2 = dx * 0.15864221285355748 + -0.18033626551338244
+    let dx4 = dx2 * dx2
+    let p = dx4 * c2 + (dx2 * c1 + c0)
+    let q = dx * p + 0.4808983469629863
+    lo_poly = dx2 * q + lo_poly
+    let log2_1p = exact_mult(dx, r_sum.hi)
+    log2_1p.lo = dx * lo_poly + log2_1p.lo
+    let log2_r = dd_at(LOG2_R_DD, idx_x)
+    let log2_x_hi = exact_add(a.e.to_f64() + log2_r.hi, log2_1p.hi)
+    let log2_x = exact_add(log2_x_hi.hi, log2_1p.lo + log2_r.lo)
+    log2_x.lo += log2_x_hi.lo
+
+    // 64 * y * log2(x)
+    let y6 = y * 64.0
+    let z = exact_mult(y6, log2_x.hi)
+    z.lo = y6 * log2_x.lo + z.lo
+    let scale: f64 = 1.0
+    let is_denorm = false
+    if z.hi.abs() >= 511.0 * 64.0 {
+        if z.hi > 0.0 {
+            if z.hi > 1025.0 * 64.0 { return if a.is_neg { -std.f64.INFINITY } else { std.f64.INFINITY } }
+            scale = 4.149515568880993e+180
+            z.hi -= 600.0 * 64.0
+        } else if z.hi <= -1021.0 * 64.0 {
+            if z.hi < -1076.0 * 64.0 { return if a.is_neg { -0.0 } else { 0.0 } }
+            is_denorm = true
+        } else {
+            scale = 2.409919865102884e-181
+            z.hi += 600.0 * 64.0
+        }
+    }
+    let hm = nearest_integer(z.hi)
+    let lo6 = exact_add(z.hi - hm, z.lo)
+    let hm_i = hm.to_i32()
+    let idx_y = 3 * (hm_i & 0x3F).to_u64()
+    let hi = hm_i >> 6
+    let sign: f64 = if a.is_neg { -1.0 } else { 1.0 }
+    let exp2_mid = DoubleDouble { lo: EXP2_MID1[idx_y + 1] * sign, hi: EXP2_MID1[idx_y + 2] * sign }
+    let l = quick_mult(lo6, DoubleDouble { lo: 3.623510646634843e-19, hi: 0.010830424696249145 })
+    let l1 = exact_add(1.0, l.hi)
+    l1.lo += l.lo
+    let sq = lo6.hi * lo6.hi
+    let e0 = lo6.hi * 2.1173137155464776e-07 + 5.86490495505617e-05
+    let e1 = lo6.hi * 1.2417843699605636e-12 + 5.732851688268262e-10
+    let e2 = lo6.hi * 3.468771581628778e-18 + 2.2416290024272464e-15
+    let f0 = sq * e0 + l1.lo
+    let f1 = sq * e2 + e1
+    l1.lo = (sq * sq) * f1 + f0
+    let r = quick_mult(exp2_mid, l1)
+    let err = y.abs() * 3.705769144237564e-22 + 1.0842021724855044e-19
+    if is_denorm { return pow_ziv_denorm(hi, r.hi, r.lo, err, a.is_neg) ?? pow_accurate(a) }
+    let upper = r.hi + (r.lo + err)
+    let lower = r.hi + (r.lo - err)
+    if upper == lower {
+        let t = upper * f64.from_bits((hi + EXP_BIAS).to_u64() << 52)
+        if scale == 4.149515568880993e+180 && t.abs() >= 4.332296397063773e+127 { return if a.is_neg { -std.f64.INFINITY } else { std.f64.INFINITY } }
+        return t * scale
+    }
+    pow_accurate(a)
+}
+
+/// (m, e) if x^y = m * 2^e exactly, with m <= 2^54.
+@cold
+priv fn pow_exact(a: PowArgs) -> Option<(u64, i32)> {
+    if a.mant == 0 {
+        let ey = a.e.to_f64() * a.y
+        return if is_integer(ey) { .Some((1, ey.to_i32())) } else { .None }
+    }
+    if a.y < 0.03125 || a.y > 35.0 { return .None }
+    // y = n * 2^f
+    let y_mant = (a.y.to_bits() & FRACTION_MASK) | (1u64 << 52)
+    let tz_y = y_mant.trailing_zeros()
+    let n = y_mant >> tz_y
+    let f = biased_exponent(a.y.to_bits()) - EXP_BIAS - 52 + tz_y.to_i32()
+    if n > 35 || f < -5 { return .None }
+    let x_mant = a.mant | (1u64 << 52)
+    let tz_x = x_mant.trailing_zeros()
+    let cur = x_mant >> tz_x
+    let e = a.e - 52 + tz_x.to_i32()
+    let exp_int = n
+    let exponent = 0i32
+    if f < 0 {
+        let shift = -f
+        if (e & ((1i32 << shift) - 1)) != 0 { return .None }
+        for _i in 0..shift {
+            let s = cur.to_f64().sqrt().to_u64()
+            if s * s != cur { return .None }
+            cur = s
+        }
+        exponent = (e >> shift) * n.to_i32()
+    } else {
+        exp_int = n << f.to_u64()
+        exponent = e * exp_int.to_i32()
+    }
+    if (63 - cur.leading_zeros()) * exp_int >= 54 { return .None }
+    let res: u64 = 1
+    for _i in 0..exp_int {
+        res *= cur
+        if res > (1u64 << 54) { return .None }
+    }
+    .Some((res, exponent))
+}

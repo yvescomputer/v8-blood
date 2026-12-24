@@ -1,0 +1,556 @@
+/// The essential internal methods of objects apart from [[Get]] and [[Set]]: own properties, definition, deletion, prototypes and
+/// integrity levels. Port of the JSReceiver and JSObject operations of V8 src/objects/js-objects.cc.
+namespace v8
+
+// ---- asking
+
+/// JSReceiver::HasProperty(it)
+pub fn Lookup.has(mut l: Lookup) -> bool needs { Rt } fails { JsThrow } {
+    while true {
+        match l.state {
+            .JsProxy => return proxy_has(l.iso, l.holder, l.get_name())?,
+            .ModuleNamespace => trigger_deferred_evaluation(l),
+            .Accessor | .Data | .StringStart => return true,
+            .TypedArrayIndexNotFound | .NotFound => return false,
+            .Transition => return fatal<bool>("HasProperty"),
+        }
+        l.next()
+    }
+    false
+}
+pub fn has_property(iso: Iso, o: Val, k: Key) -> bool needs { Rt } fails { JsThrow } {
+    let l = lookup(iso, o, k)
+    l.has()?
+}
+/// JSReceiver::GetPropertyAttributes(it); ABSENT when there is no property.
+pub fn Lookup.attributes(mut l: Lookup) -> u32 needs { Rt } fails { JsThrow } {
+    while true {
+        match l.state {
+            // JSProxy::GetPropertyAttributes
+            .JsProxy => return match proxy_own_descriptor(l.iso, l.holder, l.get_name())? {
+                .Some(d) => d.attributes(),
+                .None => ABSENT,
+            },
+            .ModuleNamespace => return unimplemented<u32>("the attributes of module namespace properties"),
+            .Accessor | .Data => return l.details.attributes(),
+            .StringStart => return READ_ONLY | DONT_DELETE,
+            .TypedArrayIndexNotFound | .NotFound => return ABSENT,
+            .Transition => return fatal<u32>("GetPropertyAttributes"),
+        }
+        l.next()
+    }
+    ABSENT
+}
+pub fn own_property_attributes(iso: Iso, o: Val, k: Key) -> u32 needs { Rt } fails { JsThrow } {
+    let l = lookup_own(iso, o, k)
+    l.attributes()?
+}
+/// JSReceiver::HasOwnProperty
+pub fn has_own_property(iso: Iso, o: Val, k: Key) -> bool needs { Rt } fails { JsThrow } { own_property_attributes(iso, o, k)? != ABSENT }
+/// JSReceiver::GetOwnPropertyDescriptor(it)
+fn own_descriptor_at(mut l: Lookup) -> Option<PropertyDescriptor> needs { Rt } fails { JsThrow } {
+    let iso = l.iso
+    if l.state == .JsProxy { return proxy_own_descriptor(iso, l.holder, l.get_name())? }
+    // Get the attributes: for a module namespace this throws if the export is not initialized.
+    let attributes = l.attributes()?
+    if attributes == ABSENT { return .None }
+    let d = PropertyDescriptor.new()
+    let a = if l.state == .Accessor { l.value() } else { NO_VAL }
+    if a != NO_VAL && has_type(a, ACCESSOR_PAIR_TYPE) {
+        // AccessorPair::GetComponent
+        let g = a.f(ACCESSOR_PAIR_GETTER)
+        let s = a.f(ACCESSOR_PAIR_SETTER)
+        d.getter = if g == iso.null() { iso.undefined() } else { g }
+        d.setter = if s == iso.null() { iso.undefined() } else { s }
+    } else {
+        d.value = l.get(false)?
+        d.set_writable(attributes & READ_ONLY == 0)
+    }
+    d.set_enumerable(attributes & DONT_ENUM == 0)
+    d.set_configurable(attributes & DONT_DELETE == 0)
+    .Some(d)
+}
+/// JSReceiver::GetOwnPropertyDescriptor
+pub fn own_property_descriptor(iso: Iso, o: Val, k: Key) -> Option<PropertyDescriptor> needs { Rt } fails { JsThrow } {
+    let l = lookup_own(iso, o, k)
+    own_descriptor_at(mut l)?
+}
+
+// ---- adding and defining
+
+/// TryFastAddDataProperty: follows an existing transition.
+fn try_fast_add(iso: Iso, o: Val, name: Val, v: Val, attributes: u32) -> bool needs { Rt } {
+    let old = o.map()
+    if is_special_receiver_type(map_type(old)) { return false }
+    let m = search_transition(iso, old, name, KIND_DATA, attributes)
+    if m == NO_MAP { return false }
+    if map_is_deprecated(m) {
+        m = map_update(iso, m)
+        if map_is_dictionary(m) { return false }
+    }
+    let i = map_own_descriptors(m) - 1
+    m = map_prepare_for_data_property(iso, m, i, CONST, v)
+    if map_is_dictionary(m) { return false }
+    migrate_to_map(iso, o, m)
+    write_to_field(iso, o, da_details(map_descriptors(m), i), v)
+    true
+}
+/// JSObject::AddProperty: adds a property that isn't there yet, for the runtime's own objects.
+pub fn add_property(iso: Iso, o: Val, name0: Val, v: Val, attributes: u32) needs { Rt } {
+    let name = unique_name(iso, name0)
+    if try_fast_add(iso, o, name, v, attributes) { return }
+    let l = lookup_own(iso, o, Key { name: name, index: NO_INDEX })
+    check(l.state == .NotFound, "AddProperty of a property that exists")
+    let _ = no_throw(iso, try l.add_data(v, attributes, .Throw, false))
+}
+/// Unwraps the result of an operation that cannot throw here.
+fn no_throw<T>(iso: Iso, move r: Result<T, JsThrow>) -> T needs { Rt } {
+    match r {
+        .Ok(v) => v,
+        .Err(_) => fatal<T>("an exception where none is possible: ${string_text(iso, no_side_effects_to_string(iso, iso.root(R_PENDING_EXCEPTION)))}"),
+    }
+}
+/// JSObject::DefineOwnPropertyIgnoreAttributes. `force_field`: an AccessorInfo is replaced by a data property instead of being set.
+/// `same_value`: the value is the one the property has.
+pub fn Lookup.define_data(mut l: Lookup, v: Val, attributes: u32, f: OnFailure, force_field: bool, define: bool, same_value0: bool) -> bool needs { Rt } fails { JsThrow } {
+    let iso = l.iso
+    if l.index == NO_INDEX && !l.receiver.is_smi() { update_protector(iso, l.receiver, l.name, same_value0) }
+    match l.state {
+        .Accessor => {
+            let a = l.value()
+            // Special handling for AccessorInfo, which behaves like a data property.
+            if has_type(a, ACCESSOR_INFO_TYPE) && !force_field {
+                // Ensure the context isn't changed after calling into accessors.
+                if l.details.attributes() != attributes { l.transition_to_pair(a, attributes) }
+                return l.set_with_accessor(a, v, f)?
+            }
+            l.reconfigure_data(v, attributes)
+            true
+        }
+        .TypedArrayIndexNotFound => redefine_incompatible(iso, l.get_name(), f)?,
+        .Data => {
+            // Regular property update if the attributes match.
+            if l.details.attributes() == attributes { l.set_data(v)? } else { l.reconfigure_data(v, attributes) }
+            true
+        }
+        .NotFound => l.add_data(v, attributes, f, define)?,
+        _ => fatal<bool>("DefineOwnPropertyIgnoreAttributes"),
+    }
+}
+/// JSObject::SetOwnPropertyIgnoreAttributes
+pub fn set_own_property(iso: Iso, o: Val, k: Key, v: Val, attributes: u32) -> bool needs { Rt } fails { JsThrow } {
+    let l = lookup_own(iso, o, k)
+    l.define_data(v, attributes, .ByLanguageMode, false, false, false)?
+}
+/// JSObject::DefineOwnAccessorIgnoreAttributes. A null getter or setter is left alone.
+pub fn Lookup.define_accessor(mut l: Lookup, getter: Val, setter: Val, attributes: u32) needs { Rt } {
+    l.update_protector()
+    // Ignore accessors on typed arrays.
+    if l.is_element() && is_js_typed_array(l.receiver) { return }
+    l.transition_to_accessor(getter, setter, attributes)
+}
+pub fn define_own_accessor(iso: Iso, o: Val, k: Key, getter: Val, setter: Val, attributes: u32) needs { Rt } {
+    let l = lookup_own(iso, o, k)
+    l.define_accessor(getter, setter, attributes)
+}
+/// JSObject::SetAccessor: installs an AccessorInfo.
+pub fn set_accessor_info(iso: Iso, o: Val, name: Val, info: Val, attributes: u32) needs { Rt } fails { JsThrow } {
+    let l = lookup_own(iso, o, key_of_name(iso, name))
+    // Ignore accessors on typed arrays.
+    if l.is_element() && is_js_typed_array(o) { return }
+    if !check_can_define(mut l, .ByLanguageMode)? { return }
+    l.transition_to_pair(info, attributes)
+}
+/// JSObject::CheckIfCanDefineAsConfigurable
+fn check_can_define(mut l: Lookup, f: OnFailure) -> bool needs { Rt } fails { JsThrow } {
+    if l.is_found() {
+        let a = l.attributes()?
+        if a != ABSENT {
+            if a & DONT_DELETE != 0 { return failure(l.iso, f, .RedefineDisallowed, [l.get_name()])? }
+            return true
+        }
+        // Property does not exist, check object extensibility.
+    }
+    if !js_object_is_extensible(l.receiver) { return failure(l.iso, f, .DefineDisallowed, [l.get_name()])? }
+    true
+}
+/// JSReceiver::CreateDataProperty
+pub fn create_data_property(iso: Iso, o: Val, k: Key, v: Val, f: OnFailure) -> bool needs { Rt } fails { JsThrow } {
+    if !is_js_receiver(o) { return cannot_create_property(iso, o, k.get_name(iso), f)? }
+    if !is_js_object(o) { return define_own_property(iso, o, k, PropertyDescriptor.of_data(v, NONE), f)? }
+    // JSObject::CreateDataProperty
+    if !k.is_element() && try_fast_add(iso, o, unique_name(iso, k.name), v, NONE) { return true }
+    let l = lookup_own(iso, o, k)
+    if !check_can_define(mut l, f)? { return false }
+    l.define_data(v, NONE, .ByLanguageMode, false, false, false)?
+}
+/// JSReceiver::DefineOwnProperty: [[DefineOwnProperty]]
+pub fn define_own_property(iso: Iso, o: Val, k: Key, d: PropertyDescriptor, f: OnFailure) -> bool needs { Rt } fails { JsThrow } {
+    if is_js_array(o) { return array_define_own_property(iso, o, k, d, f)? }
+    if is_js_proxy(o) { return proxy_define_own_property(iso, o, k, d, f)? }
+    if is_js_typed_array(o) { return typed_array_define_own_property(iso, o, k, d, f)? }
+    if is_module_namespace(o) { return unimplemented<bool>("JSModuleNamespace::DefineOwnProperty") }
+    ordinary_define_own_property(iso, o, k, d, f)?
+}
+/// JSReceiver::OrdinaryDefineOwnProperty: ES #sec-ordinarydefineownproperty
+pub fn ordinary_define_own_property(iso: Iso, o: Val, k: Key, d: PropertyDescriptor, f: OnFailure) -> bool needs { Rt } fails { JsThrow } {
+    let l = lookup_own(iso, o, k)
+    // 1. Let current be ? O.[[GetOwnProperty]](P).
+    let current = own_descriptor_at(mut l)?
+    l.restart()
+    // 2. Let extensible be the value of the [[Extensible]] internal slot of O.
+    let extensible = js_object_is_extensible(o)
+    let name = l.get_name()
+    if !validate_descriptor(iso, extensible, d, current, name, f)? { return false }
+    apply_descriptor(mut l, d, current, f)?
+}
+/// ValidateAndApplyPropertyDescriptor without the object; also JSReceiver::IsCompatiblePropertyDescriptor.
+fn validate_descriptor(iso: Iso, extensible: bool, d: PropertyDescriptor, current: Option<PropertyDescriptor>, name: Val, f: OnFailure) -> bool needs { Rt } fails { JsThrow } {
+    let c = match current {
+        .Some(c) => c,
+        .None => return if extensible { true } else { failure(iso, f, .DefineDisallowed, [name])? },
+    }
+    if descriptor_changes_nothing(d, c) { return true }
+    if c.configurable() { return true }
+    // 5. If current.[[Configurable]] is false, then
+    let allowed = if (d.has_configurable() && d.configurable()) || (d.has_enumerable() && d.enumerable() != c.enumerable()) { false } else if d.is_generic() { true } else if c.is_data() != d.is_data() { false } else if d.is_data() {
+        // 8a. a property that can't be written can only be defined as what it is.
+        c.writable() || (!(d.has_writable() && d.writable()) && (!d.has_value() || same_value(d.value, c.value)))
+    } else { (d.setter == NO_VAL || same_value(d.setter, c.setter)) && (d.getter == NO_VAL || same_value(d.getter, c.getter)) }
+    if allowed { true } else { failure(iso, f, .RedefineDisallowed, [name])? }
+}
+/// Steps 3 and 4: whether every field in the descriptor also occurs in current with the same value. As in V8 a value always counts as a change.
+fn descriptor_changes_nothing(d: PropertyDescriptor, c: PropertyDescriptor) -> bool needs { Rt } {
+    (!d.has_enumerable() || d.enumerable() == c.enumerable()) && (!d.has_configurable() || d.configurable() == c.configurable()) && !d.has_value() && (!d.has_writable() || (c.has_writable() && c.writable() == d.writable())) && (d.getter == NO_VAL || (c.getter != NO_VAL && same_value(c.getter, d.getter))) && (d.setter == NO_VAL || (c.setter != NO_VAL && same_value(c.setter, d.setter)))
+}
+/// The applying half of ValidateAndApplyPropertyDescriptor
+fn apply_descriptor(mut l: Lookup, d: PropertyDescriptor, current: Option<PropertyDescriptor>, f: OnFailure) -> bool needs { Rt } fails { JsThrow } {
+    let iso = l.iso
+    let c = match current {
+        .Some(c) => c,
+        .None => {
+            let attributes = (if d.enumerable() { NONE } else { DONT_ENUM }) | (if d.configurable() { NONE } else { DONT_DELETE })
+            if d.is_accessor() {
+                l.define_accessor(if d.getter != NO_VAL { d.getter } else { iso.null() }, if d.setter != NO_VAL { d.setter } else { iso.null() }, attributes)
+                return true
+            }
+            let v = if d.has_value() { d.value } else { iso.undefined() }
+            return l.define_data(v, attributes | (if d.writable() { NONE } else { READ_ONLY }), .ByLanguageMode, false, false, false)?
+        }
+    }
+    if descriptor_changes_nothing(d, c) { return true }
+    if !c.configurable() && c.is_data() && d.is_data() && !c.writable() && d.has_value() { return true }
+    // 10. For each field of Desc that is present, set the corresponding attribute of the property to the value of the field.
+    let enumerable = if d.has_enumerable() { d.enumerable() } else { c.enumerable() }
+    let configurable = if d.has_configurable() { d.configurable() } else { c.configurable() }
+    let attributes = (if enumerable { NONE } else { DONT_ENUM }) | (if configurable { NONE } else { DONT_DELETE })
+    if d.is_data() || (d.is_generic() && c.is_data()) {
+        let writable = if d.has_writable() { d.writable() } else { c.writable() }
+        let v = if d.has_value() { d.value } else if c.has_value() { c.value } else { iso.undefined() }
+        return l.define_data(v, attributes | (if writable { NONE } else { READ_ONLY }), f, false, false, c.has_value() && same_value(v, c.value))?
+    }
+    let g = if d.getter != NO_VAL { d.getter } else if c.getter != NO_VAL { c.getter } else { iso.null() }
+    let s = if d.setter != NO_VAL { d.setter } else if c.setter != NO_VAL { c.setter } else { iso.null() }
+    l.define_accessor(g, s, attributes)
+    true
+}
+/// JSReceiver::DefineProperty: Object.defineProperty
+pub fn object_define_property(iso: Iso, o: Val, key: Val, attributes: Val) -> Val needs { Rt } fails { JsThrow } {
+    if !is_js_receiver(o) { return type_error<Val>(iso, .CalledOnNonObject, [intern(iso, "Object.defineProperty")])? }
+    let k = key_from(iso, key)?
+    let d = to_property_descriptor(iso, attributes)?
+    let _ = define_own_property(iso, o, k, d, .Throw)?
+    o
+}
+/// JSReceiver::DefineProperties: Object.defineProperties
+pub fn object_define_properties(iso: Iso, o: Val, properties: Val) -> Val needs { Rt } fails { JsThrow } {
+    if !is_js_receiver(o) { return type_error<Val>(iso, .CalledOnNonObject, [intern(iso, "Object.defineProperties")])? }
+    let props = to_object(iso, properties, NO_VAL)?
+    let keys = own_keys(iso, props, ALL_PROPERTIES, false)?
+    let descriptors: Vec<PropertyDescriptor> = []
+    // The descriptors' values have to survive collections until they are used.
+    let roots = RootList.new(iso)
+    let failed = for i in 0..fa_len(keys) {
+        let l = lookup_own(iso, props, key_of_value(iso, fa_get(keys, i)))
+        match try defined_descriptor(mut l) {
+            .Ok(.Some(d)) => {
+                for v in [fa_get(keys, i), d.value, d.getter, d.setter] { let _ = roots.push(if v == NO_VAL { iso.undefined() } else { v }) }
+                descriptors.push(d)
+            }
+            .Ok(.None) => {}
+            .Err(_) => break true,
+        }
+    } else { false }
+    for i in 0..descriptors.len() {
+        if failed { break }
+        match try define_own_property(iso, o, key_of_value(iso, roots.get(i * 4)), descriptors[i], .Throw) {
+            .Ok(_) => {}
+            .Err(_) => failed = true,
+        }
+    }
+    roots.release(iso)
+    if failed { fail JsThrow {} }
+    o
+}
+fn defined_descriptor(mut l: Lookup) -> Option<PropertyDescriptor> needs { Rt } fails { JsThrow } {
+    let a = l.attributes()?
+    if a == ABSENT || a & DONT_ENUM != 0 { return .None }
+    .Some(to_property_descriptor(l.iso, l.get(false)?)?)
+}
+
+// ---- deleting
+
+/// JSReceiver::DeleteProperty(it)
+pub fn Lookup.delete_property(mut l: Lookup, f: OnFailure) -> bool needs { Rt } fails { JsThrow } {
+    let iso = l.iso
+    l.update_protector()
+    if l.state == .JsProxy { return proxy_delete(iso, l.holder, l.get_name(), f)? }
+    if is_js_proxy(l.receiver) {
+        // A private symbol of the proxy itself.
+        if l.is_found() { l.delete() }
+        return true
+    }
+    while true {
+        match l.state {
+            .TypedArrayIndexNotFound | .NotFound => return true,
+            .ModuleNamespace => trigger_deferred_evaluation(l),
+            .Data | .Accessor => {
+                if !l.details.is_configurable() || (is_js_typed_array(l.holder) && l.is_element_of(l.holder)) { return failure(iso, f, .StrictCannotDeleteProperty, [l.get_name(), l.receiver])? }
+                l.delete()
+                return true
+            }
+            _ => return fatal<bool>("DeleteProperty"),
+        }
+        l.next()
+    }
+    true
+}
+/// JSReceiver::DeletePropertyOrElement
+pub fn delete_property(iso: Iso, o: Val, k: Key, f: OnFailure) -> bool needs { Rt } fails { JsThrow } {
+    let l = lookup_own(iso, o, k)
+    l.delete_property(f)?
+}
+
+// ---- prototypes
+
+/// JSReceiver::GetPrototype
+pub fn get_prototype(iso: Iso, o: Val) -> Val needs { Rt } fails { JsThrow } {
+    if is_js_proxy(o) { return proxy_get_prototype(iso, o)? }
+    // PrototypeIterator skips the hidden prototype of a global proxy.
+    let p = map_prototype(o.map())
+    if is_js_global_proxy(o) && p != iso.null() { map_prototype(p.map()) } else { p }
+}
+/// JSReceiver::SetPrototype. `from_javascript`: Object.setPrototypeOf rather than an API that means the object itself.
+pub fn set_prototype(iso: Iso, o: Val, v: Val, from_javascript: bool, f: OnFailure) -> bool needs { Rt } fails { JsThrow } {
+    if is_js_proxy(o) {
+        if !is_js_receiver(v) && v != iso.null() { return failure(iso, f, .ProtoObjectOrNull, [v])? }
+        return proxy_set_prototype(iso, o, v, from_javascript, f)?
+    }
+    // Silently ignore the change if value is not a JSReceiver or null. SpiderMonkey behaves this way.
+    if !is_js_receiver(v) && v != iso.null() { return true }
+    let all_extensible = map_is_extensible(o.map())
+    let real = o
+    if from_javascript {
+        // Find the first object in the chain whose prototype object is not hidden.
+        while is_js_global_proxy(real) && map_prototype(real.map()) != iso.null() {
+            real = map_prototype(real.map())
+            all_extensible = all_extensible && map_is_extensible(real.map())
+        }
+    }
+    let m = real.map()
+    // Nothing to do if prototype is already set.
+    if map_prototype(m) == v { return true }
+    if map_bits2(m, MAP_IS_IMMUTABLE_PROTOTYPE) { return failure(iso, f, .ImmutablePrototypeSet, [if has_type(o, JS_OBJECT_PROTOTYPE_TYPE) { intern(iso, "Object.prototype") } else { o }])? }
+    if !all_extensible { return failure(iso, f, .NonExtensibleProto, [o])? }
+    // Before we can set the prototype we need to be sure prototype cycles are prevented.
+    let p = v
+    while p != iso.null() {
+        if p == o { return failure(iso, f, .CyclicProto, [])? }
+        // It is sufficient to validate that the receiver is not in the new prototype chain up to a proxy.
+        if is_js_proxy(p) { break }
+        p = map_prototype(p.map())
+    }
+    // Set the new prototype of the object.
+    update_protectors_on_set_prototype(iso, real, v)
+    let new = map_transition_to_prototype(iso, map_update(iso, real.map()), v)
+    migrate_to_map(iso, real, new)
+    true
+}
+/// JSObject::SetImmutableProto
+pub fn set_immutable_prototype(iso: Iso, o: Val) needs { Rt } { if !map_bits2(o.map(), MAP_IS_IMMUTABLE_PROTOTYPE) { set_map(iso, o, map_transition_to_immutable_prototype(iso, o.map())) } }
+
+// ---- integrity levels
+
+/// JSObject::IsExtensible
+pub fn js_object_is_extensible(o: Val) -> bool needs { std.Unsafe } {
+    if is_js_global_proxy(o) {
+        let p = map_prototype(o.map())
+        return is_js_receiver(p) && map_is_extensible(p.map())
+    }
+    map_is_extensible(o.map())
+}
+/// JSReceiver::IsExtensible
+pub fn is_extensible(iso: Iso, o: Val) -> bool needs { Rt } fails { JsThrow } { if is_js_proxy(o) { proxy_is_extensible(iso, o)? } else { js_object_is_extensible(o) } }
+
+/// JSReceiver::PreventExtensions
+pub fn prevent_extensions(iso: Iso, o: Val, f: OnFailure) -> bool needs { Rt } fails { JsThrow } {
+    if is_js_proxy(o) { return proxy_prevent_extensions(iso, o, f)? }
+    // JSObject::PreventExtensions
+    if !is_sloppy_arguments_kind(js_elements_kind(o)) { return prevent_extensions_with(iso, o, NONE, f)? }
+    if !map_is_extensible(o.map()) { return true }
+    // Normalize fast elements.
+    let d = normalize_elements(iso, o)
+    // Make sure that we never go back to fast case.
+    if d != iso.root(R_EMPTY_SLOW_ELEMENT_DICTIONARY) { require_slow_elements(iso, o, d) }
+    // Do a map transition, other objects with this map may still be extensible.
+    let m = map_copy(iso, o.map(), SPECIAL_TRANSITION)
+    map_set_bits3(m, MAP3_IS_EXTENSIBLE, false)
+    migrate_to_map(iso, o, m)
+    true
+}
+/// CreateElementDictionary: the elements as a dictionary, or NO_VAL where they are one or belong to a typed array.
+fn create_element_dictionary(iso: Iso, o: Val) -> Val needs { Rt } {
+    let kind = js_elements_kind(o)
+    if is_typed_array_or_rab_gsab_kind(kind) || kind == DICTIONARY_ELEMENTS || kind == SLOW_STRING_WRAPPER_ELEMENTS { return NO_VAL }
+    let n = if is_js_array(o) { js_array_len(o) } else { fa_len(js_elements(o)) }
+    // If the elements are empty, use the empty dictionary.
+    if n == 0 { iso.root(R_EMPTY_SLOW_ELEMENT_DICTIONARY) } else { elements_to_dictionary(iso, o) }
+}
+/// JSObject::PreventExtensionsWithTransition: `attributes` is NONE, SEALED or FROZEN.
+fn prevent_extensions_with(iso: Iso, o: Val, attributes: u32, f: OnFailure) -> bool needs { Rt } fails { JsThrow } {
+    if attributes == NONE && !map_is_extensible(o.map()) { return true }
+    let old_kind = js_elements_kind(o)
+    if is_frozen_kind(old_kind) || (attributes != FROZEN && is_sealed_kind(old_kind)) { return true }
+    if is_js_global_proxy(o) {
+        let p = map_prototype(o.map())
+        return if p == iso.null() { true } else { prevent_extensions_with(iso, p, attributes, f)? }
+    }
+    if is_js_typed_array(o) && view_flag(o, VIEW_IS_LENGTH_TRACKING | VIEW_IS_BACKED_BY_RAB) {
+        return if attributes == NONE { failure(iso, f, .CannotPreventExt, [])? } else if attributes == SEALED { failure(iso, f, .CannotSeal, [])? } else { failure(iso, f, .CannotFreeze, [])? }
+    }
+    let marker = iso.root(if attributes == NONE { R_NONEXTENSIBLE_SYMBOL } else if attributes == SEALED { R_SEALED_SYMBOL } else { R_FROZEN_SYMBOL })
+    // Currently, there are only have sealed/frozen Object element kinds and Map::MigrateToMap doesn't handle properties' attributes
+    // reconfiguring and elements kind change in one go. If seal or freeze with Smi or Double elements kind, we will transition to
+    // Object elements kind first to make sure of valid element access.
+    if is_fast_kind(old_kind) && !is_object_kind(old_kind) { transition_elements_kind(iso, o, if is_holey_kind(old_kind) { HOLEY_ELEMENTS } else { PACKED_ELEMENTS }) }
+    // Make sure we only use this element dictionary in case we can't transition to sealed, frozen elements kind.
+    let dictionary = NO_VAL
+    let old = map_update(iso, o.map())
+    let next = search_special_transition(iso, old, marker)
+    if next == NO_MAP && can_have_more_transitions(old) { next = map_copy_for_prevent_extensions(iso, old, attributes, marker, false) }
+    if next != NO_MAP {
+        if !is_any_nonextensible_kind(map_elements_kind(next)) { dictionary = create_element_dictionary(iso, o) }
+        migrate_to_map(iso, o, next)
+    } else {
+        // Slow path: need to normalize properties for safety
+        normalize_properties(iso, o, CLEAR_INOBJECT_PROPERTIES, 0, true)
+        // Create a new map, since other objects with this map may be extensible.
+        let m = map_copy(iso, o.map(), SPECIAL_TRANSITION)
+        map_set_bits3(m, MAP3_IS_EXTENSIBLE, false)
+        dictionary = create_element_dictionary(iso, o)
+        if dictionary != NO_VAL { map_set_elements_kind(m, if is_string_wrapper_kind(map_elements_kind(old)) { SLOW_STRING_WRAPPER_ELEMENTS } else { DICTIONARY_ELEMENTS }) }
+        migrate_to_map(iso, o, m)
+        if attributes != NONE { apply_attributes_to_properties(iso, o, attributes) }
+    }
+    if is_any_nonextensible_kind(js_elements_kind(o)) { return true }
+    // Both seal and preventExtensions always go through without modifications to empty typed array elements. Freeze works only if
+    // there are no actual elements.
+    if is_js_typed_array(o) {
+        if attributes != NONE && typed_length(o) > 0 { return if attributes == SEALED { type_error<bool>(iso, .CannotSealArrayBufferView, [])? } else { type_error<bool>(iso, .CannotFreezeArrayBufferView, [])? } }
+        return true
+    }
+    if dictionary != NO_VAL { set_elements(iso, o, dictionary) }
+    let e = js_elements(o)
+    if e != iso.root(R_EMPTY_SLOW_ELEMENT_DICTIONARY) {
+        // Make sure we never go back to the fast case
+        require_slow_elements(iso, o, e)
+        if attributes != NONE { apply_attributes_to_elements(iso, e, attributes) }
+    }
+    true
+}
+/// JSObject::ApplyAttributesToDictionary for named properties
+fn apply_attributes_to_properties(iso: Iso, o: Val, attributes: u32) needs { Rt } {
+    let global = is_js_global_object(o)
+    let d = o.f(JS_RECEIVER_PROPERTIES_OR_HASH)
+    if !global { d = property_dictionary(iso, o) }
+    for e in iteration_order(iso, d, global) {
+        let key = if global { gd_cell(d, e).f(PROPERTY_CELL_NAME) } else { nd_key(d, e) }
+        if is_any_private(key) { continue }
+        let x = if global { gd_details(d, e) } else { nd_details(d, e) }
+        let v = if global { cell_value(gd_cell(d, e)) } else { nd_value(d, e) }
+        // READ_ONLY is an invalid attribute for JS setters/getters.
+        let a = if attributes & READ_ONLY != 0 && x.is_accessor() && has_type(v, ACCESSOR_PAIR_TYPE) { attributes & ~READ_ONLY } else { attributes }
+        if global { gd_set_details(d, e, x.add_attributes(a)) } else { nd_set_details(d, e, x.add_attributes(a)) }
+    }
+}
+/// JSReceiver::SetIntegrityLevel: Object.seal and Object.freeze
+pub fn set_integrity_level(iso: Iso, o: Val, level: u32, f: OnFailure) -> bool needs { Rt } fails { JsThrow } {
+    if is_js_object(o) && !is_sloppy_arguments_kind(js_elements_kind(o)) && !is_module_namespace(o) {
+        if test_integrity_level(iso, o, level)? { return true }
+        return prevent_extensions_with(iso, o, level, f)?
+    }
+    // GenericSetIntegrityLevel
+    if !prevent_extensions(iso, o, f)? { return false }
+    let keys = own_property_keys(iso, o)?
+    for i in 0..fa_len(keys) {
+        let k = key_of_value(iso, fa_get(keys, i))
+        let d = PropertyDescriptor.new()
+        d.set_configurable(false)
+        if level == FROZEN {
+            match own_property_descriptor(iso, o, k)? {
+                .Some(c) => if !c.is_accessor() { d.set_writable(false) },
+                .None => continue,
+            }
+        }
+        let _ = define_own_property(iso, o, k, d, .Throw)?
+    }
+    true
+}
+/// JSReceiver::TestIntegrityLevel: Object.isSealed and Object.isFrozen
+pub fn test_integrity_level(iso: Iso, o: Val, level: u32) -> bool needs { Rt } fails { JsThrow } {
+    if !is_custom_elements_receiver_type(instance_type(o)) && !is_sloppy_arguments_kind(js_elements_kind(o)) { return !map_is_extensible(o.map()) && elements_have_level(iso, o, level) && properties_have_level(iso, o, level) }
+    // GenericTestIntegrityLevel
+    if is_extensible(iso, o)? { return false }
+    let keys = own_property_keys(iso, o)?
+    for i in 0..fa_len(keys) {
+        if own_property_descriptor(iso, o, key_of_value(iso, fa_get(keys, i)))? is .Some(d) {
+            if d.configurable() || (level == FROZEN && d.is_data() && d.writable()) { return false }
+        }
+    }
+    true
+}
+fn has_level(x: Details, v: Val, level: u32) -> bool needs { std.Unsafe } { !x.is_configurable() && !(level == FROZEN && !x.is_read_only() && (!x.is_accessor() || has_type(v, ACCESSOR_INFO_TYPE))) }
+/// TestPropertiesIntegrityLevel
+fn properties_have_level(iso: Iso, o: Val, level: u32) -> bool needs { Rt } {
+    if has_fast_properties(o) {
+        let d = map_descriptors(o.map())
+        for i in 0..map_own_descriptors(o.map()) {
+            if is_any_private(da_key(d, i)) { continue }
+            let x = da_details(d, i)
+            if !has_level(x, if x.is_accessor() { da_strong_value(d, i) } else { iso.undefined() }, level) { return false }
+        }
+        return true
+    }
+    let d = property_dictionary(iso, o)
+    for e in iteration_order(iso, d, false) {
+        if is_any_private(nd_key(d, e)) { continue }
+        if !has_level(nd_details(d, e), nd_value(d, e), level) { return false }
+    }
+    true
+}
+/// TestElementsIntegrityLevel
+fn elements_have_level(iso: Iso, o: Val, level: u32) -> bool needs { Rt } {
+    let kind = js_elements_kind(o)
+    if kind == DICTIONARY_ELEMENTS {
+        let d = js_elements(o)
+        for e in 0..hash_table_capacity(d) {
+            if !ht_is_key(iso, num_key(d, e)) { continue }
+            if !has_level(num_details(d, e), num_value(d, e), level) { return false }
+        }
+        return true
+    }
+    // TypedArrays with elements can't be frozen.
+    if is_typed_array_or_rab_gsab_kind(kind) { return !(level == FROZEN && typed_length(o) > 0) }
+    if is_frozen_kind(kind) || (is_sealed_kind(kind) && level != FROZEN) || (is_nonextensible_kind(kind) && level == NONE) { return true }
+    number_of_elements(iso, o) == 0
+}

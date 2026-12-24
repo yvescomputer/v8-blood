@@ -1,0 +1,105 @@
+/// Finding a variable by its name at run time: what `eval`, `with` and the slow paths of LdaLookupSlot need.
+/// Port of Context::Lookup in V8 src/objects/contexts.cc
+namespace v8
+
+/// Where a name was found. `holder` is a context (then `index` is the slot), a module (then `cell_index` is set), an object that
+/// has a property with this name (`index` is NOT_FOUND), or NO_VAL if the name is not there.
+@derive(Copy)
+pub struct ContextVariable { pub holder: Val, pub index: u64, pub cell_index: i32, pub attributes: u32, pub mode: u32, pub needs_initialization: bool, pub is_sloppy_function_name: bool }
+const NO_VARIABLE: ContextVariable = ContextVariable { holder: NO_VAL, index: NOT_FOUND, cell_index: 0, attributes: ABSENT, mode: MODE_VAR, needs_initialization: false, is_sloppy_function_name: false }
+
+fn mode_attributes(mode: u32) -> u32 { if is_immutable_mode(mode) { READ_ONLY } else { NONE } }
+
+/// UnscopableLookup: whether an object environment has a binding, leaving out what Symbol.unscopables names.
+fn has_binding(iso: Iso, object: Val, k: Key, is_with: bool) -> bool needs { Rt } fails { JsThrow } {
+    if !has_property(iso, object, k)? { return false }
+    if !is_with { return true }
+    let unscopables = get_property(iso, object, key_of_name(iso, iso.root(R_UNSCOPABLES_SYMBOL)))?
+    if !is_js_receiver(unscopables) { return true }
+    !boolean_value(iso, get_property(iso, unscopables, k)?)
+}
+/// The function's own name, which lives in an intermediate context.
+fn function_name_variable(iso: Iso, c: Val, name: Val) -> ContextVariable needs { Rt } {
+    let s = ctx_scope_info(c)
+    let slot = si_function_context_slot(s)
+    if slot == NOT_FOUND || si_function_name(s) != name { return NO_VARIABLE }
+    ContextVariable { holder: c, index: slot, cell_index: 0, attributes: READ_ONLY, mode: MODE_CONST, needs_initialization: false, is_sloppy_function_name: !si_is_strict(s) }
+}
+
+/// Context::Lookup. `name` is internalized. `chain`: FOLLOW_CONTEXT_CHAIN; `prototypes`: FOLLOW_PROTOTYPE_CHAIN.
+pub fn context_lookup(iso: Iso, start: Val, name: Val, chain: bool, prototypes: bool) -> ContextVariable needs { Rt } fails { JsThrow } {
+    let c = start
+    let k = key_of_name(iso, name)
+    let seen_debug_evaluate = false
+    while true {
+        let native = is_native_context(c)
+        let s = if native { SMI_ZERO } else { ctx_scope_info(c) }
+        let t = instance_type(c)
+        // 1. Check global objects, subjects of with, and extension objects.
+        if native || t == WITH_CONTEXT_TYPE || t == FUNCTION_CONTEXT_TYPE || t == BLOCK_CONTEXT_TYPE {
+            let object = if native { ctx_get(c, EXTENSION_INDEX) } else { ctx_extension(iso, c) }
+            if is_js_receiver(object) {
+                if native {
+                    // Try other script contexts.
+                    let table = ctx_get(c, NC_SCRIPT_CONTEXT_TABLE)
+                    let r = script_context_table_lookup(iso, table, name)
+                    if r.context_index != NOT_FOUND {
+                        let mode = r.info.mode()
+                        return ContextVariable { holder: sct_get(table, r.context_index), index: r.slot_index, cell_index: 0, attributes: mode_attributes(mode), mode: mode, needs_initialization: r.info.needs_initialization(), is_sloppy_function_name: false }
+                    }
+                }
+                // Context extension objects behave as if they had no prototype.
+                let attributes = if !prototypes || has_type(object, JS_CONTEXT_EXTENSION_OBJECT_TYPE) { own_property_attributes(iso, object, k)? } else if variable_is_synthetic(iso, name) {
+                    // A with context never binds "this".
+                    ABSENT
+                } else if has_binding(iso, object, k, t == WITH_CONTEXT_TYPE)? { NONE } else { ABSENT }
+                if attributes != ABSENT { return ContextVariable { holder: object, attributes: attributes, ..NO_VARIABLE } }
+            }
+        }
+        // 2. Check the context proper if it has slots.
+        if t == FUNCTION_CONTEXT_TYPE || t == BLOCK_CONTEXT_TYPE || t == SCRIPT_CONTEXT_TYPE || t == EVAL_CONTEXT_TYPE || t == MODULE_CONTEXT_TYPE || t == CATCH_CONTEXT_TYPE {
+            let local = si_local_index(iso, s, name)
+            if local != NOT_FOUND {
+                let slot = si_context_header_length(s) + local
+                // A hole in the context of a REPL script: another script declared the variable first, the script context table knows.
+                if !(si_scope_type(s) == SCOPE_REPL_MODE && context_load(iso, c, slot) == iso.the_hole()) {
+                    let info = si_local_info(s, local)
+                    return ContextVariable { holder: c, index: slot, cell_index: 0, attributes: mode_attributes(info.mode()), mode: info.mode(), needs_initialization: info.needs_initialization(), is_sloppy_function_name: false }
+                }
+            } else {
+                if chain && t == FUNCTION_CONTEXT_TYPE {
+                    let r = function_name_variable(iso, c, name)
+                    if r.holder != NO_VAL { return r }
+                }
+                if t == MODULE_CONTEXT_TYPE {
+                    let m = si_module_variable(iso, s, name)
+                    if m.cell_index != 0 {
+                        // Exports have positive cell indices, imports negative ones and are read-only.
+                        let mode = m.info.mode()
+                        return ContextVariable { holder: ctx_get(c, EXTENSION_INDEX), index: NOT_FOUND, cell_index: m.cell_index, attributes: if m.cell_index > 0 { mode_attributes(mode) } else { READ_ONLY }, mode: mode, needs_initialization: m.info.needs_initialization(), is_sloppy_function_name: false }
+                    }
+                }
+            }
+        } else if t == DEBUG_EVALUATE_CONTEXT_TYPE {
+            seen_debug_evaluate = true
+            // Materialized locals
+            let extension = ctx_get(c, EXTENSION_INDEX)
+            if is_js_receiver(extension) && has_property(iso, extension, k)? { return ContextVariable { holder: extension, attributes: NONE, ..NO_VARIABLE } }
+            // The original context, without its chain
+            let wrapped = ctx_get(c, WRAPPED_CONTEXT_INDEX)
+            if is_context(wrapped) {
+                let r = context_lookup(iso, wrapped, name, false, false)?
+                if r.holder != NO_VAL { return r }
+                if chain && instance_type(wrapped) == FUNCTION_CONTEXT_TYPE {
+                    let f = function_name_variable(iso, wrapped, name)
+                    if f.holder != NO_VAL { return f }
+                }
+            }
+        }
+        // 3. Continue with the next outer context.
+        if native || !chain { break }
+        if seen_debug_evaluate && iso.root(R_LOCALS_BLOCK_LIST_CACHE) != iso.undefined() { return unimplemented<ContextVariable>("block lists of debug-evaluate") }
+        c = ctx_previous(c)
+    }
+    NO_VARIABLE
+}

@@ -1,0 +1,185 @@
+/// Port of V8 src/base/numbers/fast-dtoa.cc, src/base/numbers/fast-dtoa.h
+///
+/// Grisu3: digit generation on 64-bit significands. It detects the roughly 0.5% of inputs for
+/// which it can't prove its result right, and the caller falls back to [[bignum_dtoa]].
+namespace v8.base.numbers
+
+/// The scaled number's exponent stays in this range, which leaves at least 4 spare bits above the
+/// fractional part for multiplying by ten.
+priv const MINIMAL_TARGET_EXPONENT: i32 = -60
+priv const MAXIMAL_TARGET_EXPONENT: i32 = -32
+
+/// Digits written by a dtoa routine: `length` of them, with the decimal point after `point` digits
+/// (`point` may be negative or beyond `length`).
+@derive(Copy, Eq)
+pub struct Decimal { length: u64, point: i32 }
+
+/// Moves the last digit towards `w` while it stays inside the unsafe interval, then reports whether
+/// the result is provably the closest representation. All distances are in units of 10^kappa and
+/// carry an error of up to `unit`.
+@overflow(wrap)
+priv fn round_weed(mut last_digit: u8, distance_too_high_w: u64, unsafe_interval: u64, rest0: u64, ten_kappa: u64, unit: u64) -> bool {
+    let rest = rest0
+    let small_distance = distance_too_high_w - unit
+    let big_distance = distance_too_high_w + unit
+    while rest < small_distance && unsafe_interval - rest >= ten_kappa &&
+        (rest + ten_kappa < small_distance || small_distance - rest >= rest + ten_kappa - small_distance) {
+        last_digit -= 1
+        rest += ten_kappa
+    }
+    // If the other bound of `w` would round differently, the digit can't be decided here.
+    if rest < big_distance && unsafe_interval - rest >= ten_kappa &&
+        (rest + ten_kappa < big_distance || big_distance - rest > rest + ten_kappa - big_distance) {
+        return false
+    }
+    2 * unit <= rest && rest <= unsafe_interval - 4 * unit
+}
+
+/// Propagates a carry out of `buffer[length - 1]`. Returns true if a digit was gained, in which
+/// case the buffer holds "10..0" without the last zero.
+priv fn propagate_carry(mut buffer: [u8], length: u64) -> bool {
+    let i = length - 1
+    while i > 0 {
+        if buffer[i] != '0' + 10 { break }
+        buffer[i] = '0'
+        buffer[i - 1] += 1
+        i -= 1
+    }
+    if buffer[0] != '0' + 10 { return false }
+    buffer[0] = '1'
+    true
+}
+
+/// Rounds the buffer up if `rest` is above half of `ten_kappa`, for a `rest` with error `unit`.
+/// Returns `(decided, digit_gained)`.
+priv fn round_weed_counted(mut buffer: [u8], length: u64, rest: u64, ten_kappa: u64, unit: u64) -> (bool, bool) {
+    assert rest < ten_kappa
+    if unit >= ten_kappa || ten_kappa - unit <= unit { return (false, false) }
+    if ten_kappa - rest > rest && ten_kappa - 2 * rest >= 2 * unit { return (true, false) }
+    if rest > unit && ten_kappa - (rest - unit) <= rest - unit {
+        buffer[length - 1] += 1
+        return (true, propagate_carry(mut buffer, length))
+    }
+    (false, false)
+}
+
+/// The biggest power of ten that is at most `number`, and its exponent; `(0, -1)` for zero.
+priv fn biggest_power_ten(number: u32) -> (u32, i32) {
+    if number == 0 { return (0, -1) }
+    loop (power: u32 = 1_000_000_000, exponent: i32 = 9) {
+        if power <= number { break (power, exponent) }
+        continue(power / 10, exponent - 1)
+    }
+}
+
+/// Generates the shortest digits for a number in `(low, high)` that is closest to `w`. Returns
+/// `(proven, length, kappa)`: the digits times 10^kappa approximate `w`.
+priv fn digit_gen(low: DiyFp, w: DiyFp, high: DiyFp, mut buffer: [u8]) -> (bool, u64, i32) {
+    assert low.e == w.e && w.e == high.e
+    assert low.f + 1 <= high.f - 1
+    assert MINIMAL_TARGET_EXPONENT <= w.e && w.e <= MAXIMAL_TARGET_EXPONENT
+    let unit: u64 = 1
+    let too_high = high.f + unit
+    let unsafe_interval = too_high - (low.f - unit)
+    let shift = (-w.e).to_u64()
+    let one = 1u64 << shift
+    let integrals = (too_high >> shift).to_u32()
+    let fractionals = too_high & (one - 1)
+    let (divisor, exponent) = biggest_power_ten(integrals)
+    let kappa = exponent + 1
+    let length: u64 = 0
+    while kappa > 0 {
+        let digit = integrals / divisor
+        integrals -= digit * divisor
+        buffer[length] = '0' + digit.to_u8()
+        length += 1
+        kappa -= 1
+        let rest = (integrals.to_u64() << shift) + fractionals
+        if rest < unsafe_interval {
+            let ok = round_weed(mut buffer[length - 1], too_high - w.f, unsafe_interval, rest, divisor.to_u64() << shift, unit)
+            return (ok, length, kappa)
+        }
+        divisor = divisor / 10
+    }
+    while true {
+        fractionals *= 10
+        unit *= 10
+        unsafe_interval *= 10
+        buffer[length] = '0' + (fractionals >> shift).to_u8()
+        length += 1
+        fractionals = fractionals & (one - 1)
+        kappa -= 1
+        if fractionals < unsafe_interval {
+            let ok = round_weed(mut buffer[length - 1], (too_high - w.f).wrapping_mul(unit), unsafe_interval, fractionals, one, unit)
+            return (ok, length, kappa)
+        }
+    }
+    (false, 0, 0)
+}
+
+/// Generates `requested` digits of `w`, whose error is at most one unit.
+priv fn digit_gen_counted(w: DiyFp, requested: u64, mut buffer: [u8]) -> (bool, u64, i32) {
+    assert MINIMAL_TARGET_EXPONENT <= w.e && w.e <= MAXIMAL_TARGET_EXPONENT
+    let w_error: u64 = 1
+    let shift = (-w.e).to_u64()
+    let one = 1u64 << shift
+    let integrals = (w.f >> shift).to_u32()
+    let fractionals = w.f & (one - 1)
+    let (divisor, exponent) = biggest_power_ten(integrals)
+    let kappa = exponent + 1
+    let length: u64 = 0
+    let left = requested
+    while kappa > 0 {
+        let digit = integrals / divisor
+        integrals -= digit * divisor
+        buffer[length] = '0' + digit.to_u8()
+        length += 1
+        left -= 1
+        kappa -= 1
+        if left == 0 { break }
+        divisor = divisor / 10
+    }
+    if left == 0 {
+        let rest = (integrals.to_u64() << shift) + fractionals
+        let (ok, gained) = round_weed_counted(mut buffer, length, rest, divisor.to_u64() << shift, w_error)
+        return (ok, length, if gained { kappa + 1 } else { kappa })
+    }
+    while left > 0 && fractionals > w_error {
+        fractionals *= 10
+        w_error *= 10
+        buffer[length] = '0' + (fractionals >> shift).to_u8()
+        length += 1
+        left -= 1
+        fractionals = fractionals & (one - 1)
+        kappa -= 1
+    }
+    if left != 0 { return (false, length, kappa) }
+    let (ok, gained) = round_weed_counted(mut buffer, length, fractionals, one, w_error)
+    (ok, length, if gained { kappa + 1 } else { kappa })
+}
+
+priv fn cached_power_for(w: DiyFp) -> (DiyFp, i32) {
+    let e = w.e + 64
+    cached_power_for_binary_exponent_range(MINIMAL_TARGET_EXPONENT - e, MAXIMAL_TARGET_EXPONENT - e)
+}
+
+/// The shortest digits that read back as `v`, closest to `v`. `v` must be positive and finite.
+/// `.None` means "undecided", and the buffer then holds garbage.
+pub fn fast_dtoa_shortest(v: f64, mut buffer: [u8]) -> Option<Decimal> {
+    let w = Double.of(v).as_normalized_diy_fp()
+    let (minus, plus) = Double.of(v).normalized_boundaries()
+    assert plus.e == w.e
+    let (ten_mk, mk) = cached_power_for(w)
+    let (ok, length, kappa) = digit_gen(DiyFp.times(minus, ten_mk), DiyFp.times(w, ten_mk), DiyFp.times(plus, ten_mk), mut buffer)
+    if !ok { return .None }
+    .Some(Decimal { length, point: length.to_i32() - mk + kappa })
+}
+
+/// `requested` digits of `v`, correctly rounded; `.None` means "undecided".
+pub fn fast_dtoa_precision(v: f64, requested: u64, mut buffer: [u8]) -> Option<Decimal> {
+    let w = Double.of(v).as_normalized_diy_fp()
+    let (ten_mk, mk) = cached_power_for(w)
+    let (ok, length, kappa) = digit_gen_counted(DiyFp.times(w, ten_mk), requested, mut buffer)
+    if !ok { return .None }
+    .Some(Decimal { length, point: length.to_i32() - mk + kappa })
+}

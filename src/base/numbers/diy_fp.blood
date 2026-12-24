@@ -1,0 +1,113 @@
+/// Port of V8 src/base/numbers/diy-fp.h, src/base/numbers/diy-fp.cc, src/base/numbers/double.h
+namespace v8.base.numbers
+
+/// "Do It Yourself Floating Point": a u64 significand and a binary exponent. Normalized values have
+/// the top bit of `f` set. Multiplication and subtraction do not normalize their results. Never
+/// holds NaN or Infinity.
+@derive(Copy, Eq)
+pub struct DiyFp { f: u64, e: i32 }
+
+pub const DiyFp.SIGNIFICAND_SIZE: i32 = 64
+
+/// `a - b`; both must have the same exponent and `a.f >= b.f`. Not normalized.
+pub fn DiyFp.minus(a: DiyFp, b: DiyFp) -> DiyFp {
+    assert a.e == b.e
+    DiyFp { f: a.f - b.f, e: a.e }
+}
+
+/// `a * b`, rounded to 64 bits. Not normalized.
+@overflow(wrap)
+pub fn DiyFp.times(a: DiyFp, b: DiyFp) -> DiyFp {
+    let p = a.f.mul_wide(b.f)
+    DiyFp { f: p.hi + (p.lo >> 63), e: a.e + b.e + 64 }
+}
+
+/// Shifts `a` left until its top bit is set.
+pub fn DiyFp.normalize(a: DiyFp) -> DiyFp {
+    assert a.f != 0
+    let s = a.f.leading_zeros()
+    DiyFp { f: a.f << s, e: a.e - s.to_i32() }
+}
+
+pub const SIGN_MASK: u64 = 0x8000_0000_0000_0000
+pub const EXPONENT_MASK: u64 = 0x7FF0_0000_0000_0000
+pub const SIGNIFICAND_MASK: u64 = 0x000F_FFFF_FFFF_FFFF
+pub const HIDDEN_BIT: u64 = 0x0010_0000_0000_0000
+pub const PHYSICAL_SIGNIFICAND_SIZE: i32 = 52
+pub const SIGNIFICAND_SIZE: i32 = 53
+priv const EXPONENT_BIAS: i32 = 0x3FF + 52
+priv const DENORMAL_EXPONENT: i32 = 1 - EXPONENT_BIAS
+
+/// V8's `Double`: helper view over the bits of an f64.
+@derive(Copy, Eq)
+pub struct Double { bits: u64 }
+
+pub fn Double.of(d: f64) -> Double { Double { bits: d.to_bits() } }
+
+pub fn Double.value(d: Double) -> f64 { std.f64.from_bits(d.bits) }
+
+pub fn Double.is_denormal(d: Double) -> bool { (d.bits & EXPONENT_MASK) == 0 }
+
+pub fn Double.is_special(d: Double) -> bool { (d.bits & EXPONENT_MASK) == EXPONENT_MASK }
+
+pub fn Double.is_infinite(d: Double) -> bool { (d.bits & ~SIGN_MASK) == EXPONENT_MASK }
+
+/// 1 for a clear sign bit, -1 otherwise.
+pub fn Double.sign(d: Double) -> i32 { if (d.bits & SIGN_MASK) == 0 { 1 } else { -1 } }
+
+pub fn Double.exponent(d: Double) -> i32 {
+    if d.is_denormal() { return DENORMAL_EXPONENT }
+    ((d.bits & EXPONENT_MASK) >> 52).to_i32() - EXPONENT_BIAS
+}
+
+pub fn Double.significand(d: Double) -> u64 {
+    let s = d.bits & SIGNIFICAND_MASK
+    if d.is_denormal() { s } else { s + HIDDEN_BIT }
+}
+
+/// The value must be >= +0.0 and finite.
+pub fn Double.as_diy_fp(d: Double) -> DiyFp {
+    assert d.sign() > 0
+    assert !d.is_special()
+    DiyFp { f: d.significand(), e: d.exponent() }
+}
+
+/// The value must be > 0.
+pub fn Double.as_normalized_diy_fp(d: Double) -> DiyFp {
+    DiyFp.normalize(DiyFp { f: d.significand(), e: d.exponent() })
+}
+
+/// The next greater double; +Infinity maps to itself.
+pub fn Double.next_double(d: Double) -> f64 {
+    if d.bits == EXPONENT_MASK { return d.value() }
+    if d.sign() < 0 && d.significand() == 0 { return 0.0 }
+    if d.sign() < 0 { std.f64.from_bits(d.bits - 1) } else { std.f64.from_bits(d.bits + 1) }
+}
+
+/// The boundaries `(m_minus, m_plus)` halfway to the neighbours. `m_plus` is normalized and
+/// `m_minus` has the same exponent.
+pub fn Double.normalized_boundaries(d: Double) -> (DiyFp, DiyFp) {
+    let v = d.as_diy_fp()
+    let m_plus = DiyFp.normalize(DiyFp { f: (v.f << 1) + 1, e: v.e - 1 })
+    // The lower boundary is closer when the significand is a power of two, except at the smallest
+    // normal, whose predecessor (the largest denormal) is as far away as its successor.
+    let m = if (d.bits & SIGNIFICAND_MASK) == 0 && v.e != DENORMAL_EXPONENT {
+        DiyFp { f: (v.f << 2) - 1, e: v.e - 2 }
+    } else {
+        DiyFp { f: (v.f << 1) - 1, e: v.e - 1 }
+    }
+    (DiyFp { f: m.f << (m.e - m_plus.e).to_u64(), e: m_plus.e }, m_plus)
+}
+
+test "diy fp: multiply rounds half up into the high word" {
+    let p = DiyFp.times(DiyFp { f: 0x8000_0000_0000_0000, e: 11 }, DiyFp { f: 3, e: 13 })
+    assert p == DiyFp { f: 2, e: 11 + 13 + 64 }
+}
+
+test "double: neighbours and boundaries" {
+    assert Double.of(0.0).next_double() == std.f64.from_bits(1)
+    assert Double.of(-0.0).next_double() == 0.0
+    let (m, p) = Double.of(1.0).normalized_boundaries()
+    assert m.e == p.e
+    assert p.f - m.f == (1u64 << 10) + (1u64 << 9)
+}

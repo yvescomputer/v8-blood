@@ -1,0 +1,88 @@
+/// Port of V8 third_party/rapidhash-v8/rapidhash.h, src/strings/string-hasher.cc (ConvertTo8BitHashReader)
+namespace v8.third_party.rapidhash
+
+/// How characters supply the bytes to hash. Offsets are bytes of the hashed data.
+pub trait HashUnit {
+    /// Whether the bytes are the low halves of the units, for two-byte strings of one-byte content.
+    fn read64(s: [Self], at: u64, narrow: bool) -> u64
+    fn read32(s: [Self], at: u64, narrow: bool) -> u64
+    fn read8(s: [Self], at: u64, narrow: bool) -> u64
+}
+
+impl HashUnit for u8 {
+    @inline
+    fn read64(s: [u8], at: u64, _narrow: bool) -> u64 { std.bytes.load_u64_le(s, at) }
+    @inline
+    fn read32(s: [u8], at: u64, _narrow: bool) -> u64 { std.bytes.load_u32_le(s, at).to_u64() }
+    @inline
+    fn read8(s: [u8], at: u64, _narrow: bool) -> u64 { s[at].to_u64() }
+}
+
+/// Two-byte strings are read at even offsets only, as both ends of the data are even.
+impl HashUnit for u16 {
+    fn read64(s: [u16], at: u64, narrow: bool) -> u64 {
+        let r: u64 = 0
+        if narrow {
+            for i in 0..8u64 { r = r | (s[at + i].to_u64() << (8 * i)) }
+        } else {
+            for i in 0..4u64 { r = r | (s[at / 2 + i].to_u64() << (16 * i)) }
+        }
+        r
+    }
+    fn read32(s: [u16], at: u64, narrow: bool) -> u64 {
+        if !narrow { return s[at / 2].to_u64() | (s[at / 2 + 1].to_u64() << 16) }
+        s[at].to_u64() | (s[at + 1].to_u64() << 8) | (s[at + 2].to_u64() << 16) | (s[at + 3].to_u64() << 24)
+    }
+    fn read8(s: [u16], at: u64, narrow: bool) -> u64 {
+        if narrow { return s[at].to_u64() }
+        (s[at / 2].to_u64() >> (8 * (at & 1))) & 0xFF
+    }
+}
+
+/// The 128-bit product, folded.
+@inline
+pub fn rapid_mix(a: u64, b: u64) -> u64 {
+    let w = a.mul_wide(b)
+    w.lo ^ w.hi
+}
+
+/// Hashes the `len` bytes of `s`.
+pub fn rapidhash<C: HashUnit>(s: [C], narrow: bool, len: u64, seed0: u64, secret: [u64; 3]) -> u64 {
+    let seed = seed0 ^ rapid_mix(seed0 ^ secret[0], secret[1]) ^ len
+    let a: u64 = 0
+    let b: u64 = 0
+    if len <= 16 {
+        if len >= 4 {
+            // The first and last 32 bits, which may overlap.
+            let last = len - 4
+            a = (C.read32(s, 0, narrow) << 32) | C.read32(s, last, narrow)
+            let delta: u64 = if len >= 8 { 4 } else { 0 }
+            b = (C.read32(s, delta, narrow) << 32) | C.read32(s, last - delta, narrow)
+        } else if len > 0 {
+            a = (C.read8(s, 0, narrow) << 56) | (C.read8(s, len >> 1, narrow) << 32) | C.read8(s, len - 1, narrow)
+        }
+    } else {
+        let p: u64 = 0
+        let i = len
+        if i > 48 {
+            let see1 = seed
+            let see2 = seed
+            while i >= 48 {
+                seed = rapid_mix(C.read64(s, p, narrow) ^ secret[0], C.read64(s, p + 8, narrow) ^ seed)
+                see1 = rapid_mix(C.read64(s, p + 16, narrow) ^ secret[1], C.read64(s, p + 24, narrow) ^ see1)
+                see2 = rapid_mix(C.read64(s, p + 32, narrow) ^ secret[2], C.read64(s, p + 40, narrow) ^ see2)
+                p += 48
+                i -= 48
+            }
+            seed = seed ^ see1 ^ see2
+        }
+        if i > 16 {
+            seed = rapid_mix(C.read64(s, p, narrow) ^ secret[2], C.read64(s, p + 8, narrow) ^ seed ^ secret[1])
+            if i > 32 { seed = rapid_mix(C.read64(s, p + 16, narrow) ^ secret[2], C.read64(s, p + 24, narrow) ^ seed) }
+        }
+        a = C.read64(s, len - 16, narrow)
+        b = C.read64(s, len - 8, narrow)
+    }
+    let w = (a ^ secret[1]).mul_wide(b ^ seed)
+    rapid_mix(w.lo ^ secret[0] ^ len, w.hi ^ secret[1])
+}

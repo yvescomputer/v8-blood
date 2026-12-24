@@ -1,0 +1,378 @@
+/// Arrays: creation, the `length` property, and the element operations behind Array.prototype.
+/// Port of the JSArray functions of V8 src/objects/objects.cc, Factory::NewJSArray*, and the array operations of src/objects/elements.cc
+namespace v8
+
+/// JSArray::kInitialMaxFastElementArray
+pub const INITIAL_MAX_FAST_ELEMENT_ARRAY: u64 = 32 * 1024 * 1024
+
+/// Factory::NewJSArrayStorage, filled with holes
+pub fn new_array_storage(iso: Iso, kind: u8, capacity: u64) -> Val needs { Rt } {
+    if capacity == 0 { return iso.empty_fixed_array() }
+    if is_double_kind(kind) { return new_fixed_double_array_with_holes(iso, capacity) }
+    new_fixed_array_with_holes(iso, capacity)
+}
+/// Factory::NewJSArrayWithElements
+pub fn new_js_array_with_elements(iso: Iso, elements: Val, kind: u8, length: u64) -> Val needs { Rt } {
+    let a = new_js_object_from_map(iso, nc(iso, js_array_map_slot(kind)))
+    store_field(iso, a, JS_OBJECT_ELEMENTS, elements)
+    store_init(a, JS_ARRAY_LENGTH, smi_u(length))
+    a
+}
+/// Factory::NewJSArray
+pub fn new_js_array(iso: Iso, kind: u8, length: u64, capacity: u64) -> Val needs { Rt } { new_js_array_with_elements(iso, new_array_storage(iso, kind, capacity), kind, length) }
+/// An array of the values, with the elements kind that fits them.
+pub fn js_array_from(iso: Iso, values: [Val]) -> Val needs { Rt } {
+    let e = if values.len() == 0 { iso.empty_fixed_array() } else { new_fixed_array(iso, values.len()) }
+    let kind = PACKED_SMI_ELEMENTS
+    for i in 0..values.len() {
+        fa_set(iso, e, i, values[i])
+        if !values[i].is_smi() { kind = PACKED_ELEMENTS }
+    }
+    new_js_array_with_elements(iso, e, kind, values.len())
+}
+/// JSArray::Initialize
+fn js_array_initialize(iso: Iso, a: Val, capacity: u64, length: u64) needs { Rt } {
+    store_field(iso, a, JS_OBJECT_ELEMENTS, new_array_storage(iso, js_elements_kind(a), capacity))
+    store_init(a, JS_ARRAY_LENGTH, smi_u(if capacity == 0 { 0 } else { length }))
+}
+/// ArrayConstructInitializeElements
+pub fn array_construct(iso: Iso, a: Val, args: [Val]) needs { Rt } fails { JsThrow } {
+    if args.len() == 0 { return js_array_initialize(iso, a, PREALLOCATED_ARRAY_ELEMENTS, 0) }
+    if args.len() == 1 && is_number(args[0]) {
+        let n = match as_array_length(args[0]) {
+            .Some(n) => n,
+            .None => return range_error<()>(iso, .InvalidArrayLength, [])?,
+        }
+        if n == 0 { js_array_initialize(iso, a, PREALLOCATED_ARRAY_ELEMENTS, 0) } else if n < INITIAL_MAX_FAST_ELEMENT_ARRAY {
+            js_array_initialize(iso, a, n, n)
+            let kind = js_elements_kind(a)
+            if !is_holey_kind(kind) { transition_elements_kind(iso, a, holey_kind(kind)) }
+        } else {
+            js_array_initialize(iso, a, 0, 0)
+            js_array_set_length(iso, a, n)?
+        }
+        return
+    }
+    ensure_can_contain(iso, a, args, true)
+    let kind = js_elements_kind(a)
+    let e = new_array_storage(iso, kind, args.len())
+    for i in 0..args.len() { if is_double_kind(kind) { fda_set_value(iso, e, i, args[i]) } else { fa_set(iso, e, i, args[i]) } }
+    set_elements(iso, a, e)
+    store_init(a, JS_ARRAY_LENGTH, smi_u(args.len()))
+}
+/// JSObject::EnsureCanContainElements: transitions the kind so that the values can be stored. `doubles`: converting to double elements is allowed.
+pub fn ensure_can_contain(iso: Iso, o: Val, values: [Val], doubles: bool) needs { Rt } {
+    let kind = js_elements_kind(o)
+    let target = kind
+    if kind == HOLEY_ELEMENTS { return }
+    let holey = is_holey_kind(kind)
+    for v in values {
+        if v == iso.the_hole() {
+            holey = true
+            target = holey_kind(target)
+        } else if !v.is_smi() {
+            if doubles && (is_heap_number(v) || (v == iso.undefined() && is_double_kind(target))) {
+                if is_smi_kind(target) { target = if holey { HOLEY_DOUBLE_ELEMENTS } else { PACKED_DOUBLE_ELEMENTS } }
+                if v == iso.undefined() {
+                    target = HOLEY_DOUBLE_ELEMENTS
+                    holey = true
+                }
+            } else if holey {
+                target = HOLEY_ELEMENTS
+                break
+            } else { target = PACKED_ELEMENTS }
+        }
+    }
+    if target != kind { transition_elements_kind(iso, o, target) }
+}
+
+// ---- length
+
+/// Object::ToArrayLength: numbers only
+pub fn as_array_length(v: Val) -> Option<u64> needs { std.Unsafe } {
+    if v.is_smi() { return if v.smi() >= 0 { .Some(v.usmi()) } else { .None } }
+    if !is_heap_number(v) { return .None }
+    let d = number_value(v)
+    if d >= 0.0 && d <= 4294967295.0 && std.f64.floor(d) == d { .Some(d.to_u64()) } else { .None }
+}
+/// JSArray::AnythingToArrayLength
+pub fn to_array_length(iso: Iso, v: Val) -> u64 needs { Rt } fails { JsThrow } {
+    if as_array_length(v) is .Some(n) { return n }
+    if is_string(v) {
+        let i = string_as_array_index(iso, v)
+        if i != NOT_FOUND { return i }
+    }
+    let a = to_uint32(iso, v)?
+    let b = to_number_f64(iso, v)?
+    if a.to_f64() != b { return range_error<u64>(iso, .InvalidArrayLength, [])? }
+    a.to_u64()
+}
+/// JSArray::HasReadOnlyLength
+pub fn has_read_only_length(iso: Iso, a: Val) -> bool needs { Rt } {
+    let m = a.map()
+    // If map guarantees that there can't be a read-only length, we are done.
+    if !map_is_dictionary(m) {
+        let length = da_key(map_descriptors(m), 0)
+        check(length == iso.root(R_LENGTH_STRING), "length is the first property of an array")
+        return da_details(map_descriptors(m), 0).is_read_only()
+    }
+    let l = lookup_own(iso, a, Key { name: iso.root(R_LENGTH_STRING), index: NO_INDEX })
+    l.details.is_read_only()
+}
+fn length_key(iso: Iso) -> Key needs { Rt } { Key { name: iso.root(R_LENGTH_STRING), index: NO_INDEX } }
+/// JSArray::DefineOwnProperty
+fn array_define_own_property(iso: Iso, a: Val, k: Key, d: PropertyDescriptor, f: OnFailure) -> bool needs { Rt } fails { JsThrow } {
+    if !k.is_element() && unique_name(iso, k.name) == iso.root(R_LENGTH_STRING) { return array_set_length(iso, a, d, f)? }
+    if k.index > MAX_ELEMENT_INDEX { return ordinary_define_own_property(iso, a, k, d, f)? }
+    // 3b. Let oldLenDesc be OrdinaryGetOwnProperty(A, "length").
+    let old = js_array_len(a)
+    let read_only = has_read_only_length(iso, a)
+    if k.index >= old && read_only { return failure(iso, f, .DefineDisallowed, [k.get_name(iso)])? }
+    if !ordinary_define_own_property(iso, a, k, d, f)? { return false }
+    if k.index >= js_array_len(a) {
+        let _ = ordinary_define_own_property(iso, a, length_key(iso), PropertyDescriptor.of_data(number_from_u64(iso, k.index + 1), DONT_ENUM | DONT_DELETE), f)?
+    }
+    true
+}
+/// JSArray::ArraySetLength
+fn array_set_length(iso: Iso, a: Val, d0: PropertyDescriptor, f: OnFailure) -> bool needs { Rt } fails { JsThrow } {
+    let d = d0
+    let key = length_key(iso)
+    if !d.has_value() { return ordinary_define_own_property(iso, a, key, d, f)? }
+    let n = to_array_length(iso, d.value)?
+    let old = js_array_len(a)
+    if n >= old {
+        d.value = number_from_u64(iso, n)
+        return ordinary_define_own_property(iso, a, key, d, f)?
+    }
+    // The length property is never configurable or enumerable.
+    if has_read_only_length(iso, a) || (d.has_configurable() && d.configurable()) || (d.has_enumerable() && d.enumerable()) { return failure(iso, f, .RedefineDisallowed, [iso.root(R_LENGTH_STRING)])? }
+    js_array_set_length(iso, a, n)?
+    if d.has_writable() && !d.writable() {
+        let read_only = PropertyDescriptor.new()
+        read_only.set_writable(false)
+        let _ = ordinary_define_own_property(iso, a, key, read_only, f)?
+    }
+    let actual = js_array_len(a)
+    if actual != n { return failure(iso, f, .StrictCannotDeleteProperty, [number_from_u64(iso, actual - 1), a])? }
+    true
+}
+
+// ---- stacks and queues, for arrays with fast elements
+
+/// ElementsAccessor::Push. Gives the new length.
+pub fn array_push(iso: Iso, a: Val, values: [Val]) -> u64 needs { Rt } fails { JsThrow } {
+    ensure_can_contain(iso, a, values, true)
+    array_add(iso, a, values, false)?
+}
+/// ElementsAccessor::Unshift
+pub fn array_unshift(iso: Iso, a: Val, values: [Val]) -> u64 needs { Rt } fails { JsThrow } {
+    ensure_can_contain(iso, a, values, true)
+    array_add(iso, a, values, true)?
+}
+/// FastElementsAccessor::AddArguments
+fn array_add(iso: Iso, a: Val, values: [Val], at_start: bool) -> u64 needs { Rt } fails { JsThrow } {
+    let kind = js_elements_kind(a)
+    let len = js_array_len(a)
+    let count = values.len()
+    if count == 0 { return len }
+    if is_smi_or_object_kind(kind) { ensure_writable_elements(iso, a) }
+    let e = js_elements(a)
+    let new_len = len + count
+    if new_len > fa_len(e) || instance_type(e) == FIXED_ARRAY_TYPE && is_double_kind(kind) {
+        // New backing storage is needed. If we add arguments to the start we have to shift the existing objects.
+        e = convert_elements(iso, e, kind, is_double_kind(kind), new_elements_capacity(new_len), 0, if at_start { count } else { 0 })?
+        set_elements(iso, a, e)
+    } else if at_start { move_elements(iso, e, count, 0, len) }
+    let at = if at_start { 0 } else { len }
+    for i in 0..count { if is_double_kind(kind) { fda_set_value(iso, e, at + i, values[i]) } else { fa_set(iso, e, at + i, values[i]) } }
+    store_init(a, JS_ARRAY_LENGTH, smi_u(new_len))
+    new_len
+}
+/// FixedArray::MoveElements and FixedDoubleArray::MoveElements
+fn move_elements(iso: Iso, e: Val, to: u64, from: u64, n: u64) needs { Rt } {
+    let double = instance_type(e) == FIXED_DOUBLE_ARRAY_TYPE
+    for j in 0..n {
+        let i = if to > from { n - 1 - j } else { j }
+        if double { fda_set_bits(e, to + i, fda_bits(e, from + i)) } else { fa_set(iso, e, to + i, fa_get(e, from + i)) }
+    }
+}
+/// ElementsAccessor::Pop
+pub fn array_pop(iso: Iso, a: Val) -> Val needs { Rt } { array_remove(iso, a, false) }
+/// ElementsAccessor::Shift
+pub fn array_shift(iso: Iso, a: Val) -> Val needs { Rt } { array_remove(iso, a, true) }
+/// FastElementsAccessor::RemoveElement. V8 may move an array's start instead of its elements.
+fn array_remove(iso: Iso, a: Val, at_start: bool) -> Val needs { Rt } {
+    let len = js_array_len(a)
+    if len == 0 { return iso.undefined() }
+    if is_smi_or_object_kind(js_elements_kind(a)) { ensure_writable_elements(iso, a) }
+    let n = len - 1
+    let e = js_elements(a)
+    let r = store_get(iso, e, if at_start { 0 } else { n })
+    if n == 0 { set_elements(iso, a, map_initial_elements(iso, a.map())) } else {
+        if at_start { move_elements(iso, e, 0, 1, n) }
+        decrease_length(iso, e, len, n)
+        fill_store_holes(iso, e, n, std.num.min(len, fa_len(e)))
+    }
+    store_init(a, JS_ARRAY_LENGTH, smi_u(n))
+    if r == iso.the_hole() { iso.undefined() } else { r }
+}
+/// FastElementsAccessor::FillImpl. The kind can hold the value.
+pub fn array_fill(iso: Iso, a: Val, v: Val, start: u64, end: u64) needs { Rt } fails { JsThrow } {
+    let kind = js_elements_kind(a)
+    if is_typed_array_or_rab_gsab_kind(kind) {
+        for i in start..end { typed_set(a, i, v) }
+        return
+    }
+    if is_smi_or_object_kind(kind) { ensure_writable_elements(iso, a) }
+    if end > fa_len(js_elements(a)) { grow_and_convert(iso, a, kind, end)? }
+    let e = js_elements(a)
+    for i in start..end { if is_double_kind(kind) { fda_set_value(iso, e, i, v) } else { fa_set(iso, e, i, v) } }
+}
+/// ElementsAccessor::Concat, for arrays with fast elements
+pub fn array_concat(iso: Iso, arrays: [Val]) -> Val needs { Rt } {
+    let kind = PACKED_SMI_ELEMENTS
+    let holey = false
+    let len: u64 = 0
+    for a in arrays {
+        let k = js_elements_kind(a)
+        holey = holey || is_holey_kind(k)
+        kind = more_general_kind(kind, k)
+        len += js_array_len(a)
+    }
+    if holey { kind = holey_kind(kind) }
+    let r = new_js_array(iso, kind, len, len)
+    let at: u64 = 0
+    for a in arrays {
+        let n = js_array_len(a)
+        if n == 0 { continue }
+        copy_elements(iso, js_elements(a), js_elements_kind(a), 0, js_elements(r), at, n)
+        at += n
+    }
+    r
+}
+
+// ---- searching
+
+/// What a search compares with: Array.prototype.includes, which also finds NaN and takes holes for undefined, or indexOf.
+@derive(Copy, Eq)
+enum Search {
+    Includes
+    IndexOf
+}
+fn Search.matches(s: Search, iso: Iso, v: Val, e: Val) -> bool needs { Rt } {
+    match s {
+        .Includes => same_value_zero(v, e),
+        .IndexOf => strict_equals(v, e),
+    }
+}
+/// ElementsAccessor::IncludesValue
+pub fn elements_include(iso: Iso, o: Val, v: Val, start: u64, len: u64) -> bool needs { Rt } fails { JsThrow } { search_elements(iso, o, v, start, len, .Includes)? is .Some(_) }
+/// ElementsAccessor::IndexOfValue
+pub fn elements_index_of(iso: Iso, o: Val, v: Val, start: u64, len: u64) -> Option<u64> needs { Rt } fails { JsThrow } { search_elements(iso, o, v, start, len, .IndexOf)? }
+/// The IncludesValueImpl and IndexOfValueImpl functions
+fn search_elements(iso: Iso, o: Val, v: Val, start: u64, len: u64, s: Search) -> Option<u64> needs { Rt } fails { JsThrow } {
+    let kind = js_elements_kind(o)
+    if start >= len { return .None }
+    if is_typed_array_or_rab_gsab_kind(kind) { return search_typed(iso, o, v, start, len, s) }
+    let holes = s == .Includes && v == iso.undefined()
+    if is_fast_kind(kind) || is_any_nonextensible_kind(kind) { return search_fast(iso, o, v, start, len, s) }
+    if is_dictionary_kind(kind) && !elements_have_accessors(iso, o) && !holes {
+        // Iterate through the entire dictionary
+        let d = js_elements(o)
+        let best = NO_INDEX
+        for e in 0..hash_table_capacity(d) {
+            if !is_number_key(iso, num_key(d, e)) { continue }
+            let i = number_value(num_key(d, e)).to_u64()
+            if i >= start && i < len && i < best && s.matches(iso, v, num_value(d, e)) { best = i }
+        }
+        return if best == NO_INDEX { .None } else { .Some(best) }
+    }
+    // Search through entire array: accessors can change the elements while we do.
+    let i = start
+    while i < len {
+        let e = element_entry(iso, o, i)
+        if e == NOT_FOUND { if holes { return .Some(i) } } else {
+            if element_details(o, e).is_accessor() {
+                let l = lookup_own(iso, o, key_of_index(i))
+                if s.matches(iso, v, l.get(false)?) { return .Some(i) }
+                // The elements may have appeared on the prototypes.
+                if !prototype_has_no_elements(iso, o) { return search_slow(iso, o, v, i + 1, len, s)? }
+                if js_elements_kind(o) != kind { return if s == .Includes { search_elements(iso, o, v, i + 1, len, s)? } else { search_slow(iso, o, v, i + 1, len, s)? } }
+            } else if s.matches(iso, v, element_get(iso, o, e)) { return .Some(i) }
+        }
+        i += 1
+    }
+    .None
+}
+/// IncludesValueSlowPath, IndexOfValueSlowPath
+fn search_slow(iso: Iso, o: Val, v: Val, start: u64, len: u64, s: Search) -> Option<u64> needs { Rt } fails { JsThrow } {
+    for i in start..len {
+        let l = lookup(iso, o, key_of_index(i))
+        if !l.is_found() {
+            if s == .Includes && v == iso.undefined() { return .Some(i) }
+            continue
+        }
+        if s.matches(iso, v, l.get(false)?) { return .Some(i) }
+    }
+    .None
+}
+fn search_fast(iso: Iso, o: Val, v: Val, start: u64, len: u64, s: Search) -> Option<u64> needs { Rt } {
+    let kind = js_elements_kind(o)
+    let e = js_elements(o)
+    let n = std.num.min(fa_len(e), len)
+    let holes = s == .Includes && v == iso.undefined()
+    // The capacity of the elements can be smaller than the length: the rest are holes.
+    let past = if holes && n < len { Option<u64>.Some(std.num.max(start, n)) } else { .None }
+    if instance_type(e) == FIXED_DOUBLE_ARRAY_TYPE {
+        if !is_number(v) && v != iso.undefined() { return .None }
+        let x = if v == iso.undefined() { 0.0 } else { number_value(v) }
+        for i in start..n {
+            let bits = fda_bits(e, i)
+            if bits == HOLE_NAN_BITS { if holes { return .Some(i) } } else if bits == UNDEFINED_NAN_BITS { if v == iso.undefined() { return .Some(i) } } else if v != iso.undefined() {
+                let y = std.f64.from_bits(bits)
+                if x == y || (s == .Includes && x != x && y != y) { return .Some(i) }
+            }
+        }
+        return past
+    }
+    if !is_number(v) && is_smi_kind(kind) && !holes { return .None }
+    for i in start..n {
+        let y = fa_get(e, i)
+        if y == iso.the_hole() { if holes { return .Some(i) } } else if s.matches(iso, v, y) { return .Some(i) }
+    }
+    past
+}
+/// TypedElementsAccessor::IncludesValueImpl, IndexOfValueImpl
+fn search_typed(iso: Iso, o: Val, v: Val, start: u64, len: u64, s: Search) -> Option<u64> needs { Rt } {
+    let n = std.num.min(len, typed_length(o))
+    // Past the end of the array, which may have shrunk, everything is undefined.
+    if s == .Includes && v == iso.undefined() && n < len { return .Some(std.num.max(start, n)) }
+    if !is_number(v) && !is_bigint(v) { return .None }
+    for i in start..n { if s.matches(iso, v, typed_get(iso, o, i)) { return .Some(i) } }
+    .None
+}
+
+// ---- typed arrays
+
+/// JSTypedArray::DefineOwnProperty: ES #sec-typedarray-defineownproperty
+fn typed_array_define_own_property(iso: Iso, a: Val, k: Key, d0: PropertyDescriptor, f: OnFailure) -> bool needs { Rt } fails { JsThrow } {
+    let numeric = k.is_element() || (is_string(k.name) && is_special_index(iso, k.name))
+    if !numeric { return ordinary_define_own_property(iso, a, k, d0, f)? }
+    // An index beyond the length, or a number that isn't an integer index
+    if !k.is_element() || k.index >= typed_length(a) { return failure(iso, f, .InvalidTypedArrayIndex, [])? }
+    let d = d0
+    if buffer_flag(view_buffer(a), BUFFER_IS_IMMUTABLE) {
+        let l = lookup_own(iso, a, k)
+        let current = l.get(false)?
+        let same = !d.is_accessor() && !(d.has_configurable() && d.configurable()) && !(d.has_enumerable() && !d.enumerable()) && !(d.has_writable() && d.writable()) && !(d.has_value() && !same_value(d.value, current))
+        return if same { true } else { failure(iso, f, .RedefineDisallowed, [k.get_name(iso)])? }
+    }
+    let bad = d.is_accessor() || (d.has_configurable() && !d.configurable()) || (d.has_enumerable() && !d.enumerable()) || (d.has_writable() && !d.writable())
+    if bad { return failure(iso, f, .RedefineDisallowed, [k.get_name(iso)])? }
+    if d.has_value() {
+        let l = lookup_own(iso, a, k)
+        let _ = l.define_data(d.value, NONE, .ByLanguageMode, false, false, false)?
+    }
+    true
+}

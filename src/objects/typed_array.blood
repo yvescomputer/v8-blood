@@ -1,0 +1,207 @@
+/// Array buffers' views: lengths, and reading and writing elements of typed arrays.
+/// Port of the accessors of V8 src/objects/js-array-buffer-inl.h, js-array-buffer.cc and TypedElementsAccessor of src/objects/elements.cc
+namespace v8
+
+pub const BUFFER_IS_EXTERNAL: u32 = 1
+pub const BUFFER_IS_DETACHABLE: u32 = 2
+pub const BUFFER_WAS_DETACHED: u32 = 4
+pub const BUFFER_IS_SHARED: u32 = 8
+pub const BUFFER_IS_RESIZABLE: u32 = 16
+pub const BUFFER_IS_IMMUTABLE: u32 = 32
+pub const VIEW_IS_LENGTH_TRACKING: u32 = 1
+pub const VIEW_IS_BACKED_BY_RAB: u32 = 2
+/// What typed_length gives for a view that is out of bounds of its buffer.
+pub const OUT_OF_BOUNDS: u64 = 0xffff_ffff_ffff_ffff
+
+pub fn buffer_flag(b: Val, flag: u32) -> bool needs { std.Unsafe } { b.u32_at(JS_ARRAY_BUFFER_BIT_FIELD) & flag != 0 }
+pub fn view_flag(a: Val, flag: u32) -> bool needs { std.Unsafe } { a.u32_at(JS_ARRAY_BUFFER_VIEW_BIT_FIELD) & flag != 0 }
+pub fn view_buffer(a: Val) -> Val needs { std.Unsafe } { a.f(JS_ARRAY_BUFFER_VIEW_BUFFER) }
+pub fn is_js_typed_array(v: Val) -> bool needs { std.Unsafe } { has_type(v, JS_TYPED_ARRAY_TYPE) || has_type(v, JS_DETACHED_TYPED_ARRAY_TYPE) }
+
+/// JSArrayBuffer::GetByteLength
+pub fn buffer_byte_length(b: Val) -> u64 needs { Rt } {
+    if buffer_flag(b, BUFFER_IS_SHARED) && buffer_flag(b, BUFFER_IS_RESIZABLE) { return ld(b.u64_at(JS_ARRAY_BUFFER_BACKING_STORE) - 8) }
+    b.u64_at(JS_ARRAY_BUFFER_RAW_BYTE_LENGTH)
+}
+/// JSTypedArray::GetVariableByteLengthOrOutOfBounds
+fn typed_variable_byte_length(a: Val, element_size: u64) -> u64 needs { Rt } {
+    let offset = a.u64_at(JS_ARRAY_BUFFER_VIEW_RAW_BYTE_OFFSET)
+    let whole = buffer_byte_length(view_buffer(a))
+    if view_flag(a, VIEW_IS_LENGTH_TRACKING) {
+        if offset > whole { return OUT_OF_BOUNDS }
+        return (whole - offset) / element_size * element_size
+    }
+    let own = a.u64_at(JS_ARRAY_BUFFER_VIEW_RAW_BYTE_LENGTH)
+    if own > whole || offset > whole - own { OUT_OF_BOUNDS } else { own }
+}
+/// JSTypedArray::GetLengthOrOutOfBounds
+pub fn typed_length_or_out_of_bounds(a: Val) -> u64 needs { Rt } {
+    if buffer_flag(view_buffer(a), BUFFER_WAS_DETACHED) { return 0 }
+    let size = 1 << elements_kind_shift(js_elements_kind(a))
+    if a.u32_at(JS_ARRAY_BUFFER_VIEW_BIT_FIELD) != 0 {
+        let n = typed_variable_byte_length(a, size)
+        return if n == OUT_OF_BOUNDS { n } else { n / size }
+    }
+    a.u64_at(JS_ARRAY_BUFFER_VIEW_RAW_BYTE_LENGTH) / size
+}
+/// JSTypedArray::GetLength
+pub fn typed_length(a: Val) -> u64 needs { Rt } {
+    let n = typed_length_or_out_of_bounds(a)
+    if n == OUT_OF_BOUNDS { 0 } else { n }
+}
+/// JSTypedArray::DataPtr
+@overflow(wrap)
+pub fn typed_data(a: Val) -> u64 needs { std.Unsafe } { a.u64_at(JS_TYPED_ARRAY_EXTERNAL_POINTER) + a.f(JS_TYPED_ARRAY_BASE_POINTER).bits }
+
+// ---- single elements
+
+/// The element at `p` of an array of numbers.
+pub fn typed_load(kind: u8, p: u64) -> f64 needs { Rt } {
+    match non_rab_gsab_kind(kind) {
+        UINT8_ELEMENTS | UINT8_CLAMPED_ELEMENTS => ld8(p).to_f64(),
+        INT8_ELEMENTS => ld8(p).to_i8().to_f64(),
+        UINT16_ELEMENTS => ld16(p).to_f64(),
+        INT16_ELEMENTS => ld16(p).to_i16().to_f64(),
+        UINT32_ELEMENTS => ld32(p).to_f64(),
+        INT32_ELEMENTS => ld32(p).to_i32().to_f64(),
+        FLOAT32_ELEMENTS => std.f32.from_bits(ld32(p)).to_f64(),
+        FLOAT64_ELEMENTS => ldf(p),
+        FLOAT16_ELEMENTS => v8.numbers.float16_to_double(ld16(p)),
+        _ => fatal<f64>("not a typed array of numbers"),
+    }
+}
+/// TypedElementsAccessor::FromScalar and SetImpl
+pub fn typed_store(kind: u8, p: u64, x: f64) needs { Rt } {
+    match non_rab_gsab_kind(kind) {
+        UINT8_ELEMENTS | INT8_ELEMENTS => st8(p, v8.numbers.double_to_uint32(x).to_u8()),
+        UINT16_ELEMENTS | INT16_ELEMENTS => st16(p, v8.numbers.double_to_uint32(x).to_u16()),
+        UINT32_ELEMENTS | INT32_ELEMENTS => st32(p, v8.numbers.double_to_uint32(x)),
+        UINT8_CLAMPED_ELEMENTS => st8(p, if !(x > 0.0) { 0 } else if x > 255.0 { 255 } else { std.f64.round_ties_even(x).to_u8() }),
+        FLOAT32_ELEMENTS => st32(p, v8.numbers.double_to_float32(x).to_bits()),
+        FLOAT64_ELEMENTS => stf(p, x),
+        FLOAT16_ELEMENTS => st16(p, v8.numbers.double_to_float16(x)),
+        _ => fatal<()>("not a typed array of numbers"),
+    }
+}
+/// BigInt::AsUint64: the low 64 bits in two's complement.
+@overflow(wrap)
+pub fn bigint_as_u64(b: Val) -> u64 needs { std.Unsafe } {
+    if bigint_len(b) == 0 { return 0 }
+    let x = bigint_digit(b, 0)
+    if bigint_sign(b) { 0 - x } else { x }
+}
+/// BigInt::FromUint64
+pub fn bigint_from_u64(iso: Iso, x: u64) -> Val needs { Rt } { new_bigint(iso, [x], false) }
+/// BigInt::FromInt64
+@overflow(wrap)
+pub fn bigint_from_i64(iso: Iso, x: i64) -> Val needs { Rt } { if x < 0 { new_bigint(iso, [0 - x.to_u64()], true) } else { new_bigint(iso, [x.to_u64()], false) } }
+
+/// Element `i` as a JavaScript value.
+pub fn typed_get(iso: Iso, a: Val, i: u64) -> Val needs { Rt } {
+    let kind = js_elements_kind(a)
+    let p = typed_data(a) + (i << elements_kind_shift(kind))
+    if is_bigint_typed_kind(kind) {
+        let x = ld(p)
+        return if non_rab_gsab_kind(kind) == BIGUINT64_ELEMENTS { bigint_from_u64(iso, x) } else { bigint_from_i64(iso, x.to_i64()) }
+    }
+    new_number(iso, typed_load(kind, p))
+}
+/// Stores a Number, a BigInt for the arrays of those, or an oddball.
+pub fn typed_set(a: Val, i: u64, v: Val) needs { Rt } {
+    let kind = js_elements_kind(a)
+    let p = typed_data(a) + (i << elements_kind_shift(kind))
+    if is_bigint_typed_kind(kind) { return st(p, bigint_as_u64(v)) }
+    typed_store(kind, p, if v.is_smi() || is_heap_number(v) { number_value(v) } else { v.f64_at(ODDBALL_TO_NUMBER_RAW) })
+}
+
+// ---- whole arrays
+
+/// TypedElementsAccessor::FillImpl
+pub fn typed_fill(a: Val, v: Val, start: u64, end: u64) needs { Rt } { for i in start..end { typed_set(a, i, v) } }
+/// The search value as TypedElementsAccessor::ToTypedSearchValue leaves it: None if no element can be equal to it.
+fn typed_find(a: Val, v: Val, from: u64, to: u64, nan: bool) -> u64 needs { Rt } {
+    let kind = js_elements_kind(a)
+    let shift = elements_kind_shift(kind)
+    let data = typed_data(a)
+    if is_bigint_typed_kind(kind) {
+        if !is_bigint(v) || bigint_len(v) > 1 { return NOT_FOUND }
+        let x = bigint_as_u64(v)
+        let negative = bigint_sign(v)
+        if non_rab_gsab_kind(kind) == BIGUINT64_ELEMENTS { if negative { return NOT_FOUND } } else if (x >> 63 == 1) != negative { return NOT_FOUND }
+        for i in from..to { if ld(data + (i << shift)) == x { return i } }
+        return NOT_FOUND
+    }
+    if !is_number(v) { return NOT_FOUND }
+    let x = number_value(v)
+    if x != x {
+        if !nan { return NOT_FOUND }
+        for i in from..to {
+            let y = typed_load(kind, data + (i << shift))
+            if y != y { return i }
+        }
+        return NOT_FOUND
+    }
+    for i in from..to { if typed_load(kind, data + (i << shift)) == x { return i } }
+    NOT_FOUND
+}
+/// TypedElementsAccessor::IncludesValueImpl
+pub fn typed_includes(iso: Iso, a: Val, v: Val, start: u64, length: u64) -> bool needs { Rt } {
+    let n = typed_length_or_out_of_bounds(a)
+    if n == OUT_OF_BOUNDS { return v == iso.undefined() && length > start }
+    if n < length && v == iso.undefined() && length > start { return true }
+    typed_find(a, v, start, std.num.min(n, length), true) != NOT_FOUND
+}
+/// TypedElementsAccessor::IndexOfValueImpl
+pub fn typed_index_of(a: Val, v: Val, start: u64, length: u64) -> u64 needs { Rt } { typed_find(a, v, start, std.num.min(typed_length(a), length), false) }
+/// TypedElementsAccessor::LastIndexOfValueImpl
+pub fn typed_last_index_of(a: Val, v: Val, start: u64) -> u64 needs { Rt } {
+    let n = typed_length(a)
+    if n == 0 { return NOT_FOUND }
+    let i = std.num.min(start, n - 1) + 1
+    while i > 0 {
+        i -= 1
+        if typed_find(a, v, i, i + 1, false) == i { return i }
+    }
+    NOT_FOUND
+}
+/// TypedElementsAccessor::ReverseImpl
+pub fn typed_reverse(a: Val) needs { Rt } {
+    let n = typed_length(a)
+    let size = 1 << elements_kind_shift(js_elements_kind(a))
+    let p = typed_data(a)
+    for i in 0..n / 2 {
+        let x = p + i * size
+        let y = p + (n - 1 - i) * size
+        for k in 0..size {
+            let t = ld8(x + k)
+            st8(x + k, ld8(y + k))
+            st8(y + k, t)
+        }
+    }
+}
+/// TypedElementsAccessor::CopyElementsFromTypedArray and CopyTypedArrayElementsSliceImpl, for buffers that may overlap.
+pub fn typed_copy(from: Val, start: u64, to: Val, offset: u64, count: u64) needs { Rt } {
+    let fk = js_elements_kind(from)
+    let tk = js_elements_kind(to)
+    let fs = elements_kind_shift(fk)
+    let ts = elements_kind_shift(tk)
+    let src = typed_data(from) + (start << fs)
+    let dst = typed_data(to) + (offset << ts)
+    if non_rab_gsab_kind(fk) == non_rab_gsab_kind(tk) || (is_bigint_typed_kind(fk) && is_bigint_typed_kind(tk)) {
+        move_bytes(dst, src, count << fs)
+        return keep_alive(from)
+    }
+    check(is_bigint_typed_kind(fk) == is_bigint_typed_kind(tk), "typed arrays of the same content type")
+    // Copying to wider or narrower elements over themselves needs a copy of the source.
+    let temp: u64 = 0
+    let bytes = count << fs
+    let base = src
+    if bytes != 0 && dst < src + bytes && src < dst + (count << ts) {
+        temp = Sys.calloc(1, bytes)
+        copy_bytes(temp, src, bytes)
+        base = temp
+    }
+    for i in 0..count { typed_store(tk, dst + (i << ts), typed_load(fk, base + (i << fs))) }
+    if temp != 0 { Sys.free(temp) }
+    keep_alive(from)
+}

@@ -1,0 +1,137 @@
+/// Port of LLVM libc src/__support/math/asin.h, acos.h, asin_utils.h
+namespace v8.third_party.llvm_libc
+
+priv const PI_DD: DoubleDouble = DoubleDouble { lo: 1.2246467991473532e-16, hi: 3.141592653589793 }
+priv const PI_OVER_TWO_DD: DoubleDouble = DoubleDouble { lo: 6.123233995736766e-17, hi: 1.5707963267948966 }
+priv const PI_F128: Dyadic = Dyadic { neg: false, exponent: -126, hi: 0xc90f_daa2_2168_c234, lo: 0xc4c6_628b_80dc_1cd1 }
+priv const PI_OVER_TWO_F128: Dyadic = Dyadic { neg: false, exponent: -127, hi: 0xc90f_daa2_2168_c234, lo: 0xc4c6_628b_80dc_1cd1 }
+
+/// asin(sqrt(u)) / sqrt(u) and its error, given the error's factor.
+@inline
+priv fn asin_eval(u: DoubleDouble, err: f64) -> (DoubleDouble, f64) {
+    let k = nearest_integer(u.hi * 32.0)
+    let c = 12 * k.to_u64()
+    let y = exact_add(u.hi - k * 0.03125, u.lo)
+    let y2 = y.hi * y.hi
+    let c0 = quick_mult(y, DoubleDouble { lo: ASIN_COEFFS[c + 3], hi: ASIN_COEFFS[c + 2] })
+    let c1 = y.hi * ASIN_COEFFS[c + 5] + ASIN_COEFFS[c + 4]
+    let c2 = y.hi * ASIN_COEFFS[c + 7] + ASIN_COEFFS[c + 6]
+    let c3 = y.hi * ASIN_COEFFS[c + 9] + ASIN_COEFFS[c + 8]
+    let c4 = y.hi * ASIN_COEFFS[c + 11] + ASIN_COEFFS[c + 10]
+    let y4 = y2 * y2
+    let d0 = y2 * c2 + c1
+    let d1 = y2 * c4 + c3
+    let r = exact_add(ASIN_COEFFS[c], c0.hi)
+    let e1 = y4 * d1 + d0
+    r.lo = y2 * e1 + (ASIN_COEFFS[c + 1] + c0.lo + r.lo)
+    (r, err * y2 + 1.9721522630525295e-31)
+}
+
+/// The same in 128 bits, where u is near idx/64.
+priv fn asin_eval_accurate(u: Dyadic, idx: f64) -> Dyadic {
+    let i = 48 * idx.to_u64()
+    dyadic_polyeval(u, ASIN_COEFFS_F128[i..i + 48])
+}
+
+/// asin(x) for |x| < 1/2.
+@cold
+priv fn asin_small_accurate(x: f64) -> Dyadic {
+    let idx = nearest_integer(exact_mult(x, x).hi * 64.0)
+    let xf = dyadic(x)
+    let u = quick_add(quick_mul(xf, xf), dyadic(idx * -0.015625))
+    quick_mul(xf, asin_eval_accurate(u, idx))
+}
+
+/// 2 * sqrt(u) = vh + vl where u = (1 - |x|) / 2, for |x| >= 1/2.
+@derive(Copy)
+priv struct AsinReduced { u: f64, v_hi: f64, h: f64, vl: f64 }
+
+@inline
+priv fn asin_reduce(x_abs: f64) -> AsinReduced {
+    let u = 0.5 - x_abs * 0.5
+    let v_hi = u.sqrt()
+    let sq = exact_mult(v_hi, v_hi)
+    let h = (u - sq.hi) - sq.lo
+    AsinReduced { u, v_hi, h, vl: h / v_hi }
+}
+
+/// 2 * asin(sqrt(u))
+@cold
+priv fn asin_large_accurate(r: AsinReduced) -> Dyadic {
+    let idx = nearest_integer(r.u * 64.0)
+    let p = exact_mult(r.v_hi, r.vl)
+    let vl_lo = ((r.h - p.hi) - p.lo) / r.v_hi
+    let t = r.h * -0.25 / r.u
+    let vll = r.vl * t + vl_lo
+    let v = quick_add(dyadic(r.v_hi * 2.0), quick_add(dyadic(r.vl), dyadic(vll)))
+    v.neg = false
+    quick_mul(v, asin_eval_accurate(dyadic(r.u - idx * 0.015625), idx))
+}
+
+pub fn asin(x: f64) -> f64 {
+    let x_exp = biased_exponent(x.to_bits())
+    let x_abs = x.abs()
+    if x_exp < EXP_BIAS - 1 {
+        if x_exp < EXP_BIAS - 26 { return x }
+        let (p, err) = asin_eval(exact_mult(x, x), x_abs * 4.440892098500626e-16)
+        let r0 = exact_mult(x, p.hi)
+        let r_lo = x * p.lo + r0.lo
+        let upper = r0.hi + (r_lo + err)
+        let lower = r0.hi + (r_lo - err)
+        if upper == lower { return upper }
+        return dyadic_to_f64(asin_small_accurate(x))
+    }
+    let sign = std.f64.copysign(1.0, x)
+    if x_exp >= EXP_BIAS {
+        if x_abs == 1.0 { return sign * PI_OVER_TWO_DD.hi + sign * PI_OVER_TWO_DD.lo }
+        return std.f64.NAN
+    }
+    let v = asin_reduce(x_abs)
+    let vh = v.v_hi * 2.0
+    let (p, err) = asin_eval(DoubleDouble { lo: 0.0, hi: v.u }, vh * 4.440892098500626e-16)
+    let r0 = quick_mult(DoubleDouble { lo: v.vl, hi: vh }, p)
+    let r = exact_add(PI_OVER_TWO_DD.hi, -r0.hi)
+    let r_lo = (PI_OVER_TWO_DD.lo - r0.lo + r.lo) * sign
+    let r_hi = r.hi * sign
+    let upper = r_hi + (r_lo + err)
+    let lower = r_hi + (r_lo - err)
+    if upper == lower { return upper }
+    let y = quick_sub(PI_OVER_TWO_F128, asin_large_accurate(v))
+    y.neg = x < 0.0
+    dyadic_to_f64(y)
+}
+
+pub fn acos(x: f64) -> f64 {
+    let x_exp = biased_exponent(x.to_bits())
+    let x_abs = x.abs()
+    if x_exp < EXP_BIAS - 1 {
+        if x_exp < EXP_BIAS - 55 { return PI_OVER_TWO_DD.hi }
+        let (p, err) = asin_eval(exact_mult(x, x), x_abs * 4.440892098500626e-16)
+        let r0 = exact_mult(x, p.hi)
+        let r_hi = PI_OVER_TWO_DD.hi - x * p.hi
+        let r_lo = ((PI_OVER_TWO_DD.hi - r_hi) - r0.hi) - r0.lo
+        r_lo = (r_lo + PI_OVER_TWO_DD.lo) - x * p.lo
+        let upper = r_hi + (r_lo + err)
+        let lower = r_hi + (r_lo - err)
+        if upper == lower { return upper }
+        return dyadic_to_f64(quick_sub(PI_OVER_TWO_F128, asin_small_accurate(x)))
+    }
+    if x_exp >= EXP_BIAS {
+        if x == 1.0 { return 0.0 }
+        if x == -1.0 { return PI_DD.lo + PI_DD.hi }
+        return std.f64.NAN
+    }
+    let v = asin_reduce(x_abs)
+    let vh = v.v_hi * 2.0
+    let (p, err) = asin_eval(DoubleDouble { lo: 0.0, hi: v.u }, vh * 4.440892098500626e-16)
+    let r = quick_mult(DoubleDouble { lo: v.vl, hi: vh }, p)
+    if x < 0.0 {
+        let s = exact_add(PI_DD.hi, -r.hi)
+        r = DoubleDouble { lo: (PI_DD.lo - r.lo) + s.lo, hi: s.hi }
+    }
+    let upper = r.hi + (r.lo + err)
+    let lower = r.hi + (r.lo - err)
+    if upper == lower { return upper }
+    let y = asin_large_accurate(v)
+    dyadic_to_f64(if x < 0.0 { quick_sub(PI_F128, y) } else { y })
+}

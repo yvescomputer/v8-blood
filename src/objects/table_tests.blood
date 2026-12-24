@@ -1,0 +1,189 @@
+/// Tests of the hash tables: random operations against association lists, under GC stress with the verifier on.
+/// Cases from V8 test/cctest/test-dictionary.cc, test-orderedhashtable.cc and test/unittests/objects/dictionary-unittest.cc
+namespace v8
+
+/// An association list: the reference for the table tests. Keys and values are small numbers.
+struct Model { keys: Vec<u64>, values: Vec<u64> }
+fn Model.new() -> Model { Model { keys: [], values: [] } }
+fn Model.find(m: Model, key: u64) -> u64 {
+    for i in 0..m.keys.len() { if m.keys[i] == key { return i } }
+    NOT_FOUND
+}
+fn Model.put(mut m: Model, key: u64, value: u64) {
+    let i = m.find(key)
+    if i == NOT_FOUND {
+        m.keys.push(key)
+        m.values.push(value)
+    } else { m.values[i] = value }
+}
+fn Model.remove(mut m: Model, key: u64) {
+    let i = m.find(key)
+    if i != NOT_FOUND {
+        let _ = m.keys.remove(i) ?? 0
+        let _ = m.values.remove(i) ?? 0
+    }
+}
+
+test "table: name dictionary against a model" (seed: u64) { provide { std.Unsafe } { provide { Sys } {
+    assert with_isolate(if seed % 2 == 0 { 5 } else { 0 }) { iso =>
+        let rng = TestRng.new(seed)
+        let list = RootList.new(iso)
+        let _ = list.push(new_name_dictionary(iso, 2))
+        let m = Model.new()
+        for _ in 0..600 {
+            let k = rng.below(60)
+            let name = intern(iso, "key$k")
+            let d = list.get(0)
+            let e = nd_find(iso, d, name)
+            assert (e == NOT_FOUND) == (m.find(k) == NOT_FOUND)
+            if rng.below(5) < 2 {
+                if e != NOT_FOUND {
+                    list.set(0, nd_delete(iso, d, e))
+                    m.remove(k)
+                }
+            } else {
+                let v = rng.below(1000)
+                if e == NOT_FOUND {
+                    list.set(0, nd_add(iso, d, name, smi_u(v), dictionary_details(KIND_DATA, (v % 8).to_u32(), MUTABLE)))
+                } else {
+                    nd_set_value(iso, d, e, smi_u(v))
+                    nd_set_details(d, e, nd_details(d, e).with_attributes((v % 8).to_u32()))
+                }
+                m.put(k, v)
+            }
+        }
+        let d = list.get(0)
+        assert ht_nof(d) == m.keys.len()
+        // Insertion order survives growing, shrinking and rehashing.
+        let order = iteration_order(iso, d, false)
+        assert order.len() == m.keys.len()
+        for i in 0..order.len() {
+            assert string_is(nd_key(d, order[i]), "key${m.keys[i]}")
+            assert nd_value(d, order[i]) == smi_u(m.values[i])
+            assert nd_details(d, order[i]).attributes().to_u64() == m.values[i] % 8
+        }
+        list.release(iso)
+    }
+} } }
+
+test "table: number dictionary against a model" (seed: u64) { provide { std.Unsafe } { provide { Sys } {
+    assert with_isolate(if seed % 2 == 0 { 5 } else { 0 }) { iso =>
+        let rng = TestRng.new(seed)
+        let list = RootList.new(iso)
+        let _ = list.push(new_number_dictionary(iso, 0))
+        let m = Model.new()
+        for _ in 0..600 {
+            let k = rng.below(70)
+            if k > 60 { k = 0xffff_ffff - k }
+            let d = list.get(0)
+            let e = num_find(iso, d, k.to_u32())
+            assert (e == NOT_FOUND) == (m.find(k) == NOT_FOUND)
+            if rng.below(5) < 2 {
+                if e != NOT_FOUND {
+                    list.set(0, num_delete(iso, d, e))
+                    m.remove(k)
+                }
+            } else {
+                let v = rng.below(1000)
+                list.set(0, num_set(iso, d, k.to_u32(), new_heap_number(iso, v.to_f64()), SMI_ZERO, dictionary_details(KIND_DATA, NONE, MUTABLE)))
+                m.put(k, v)
+            }
+        }
+        let d = list.get(0)
+        assert ht_nof(d) == m.keys.len()
+        for i in 0..m.keys.len() { assert number_value(num_value(d, num_find(iso, d, m.keys[i].to_u32()))) == m.values[i].to_f64() }
+        assert num_requires_slow(d)
+        list.release(iso)
+    }
+} } }
+
+test "table: ordered hash map keeps insertion order" (seed: u64) { provide { std.Unsafe } { provide { Sys } {
+    assert with_isolate(if seed % 2 == 0 { 5 } else { 0 }) { iso => no_throw(iso, try random_ordered_map(iso, seed)) }
+} } }
+fn random_ordered_map(iso: Iso, seed: u64) needs { Rt } fails { JsThrow } {
+    let rng = TestRng.new(seed)
+    let list = RootList.new(iso)
+    let _ = list.push(new_ordered_hash_map(iso))
+    // Keys of every kind: Smis, heap numbers, strings, symbols.
+    for i in 0..60u64 {
+        let k = match i % 4 {
+            0 => smi_u(i),
+            1 => new_heap_number(iso, i.to_f64() + 0.5),
+            2 => new_string(iso, "k$i"),
+            _ => new_symbol(iso),
+        }
+        let _ = list.push(k)
+    }
+    let m = Model.new()
+    for _ in 0..500 {
+        let k = rng.below(60)
+        let key = list.get(k + 1)
+        let t = list.get(0)
+        let e = ordered_map_find(iso, t, key)
+        assert (e == NOT_FOUND) == (m.find(k) == NOT_FOUND)
+        if rng.below(5) < 2 {
+            assert oht_delete(iso, t, key) == (e != NOT_FOUND)
+            list.set(0, oht_shrink(iso, t))
+            m.remove(k)
+        } else {
+            let v = rng.below(1000)
+            // An equal key of another identity finds the same entry.
+            if k % 4 == 2 { key = new_string(iso, "k$k") } else if k % 4 == 1 { key = new_heap_number(iso, k.to_f64() + 0.5) }
+            list.set(0, ordered_map_put(iso, t, key, smi_u(v))?)
+            m.put(k, v)
+        }
+    }
+    let t = list.get(0)
+    assert oht_len(t) == m.keys.len()
+    let n: u64 = 0
+    for e in 0..oht_used(t) {
+        let key = ordered_map_key(t, e)
+        if key == iso.root(R_HASH_TABLE_HOLE_VALUE) { continue }
+        assert same_value_zero(key, list.get(m.keys[n] + 1))
+        assert ordered_map_value(t, e) == smi_u(m.values[n])
+        n += 1
+    }
+    assert n == m.keys.len()
+    list.release(iso)
+}
+
+test "table: sets, and keys that are equal under SameValueZero" { provide { std.Unsafe } { provide { Sys } {
+    assert with_isolate(3) { iso => no_throw(iso, try same_value_zero_keys(iso)) }
+} } }
+fn same_value_zero_keys(iso: Iso) needs { Rt } fails { JsThrow } {
+    let s = new_ordered_hash_set(iso)
+    s = ordered_set_add(iso, s, iso.root(R_NAN_VALUE))?
+    s = ordered_set_add(iso, s, smi(0))?
+    assert ordered_set_has(iso, s, new_heap_number(iso, std.f64.from_bits(0x7ff8_0000_0000_0001)))
+    assert ordered_set_has(iso, s, iso.root(R_MINUS_ZERO_VALUE))
+    s = ordered_set_add(iso, s, iso.root(R_MINUS_ZERO_VALUE))?
+    assert oht_len(s) == 2
+    s = ordered_set_add(iso, s, new_bigint(iso, [5], false))?
+    assert ordered_set_has(iso, s, new_bigint(iso, [5], false))
+    assert !ordered_set_has(iso, s, new_bigint(iso, [5], true))
+    let a = ordered_set_to_array(iso, s, false)
+    assert fa_len(a) == 3
+    assert oht_len(oht_clear(iso, s)) == 0
+}
+
+test "table: ephemerons die with their keys" { provide { std.Unsafe } { provide { Sys } {
+    assert with_isolate(0) { iso =>
+        let list = RootList.new(iso)
+        let _ = list.push(new_ephemeron_table(iso, 4))
+        for i in 0..50u64 {
+            let key = new_symbol(iso)
+            if i % 5 == 0 { let _ = list.push(key) }
+            // The value refers to its key: that alone does not keep the entry.
+            list.set(0, object_table_put(iso, list.get(0), key, fixed_array_of(iso, [key, smi_u(i)])))
+        }
+        assert ht_nof(list.get(0)) == 50
+        collect_garbage_without_stack(iso)
+        verify_heap(iso, false)
+        assert ht_nof(list.get(0)) == 10
+        for i in 0..10u64 {
+            let v = object_table_lookup(iso, list.get(0), list.get(i + 1))
+            assert fa_get(v, 1) == smi_u(i * 5)
+        }
+        list.release(iso)
+    }
+} } }

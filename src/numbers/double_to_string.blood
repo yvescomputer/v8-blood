@@ -1,0 +1,244 @@
+/// Port of V8 src/numbers/conversions.cc, src/numbers/conversions.h (numbers to strings)
+///
+/// Every function appends ASCII text to a caller's buffer, which can be cleared and reused.
+namespace v8.numbers
+
+/// The most fraction digits and precision `toFixed`, `toPrecision` and `toExponential` take.
+pub const MAX_FRACTION_DIGITS: u64 = 100
+
+/// "00" to "99"
+priv const RADIX_100_TABLE: [u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"
+
+/// Writes `n` in decimal and returns the digit count.
+priv fn significand_to_chars(n: u64, mut buffer: [u8; 20]) -> u64 {
+    let tmp = [0u8; 20]
+    let at: u64 = 20
+    let v = n
+    while v >= 100 {
+        let pair = (v % 100) * 2
+        v = v / 100
+        at -= 2
+        tmp[at] = RADIX_100_TABLE[pair]
+        tmp[at + 1] = RADIX_100_TABLE[pair + 1]
+    }
+    if v >= 10 {
+        at -= 2
+        tmp[at] = RADIX_100_TABLE[v * 2]
+        tmp[at + 1] = RADIX_100_TABLE[v * 2 + 1]
+    } else {
+        at -= 1
+        tmp[at] = '0' + v.to_u8()
+    }
+    let length = 20 - at
+    for i in 0..length { buffer[i] = tmp[at + i] }
+    length
+}
+
+priv fn add_padding(mut out: std.bytes.Bytes, count: i32) {
+    for _i in 0..std.num.max(count, 0) { out.push_byte('0') }
+}
+
+priv fn add_exponent(mut out: std.bytes.Bytes, exponent: i32) {
+    out.push_byte('e')
+    out.push_byte(if exponent < 0 { '-' } else { '+' })
+    out.push_u64(exponent.abs().to_u64())
+}
+
+pub fn int_to_string(n: i32, mut out: std.bytes.Bytes) { out.push_i64(n.to_i64()) }
+
+/// Number::toString in radix 10: the shortest digits that read back as `v`.
+pub fn double_to_string(v: f64, mut out: std.bytes.Bytes) {
+    if v.is_nan() {
+        out.push_str("NaN")
+        return
+    }
+    if v.is_infinite() {
+        out.push_str(if v < 0.0 { "-Infinity" } else { "Infinity" })
+        return
+    }
+    if v == 0.0 {
+        out.push_byte('0')
+        return
+    }
+    if is_int32_double(v) {
+        int_to_string(v.to_i32(), mut out)
+        return
+    }
+    if v < 0.0 { out.push_byte('-') }
+    let d = v8.third_party.dragonbox.to_decimal(v)
+    let rep = [0u8; 20]
+    let length = significand_to_chars(d.significand, mut rep)
+    let point = length.to_i32() + d.exponent
+    if length.to_i32() <= point && point <= 21 {
+        out.push_bytes(rep[0..length])
+        add_padding(mut out, point - length.to_i32())
+    } else if 0 < point && point <= 21 {
+        out.push_bytes(rep[0..point.to_u64()])
+        out.push_byte('.')
+        out.push_bytes(rep[point.to_u64()..length])
+    } else if point <= 0 && point > -6 {
+        out.push_str("0.")
+        add_padding(mut out, -point)
+        out.push_bytes(rep[0..length])
+    } else {
+        out.push_byte(rep[0])
+        if length != 1 {
+            out.push_byte('.')
+            out.push_bytes(rep[1..length])
+        }
+        add_exponent(mut out, point - 1)
+    }
+}
+
+/// Number.prototype.toFixed for a finite `value` and `f <= 100` fraction digits.
+pub fn double_to_fixed(value: f64, f: u64, mut out: std.bytes.Bytes) {
+    assert f <= MAX_FRACTION_DIGITS
+    if value.abs() >= 1e21 {
+        double_to_string(value, mut out)
+        return
+    }
+    let rep = [0u8; 124]
+    let d = v8.base.numbers.double_to_ascii(value, .Fixed, f, mut rep)
+    if value < 0.0 { out.push_byte('-') }
+    let digits = f.to_i32()
+    // The digits, aligned at the decimal point and padded with zeros on both sides.
+    if d.point <= 0 {
+        out.push_byte('0')
+    } else {
+        let whole = std.num.min(d.point.to_u64(), d.length)
+        out.push_bytes(rep[0..whole])
+        add_padding(mut out, d.point - whole.to_i32())
+    }
+    if f == 0 { return }
+    out.push_byte('.')
+    let zeros = std.num.min(std.num.max(-d.point, 0), digits)
+    add_padding(mut out, zeros)
+    let from = std.num.max(d.point, 0).to_u64()
+    let written: i32 = zeros
+    if from < d.length {
+        out.push_bytes(rep[from..d.length])
+        written += (d.length - from).to_i32()
+    }
+    add_padding(mut out, digits - written)
+}
+
+priv fn create_exponential_representation(rep: [u8], exponent: i32, negative: bool, significant_digits: u64, mut out: std.bytes.Bytes) {
+    if negative { out.push_byte('-') }
+    out.push_byte(rep[0])
+    if significant_digits != 1 {
+        out.push_byte('.')
+        out.push_bytes(rep[1..])
+        add_padding(mut out, significant_digits.to_i32() - rep.len().to_i32())
+    }
+    add_exponent(mut out, exponent)
+}
+
+/// Number.prototype.toExponential for a finite `value`; `.None` asks for as many digits as needed.
+pub fn double_to_exponential(value: f64, f: Option<u64>, mut out: std.bytes.Bytes) {
+    let rep = [0u8; 102]
+    let d = match f {
+        .None => v8.base.numbers.double_to_ascii(value, .Shortest, 0, mut rep),
+        .Some(n) => {
+            assert n <= MAX_FRACTION_DIGITS
+            v8.base.numbers.double_to_ascii(value, .Precision, n + 1, mut rep)
+        }
+    }
+    let digits = match f { .None => d.length, .Some(n) => n + 1 }
+    create_exponential_representation(rep[0..d.length], d.point - 1, value < 0.0, digits, mut out)
+}
+
+/// Number.prototype.toPrecision for a finite `value` and `1 <= p <= 100` significant digits.
+pub fn double_to_precision(value: f64, p: u64, mut out: std.bytes.Bytes) {
+    assert p >= 1 && p <= MAX_FRACTION_DIGITS
+    let rep = [0u8; 101]
+    let d = v8.base.numbers.double_to_ascii(value, .Precision, p, mut rep)
+    let exponent = d.point - 1
+    let digits = p.to_i32()
+    let length = d.length.to_i32()
+    if exponent < -6 || exponent >= digits {
+        create_exponential_representation(rep[0..d.length], exponent, value < 0.0, p, mut out)
+        return
+    }
+    if value < 0.0 { out.push_byte('-') }
+    if d.point <= 0 {
+        out.push_str("0.")
+        add_padding(mut out, -d.point)
+        out.push_bytes(rep[0..d.length])
+        add_padding(mut out, digits - length)
+        return
+    }
+    let whole = std.num.min(length, d.point)
+    out.push_bytes(rep[0..whole.to_u64()])
+    add_padding(mut out, d.point - length)
+    if d.point < digits {
+        out.push_byte('.')
+        out.push_bytes(rep[whole.to_u64()..d.length])
+        add_padding(mut out, digits - std.num.max(length, d.point))
+    }
+}
+
+priv const DIGIT_CHARS: [u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz"
+
+/// Number.prototype.toString in a radix other than 10, for a finite nonzero `value`.
+pub fn double_to_radix(value0: f64, radix: u32, mut out: std.bytes.Bytes) {
+    assert radix >= 2 && radix <= 36
+    assert value0 != 0.0 && value0.is_finite()
+    // The point sits in the middle: up to 1024 integer digits to its left, and up to 1074 fraction
+    // digits to its right.
+    let middle: u64 = 1100
+    let buffer = [0u8; 2200]
+    let integer_cursor = middle
+    let fraction_cursor = middle
+    let base = radix.to_f64()
+    let value = value0.abs()
+    let integer = value.floor()
+    let fraction = value - integer
+    // Half the distance to the next double: digits below that are noise.
+    let delta = 0.5 * (v8.base.numbers.Double.of(value).next_double() - value)
+    delta = std.f64.max(std.f64.from_bits(1), delta)
+    if fraction >= delta {
+        buffer[fraction_cursor] = '.'
+        fraction_cursor += 1
+        while true {
+            fraction *= base
+            delta *= base
+            let digit = fraction.to_u32()
+            buffer[fraction_cursor] = DIGIT_CHARS[digit.to_u64()]
+            fraction_cursor += 1
+            fraction -= digit.to_f64()
+            if (fraction > 0.5 || (fraction == 0.5 && (digit & 1) != 0)) && fraction + delta > 1.0 {
+                // Round up, carrying into digits already written.
+                while true {
+                    fraction_cursor -= 1
+                    if fraction_cursor == middle {
+                        integer += 1.0
+                        break
+                    }
+                    let d = digit_value(buffer[fraction_cursor].to_u32())
+                    if d + 1 < radix {
+                        buffer[fraction_cursor] = DIGIT_CHARS[(d + 1).to_u64()]
+                        fraction_cursor += 1
+                        break
+                    }
+                }
+                break
+            }
+            if !(fraction >= delta) { break }
+        }
+    }
+    // Integer digits below the precision of a double are printed as zeros.
+    while v8.base.numbers.Double.of(integer / base).exponent() > 0 {
+        integer = integer / base
+        integer_cursor -= 1
+        buffer[integer_cursor] = '0'
+    }
+    while true {
+        let remainder = modulo(integer, base)
+        integer_cursor -= 1
+        buffer[integer_cursor] = DIGIT_CHARS[remainder.to_u64()]
+        integer = (integer - remainder) / base
+        if !(integer > 0.0) { break }
+    }
+    if value0 < 0.0 { out.push_byte('-') }
+    out.push_bytes(buffer[integer_cursor..fraction_cursor])
+}

@@ -1,0 +1,210 @@
+/// WeakRef and FinalizationRegistry.
+/// Port of V8 src/objects/js-weak-refs.h, src/objects/js-weak-refs-inl.h, src/objects/js-weak-refs.cc,
+/// and of the dirty registry list and KeepDuringJob in src/heap/heap.cc
+namespace v8
+
+fn is_weak_cell(v: Val) -> bool needs { std.Unsafe } { has_type(v, WEAK_CELL_TYPE) }
+
+/// scheduled_for_cleanup
+fn finalization_registry_scheduled(r: Val) -> bool needs { std.Unsafe } { r.f(JS_FINALIZATION_REGISTRY_FLAGS).usmi() & 1 == 1 }
+pub fn finalization_registry_set_scheduled(r: Val, on: bool) needs { std.Unsafe } {
+    store_init(r, JS_FINALIZATION_REGISTRY_FLAGS, smi_u(if on { 1 } else { 0 }))
+}
+/// JSFinalizationRegistry::NeedsCleanup
+pub fn finalization_registry_needs_cleanup(r: Val) -> bool needs { std.Unsafe } { is_weak_cell(r.f(JS_FINALIZATION_REGISTRY_CLEARED_CELLS)) }
+
+/// FinalizationRegistry.prototype.register after its checks: adds a cell for `target` (FinalizationRegistryRegister in
+/// src/builtins/finalization-registry.tq). `token` is undefined if there is none.
+pub fn finalization_registry_register(iso: Iso, registry: Val, target: Val, holdings: Val, token: Val) needs { Rt } {
+    let cell = new_struct(iso, R_WEAK_CELL_MAP, WEAK_CELL_SIZE)
+    let undefined = iso.undefined()
+    let head = registry.f(JS_FINALIZATION_REGISTRY_ACTIVE_CELLS)
+    store_init(cell, WEAK_CELL_FINALIZATION_REGISTRY, registry)
+    store_init(cell, WEAK_CELL_HOLDINGS, holdings)
+    store_init(cell, WEAK_CELL_TARGET, target)
+    store_init(cell, WEAK_CELL_UNREGISTER_TOKEN, token)
+    store_init(cell, WEAK_CELL_PREV, undefined)
+    store_init(cell, WEAK_CELL_NEXT, head)
+    store_init(cell, WEAK_CELL_KEY_LIST_PREV, undefined)
+    store_init(cell, WEAK_CELL_KEY_LIST_NEXT, undefined)
+    if is_weak_cell(head) { store_field(iso, head, WEAK_CELL_PREV, cell) }
+    store_field(iso, registry, JS_FINALIZATION_REGISTRY_ACTIVE_CELLS, cell)
+    if token != undefined { register_unregister_token(iso, registry, cell) }
+}
+
+/// RegisterWeakCellWithUnregisterToken
+fn register_unregister_token(iso: Iso, registry: Val, cell: Val) needs { Rt } {
+    let key = get_or_create_hash(iso, cell.f(WEAK_CELL_UNREGISTER_TOKEN)).to_u32()
+    let map = registry.f(JS_FINALIZATION_REGISTRY_KEY_MAP)
+    if map == iso.undefined() { map = new_simple_number_dictionary(iso, 1) }
+    let existing = simple_number_lookup(iso, map, key)
+    if is_weak_cell(existing) {
+        store_field(iso, existing, WEAK_CELL_KEY_LIST_PREV, cell)
+        store_field(iso, cell, WEAK_CELL_KEY_LIST_NEXT, existing)
+    }
+    map = simple_number_set(iso, map, key, cell)
+    store_field(iso, registry, JS_FINALIZATION_REGISTRY_KEY_MAP, map)
+}
+
+/// JSFinalizationRegistry::Unregister
+pub fn finalization_registry_unregister(iso: Iso, registry: Val, token: Val) -> bool needs { Rt } {
+    finalization_registry_remove_unregister_token(iso, registry, token, false)
+}
+
+/// JSFinalizationRegistry::RemoveUnregisterToken. Does not allocate: the collector calls it.
+fn finalization_registry_remove_unregister_token(iso: Iso, registry: Val, token: Val, keep_cells: bool) -> bool needs { Rt } {
+    let undefined = iso.undefined()
+    let map = registry.f(JS_FINALIZATION_REGISTRY_KEY_MAP)
+    if map == undefined { return false }
+    let hash = simple_or_existing_hash(iso, token)
+    if hash == NOT_FOUND { return false }
+    let entry = simple_number_find(iso, map, hash.to_u32())
+    if entry == NOT_FOUND { return false }
+    let value = simple_number_value(map, entry)
+    let was_present = false
+    let new_head = undefined
+    let new_prev = undefined
+    while value != undefined {
+        let cell = value
+        value = cell.f(WEAK_CELL_KEY_LIST_NEXT)
+        if cell.f(WEAK_CELL_UNREGISTER_TOKEN) == token {
+            if !keep_cells { remove_from_registry_cells(iso, cell) }
+            store_init(cell, WEAK_CELL_UNREGISTER_TOKEN, undefined)
+            store_init(cell, WEAK_CELL_KEY_LIST_PREV, undefined)
+            store_init(cell, WEAK_CELL_KEY_LIST_NEXT, undefined)
+            was_present = true
+        } else {
+            store_field(iso, cell, WEAK_CELL_KEY_LIST_PREV, new_prev)
+            store_init(cell, WEAK_CELL_KEY_LIST_NEXT, undefined)
+            if new_prev == undefined { new_head = cell } else { store_field(iso, new_prev, WEAK_CELL_KEY_LIST_NEXT, cell) }
+            new_prev = cell
+        }
+    }
+    simple_number_set_or_clear(iso, map, entry, new_head)
+    was_present
+}
+
+/// WeakCell::Nullify: the target died, so the cell moves from the registry's active list to its cleared list.
+fn weak_cell_nullify(iso: Iso, cell: Val) needs { Rt } {
+    let undefined = iso.undefined()
+    let registry = cell.f(WEAK_CELL_FINALIZATION_REGISTRY)
+    store_init(cell, WEAK_CELL_TARGET, undefined)
+    let prev = cell.f(WEAK_CELL_PREV)
+    let next = cell.f(WEAK_CELL_NEXT)
+    if is_weak_cell(prev) { store_field(iso, prev, WEAK_CELL_NEXT, next) } else { store_field(iso, registry, JS_FINALIZATION_REGISTRY_ACTIVE_CELLS, next) }
+    if is_weak_cell(next) { store_field(iso, next, WEAK_CELL_PREV, prev) }
+    store_init(cell, WEAK_CELL_PREV, undefined)
+    let head = registry.f(JS_FINALIZATION_REGISTRY_CLEARED_CELLS)
+    if is_weak_cell(head) { store_field(iso, head, WEAK_CELL_PREV, cell) }
+    store_field(iso, cell, WEAK_CELL_NEXT, head)
+    store_field(iso, registry, JS_FINALIZATION_REGISTRY_CLEARED_CELLS, cell)
+}
+
+/// WeakCell::RemoveFromFinalizationRegistryCells
+fn remove_from_registry_cells(iso: Iso, cell: Val) needs { Rt } {
+    let undefined = iso.undefined()
+    let registry = cell.f(WEAK_CELL_FINALIZATION_REGISTRY)
+    store_init(cell, WEAK_CELL_TARGET, undefined)
+    let next = cell.f(WEAK_CELL_NEXT)
+    if registry.f(JS_FINALIZATION_REGISTRY_ACTIVE_CELLS) == cell {
+        store_field(iso, registry, JS_FINALIZATION_REGISTRY_ACTIVE_CELLS, next)
+    } else if registry.f(JS_FINALIZATION_REGISTRY_CLEARED_CELLS) == cell {
+        store_field(iso, registry, JS_FINALIZATION_REGISTRY_CLEARED_CELLS, next)
+    } else {
+        store_field(iso, cell.f(WEAK_CELL_PREV), WEAK_CELL_NEXT, next)
+    }
+    if is_weak_cell(next) { store_field(iso, next, WEAK_CELL_PREV, cell.f(WEAK_CELL_PREV)) }
+    store_init(cell, WEAK_CELL_PREV, undefined)
+    store_init(cell, WEAK_CELL_NEXT, undefined)
+}
+
+/// JSFinalizationRegistry::PopClearedCell. The registry needs cleanup.
+fn pop_cleared_cell(iso: Iso, registry: Val) -> Val needs { Rt } {
+    let undefined = iso.undefined()
+    let head = registry.f(JS_FINALIZATION_REGISTRY_CLEARED_CELLS)
+    let tail = head.f(WEAK_CELL_NEXT)
+    store_init(head, WEAK_CELL_NEXT, undefined)
+    if is_weak_cell(tail) { store_init(tail, WEAK_CELL_PREV, undefined) }
+    store_field(iso, registry, JS_FINALIZATION_REGISTRY_CLEARED_CELLS, tail)
+    // If the WeakCell has an unregister token, remove the cell from the unregister token linked lists.
+    let token = head.f(WEAK_CELL_UNREGISTER_TOKEN)
+    if token != undefined {
+        // RemoveCellFromUnregisterTokenMap
+        let prev = head.f(WEAK_CELL_KEY_LIST_PREV)
+        let next = head.f(WEAK_CELL_KEY_LIST_NEXT)
+        if prev == undefined {
+            let map = registry.f(JS_FINALIZATION_REGISTRY_KEY_MAP)
+            let entry = simple_number_find(iso, map, simple_or_existing_hash(iso, token).to_u32())
+            check(entry != NOT_FOUND, "unregister token is registered")
+            simple_number_set_or_clear(iso, map, entry, next)
+        } else {
+            store_field(iso, prev, WEAK_CELL_KEY_LIST_NEXT, next)
+        }
+        if next != undefined { store_field(iso, next, WEAK_CELL_KEY_LIST_PREV, prev) }
+        store_init(head, WEAK_CELL_UNREGISTER_TOKEN, undefined)
+        store_init(head, WEAK_CELL_KEY_LIST_PREV, undefined)
+        store_init(head, WEAK_CELL_KEY_LIST_NEXT, undefined)
+    }
+    head
+}
+
+/// JSFinalizationRegistry::Cleanup: calls the cleanup callback for every cleared cell.
+pub fn finalization_registry_cleanup(iso: Iso, registry: Val) needs { Rt } fails { JsThrow } {
+    let callback = registry.f(JS_FINALIZATION_REGISTRY_CLEANUP)
+    while finalization_registry_needs_cleanup(registry) {
+        let cell = pop_cleared_cell(iso, registry)
+        let _ = call(iso, callback, iso.undefined(), [cell.f(WEAK_CELL_HOLDINGS)])?
+    }
+    let map = registry.f(JS_FINALIZATION_REGISTRY_KEY_MAP)
+    if map != iso.undefined() { store_field(iso, registry, JS_FINALIZATION_REGISTRY_KEY_MAP, simple_number_shrink(iso, map)) }
+}
+
+// ---- Heap: registries that need cleanup
+
+/// Heap::EnqueueDirtyJSFinalizationRegistry. V8 holds this list weakly; here it is a strong root, so a registry whose cleanup is due
+/// stays alive until it ran.
+fn enqueue_dirty_finalization_registry(iso: Iso, registry: Val) needs { Rt } {
+    finalization_registry_set_scheduled(registry, true)
+    let tail = iso.root(R_DIRTY_JS_FINALIZATION_REGISTRIES_LIST_TAIL)
+    if tail == iso.undefined() {
+        iso.set_root(R_DIRTY_JS_FINALIZATION_REGISTRIES_LIST, registry)
+    } else {
+        store_field(iso, tail, JS_FINALIZATION_REGISTRY_NEXT_DIRTY, registry)
+    }
+    iso.set_root(R_DIRTY_JS_FINALIZATION_REGISTRIES_LIST_TAIL, registry)
+}
+/// Heap::DequeueDirtyJSFinalizationRegistry. Undefined if there is none.
+pub fn dequeue_dirty_finalization_registry(iso: Iso) -> Val needs { Rt } {
+    let undefined = iso.undefined()
+    let head = iso.root(R_DIRTY_JS_FINALIZATION_REGISTRIES_LIST)
+    if head == undefined { return head }
+    iso.set_root(R_DIRTY_JS_FINALIZATION_REGISTRIES_LIST, head.f(JS_FINALIZATION_REGISTRY_NEXT_DIRTY))
+    store_init(head, JS_FINALIZATION_REGISTRY_NEXT_DIRTY, undefined)
+    if head == iso.root(R_DIRTY_JS_FINALIZATION_REGISTRIES_LIST_TAIL) { iso.set_root(R_DIRTY_JS_FINALIZATION_REGISTRIES_LIST_TAIL, undefined) }
+    head
+}
+
+// ---- WeakRef
+
+/// JSWeakRef construction after its checks; `map` is the initial map of new.target.
+pub fn init_weak_ref(iso: Iso, weak_ref: Val, target: Val) needs { Rt } {
+    store_field(iso, weak_ref, JS_WEAK_REF_TARGET, target)
+    keep_during_job(iso, target)
+}
+/// WeakRef.prototype.deref
+pub fn weak_ref_deref(iso: Iso, weak_ref: Val) -> Val needs { Rt } {
+    let t = weak_ref.f(JS_WEAK_REF_TARGET)
+    if t != iso.undefined() { keep_during_job(iso, t) }
+    t
+}
+/// Heap::KeepDuringJob
+pub fn keep_during_job(iso: Iso, target: Val) needs { Rt } {
+    let table = iso.root(R_WEAK_REFS_KEEP_DURING_JOB)
+    if table == iso.undefined() { table = new_ordered_hash_set(iso) }
+    let added = try { ordered_set_add(iso, table, target)? } catch {
+        JsThrow { .. } => fatal<Val>("Fatal JavaScript error: Too many distinct WeakRef objects created or dereferenced during single event loop turn."),
+    }
+    iso.set_root(R_WEAK_REFS_KEEP_DURING_JOB, added)
+}
+/// Heap::ClearKeptObjects, run after each job.
+pub fn clear_kept_objects(iso: Iso) needs { std.Unsafe } { iso.set_root(R_WEAK_REFS_KEEP_DURING_JOB, iso.undefined()) }

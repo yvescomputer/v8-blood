@@ -1,0 +1,89 @@
+/// Protectors: cells that say whether scripts left built-in lookup chains alone. Fast paths check them.
+/// Port of V8 src/execution/protectors.h, src/execution/protectors.cc, the protector functions of src/execution/isolate.cc,
+/// and LookupIterator::InternalUpdateProtector (src/objects/lookup.cc)
+namespace v8
+
+/// Protectors::Is...Intact for the protector cell in root `r`
+@inline(always)
+pub fn is_protector_intact(iso: Iso, r: u64) -> bool needs { std.Unsafe } { iso.root(r).f(PROPERTY_CELL_VALUE) == PROTECTOR_VALID }
+/// Protectors::Invalidate..., PropertyCell::InvalidateProtector
+pub fn invalidate_protector(iso: Iso, r: u64) needs { Rt } {
+    if !is_protector_intact(iso, r) { return }
+    let c = iso.root(r)
+    store_init(c, PROPERTY_CELL_VALUE, SMI_ZERO)
+    deoptimize_dependency_groups(iso, c, PROPERTY_CELL_DEPENDENT_CODE, DEP_PROPERTY_CELL_CHANGED)
+}
+
+/// Isolate::IsInCreationContext
+pub fn is_in_creation_context(iso: Iso, o: Val, slot: u64) -> bool needs { std.Unsafe } {
+    let native = map_native_context(o.map())
+    native.is_heap() && is_native_context(native) && ctx_get(native, slot) == o
+}
+/// Isolate::UpdateNoElementsProtectorOnSetElement
+pub fn update_no_elements_protector(iso: Iso, o: Val) needs { Rt } {
+    if !map_is_prototype(o.map()) || !is_protector_intact(iso, R_NO_ELEMENTS_PROTECTOR) { return }
+    for slot in [NC_INITIAL_OBJECT_PROTOTYPE, NC_INITIAL_ARRAY_PROTOTYPE, NC_INITIAL_STRING_PROTOTYPE] {
+        if is_in_creation_context(iso, o, slot) { invalidate_protector(iso, R_NO_ELEMENTS_PROTECTOR) }
+    }
+}
+fn is_string_wrapper(o: Val) -> bool needs { std.Unsafe } { has_type(o, JS_PRIMITIVE_WRAPPER_TYPE) && is_string(o.f(JS_PRIMITIVE_WRAPPER_VALUE)) }
+/// Isolate::UpdateProtectorsOnSetPrototype
+pub fn update_protectors_on_set_prototype(iso: Iso, o: Val, prototype: Val) needs { Rt } {
+    update_no_elements_protector(iso, o)
+    if is_typed_array_constructor(o) { invalidate_protector(iso, R_TYPED_ARRAY_SPECIES_PROTECTOR) }
+    if is_string_wrapper(o) || is_string_wrapper(prototype) { invalidate_protector(iso, R_STRING_WRAPPER_TO_PRIMITIVE_PROTECTOR) }
+}
+fn is_typed_array_constructor(o: Val) -> bool needs { std.Unsafe } { has_type(o, JS_TYPED_ARRAY_CONSTRUCTOR_TYPE) }
+
+/// LookupIterator::UpdateProtector. `same_value` says that a store writes the value that is there already.
+pub fn update_protector(iso: Iso, o: Val, name: Val, same_value: bool) needs { Rt } {
+    if is_bootstrapping(iso) || !is_js_object(o) { return }
+    let t = instance_type(o)
+    if name == iso.root(R_CONSTRUCTOR_STRING) {
+        let r = match t {
+            JS_ARRAY_TYPE => R_ARRAY_SPECIES_PROTECTOR,
+            JS_PROMISE_TYPE | JS_PROMISE_PROTOTYPE_TYPE => R_PROMISE_SPECIES_PROTECTOR,
+            JS_REG_EXP_TYPE | JS_REG_EXP_PROTOTYPE_TYPE => R_REGEXP_SPECIES_PROTECTOR,
+            JS_TYPED_ARRAY_TYPE | JS_TYPED_ARRAY_PROTOTYPE_TYPE => R_TYPED_ARRAY_SPECIES_PROTECTOR,
+            _ => if is_in_creation_context(iso, o, NC_INITIAL_ARRAY_PROTOTYPE) { R_ARRAY_SPECIES_PROTECTOR } else { return },
+        }
+        invalidate_protector(iso, r)
+    } else if name == iso.root(R_NEXT_STRING) {
+        match t {
+            JS_ARRAY_ITERATOR_TYPE | JS_ARRAY_ITERATOR_PROTOTYPE_TYPE => invalidate_protector(iso, R_ARRAY_ITERATOR_PROTECTOR),
+            JS_MAP_KEY_ITERATOR_TYPE | JS_MAP_KEY_VALUE_ITERATOR_TYPE | JS_MAP_VALUE_ITERATOR_TYPE | JS_MAP_ITERATOR_PROTOTYPE_TYPE => invalidate_protector(iso, R_MAP_ITERATOR_PROTECTOR),
+            JS_SET_KEY_VALUE_ITERATOR_TYPE | JS_SET_VALUE_ITERATOR_TYPE | JS_SET_ITERATOR_PROTOTYPE_TYPE => invalidate_protector(iso, R_SET_ITERATOR_PROTECTOR),
+            JS_STRING_ITERATOR_TYPE | JS_STRING_ITERATOR_PROTOTYPE_TYPE => invalidate_protector(iso, R_STRING_ITERATOR_PROTECTOR),
+            _ => (),
+        }
+    } else if name == iso.root(R_SPECIES_SYMBOL) {
+        match t {
+            JS_ARRAY_CONSTRUCTOR_TYPE => invalidate_protector(iso, R_ARRAY_SPECIES_PROTECTOR),
+            JS_PROMISE_CONSTRUCTOR_TYPE => invalidate_protector(iso, R_PROMISE_SPECIES_PROTECTOR),
+            JS_REG_EXP_CONSTRUCTOR_TYPE => invalidate_protector(iso, R_REGEXP_SPECIES_PROTECTOR),
+            JS_TYPED_ARRAY_CONSTRUCTOR_TYPE => invalidate_protector(iso, R_TYPED_ARRAY_SPECIES_PROTECTOR),
+            _ => (),
+        }
+    } else if name == iso.root(R_IS_CONCAT_SPREADABLE_SYMBOL) {
+        invalidate_protector(iso, R_IS_CONCAT_SPREADABLE_PROTECTOR)
+    } else if name == iso.root(R_ITERATOR_SYMBOL) {
+        match t {
+            JS_ARRAY_TYPE => if !same_value { invalidate_protector(iso, R_ARRAY_ITERATOR_PROTECTOR) },
+            JS_SET_TYPE | JS_SET_KEY_VALUE_ITERATOR_TYPE | JS_SET_VALUE_ITERATOR_TYPE | JS_SET_ITERATOR_PROTOTYPE_TYPE | JS_SET_PROTOTYPE_TYPE => invalidate_protector(iso, R_SET_ITERATOR_PROTECTOR),
+            JS_MAP_KEY_ITERATOR_TYPE | JS_MAP_KEY_VALUE_ITERATOR_TYPE | JS_MAP_VALUE_ITERATOR_TYPE | JS_MAP_ITERATOR_PROTOTYPE_TYPE => invalidate_protector(iso, R_MAP_ITERATOR_PROTECTOR),
+            JS_ITERATOR_PROTOTYPE_TYPE => {
+                invalidate_protector(iso, R_MAP_ITERATOR_PROTECTOR)
+                invalidate_protector(iso, R_SET_ITERATOR_PROTECTOR)
+            },
+            _ => if is_in_creation_context(iso, o, NC_INITIAL_STRING_PROTOTYPE) { invalidate_protector(iso, R_STRING_ITERATOR_PROTECTOR) },
+        }
+    } else if name == iso.root(R_RESOLVE_STRING) {
+        if t == JS_PROMISE_CONSTRUCTOR_TYPE { invalidate_protector(iso, R_PROMISE_RESOLVE_PROTECTOR) }
+    } else if name == iso.root(R_THEN_STRING) {
+        if t == JS_PROMISE_TYPE || t == JS_OBJECT_PROTOTYPE_TYPE || t == JS_PROMISE_PROTOTYPE_TYPE { invalidate_protector(iso, R_PROMISE_THEN_PROTECTOR) }
+    } else if name == iso.root(R_TO_PRIMITIVE_SYMBOL) {
+        if is_in_creation_context(iso, o, NC_INITIAL_STRING_PROTOTYPE) || is_in_creation_context(iso, o, NC_INITIAL_OBJECT_PROTOTYPE) || is_string_wrapper(o) { invalidate_protector(iso, R_STRING_WRAPPER_TO_PRIMITIVE_PROTECTOR) }
+    } else if name == iso.root(R_VALUEOF_STRING) {
+        if is_in_creation_context(iso, o, NC_INITIAL_STRING_PROTOTYPE) || is_string_wrapper(o) { invalidate_protector(iso, R_STRING_WRAPPER_TO_PRIMITIVE_PROTECTOR) }
+    }
+}

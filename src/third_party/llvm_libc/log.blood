@@ -1,0 +1,210 @@
+/// Port of LLVM libc src/__support/math/log.h, log2.h, log10.h, log_range_reduction.h
+namespace v8.third_party.llvm_libc
+
+/// log(2) in two parts, of which the first has 42 bits, and with 128 bits.
+priv const LOG_2_HI: f64 = 0.6931471805598903
+priv const LOG_2_LO: f64 = 5.497923018708371e-14
+priv const LOG_2: Dyadic = Dyadic { neg: false, exponent: -128, hi: 0xb172_17f7_d1cf_79ab, lo: 0xc9e3_b398_03f2_f6af }
+priv const LOG10_2: Dyadic = Dyadic { neg: false, exponent: -129, hi: 0x9a20_9a84_fbcf_f798, lo: 0x8f89_59ac_0b7c_9178 }
+
+/// The top 7 bits of the mantissa select r close to 1/m from RD, so that r * m - 1 is small.
+priv struct LogArg { x_e: i32, index: u64, u: f64 }
+
+/// The special results of logarithms: for 0, negative numbers, infinity and NaN.
+@cold
+priv fn log_exceptional(x: f64) -> f64 {
+    if x == 0.0 { return -std.f64.INFINITY }
+    if x < 0.0 { std.f64.NAN } else { x }
+}
+
+@inline(always)
+priv fn is_log_exceptional(bits: u64) -> bool { bits == 0 || bits >= INF_BITS }
+
+/// Reduces a positive finite `x`.
+@inline
+priv fn log_reduce(x: f64) -> LogArg {
+    let bits = x.to_bits()
+    let x_e = -EXP_BIAS
+    if bits < (1u64 << 52) {
+        bits = (x * 4503599627370496.0).to_bits()
+        x_e -= 52
+    }
+    let index = (bits >> 45) & 0x7F
+    x_e += ((bits + (1u64 << 45)) >> 52).to_i32()
+    let m_bits = (bits & FRACTION_MASK) | 0x3FF0_0000_0000_0000
+    let m = f64.from_bits(m_bits)
+    let c = f64.from_bits(m_bits & 0x3FFF_E000_0000_0000)
+    LogArg { x_e, index, u: RD[index] * (m - c) + CD[index] }
+}
+
+/// c0 + u^2 * (P(u)) for the minimax polynomial of log(1 + u) - u.
+@inline(always)
+priv fn log_poly(u: f64, u_sq: f64, c0: f64) -> f64 {
+    let p0 = u * LOG_COEFFS[1] + LOG_COEFFS[0]
+    let p1 = u * LOG_COEFFS[3] + LOG_COEFFS[2]
+    let p2 = u * LOG_COEFFS[5] + LOG_COEFFS[4]
+    u_sq * (u_sq * (u_sq * p2 + p1) + p0) + c0
+}
+
+/// A 128-bit two's complement number.
+@derive(Copy)
+priv struct I128 { hi: i64, lo: u64 }
+
+@inline
+priv fn i128_from(x: i64) -> I128 { I128 { hi: x >> 63, lo: x.to_u64() } }
+
+/// `x << n` for n < 128.
+@inline
+priv fn i128_shl(x: I128, n: u64) -> I128 {
+    if n >= 64 { return I128 { hi: (x.lo << (n - 64)).to_i64(), lo: 0 } }
+    I128 { hi: ((x.hi.to_u64() << n) | (x.lo >> (64 - n))).to_i64(), lo: x.lo << n }
+}
+
+@inline
+priv fn i128_add(a: I128, b: I128) -> I128 {
+    let (hi, lo, _c) = add_128(a.hi.to_u64(), a.lo, b.hi.to_u64(), b.lo)
+    I128 { hi: hi.to_i64(), lo }
+}
+
+/// The low 128 bits of `a * b`.
+@inline
+priv fn i128_mul(a: I128, b: i64) -> I128 {
+    let w = a.lo.mul_wide(b.to_u64())
+    // The high words' contributions, where `b` stands for b mod 2^128.
+    let hi = w.hi.wrapping_add(a.hi.to_u64().wrapping_mul(b.to_u64())).wrapping_add(a.lo.wrapping_mul((b >> 63).to_u64()))
+    I128 { hi: hi.to_i64(), lo: w.lo }
+}
+
+/// Three more steps of range reduction for the accurate passes. Adds the tables' logarithms to
+/// `sum` and returns the rest of the argument.
+@overflow(wrap)
+priv fn log_range_reduction(m_x: f64, step_2: [u64], step_3: [u64], step_4: [u64], mut sum: Dyadic) -> Dyadic {
+    // ulp = 2^-60
+    let v = (m_x * 1.152921504606847e+18).to_i64()
+    let idx2 = ((v + 0x10_2000_0000_0000) >> 46).to_u64()
+    sum = quick_add(sum, dyadic_at(step_2, idx2))
+    let s2 = S2[idx2].to_i64()
+    let sv2 = s2 * v
+    let spv2 = (s2 << 44) + v
+    // ulp = 2^-76
+    let vv2 = (spv2 << 16) + sv2
+    let idx3 = ((vv2 + 0x2840_0000_0000_0000) >> 55).to_u64()
+    sum = quick_add(sum, dyadic_at(step_3, idx3))
+    let s3 = S3[idx3].to_i64()
+    let spv3 = (s3 << 55) + vv2
+    // ulp = 2^-97
+    let vv3 = i128_add(i128_shl(i128_from(spv3), 21), i128_mul(i128_from(vv2), s3))
+    let idx4 = (((vv3.hi >> 4) + 131) >> 1).to_u64()
+    sum = quick_add(sum, dyadic_at(step_4, idx4))
+    let s4 = S4[idx4].to_i64()
+    let spv4 = i128_add(i128_shl(i128_from(s4), 69), vv3)
+    // ulp = 2^-125
+    let vv4 = i128_add(i128_shl(spv4, 28), i128_mul(vv3, s4))
+    let neg = vv4.hi < 0
+    let hi = vv4.hi.to_u64()
+    let lo = vv4.lo
+    if neg {
+        let (h, l) = sub_128(0, 0, hi, lo)
+        hi = h
+        lo = l
+    }
+    dyadic_normalize(Dyadic { neg, exponent: -125, hi, lo })
+}
+
+/// v * (c[n-1] + v * (... + v * c[0])): the coefficients are stored from the highest degree.
+@inline
+priv fn dyadic_horner(v: Dyadic, t: [u64]) -> Dyadic {
+    let p = quick_mul(v, dyadic_at(t, 0))
+    for i in 1..t.len() / 3 { p = quick_mul(v, quick_add(p, dyadic_at(t, i))) }
+    p
+}
+
+@cold
+priv fn log_accurate(a: LogArg) -> f64 {
+    let sum = quick_mul(LOG_2, dyadic(a.x_e.to_f64()))
+    sum = quick_add(sum, dyadic_at(LOG_TABLE_1, a.index))
+    let v = log_range_reduction(a.u, LOG_TABLE_2, LOG_TABLE_3, LOG_TABLE_4, mut sum)
+    sum = quick_add(sum, v)
+    dyadic_to_f64(quick_add(sum, quick_mul(v, dyadic_horner(v, LOG_BIG_COEFFS))))
+}
+
+pub fn log(x: f64) -> f64 {
+    if x == 1.0 { return 0.0 }
+    if x.is_nan() || is_log_exceptional(x.to_bits()) || x < 0.0 { return log_exceptional(x) }
+    let a = log_reduce(x)
+    let e_x = a.x_e.to_f64()
+    let log_r = dd_at(LOG_R_DD, a.index)
+    let hi = e_x * LOG_2_HI + log_r.hi
+    let lo = e_x * LOG_2_LO + log_r.lo
+    let r1 = exact_add(hi, a.u)
+    let u_sq = a.u * a.u
+    let p = log_poly(a.u, u_sq, lo + r1.lo)
+    let err = u_sq * 8.881784197001252e-16 + 2.5849394142282115e-26
+    let left = r1.hi + (p - err)
+    let right = r1.hi + (p + err)
+    if left == right { return left }
+    log_accurate(a)
+}
+
+@cold
+priv fn log2_accurate(a: LogArg) -> f64 {
+    let sum = quick_add(dyadic(a.x_e.to_f64()), dyadic_at(LOG2_TABLE_1, a.index))
+    let v = log_range_reduction(a.u, LOG2_TABLE_2, LOG2_TABLE_3, LOG2_TABLE_4, mut sum)
+    dyadic_to_f64(quick_add(sum, dyadic_horner(v, LOG2_BIG_COEFFS)))
+}
+
+pub fn log2(x: f64) -> f64 {
+    if x == 1.0 { return 0.0 }
+    if x.is_nan() || is_log_exceptional(x.to_bits()) || x < 0.0 { return log_exceptional(x) }
+    let a = log_reduce(x)
+    let log_r = dd_at(LOG2_LOG_R1, a.index)
+    let r1 = exact_add(log_r.hi, a.u)
+    let u_sq = a.u * a.u
+    r1.lo += log_poly(a.u, u_sq, log_r.lo)
+    // Times log2(e)
+    let r2 = quick_mult(r1, DoubleDouble { lo: 2.0355273740931033e-17, hi: 1.4426950408889634 })
+    let r3 = exact_add(a.x_e.to_f64(), r2.hi)
+    r3.lo += r2.lo
+    let err = u_sq * 1.7763568394002505e-15
+    let left = r3.hi + (r3.lo - err)
+    let right = r3.hi + (r3.lo + err)
+    if left == right { return left }
+    log2_accurate(a)
+}
+
+@cold
+priv fn log10_accurate(a: LogArg) -> f64 {
+    let sum = quick_mul(LOG10_2, dyadic(a.x_e.to_f64()))
+    sum = quick_add(sum, dyadic_at(LOG10_TABLE_1, a.index))
+    let v = log_range_reduction(a.u, LOG10_TABLE_2, LOG10_TABLE_3, LOG10_TABLE_4, mut sum)
+    dyadic_to_f64(quick_add(sum, dyadic_horner(v, LOG10_BIG_COEFFS)))
+}
+
+/// 10 to the power of 1 to 22, whose logarithms are exact.
+priv const EXACT_POWERS_OF_TEN: [f64; 22] = [
+    1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+]
+
+pub fn log10(x: f64) -> f64 {
+    if x == 1.0 { return 0.0 }
+    if x.is_nan() || is_log_exceptional(x.to_bits()) || x < 0.0 { return log_exceptional(x) }
+    let a = log_reduce(x)
+    let e_x = a.x_e.to_f64()
+    let log_r = dd_at(LOG_R_DD, a.index)
+    let hi = e_x * LOG_2_HI + log_r.hi
+    let lo = e_x * LOG_2_LO + log_r.lo
+    let u_sq = a.u * a.u
+    let p = log_poly(a.u, u_sq, lo)
+    let r1 = exact_add(hi, a.u)
+    r1.lo += p
+    // Times log10(e)
+    let r2 = quick_mult(r1, DoubleDouble { lo: 1.098319650216765e-17, hi: 0.4342944819032518 })
+    let err = u_sq * 4.440892098500626e-16 + 2.5849394142282115e-26
+    let left = r2.hi + (r2.lo - err)
+    let right = r2.hi + (r2.lo + err)
+    if left == right { return left }
+    for i in 0..EXACT_POWERS_OF_TEN.len() {
+        if x == EXACT_POWERS_OF_TEN[i] { return (i + 1).to_f64() }
+    }
+    log10_accurate(a)
+}

@@ -1,0 +1,213 @@
+/// Marking: roots, the conservative stack scan, the transitive closure and ephemerons.
+/// Port of V8 src/heap/mark-compact.cc (MarkRoots, MarkTransitiveClosureFixpoint, ProcessEphemeron), src/heap/marking-visitor-inl.h,
+/// src/heap/conservative-stack-visitor-inl.h
+namespace v8
+
+pub const GC_MINOR: u64 = 0
+pub const GC_FULL: u64 = 1
+
+@inline(always)
+fn mark_value(iso: Iso, bits: u64) needs { Rt } {
+    if bits & 1 == 1 && bits != CLEARED_WEAK && try_mark(iso, Val { bits: bits }) { rv_push(iso.addr + ISO_WORKLIST, bits) }
+}
+
+@inline(always)
+@overflow(wrap)
+fn mark_strong_slots(iso: Iso, from: u64, to: u64) needs { Rt } {
+    let p = from
+    while p < to {
+        mark_value(iso, ld(p))
+        p += 8
+    }
+}
+
+/// Visits the slots of one object: marks what it holds strongly, queues what needs a decision after the closure.
+@overflow(wrap)
+fn visit_object(iso: Iso, v: Val) needs { Rt } {
+    let base = v.addr()
+    mark_value(iso, ld(base))
+    let b = body_of(v)
+    mark_strong_slots(iso, base + b.a0, base + b.a1)
+    mark_strong_slots(iso, base + b.b0, base + b.b1)
+    let p = base + b.w0
+    let end = base + b.w1
+    while p < end {
+        let m = MaybeVal { bits: ld(p) }
+        if m.is_strong() {
+            mark_value(iso, m.bits)
+        } else if m.is_weak() && !is_marked(iso, m.val()) {
+            rv_push(iso.addr + ISO_WEAK_SLOTS, v.bits)
+            rv_push(iso.addr + ISO_WEAK_SLOTS, p)
+        }
+        p += 8
+    }
+    match v.map().u8_at(MAP_VISITOR_ID) {
+        VIS_EPHEMERON_HASH_TABLE => visit_ephemeron_table(iso, v),
+        VIS_JS_WEAK_REF => {
+            let target = v.f(JS_WEAK_REF_TARGET)
+            if target.is_heap() && !is_marked(iso, target) { rv_push(iso.addr + ISO_JS_WEAK_REFS, v.bits) }
+        }
+        VIS_WEAK_CELL => {
+            if !is_marked(iso, v.f(WEAK_CELL_TARGET)) || !is_marked(iso, v.f(WEAK_CELL_UNREGISTER_TOKEN)) {
+                rv_push(iso.addr + ISO_WEAK_CELLS, v.bits)
+            }
+        }
+        VIS_TRANSITION_ARRAY => rv_push(iso.addr + ISO_TRANSITION_ARRAYS, v.bits),
+        _ => (),
+    }
+}
+
+/// VisitEphemeronHashTable
+@overflow(wrap)
+fn visit_ephemeron_table(iso: Iso, table: Val) needs { Rt } {
+    rv_push(iso.addr + ISO_EPHEMERON_TABLES, table.bits)
+    let n = hash_table_capacity(table)
+    for i in 0..n {
+        let off = FIXED_ARRAY_BASE_SIZE + (HASH_TABLE_ELEMENTS_START_INDEX + i * 2) * 8
+        let key = table.f(off)
+        let value = table.f(off + 8)
+        if is_marked(iso, key) {
+            mark_value(iso, value.bits)
+        } else if value.is_heap() && !is_marked(iso, value) {
+            rv_push(iso.addr + ISO_NEXT_EPHEMERONS, key.bits)
+            rv_push(iso.addr + ISO_NEXT_EPHEMERONS, value.bits)
+        }
+    }
+}
+
+fn drain_worklist(iso: Iso) needs { Rt } {
+    let w = iso.addr + ISO_WORKLIST
+    while rv_len(w) != 0 { visit_object(iso, Val { bits: rv_pop(w) }) }
+}
+
+/// MarkTransitiveClosureFixpoint. V8 falls back to a linear algorithm after ten rounds; each round here handles every pending
+/// pair, and `MarkTransitiveClosureLinear` is not ported, so a chain of n tables costs n rounds.
+fn mark_transitive_closure(iso: Iso) needs { Rt } {
+    let current = iso.addr + ISO_EPHEMERONS
+    let next = iso.addr + ISO_NEXT_EPHEMERONS
+    drain_worklist(iso)
+    let again = true
+    while again {
+        again = false
+        // Swap the two vectors.
+        for i in 0..3u64 {
+            let t = ld(current + i * 8)
+            st(current + i * 8, ld(next + i * 8))
+            st(next + i * 8, t)
+        }
+        while rv_len(current) != 0 {
+            let value = Val { bits: rv_pop(current) }
+            let key = Val { bits: rv_pop(current) }
+            if is_marked(iso, key) {
+                if !is_marked(iso, value) {
+                    mark_value(iso, value.bits)
+                    again = true
+                }
+            } else if !is_marked(iso, value) {
+                rv_push(next, key.bits)
+                rv_push(next, value.bits)
+            }
+        }
+        if rv_len(iso.addr + ISO_WORKLIST) != 0 {
+            drain_worklist(iso)
+            again = true
+        }
+    }
+    rv_clear(next)
+}
+
+/// Heap::IterateRoots. Everything but the native stack.
+fn mark_roots(iso: Iso) needs { Rt } {
+    let table = iso.addr + ISO_ROOTS
+    mark_strong_slots(iso, table, table + ROOT_TABLE_SIZE * 8)
+    mark_strong_slots(iso, iso.g(ISO_REGISTERS_BASE), iso.g(ISO_REGISTERS_TOP))
+    mark_value(iso, iso.g(ISO_NEW_TARGET))
+    mark_value(iso, iso.g(ISO_CALL_TARGET))
+    let lists = iso.addr + ISO_ROOT_LISTS
+    for i in 0..rv_len(lists) {
+        let l = rv_get(lists, i)
+        mark_strong_slots(iso, ld(l), ld(l) + rv_len(l) * 8)
+    }
+}
+
+/// The remembered set: old objects that were given a young value.
+fn mark_from_remembered_set(iso: Iso) needs { Rt } {
+    let r = iso.addr + ISO_REMEMBERED
+    for i in 0..rv_len(r) { visit_object(iso, Val { bits: rv_get(r, i) }) }
+}
+
+fn clear_remembered_set(iso: Iso) needs { Rt } {
+    let r = iso.addr + ISO_REMEMBERED
+    while rv_len(r) != 0 { clear_bit(iso, REMEMBERED_BITS, Val { bits: rv_pop(r) }) }
+}
+
+// ---- conservative stack scan
+
+/// Heap::IterateConservativeStackRoots
+@overflow(wrap)
+fn mark_from_stack(iso: Iso, sp: u64) needs { Rt } {
+    let p = sp & 0xffff_ffff_ffff_fff8
+    let end = iso.g(ISO_STACK_START)
+    let heap_start = iso.g(ISO_REGION)
+    let used = iso.g(ISO_PAGES_END) << PAGE_BITS
+    while p < end {
+        let w = ld(p)
+        // The second test accepts a pointer one past the end of an object.
+        if w - heap_start < used { mark_inner_pointer(iso, w) }
+        if w - 1 - heap_start < used { mark_inner_pointer(iso, w - 1) }
+        p += 8
+    }
+}
+
+fn mark_inner_pointer(iso: Iso, p: u64) needs { Rt } {
+    let base = find_base_ptr(iso, p)
+    if base != 0 { mark_value(iso, base + 1) }
+}
+
+/// FindBasePtr: start of the live or free-standing object that contains `p`, or 0. V8 walks from the previous marked object;
+/// here a page that is touched is indexed once per collection, by 512-byte cards.
+@overflow(wrap)
+pub fn find_base_ptr(iso: Iso, p: u64) -> u64 needs { Rt } {
+    let page = page_of(iso, p)
+    let m = pm(iso, page)
+    let kind = ld(m + PM_KIND)
+    if kind == PAGE_FREE { return 0 }
+    if kind != PAGE_NORMAL {
+        while ld(pm(iso, page) + PM_KIND) == PAGE_LARGE_TAIL { page -= 1 }
+        let start = page_start(iso, page)
+        return if p < start + ld(pm(iso, page) + PM_LARGE_SIZE) { start } else { 0 }
+    }
+    let start = page_start(iso, page)
+    let cards = iso.g(ISO_CARDS) + page * CARDS_PER_PAGE * 2
+    let epoch = iso.g(ISO_GC_EPOCH) + 1
+    if ld(m + PM_CARD_EPOCH) != epoch {
+        index_page(start, cards)
+        st(m + PM_CARD_EPOCH, epoch)
+    }
+    let o = start + ld16(cards + ((p - start) >> 9) * 2).to_u64() * 8
+    while true {
+        let next = o + object_size(at(o))
+        if p < next {
+            let t = at(o).map().u16_at(MAP_INSTANCE_TYPE)
+            return if t == FREE_SPACE_TYPE || t == FILLER_TYPE { 0 } else { o }
+        }
+        o = next
+    }
+    0
+}
+
+/// Card i gets the object that covers its first byte, in words from the page start.
+@overflow(wrap)
+fn index_page(start: u64, cards: u64) needs { Rt } {
+    let o = start
+    let end = start + PAGE_SIZE
+    let card: u64 = 0
+    while o < end {
+        let next = o + object_size(at(o))
+        while card < CARDS_PER_PAGE && start + card * CARD_SIZE < next {
+            st16(cards + card * 2, ((o - start) >> 3).to_u16())
+            card += 1
+        }
+        o = next
+    }
+}

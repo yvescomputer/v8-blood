@@ -1,0 +1,531 @@
+/// Collecting the keys of an object: Object.keys, Reflect.ownKeys, for-in, and the enum caches that make them fast.
+/// Port of V8 src/objects/keys.h, src/objects/keys.cc, and the index-collecting functions of src/objects/elements.cc
+namespace v8
+
+/// kInvalidEnumCacheSentinel
+pub const NO_ENUM_CACHE: u64 = 1023
+
+/// KeyAccumulator
+struct Keys {
+    iso: Iso,
+    /// OrderedHashSet, or NO_VAL
+    keys: Val,
+    /// The keys that hide keys further up the prototype chain: an ObjectHashSet, or NO_VAL
+    shadowing: Val,
+    receiver: Val,
+    /// The last prototype with properties, or NO_VAL
+    last_prototype: Val,
+    filter: u32,
+    own: bool,
+    for_in: bool,
+    skip_indices: bool,
+    may_have_elements: bool,
+    skip_shadow_check: bool,
+}
+fn new_keys(iso: Iso, own: bool, filter: u32) -> Keys { Keys { iso: iso, keys: NO_VAL, shadowing: NO_VAL, receiver: NO_VAL, last_prototype: NO_VAL, filter: filter, own: own, for_in: false, skip_indices: false, may_have_elements: true, skip_shadow_check: true } }
+
+/// Object::FilterKey: whether the filter takes the key out
+fn filter_key(key: Val, filter: u32) -> bool needs { std.Unsafe } {
+    if filter == PRIVATE_NAMES_ONLY { return !is_symbol(key) || !is_any_private_name(key) }
+    if is_symbol(key) { return filter & SKIP_SYMBOLS != 0 || is_any_private(key) }
+    filter & SKIP_STRINGS != 0
+}
+/// KeyAccumulator::AddKey. `convert`: names that are array indices become numbers.
+fn Keys.add(mut k: Keys, key0: Val, convert: bool) needs { Rt } fails { JsThrow } {
+    let key = key0
+    if filter_key(key, k.filter) { return }
+    if k.shadowing != NO_VAL && !k.skip_shadow_check && object_set_has(k.iso, k.shadowing, key) { return }
+    if k.keys == NO_VAL { k.keys = new_ordered_table(k.iso, R_ORDERED_HASH_SET_MAP, 2, 16)? }
+    if convert && is_string(key) {
+        let i = string_as_array_index(k.iso, key)
+        if i != NOT_FOUND { key = number_from_u64(k.iso, i) }
+    }
+    match try ordered_set_add(k.iso, k.keys, key) {
+        .Ok(t) => k.keys = t,
+        .Err(_) => {
+            clear_exception(k.iso)
+            throw_range_error(k.iso, .TooManyProperties, [])?
+        }
+    }
+}
+fn Keys.add_all(mut k: Keys, array: Val, convert: bool) needs { Rt } fails { JsThrow } { for i in 0..fa_len(array) { k.add(fa_get(array, i), convert)? } }
+/// KeyAccumulator::AddShadowingKey
+fn Keys.shadow(mut k: Keys, key: Val) needs { Rt } {
+    if k.own { return }
+    if k.shadowing == NO_VAL { k.shadowing = new_object_hash_table(k.iso, 16) }
+    k.shadowing = object_set_add(k.iso, k.shadowing, key)
+}
+/// KeyAccumulator::GetKeys
+fn Keys.to_array(k: Keys, strings: bool) -> Val needs { Rt } { if k.keys == NO_VAL { k.iso.empty_fixed_array() } else { ordered_set_to_array(k.iso, k.keys, strings) } }
+
+// ---- element indices
+
+/// The HasElementImpl functions with a filter: whether the element is there and passes.
+fn element_passes(iso: Iso, o: Val, i: u64, filter: u32) -> bool needs { Rt } {
+    let e = element_entry(iso, o, i)
+    e != NOT_FOUND && element_details(o, e).attributes() & filter == 0
+}
+/// The indices of the elements in ascending order, and those the filter takes out of a dictionary.
+fn element_indices(iso: Iso, o: Val, filter: u32, mut hidden: Vec<u64>) -> Vec<u64> needs { Rt } {
+    let r: Vec<u64> = []
+    let kind = js_elements_kind(o)
+    if kind == NO_ELEMENTS { return r }
+    if is_typed_array_or_rab_gsab_kind(kind) {
+        for i in 0..typed_length(o) { r.push(i) }
+        return r
+    }
+    if is_fast_kind(kind) || is_any_nonextensible_kind(kind) {
+        // Fast elements of every kind are enumerable.
+        let n = if is_js_array(o) { js_array_len(o) } else { fa_len(js_elements(o)) }
+        for i in 0..n { if element_passes(iso, o, i, filter) { r.push(i) } }
+        return r
+    }
+    let s = backing_store(o, kind)
+    let base = entry_base(o, kind)
+    if is_string_wrapper_kind(kind) { for i in 0..base { r.push(i) } } else { for i in 0..base { if sloppy_mapped(js_elements(o), i) != iso.the_hole() { r.push(i) } } }
+    if is_slow_kind(kind) {
+        for e in 0..hash_table_capacity(s) {
+            if !is_number_key(iso, num_key(s, e)) { continue }
+            let i = number_value(num_key(s, e)).to_u64()
+            if num_details(s, e).attributes() & filter == 0 { r.push(i) } else { hidden.push(i) }
+        }
+    } else { for i in 0..fa_len(s) { if store_has(iso, s, i) { r.push(i) } } }
+    std.Vec.sort(mut r)
+    r
+}
+/// ElementsAccessor::NumberOfElements
+pub fn number_of_elements(iso: Iso, o: Val) -> u64 needs { Rt } {
+    let kind = js_elements_kind(o)
+    if kind == NO_ELEMENTS { return 0 }
+    if is_typed_array_or_rab_gsab_kind(kind) { return typed_length(o) }
+    if kind == DICTIONARY_ELEMENTS { return ht_nof(js_elements(o)) }
+    let hidden: Vec<u64> = []
+    element_indices(iso, o, ALL_PROPERTIES, mut hidden).len()
+}
+/// JSObject::HasEnumerableElements
+pub fn has_enumerable_elements(iso: Iso, o: Val) -> bool needs { Rt } {
+    let kind = js_elements_kind(o)
+    if kind == NO_ELEMENTS { return false }
+    if is_typed_array_or_rab_gsab_kind(kind) { return typed_length(o) > 0 }
+    if is_string_wrapper_kind(kind) && str_len(wrapped_string(o)) > 0 { return true }
+    let e = js_elements(o)
+    if is_sloppy_arguments_kind(kind) { return true }
+    if is_slow_kind(kind) { return num_enumerable_count(iso, e) > 0 }
+    let n = if is_js_array(o) { js_array_len(o) } else { fa_len(e) }
+    if n == 0 { return false }
+    if !is_holey_kind(kind) && kind != FAST_STRING_WRAPPER_ELEMENTS { return true }
+    for i in 0..std.num.min(n, fa_len(e)) { if store_has(iso, e, i) { return true } }
+    false
+}
+/// ElementsAccessor::PrependElementIndices
+fn prepend_element_indices(iso: Iso, o: Val, keys: Val, strings: bool, filter: u32) -> Val needs { Rt } fails { JsThrow } {
+    let hidden: Vec<u64> = []
+    let indices = if filter & SKIP_STRINGS != 0 { Vec.new<u64>() } else { element_indices(iso, o, filter, mut hidden) }
+    let n = indices.len()
+    if n == 0 { return keys }
+    if n > MAX_FIXED_ARRAY_CAPACITY - fa_len(keys) { return range_error<Val>(iso, .InvalidArrayLength, [])? }
+    let r = new_fixed_array(iso, n + fa_len(keys))
+    for i in 0..n { fa_set(iso, r, i, if strings { index_to_string(iso, indices[i]) } else { number_from_u64(iso, indices[i]) }) }
+    for i in 0..fa_len(keys) { fa_set(iso, r, n + i, fa_get(keys, i)) }
+    r
+}
+
+// ---- enum caches
+
+/// Map::OnlyHasSimpleProperties
+fn only_simple_properties(m: Val) -> bool needs { std.Unsafe } { !is_special_receiver_type(map_type(m)) && !map_is_dictionary(m) }
+/// FastKeyAccumulator::InitializeFastPropertyEnumCache
+fn initialize_enum_cache(iso: Iso, m: Val, count: u64) -> Val needs { Rt } {
+    let d = map_descriptors(m)
+    let keys = if count == 0 { iso.empty_fixed_array() } else { new_fixed_array(iso, count) }
+    let fields = true
+    let n: u64 = 0
+    for i in 0..map_own_descriptors(m) {
+        let x = da_details(d, i)
+        if x.is_dont_enum() || is_symbol(da_key(d, i)) { continue }
+        fa_set(iso, keys, n, da_key(d, i))
+        if x.location() != LOCATION_FIELD { fields = false }
+        n += 1
+    }
+    let indices = iso.empty_fixed_array()
+    if fields && count > 0 {
+        indices = new_fixed_array(iso, count)
+        n = 0
+        for i in 0..map_own_descriptors(m) {
+            let x = da_details(d, i)
+            if x.is_dont_enum() || is_symbol(da_key(d, i)) { continue }
+            fa_set(iso, indices, n, load_by_field_index(m, x))
+            n += 1
+        }
+    }
+    da_set_enum_cache(iso, d, keys, indices)
+    if only_simple_properties(m) { map_set_enum_length(m, count) }
+    keys
+}
+/// The first `n` elements: a copy, unless that is all of them.
+fn fixed_array_up_to(iso: Iso, a: Val, n: u64) -> Val needs { Rt } {
+    if fa_len(a) == n { return a }
+    if n == 0 { return iso.empty_fixed_array() }
+    let r = new_fixed_array(iso, n)
+    for i in 0..n { fa_set(iso, r, i, fa_get(a, i)) }
+    r
+}
+/// GetFastEnumPropertyKeys. The array may be the enum cache itself.
+fn fast_enum_keys(iso: Iso, o: Val) -> Val needs { Rt } {
+    let m = o.map()
+    let keys = map_descriptors(m).f(DESCRIPTOR_ARRAY_ENUM_CACHE).f(ENUM_CACHE_KEYS)
+    let n = map_enum_length(m)
+    if n != NO_ENUM_CACHE { return fixed_array_up_to(iso, keys, n) }
+    n = map_number_of_enumerable_properties(m)
+    if n <= fa_len(keys) {
+        if only_simple_properties(m) { map_set_enum_length(m, n) }
+        return fixed_array_up_to(iso, keys, n)
+    }
+    initialize_enum_cache(iso, m, n)
+}
+/// The name of a dictionary's entry
+fn dictionary_name(d: Val, e: u64, global: bool) -> Val needs { std.Unsafe } { if global { gd_cell(d, e).f(PROPERTY_CELL_NAME) } else { nd_key(d, e) } }
+fn dictionary_attributes(d: Val, e: u64, global: bool) -> u32 needs { std.Unsafe } { (if global { gd_details(d, e) } else { nd_details(d, e) }).attributes() }
+fn own_dictionary(iso: Iso, o: Val) -> Val needs { Rt } { if is_js_global_object(o) { global_dictionary(o) } else { property_dictionary(iso, o) } }
+/// GetOwnEnumPropertyDictionaryKeys
+fn dictionary_enum_keys(iso: Iso, o: Val) -> Val needs { Rt } {
+    let global = is_js_global_object(o)
+    let d = own_dictionary(iso, o)
+    let found: Vec<u64> = []
+    for e in iteration_order(iso, d, global) { if !is_symbol(dictionary_name(d, e, global)) && dictionary_attributes(d, e, global) & DONT_ENUM == 0 { found.push(e) } }
+    let r = if found.len() == 0 { iso.empty_fixed_array() } else { new_fixed_array(iso, found.len()) }
+    for i in 0..found.len() { fa_set(iso, r, i, dictionary_name(d, found[i], global)) }
+    r
+}
+/// KeyAccumulator::GetOwnEnumPropertyKeys: the enumerable names in order. The array may be the enum cache itself.
+pub fn own_enum_property_keys(iso: Iso, o: Val) -> Val needs { Rt } { if has_fast_properties(o) { fast_enum_keys(iso, o) } else { dictionary_enum_keys(iso, o) } }
+
+// ---- the slow way: one object after the other
+
+/// KeyAccumulator::CollectOwnElementIndices
+fn Keys.collect_indices(mut k: Keys, o: Val) needs { Rt } fails { JsThrow } {
+    if k.filter & SKIP_STRINGS != 0 || k.skip_indices { return }
+    let hidden: Vec<u64> = []
+    let filter = if k.filter == PRIVATE_NAMES_ONLY { ALL_PROPERTIES } else { k.filter & (ONLY_WRITABLE | ONLY_ENUMERABLE | ONLY_CONFIGURABLE) }
+    let indices = element_indices(k.iso, o, filter, mut hidden)
+    for i in hidden { k.shadow(number_from_u64(k.iso, i)) }
+    for i in indices { k.add(number_from_u64(k.iso, i), false)? }
+}
+/// CollectOwnPropertyNamesInternal: names of one sort, in order
+fn Keys.collect_descriptors(mut k: Keys, o: Val, symbols: bool) needs { Rt } fails { JsThrow } {
+    let m = o.map()
+    let d = map_descriptors(m)
+    for i in 0..map_own_descriptors(m) {
+        let key = da_key(d, i)
+        if is_symbol(key) != symbols { continue }
+        let hides = k.filter != PRIVATE_NAMES_ONLY && da_details(d, i).attributes() & k.filter != 0
+        if hides && k.own { continue }
+        if filter_key(key, k.filter) { continue }
+        if hides { k.shadow(key) } else { k.add(key, false)? }
+    }
+}
+/// CollectKeysFromDictionary: strings before symbols
+fn Keys.collect_dictionary(mut k: Keys, o: Val) needs { Rt } fails { JsThrow } {
+    let iso = k.iso
+    let global = is_js_global_object(o)
+    let d = own_dictionary(iso, o)
+    let order = iteration_order(iso, d, global)
+    for symbols in [false, true] {
+        for e in order {
+            let key = dictionary_name(d, e, global)
+            if is_symbol(key) != symbols || filter_key(key, k.filter) { continue }
+            if k.filter != PRIVATE_NAMES_ONLY && dictionary_attributes(d, e, global) & k.filter != 0 { k.shadow(key) } else { k.add(key, false)? }
+        }
+    }
+}
+/// KeyAccumulator::CollectOwnPropertyNames and CollectPrivateNames
+fn Keys.collect_names(mut k: Keys, o: Val) needs { Rt } fails { JsThrow } {
+    let iso = k.iso
+    if k.filter == ENUMERABLE_STRINGS {
+        let keys = if has_fast_properties(o) {
+            let keys = fast_enum_keys(iso, o)
+            let m = o.map()
+            let n = map_own_descriptors(m)
+            // If the number of properties equals the length of enumerable properties we do not have to filter out non-enumerable ones.
+            if fa_len(keys) != n && map_prototype(m) != iso.null() {
+                for i in 0..n { if da_details(map_descriptors(m), i).is_dont_enum() { k.shadow(da_key(map_descriptors(m), i)) } }
+            }
+            keys
+        } else {
+            let global = is_js_global_object(o)
+            let d = own_dictionary(iso, o)
+            if !k.own { for e in iteration_order(iso, d, global) { if !is_symbol(dictionary_name(d, e, global)) && dictionary_attributes(d, e, global) & DONT_ENUM != 0 { k.shadow(dictionary_name(d, e, global)) } } }
+            dictionary_enum_keys(iso, o)
+        }
+        return k.add_all(keys, false)?
+    }
+    if !has_fast_properties(o) { return k.collect_dictionary(o)? }
+    if k.filter != PRIVATE_NAMES_ONLY { k.collect_descriptors(o, false)? }
+    k.collect_descriptors(o, true)?
+}
+/// KeyAccumulator::CollectOwnKeys. False: go no further up the prototype chain.
+fn Keys.collect_own(mut k: Keys, o: Val) -> bool needs { Rt } fails { JsThrow } {
+    if is_module_namespace(o) { return unimplemented<bool>("the keys of a module namespace") }
+    if map_bits1(o.map(), MAP_IS_ACCESS_CHECK_NEEDED) && !may_access(k.iso, o) { return false }
+    if k.filter != PRIVATE_NAMES_ONLY && k.may_have_elements { k.collect_indices(o)? }
+    k.collect_names(o)?
+    true
+}
+/// Isolate::MayAccess. Access check callbacks are part of the embedder API.
+fn may_access(iso: Iso, o: Val) -> bool needs { Rt } {
+    if is_bootstrapping(iso) { return true }
+    // The native context the object was made in: JSReceiver::GetCreationContext
+    let native = map_native_context(o.map())
+    if is_js_global_proxy(o) && native.is_heap() && ctx_get(native, NC_SECURITY_TOKEN) == nc(iso, NC_SECURITY_TOKEN) { return true }
+    unimplemented<bool>("access check callbacks")
+}
+/// KeyAccumulator::CollectKeys
+fn Keys.collect(mut k: Keys, o: Val) needs { Rt } fails { JsThrow } {
+    if k.own && is_js_proxy(o) { return k.collect_proxy(o)? }
+    let at = o
+    let seen: u64 = 0
+    while at != k.iso.null() {
+        if k.shadowing != NO_VAL { k.skip_shadow_check = false }
+        let hidden = is_js_global_proxy(at)
+        if is_js_proxy(at) { k.collect_proxy(at)? } else if !k.collect_own(at)? { return }
+        if k.own && !hidden { return }
+        let next = at
+        if is_js_proxy(at) {
+            // AdvanceFollowingProxiesIgnoringAccessChecks
+            seen += 1
+            if seen > 100000 { return throw_stack_overflow(k.iso)? }
+            next = proxy_get_prototype(k.iso, at)?
+        } else { next = map_prototype(at.map()) }
+        // Iterate through all proxies and stop at the last prototype with properties.
+        if at == k.last_prototype { return }
+        at = next
+    }
+}
+
+// ---- proxies
+
+/// KeyAccumulator::AddKeysFromJSProxy, FilterProxyKeys
+fn Keys.add_proxy_keys(mut k: Keys, p: Val, keys: Val) needs { Rt } fails { JsThrow } {
+    for i in 0..fa_len(keys) {
+        let key = fa_get(keys, i)
+        if !k.for_in && k.filter != ALL_PROPERTIES {
+            if filter_key(key, k.filter) { continue }
+            if k.skip_indices && is_string(key) && string_as_array_index(k.iso, key) != NOT_FOUND { continue }
+            if k.filter & ONLY_ENUMERABLE != 0 {
+                match proxy_own_descriptor(k.iso, p, key)? {
+                    .None => continue,
+                    .Some(d) => if !d.enumerable() {
+                        k.shadow(key)
+                        continue
+                    },
+                }
+            }
+        }
+        k.add(key, true)?
+    }
+}
+/// CollectOwnJSProxyKeys: ES #sec-proxy-object-internal-methods-and-internal-slots-ownpropertykeys
+fn Keys.collect_proxy(mut k: Keys, p: Val) needs { Rt } fails { JsThrow } {
+    let iso = k.iso
+    if k.filter == PRIVATE_NAMES_ONLY {
+        // Private names live on the proxy itself.
+        return k.collect_dictionary(p)?
+    }
+    let trap = proxy_trap(iso, p, iso.root(R_OWNKEYS_STRING))?
+    let target = p.f(JS_PROXY_TARGET)
+    if trap == iso.undefined() {
+        // CollectOwnJSProxyTargetKeys
+        return k.add_proxy_keys(p, collect_keys(iso, target, true, ALL_PROPERTIES, true, k.for_in, k.skip_indices)?)?
+    }
+    let answer = call(iso, trap, p.f(JS_PROXY_HANDLER), [target])?
+    let result = create_list_from_array_like(iso, answer, true)?
+    // The keys that have not been found on the target yet. The array keeps them alive.
+    let unchecked: Vec<Val> = []
+    for i in 0..fa_len(result) {
+        let key = unique_name(iso, fa_get(result, i))
+        if index_of_val(unchecked, key) is .Some(_) { throw_type_error(iso, .ProxyOwnKeysDuplicateEntries, [])? }
+        fa_set(iso, result, i, key)
+        unchecked.push(key)
+    }
+    let extensible = is_extensible(iso, target)?
+    let target_keys = own_property_keys(iso, target)?
+    // Keys of the target that are configurable are only required if it is not extensible.
+    let fixed: Vec<Val> = []
+    let loose: Vec<Val> = []
+    for i in 0..fa_len(target_keys) {
+        let key = unique_name(iso, fa_get(target_keys, i))
+        fa_set(iso, target_keys, i, key)
+        if own_property_descriptor(iso, target, key_of_name(iso, key))? is .Some(d) {
+            if !d.configurable() {
+                fixed.push(key)
+                continue
+            }
+        }
+        loose.push(key)
+    }
+    if !extensible { for key in loose { fixed.push(key) } }
+    for key in fixed {
+        match index_of_val(unchecked, key) {
+            .Some(i) => {
+                unchecked[i] = unchecked[unchecked.len() - 1]
+                let _ = unchecked.try_pop()
+            }
+            .None => throw_type_error(iso, .ProxyOwnKeysMissing, [key])?,
+        }
+    }
+    if !extensible && unchecked.len() != 0 { throw_type_error(iso, .ProxyOwnKeysNonExtensible, [])? }
+    keep_alive(target_keys)
+    k.add_proxy_keys(p, result)?
+}
+fn index_of_val(v: Vec<Val>, x: Val) -> Option<u64> {
+    for i in 0..v.len() { if v[i] == x { return .Some(i) } }
+    .None
+}
+
+// ---- the fast way
+
+/// FastKeyAccumulator::MayHaveElements
+fn may_have_elements(iso: Iso, o: Val) -> bool needs { Rt } { !is_js_object(o) || has_enumerable_elements(iso, o) }
+/// CheckAndInitializeEmptyEnumCache: whether the object has nothing enumerable
+fn has_empty_enum_cache(iso: Iso, o: Val) -> bool needs { Rt } {
+    let m = o.map()
+    if map_enum_length(m) == NO_ENUM_CACHE && only_simple_properties(m) && map_number_of_enumerable_properties(m) == 0 { map_set_enum_length(m, 0) }
+    map_enum_length(m) == 0 && !has_enumerable_elements(iso, o)
+}
+/// KeyAccumulator::GetKeys, FastKeyAccumulator. The array is the caller's to change.
+/// `own`: only the object's own keys. `strings`: indices as strings.
+pub fn collect_keys(iso: Iso, o: Val, own: bool, filter: u32, strings: bool, for_in: bool, skip_indices: bool) -> Val needs { Rt } fails { JsThrow } {
+    // FastKeyAccumulator::Prepare
+    let empty_prototypes = false
+    let may_elements = true
+    let last = NO_VAL
+    let info = NO_VAL
+    let proto_map = NO_VAL
+    if !own {
+        empty_prototypes = true
+        may_elements = may_have_elements(iso, o)
+        let own_only = !is_custom_elements_receiver_type(instance_type(o))
+        let cacheable = true
+        let p = if is_js_proxy(o) { iso.null() } else { map_prototype(o.map()) }
+        while p != iso.null() {
+            if (!may_elements || own_only) && may_have_elements(iso, p) {
+                may_elements = true
+                own_only = false
+            }
+            if is_js_object(p) && has_empty_enum_cache(iso, p) {
+                p = map_prototype(p.map())
+                continue
+            }
+            if is_special_receiver_type(instance_type(p)) { cacheable = false }
+            last = p
+            empty_prototypes = false
+            if is_js_proxy(p) { break }
+            p = map_prototype(p.map())
+        }
+        // TryPrototypeInfoCache
+        if cacheable && (!may_elements || own_only) && is_js_object(o) && has_fast_properties(o) && !map_bits1(o.map(), MAP_IS_ACCESS_CHECK_NEEDED) && map_prototype(o.map()) != iso.null() {
+            proto_map = map_prototype(o.map()).map()
+            if map_is_prototype(proto_map) { info = map_prototype_info(proto_map) }
+            if info != NO_VAL && !has_type(info, PROTOTYPE_INFO_TYPE) { info = NO_VAL }
+        }
+    }
+    // GetKeysFast
+    let own_only = own || empty_prototypes
+    if filter == ENUMERABLE_STRINGS && own_only && !is_custom_elements_receiver_type(instance_type(o)) {
+        let keys = own_enum_property_keys(iso, o)
+        return own_copy(iso, if skip_indices || !may_elements { keys } else { prepend_element_indices(iso, o, keys, strings, ONLY_ENUMERABLE)? }, keys)
+    }
+    if info != NO_VAL && filter == ENUMERABLE_STRINGS {
+        // GetKeysWithPrototypeInfoCache
+        let keys = own_enum_property_keys(iso, o)
+        let mine = if may_elements && !skip_indices { prepend_element_indices(iso, o, keys, strings, ONLY_ENUMERABLE)? } else { keys }
+        let cached = info.f(PROTOTYPE_INFO_PROTOTYPE_CHAIN_ENUM_CACHE)
+        if !map_validity_cell_is_valid(proto_map) || !has_type(cached, FIXED_ARRAY_TYPE) {
+            let k = new_keys(iso, own, filter)
+            k.for_in = for_in
+            k.skip_indices = skip_indices
+            k.last_prototype = last
+            k.may_have_elements = may_elements
+            k.receiver = o
+            k.collect(map_prototype(o.map()))?
+            cached = k.to_array(strings)
+            let _ = get_or_create_validity_cell(iso, proto_map)
+            store_field(iso, info, PROTOTYPE_INFO_PROTOTYPE_CHAIN_ENUM_CACHE, cached)
+        }
+        return own_copy(iso, combine_keys(iso, mine, cached, o, may_elements), keys)
+    }
+    // GetKeysSlow
+    let k = new_keys(iso, own, filter)
+    k.for_in = for_in
+    k.skip_indices = skip_indices
+    k.last_prototype = last
+    k.may_have_elements = may_elements
+    k.collect(o)?
+    k.to_array(strings)
+}
+/// A copy, if the array is the enum cache
+fn own_copy(iso: Iso, r: Val, cache: Val) -> Val needs { Rt } {
+    if r != cache || fa_len(r) == 0 { return r }
+    let c = new_fixed_array(iso, fa_len(r))
+    for i in 0..fa_len(r) { fa_set(iso, c, i, fa_get(r, i)) }
+    c
+}
+/// CombineKeys: the object's keys, then those of its prototypes that it does not have
+fn combine_keys(iso: Iso, own: Val, inherited: Val, o: Val, may_have_elements: bool) -> Val needs { Rt } {
+    if fa_len(inherited) == 0 { return own }
+    let n = map_own_descriptors(o.map())
+    if n == 0 && !may_have_elements { return own_copy(iso, inherited, inherited) }
+    let d = map_descriptors(o.map())
+    let keep: Vec<u64> = []
+    for i in 0..fa_len(inherited) {
+        let hidden = false
+        for j in 0..n { if da_key(d, j) == fa_get(inherited, i) { hidden = true } }
+        if !hidden { keep.push(i) }
+    }
+    if fa_len(own) + keep.len() == 0 { return iso.empty_fixed_array() }
+    let r = new_fixed_array(iso, fa_len(own) + keep.len())
+    for i in 0..fa_len(own) { fa_set(iso, r, i, fa_get(own, i)) }
+    for i in 0..keep.len() { fa_set(iso, r, fa_len(own) + i, fa_get(inherited, keep[i])) }
+    r
+}
+/// The object's own keys that pass the filter; indices as numbers unless `strings`.
+pub fn own_keys(iso: Iso, o: Val, filter: u32, strings: bool) -> Val needs { Rt } fails { JsThrow } { collect_keys(iso, o, true, filter, strings, false, false)? }
+/// JSReceiver::OwnPropertyKeys: [[OwnPropertyKeys]]
+pub fn own_property_keys(iso: Iso, o: Val) -> Val needs { Rt } fails { JsThrow } { own_keys(iso, o, ALL_PROPERTIES, true)? }
+/// The keys of a for-in loop: Runtime Enumerate in V8 src/runtime/runtime-forin.cc
+pub fn for_in_keys(iso: Iso, o: Val) -> Val needs { Rt } fails { JsThrow } { collect_keys(iso, o, false, ENUMERABLE_STRINGS, true, true, false)? }
+
+// ---- values and entries
+
+/// GetOwnValuesOrEntries: Object.values and Object.entries, as a FixedArray
+pub fn own_values(iso: Iso, o: Val, filter: u32, entries: bool) -> Val needs { Rt } fails { JsThrow } {
+    // FastGetOwnValuesOrEntries only differs in speed.
+    let keys = own_keys(iso, o, filter & ~ONLY_ENUMERABLE, true)?
+    let n: u64 = 0
+    for i in 0..fa_len(keys) {
+        let key = fa_get(keys, i)
+        let k = key_of_name(iso, key)
+        if filter & ONLY_ENUMERABLE != 0 {
+            // Only when the enumerability is asked for is the property descriptor read.
+            match own_property_descriptor_attributes(iso, o, k)? {
+                .Some(a) => if a & DONT_ENUM != 0 { continue },
+                .None => continue,
+            }
+        }
+        let l = lookup_from(iso, o, k, o, false)
+        let v = l.get(false)?
+        fa_set(iso, keys, n, if entries { js_array_from(iso, [key, v]) } else { v })
+        n += 1
+    }
+    fixed_array_up_to(iso, keys, n)
+}
+fn own_property_descriptor_attributes(iso: Iso, o: Val, k: Key) -> Option<u32> needs { Rt } fails { JsThrow } {
+    if is_js_proxy(o) {
+        return match own_property_descriptor(iso, o, k)? {
+            .Some(d) => .Some(d.attributes()),
+            .None => .None,
+        }
+    }
+    let a = own_property_attributes(iso, o, k)?
+    if a == ABSENT { .None } else { .Some(a) }
+}

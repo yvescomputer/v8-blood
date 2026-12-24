@@ -1,0 +1,654 @@
+/// Strings: representations, creation, flattening, hashing and equality.
+/// Port of V8 src/objects/string.h, src/objects/string-inl.h, src/objects/string.cc and the string functions of
+/// src/heap/factory.cc and src/heap/factory-base.cc
+namespace v8
+
+pub const STRING_MAX_LENGTH: u64 = 0x1fff_ffe8
+/// ConsString::kMinLength and SlicedString::kMinLength
+pub const CONS_MIN_LENGTH: u64 = 13
+pub const SLICED_MIN_LENGTH: u64 = 13
+/// StringHasher: longer strings hash to their length.
+const MAX_HASH_CALC_LENGTH: u64 = 16383
+const HASH_BITS_MAX: u32 = 0x3fff_ffff
+
+/// Characters in memory (String::FlatContent). The string they are in must stay alive while they are read.
+@derive(Copy)
+pub struct Chars { pub addr: u64, pub len: u64, pub one_byte: bool }
+
+@inline(always)
+@overflow(wrap)
+pub fn Chars.at(c: Chars, i: u64) -> u16 needs { std.Unsafe } {
+    if c.one_byte { ld8(c.addr + i).to_u16() } else { ld16(c.addr + i * 2) }
+}
+@overflow(wrap)
+pub fn Chars.sub(c: Chars, from: u64, len: u64) -> Chars {
+    Chars { addr: c.addr + if c.one_byte { from } else { from * 2 }, len: len, one_byte: c.one_byte }
+}
+
+@inline(always)
+pub fn str_len(s: Val) -> u64 needs { std.Unsafe } { s.u32_at(STRING_LENGTH).to_u64() }
+@inline(always)
+pub fn str_rep(s: Val) -> u16 needs { std.Unsafe } { instance_type(s) & STRING_REPRESENTATION_MASK }
+@inline(always)
+pub fn str_is_one_byte(s: Val) -> bool needs { std.Unsafe } { instance_type(s) & ONE_BYTE_STRING_TAG != 0 }
+
+/// A Vec copy, for code that takes views.
+pub fn Chars.to_bytes(c: Chars) -> Vec<u8> needs { std.Unsafe } {
+    let v: Vec<u8> = Vec.with_capacity(c.len)
+    for i in 0..c.len { v.push(ld8(c.addr + i)) }
+    v
+}
+pub fn Chars.to_units(c: Chars) -> Vec<u16> needs { std.Unsafe } {
+    let v: Vec<u16> = Vec.with_capacity(c.len)
+    for i in 0..c.len { v.push(c.at(i)) }
+    v
+}
+
+/// detail::IsOnly8Bit
+@overflow(wrap)
+pub fn Chars.only_8_bit(c: Chars) -> bool needs { std.Unsafe } {
+    if c.one_byte { return true }
+    let i: u64 = 0
+    while i + 4 <= c.len {
+        if ld(c.addr + i * 2) & 0xff00_ff00_ff00_ff00 != 0 { return false }
+        i += 4
+    }
+    while i < c.len {
+        if ld16(c.addr + i * 2) > 0xff { return false }
+        i += 1
+    }
+    true
+}
+
+/// CopyChars, between widths. Narrowing drops the high bytes.
+@overflow(wrap)
+pub fn copy_chars(dst: u64, dst_one_byte: bool, src: Chars) needs { std.Unsafe } {
+    if dst_one_byte == src.one_byte {
+        copy_bytes(dst, src.addr, if src.one_byte { src.len } else { src.len * 2 })
+        return
+    }
+    let i: u64 = 0
+    if dst_one_byte {
+        while i < src.len { st8(dst + i, (ld16(src.addr + i * 2) & 0xff).to_u8()); i += 1 }
+    } else {
+        while i < src.len { st16(dst + i * 2, ld8(src.addr + i).to_u16()); i += 1 }
+    }
+}
+
+/// CompareCharsEqual
+@overflow(wrap)
+pub fn chars_equal(a: Chars, b: Chars) -> bool needs { std.Unsafe } {
+    if a.len != b.len { return false }
+    let i: u64 = 0
+    if a.one_byte == b.one_byte {
+        let n = if a.one_byte { a.len } else { a.len * 2 }
+        while i + 8 <= n {
+            if ld(a.addr + i) != ld(b.addr + i) { return false }
+            i += 8
+        }
+        while i < n {
+            if ld8(a.addr + i) != ld8(b.addr + i) { return false }
+            i += 1
+        }
+        return true
+    }
+    while i < a.len {
+        if a.at(i) != b.at(i) { return false }
+        i += 1
+    }
+    true
+}
+
+// ---- creation
+
+/// Scratch memory outside the heap, of at least `n` bytes. The next call may reuse it.
+fn scratch(iso: Iso, n: u64) -> u64 needs { Rt } {
+    if n > iso.g(ISO_SCRATCH_SIZE) {
+        if iso.g(ISO_SCRATCH) != 0 { let _ = Sys.munmap(iso.g(ISO_SCRATCH), iso.g(ISO_SCRATCH_SIZE)) }
+        let size = round_up_pow2(std.num.max(n, 4096))
+        iso.s(ISO_SCRATCH, page_map(size))
+        iso.s(ISO_SCRATCH_SIZE, size)
+    }
+    iso.g(ISO_SCRATCH)
+}
+
+fn new_raw_string(iso: Iso, map: Val, len: u64, one_byte: bool) -> Val needs { Rt } {
+    check(len <= STRING_MAX_LENGTH, "string length")
+    let size = align8(SEQ_STRING_SIZE + if one_byte { len } else { len * 2 })
+    let s = allocate_raw(iso, size)
+    store_init(s, 0, map)
+    s.set_u32(NAME_RAW_HASH_FIELD, EMPTY_HASH_FIELD)
+    s.set_u32(STRING_LENGTH, len.to_u32())
+    // SeqString::ClearPadding
+    if size > SEQ_STRING_SIZE { s.set_u64(size - 8, 0) }
+    s
+}
+/// Factory::NewRawOneByteString. `len` is not 0; the caller writes the characters.
+pub fn new_raw_one_byte_string(iso: Iso, len: u64) -> Val needs { Rt } { new_raw_string(iso, iso.root(R_SEQ_ONE_BYTE_STRING_MAP), len, true) }
+/// Factory::NewRawTwoByteString
+pub fn new_raw_two_byte_string(iso: Iso, len: u64) -> Val needs { Rt } { new_raw_string(iso, iso.root(R_SEQ_TWO_BYTE_STRING_MAP), len, false) }
+@inline(always)
+pub fn seq_string_data(s: Val) -> u64 { s.addr() + SEQ_STRING_SIZE }
+
+/// Factory::NewStringFromOneByte: Latin-1 characters.
+pub fn new_string_latin1(iso: Iso, bytes: [u8]) -> Val needs { Rt } {
+    let n = bytes.len()
+    if n == 0 { return iso.root(R_EMPTY_STRING) }
+    if n == 1 { return single_character_string(iso, bytes[0].to_u16()) }
+    let s = new_raw_one_byte_string(iso, n)
+    let _ = Sys.install(seq_string_data(s), bytes)
+    s
+}
+/// Factory::NewStringFromTwoByte: a one-byte string if the characters fit.
+pub fn new_string_utf16(iso: Iso, units: [u16]) -> Val needs { Rt } {
+    let n = units.len()
+    if n == 0 { return iso.root(R_EMPTY_STRING) }
+    if n == 1 { return single_character_string(iso, units[0]) }
+    if v8.strings.is_only_8_bit(units) {
+        let s = new_raw_one_byte_string(iso, n)
+        for i in 0..n { st8(seq_string_data(s) + i, (units[i] & 0xff).to_u8()) }
+        return s
+    }
+    let s = new_raw_two_byte_string(iso, n)
+    for i in 0..n { st16(seq_string_data(s) + i * 2, units[i]) }
+    s
+}
+/// Factory::NewStringFromUtf8, for text that is valid UTF-8.
+pub fn new_string(iso: Iso, text: str) -> Val needs { Rt } {
+    let b = std.bytes.of_str(text)
+    let ascii = for i in 0..b.len() { if b[i] >= 0x80 { break false } } else { true }
+    if ascii { return new_string_latin1(iso, b) }
+    new_string_utf16(iso, utf8_to_utf16(b))
+}
+/// Utf8Decoder for valid input.
+@overflow(wrap)
+pub fn utf8_to_utf16(b: [u8]) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(b.len())
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i].to_u32()
+        if c < 0x80 { out.push(c.to_u16()); i += 1; continue }
+        let n: u64 = if c < 0xe0 { 2 } else if c < 0xf0 { 3 } else { 4 }
+        let cp = if n == 2 { c & 0x1f } else if n == 3 { c & 0xf } else { c & 7 }
+        for j in 1..n { cp = (cp << 6) | (b[i + j].to_u32() & 0x3f) }
+        i += n
+        if cp >= 0x1_0000 {
+            out.push((0xd800 + ((cp - 0x1_0000) >> 10)).to_u16())
+            out.push((0xdc00 + (cp & 0x3ff)).to_u16())
+        } else {
+            out.push(cp.to_u16())
+        }
+    }
+    out
+}
+
+/// Factory::LookupSingleCharacterStringFromCode
+pub fn single_character_string(iso: Iso, code: u16) -> Val needs { Rt } {
+    if code <= 0xff { return iso.root(R_SINGLE_CHARACTER_STRINGS + code.to_u64()) }
+    let p = scratch(iso, 8)
+    st16(p, code)
+    internalize_chars(iso, Chars { addr: p, len: 1, one_byte: false })
+}
+
+/// A copy of `c` as a sequential string.
+fn new_string_of_chars(iso: Iso, keep: Val, c: Chars) -> Val needs { Rt } {
+    let s = new_raw_string(iso, iso.root(if c.one_byte { R_SEQ_ONE_BYTE_STRING_MAP } else { R_SEQ_TWO_BYTE_STRING_MAP }), c.len, c.one_byte)
+    copy_chars(seq_string_data(s), c.one_byte, c)
+    keep_alive(keep)
+    s
+}
+
+/// The error of strings longer than String::kMaxLength.
+@cold
+fn throw_string_too_long(iso: Iso) -> Val needs { Rt } fails { JsThrow } {
+    throw(iso, new_error(iso, NC_RANGE_ERROR_FUNCTION, .InvalidStringLength, []))?
+    SMI_ZERO
+}
+
+@inline(always)
+fn unwrap_thin(s: Val) -> Val needs { std.Unsafe } { if str_rep(s) == THIN_STRING_TAG { s.f(THIN_STRING_ACTUAL) } else { s } }
+
+/// Factory::NewConsString: the concatenation of two strings.
+pub fn string_concat(iso: Iso, left0: Val, right0: Val) -> Val needs { Rt } fails { JsThrow } {
+    let left = unwrap_thin(left0)
+    let right = unwrap_thin(right0)
+    let ln = str_len(left)
+    let rn = str_len(right)
+    if ln == 0 { return right }
+    if rn == 0 { return left }
+    let n = ln + rn
+    if n > STRING_MAX_LENGTH { return throw_string_too_long(iso)? }
+    let one_byte = str_is_one_byte(left) && str_is_one_byte(right)
+    if n < CONS_MIN_LENGTH {
+        // Neither side can be a slice or an unflattened cons.
+        if n == 2 {
+            let p = scratch(iso, 8)
+            st16(p, char_at(left, 0))
+            st16(p + 2, char_at(right, 0))
+            return internalize_chars(iso, Chars { addr: p, len: 2, one_byte: false })
+        }
+        let s = if one_byte { new_raw_one_byte_string(iso, n) } else { new_raw_two_byte_string(iso, n) }
+        let p = seq_string_data(s)
+        write_to_flat(left, p, one_byte, 0, ln)
+        write_to_flat(right, if one_byte { p + ln } else { p + ln * 2 }, one_byte, 0, rn)
+        return s
+    }
+    let s = allocate_raw(iso, CONS_STRING_SIZE)
+    store_init(s, 0, iso.root(if one_byte { R_CONS_ONE_BYTE_STRING_MAP } else { R_CONS_TWO_BYTE_STRING_MAP }))
+    s.set_u32(NAME_RAW_HASH_FIELD, EMPTY_HASH_FIELD)
+    s.set_u32(STRING_LENGTH, n.to_u32())
+    store_init(s, CONS_STRING_FIRST, left)
+    store_init(s, CONS_STRING_SECOND, right)
+    s
+}
+
+/// Factory::NewSubString: characters `begin` to `end`.
+pub fn substring(iso: Iso, s0: Val, begin: u64, end: u64) -> Val needs { Rt } {
+    if begin >= end { return iso.root(R_EMPTY_STRING) }
+    if begin == 0 && end == str_len(s0) { return s0 }
+    let s = flatten(iso, s0)
+    let n = end - begin
+    let c = flat_chars(s).sub(begin, n)
+    if n == 1 { return single_character_string(iso, c.at(0)) }
+    if n == 2 {
+        let r = internalize_chars(iso, c)
+        keep_alive(s)
+        return r
+    }
+    if n < SLICED_MIN_LENGTH { return new_string_of_chars(iso, s, c) }
+    let offset = begin
+    if str_rep(s) == SLICED_STRING_TAG {
+        offset += s.f(SLICED_STRING_OFFSET).usmi()
+        s = s.f(SLICED_STRING_PARENT)
+    }
+    s = unwrap_thin(s)
+    let r = allocate_raw(iso, SLICED_STRING_SIZE)
+    store_init(r, 0, iso.root(if str_is_one_byte(s) { R_SLICED_ONE_BYTE_STRING_MAP } else { R_SLICED_TWO_BYTE_STRING_MAP }))
+    r.set_u32(NAME_RAW_HASH_FIELD, EMPTY_HASH_FIELD)
+    r.set_u32(STRING_LENGTH, n.to_u32())
+    store_init(r, SLICED_STRING_PARENT, s)
+    store_init(r, SLICED_STRING_OFFSET, smi_u(offset))
+    r
+}
+
+/// Factory::NewExternalStringFromOneByte and TwoByte: characters at `data` that outlive the isolate.
+pub fn new_external_string(iso: Iso, data: u64, len: u64, one_byte: bool) -> Val needs { Rt } {
+    if len == 0 { return iso.root(R_EMPTY_STRING) }
+    let s = allocate_raw(iso, EXTERNAL_STRING_SIZE)
+    store_init(s, 0, iso.root(if one_byte { R_EXTERNAL_ONE_BYTE_STRING_MAP } else { R_EXTERNAL_TWO_BYTE_STRING_MAP }))
+    s.set_u32(NAME_RAW_HASH_FIELD, EMPTY_HASH_FIELD)
+    s.set_u32(STRING_LENGTH, len.to_u32())
+    s.set_u64(EXTERNAL_STRING_RESOURCE, 0)
+    s.set_u64(EXTERNAL_STRING_RESOURCE_DATA, data)
+    s
+}
+
+// ---- flat content
+
+/// String::IsFlat
+pub fn is_flat(s: Val) -> bool needs { std.Unsafe } { str_rep(s) != CONS_STRING_TAG || str_len(s.f(CONS_STRING_SECOND)) == 0 }
+
+/// String::GetFlatContent, for a string that is flat.
+pub fn flat_chars(s0: Val) -> Chars needs { Rt } {
+    let s = s0
+    let n = str_len(s)
+    let offset: u64 = 0
+    loop {
+        match str_rep(s) {
+            SEQ_STRING_TAG => { return Chars { addr: seq_string_data(s), len: str_len(s), one_byte: str_is_one_byte(s) }.sub(offset, n) }
+            EXTERNAL_STRING_TAG => {
+                return Chars { addr: s.u64_at(EXTERNAL_STRING_RESOURCE_DATA), len: str_len(s), one_byte: str_is_one_byte(s) }.sub(offset, n)
+            }
+            CONS_STRING_TAG => {
+                check(str_len(s.f(CONS_STRING_SECOND)) == 0, "flat_chars of a cons string")
+                s = s.f(CONS_STRING_FIRST)
+            }
+            SLICED_STRING_TAG => {
+                offset += s.f(SLICED_STRING_OFFSET).usmi()
+                s = s.f(SLICED_STRING_PARENT)
+            }
+            _ => s = s.f(THIN_STRING_ACTUAL),
+        }
+    }
+}
+
+/// String::Get
+pub fn char_at(s0: Val, i0: u64) -> u16 needs { std.Unsafe } {
+    let s = s0
+    let i = i0
+    loop {
+        match str_rep(s) {
+            SEQ_STRING_TAG => { return Chars { addr: seq_string_data(s), len: 0, one_byte: str_is_one_byte(s) }.at(i) }
+            EXTERNAL_STRING_TAG => {
+                return Chars { addr: s.u64_at(EXTERNAL_STRING_RESOURCE_DATA), len: 0, one_byte: str_is_one_byte(s) }.at(i)
+            }
+            CONS_STRING_TAG => {
+                let first = s.f(CONS_STRING_FIRST)
+                let n = str_len(first)
+                if i < n { s = first } else {
+                    i -= n
+                    s = s.f(CONS_STRING_SECOND)
+                }
+            }
+            SLICED_STRING_TAG => {
+                i += s.f(SLICED_STRING_OFFSET).usmi()
+                s = s.f(SLICED_STRING_PARENT)
+            }
+            _ => s = s.f(THIN_STRING_ACTUAL),
+        }
+    }
+}
+
+/// String::WriteToFlat: recursion on the shorter side of a cons string only.
+@overflow(wrap)
+pub fn write_to_flat(s0: Val, sink0: u64, one_byte: bool, start0: u64, length0: u64) needs { Rt } {
+    let s = s0
+    let sink = sink0
+    let start = start0
+    let length = length0
+    let width: u64 = if one_byte { 1 } else { 2 }
+    while length != 0 {
+        match str_rep(s) {
+            SEQ_STRING_TAG | EXTERNAL_STRING_TAG => {
+                copy_chars(sink, one_byte, flat_chars(s).sub(start, length))
+                return
+            }
+            CONS_STRING_TAG => {
+                let first = s.f(CONS_STRING_FIRST)
+                let second = s.f(CONS_STRING_SECOND)
+                let boundary = str_len(first)
+                if start >= boundary {
+                    start -= boundary
+                    s = second
+                    continue
+                }
+                let first_length = boundary - start
+                if length <= first_length {
+                    s = first
+                    continue
+                }
+                let second_length = length - first_length
+                if second_length >= first_length {
+                    // The first part is not longer: recurse on it.
+                    write_to_flat(first, sink, one_byte, start, first_length)
+                    if start == 0 && second == first {
+                        copy_chars(sink + boundary * width, one_byte, Chars { addr: sink, len: second_length, one_byte: one_byte })
+                        return
+                    }
+                    sink += first_length * width
+                    start = 0
+                    length = second_length
+                    s = second
+                } else {
+                    write_to_flat(second, sink + first_length * width, one_byte, 0, second_length)
+                    length = first_length
+                    s = first
+                }
+            }
+            SLICED_STRING_TAG => {
+                start += s.f(SLICED_STRING_OFFSET).usmi()
+                s = s.f(SLICED_STRING_PARENT)
+            }
+            _ => s = s.f(THIN_STRING_ACTUAL),
+        }
+    }
+}
+
+/// String::Flatten
+@inline(always)
+pub fn flatten(iso: Iso, s: Val) -> Val needs { Rt } {
+    if str_rep(s) == SEQ_STRING_TAG { s } else { flatten_indirect(iso, s) }
+}
+fn flatten_indirect(iso: Iso, s: Val) -> Val needs { Rt } {
+    match str_rep(s) {
+        CONS_STRING_TAG => {
+            let first = s.f(CONS_STRING_FIRST)
+            let second = s.f(CONS_STRING_SECOND)
+            if str_len(second) != 0 { return slow_flatten(iso, s) }
+            unwrap_thin(first)
+        }
+        THIN_STRING_TAG => s.f(THIN_STRING_ACTUAL),
+        _ => s,
+    }
+}
+/// String::SlowFlatten
+fn slow_flatten(iso: Iso, cons: Val) -> Val needs { Rt } {
+    let empty = iso.root(R_EMPTY_STRING)
+    if str_len(cons.f(CONS_STRING_FIRST)) == 0 && str_rep(cons.f(CONS_STRING_SECOND)) == SEQ_STRING_TAG {
+        let second = cons.f(CONS_STRING_SECOND)
+        store_field(iso, cons, CONS_STRING_FIRST, second)
+        store_init(cons, CONS_STRING_SECOND, empty)
+        return second
+    }
+    let n = str_len(cons)
+    let one_byte = str_is_one_byte(cons)
+    let flat = if one_byte { new_raw_one_byte_string(iso, n) } else { new_raw_two_byte_string(iso, n) }
+    write_to_flat(cons, seq_string_data(flat), one_byte, 0, n)
+    store_field(iso, cons, CONS_STRING_FIRST, flat)
+    store_init(cons, CONS_STRING_SECOND, empty)
+    flat
+}
+
+/// The string as Blood text; lone surrogates become U+FFFD. For messages and tests.
+pub fn string_text(iso: Iso, s: Val) -> str needs { Rt } {
+    let f = flatten(iso, s)
+    let c = flat_chars(f)
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < c.len {
+        let u = c.at(i).to_u32()
+        i += 1
+        if u >= 0xd800 && u < 0xdc00 && i < c.len && c.at(i) & 0xfc00 == 0xdc00 {
+            u = 0x1_0000 + ((u & 0x3ff) << 10) + (c.at(i).to_u32() & 0x3ff)
+            i += 1
+        } else if u & 0xf800 == 0xd800 {
+            u = 0xfffd
+        }
+        push_utf8(mut b, u)
+    }
+    keep_alive(f)
+    std.text.from_utf8_lossy(b)
+}
+fn push_utf8(mut b: std.bytes.Bytes, u: u32) {
+    if u < 0x80 { b.push_byte(u.to_u8()) } else if u < 0x800 {
+        b.push_byte((0xc0 | (u >> 6)).to_u8())
+        b.push_byte((0x80 | (u & 0x3f)).to_u8())
+    } else if u < 0x1_0000 {
+        b.push_byte((0xe0 | (u >> 12)).to_u8())
+        b.push_byte((0x80 | ((u >> 6) & 0x3f)).to_u8())
+        b.push_byte((0x80 | (u & 0x3f)).to_u8())
+    } else {
+        b.push_byte((0xf0 | (u >> 18)).to_u8())
+        b.push_byte((0x80 | ((u >> 12) & 0x3f)).to_u8())
+        b.push_byte((0x80 | ((u >> 6) & 0x3f)).to_u8())
+        b.push_byte((0x80 | (u & 0x3f)).to_u8())
+    }
+}
+
+// ---- hashing
+
+@inline(always)
+fn rapid_mix(a: u64, b: u64) -> u64 {
+    let w = a.mul_wide(b)
+    w.lo ^ w.hi
+}
+
+/// rapidhash (src/third_party/rapidhash) of bytes in memory; the package's own version takes views.
+@overflow(wrap)
+fn rapidhash_memory(iso: Iso, addr: u64, len: u64) -> u64 needs { std.Unsafe } {
+    let s0 = iso.g(ISO_HASH_SECRET)
+    let s1 = iso.g(ISO_HASH_SECRET + 8)
+    let s2 = iso.g(ISO_HASH_SECRET + 16)
+    let seed = iso.g(ISO_HASH_SEED)
+    seed = seed ^ rapid_mix(seed ^ s0, s1) ^ len
+    let a: u64 = 0
+    let b: u64 = 0
+    if len <= 16 {
+        if len >= 4 {
+            let last = addr + len - 4
+            a = (ld32(addr).to_u64() << 32) | ld32(last).to_u64()
+            let delta: u64 = if len >= 8 { 4 } else { 0 }
+            b = (ld32(addr + delta).to_u64() << 32) | ld32(last - delta).to_u64()
+        } else if len > 0 {
+            a = (ld8(addr).to_u64() << 56) | (ld8(addr + (len >> 1)).to_u64() << 32) | ld8(addr + len - 1).to_u64()
+        }
+    } else {
+        let p = addr
+        let i = len
+        if i > 48 {
+            let see1 = seed
+            let see2 = seed
+            while i >= 48 {
+                seed = rapid_mix(ld(p) ^ s0, ld(p + 8) ^ seed)
+                see1 = rapid_mix(ld(p + 16) ^ s1, ld(p + 24) ^ see1)
+                see2 = rapid_mix(ld(p + 32) ^ s2, ld(p + 40) ^ see2)
+                p += 48
+                i -= 48
+            }
+            seed = seed ^ see1 ^ see2
+        }
+        if i > 16 {
+            seed = rapid_mix(ld(p) ^ s2, ld(p + 8) ^ seed ^ s1)
+            if i > 32 { seed = rapid_mix(ld(p + 16) ^ s2, ld(p + 24) ^ seed) }
+        }
+        a = ld(addr + len - 16)
+        b = ld(addr + len - 8)
+    }
+    let w = (a ^ s1).mul_wide(b ^ seed)
+    rapid_mix(w.lo ^ s0 ^ len, w.hi ^ s1)
+}
+
+/// The value of a canonical decimal integer up to 2^53 - 1, or NOT_FOUND.
+@overflow(wrap)
+pub fn parse_integer_index(c: Chars) -> u64 needs { std.Unsafe } {
+    if c.len == 0 || c.len > 16 { return NOT_FOUND }
+    let index: u64 = 0
+    for i in 0..c.len {
+        let d = c.at(i).to_u64() - 48
+        if d > 9 || (d == 0 && i == 0 && c.len > 1) { return NOT_FOUND }
+        index = index * 10 + d
+    }
+    if index <= 9007199254740991 { index } else { NOT_FOUND }
+}
+
+/// StringHasher::HashSequentialString: the raw hash field.
+@overflow(wrap)
+pub fn hash_chars(iso: Iso, c: Chars) -> u32 needs { Rt } {
+    if c.len > MAX_HASH_CALC_LENGTH { return (c.len.to_u32() << 2) | 2 }
+    // Only digits can start an index.
+    let first = if c.len == 0 { 0u16 } else { c.at(0) }
+    let index = if first >= 48 && first <= 57 { parse_integer_index(c) } else { NOT_FOUND }
+    if index <= MAX_ARRAY_INDEX { return ((index.to_u32() & 0xff_ffff) << 2) | (c.len.to_u32() << 26) }
+    let h: u32 = 0
+    if c.one_byte {
+        h = rapidhash_memory(iso, c.addr, c.len).to_u32() & HASH_BITS_MAX
+    } else if c.only_8_bit() {
+        // Two-byte strings hash like the one-byte string with the same characters.
+        let narrow = page_or_stack_copy(c)
+        h = rapidhash_memory(iso, narrow, c.len).to_u32() & HASH_BITS_MAX
+        Sys.free(narrow)
+    } else {
+        h = rapidhash_memory(iso, c.addr, c.len * 2).to_u32() & HASH_BITS_MAX
+    }
+    if h == 0 { h = 27 }
+    if index == NOT_FOUND { return (h << 2) | 2 }
+    let f = h << 2
+    if f & CACHED_INDEX_MASK == 0 { f | (8 << 26) } else { f }
+}
+/// Name::kMaxArrayIndex
+pub const MAX_ARRAY_INDEX: u64 = 0xffff_fffe
+/// Name::kDoesNotContainCachedArrayIndexMask
+const CACHED_INDEX_MASK: u32 = 0xe000_0003
+
+fn page_or_stack_copy(c: Chars) -> u64 needs { Rt } {
+    let p = Sys.calloc(1, c.len + 1)
+    check(p != 0, "out of memory")
+    copy_chars(p, true, c)
+    p
+}
+
+/// String::ComputeAndSetRawHash
+@cold
+pub fn compute_and_set_raw_hash(iso: Iso, s: Val) -> u32 needs { Rt } {
+    let h: u32 = 0
+    if str_rep(s) == THIN_STRING_TAG {
+        h = name_raw_hash(iso, s.f(THIN_STRING_ACTUAL))
+    } else if is_flat(s) {
+        h = hash_chars(iso, flat_chars(s))
+    } else {
+        // IteratingStringHasher in V8 hashes a flat copy as well.
+        let n = str_len(s)
+        if n > MAX_HASH_CALC_LENGTH { h = (n.to_u32() << 2) | 2 } else {
+            let one = str_is_one_byte(s)
+            let p = Sys.calloc(1, n * 2)
+            check(p != 0, "out of memory")
+            write_to_flat(s, p, one, 0, n)
+            h = hash_chars(iso, Chars { addr: p, len: n, one_byte: one })
+            Sys.free(p)
+        }
+    }
+    s.set_u32(NAME_RAW_HASH_FIELD, h)
+    h
+}
+
+/// String::AsArrayIndex: at most 2^32 - 2, or NOT_FOUND.
+pub fn string_as_array_index(iso: Iso, s: Val) -> u64 needs { Rt } {
+    let i = string_as_integer_index(iso, s)
+    if i <= MAX_ARRAY_INDEX { i } else { NOT_FOUND }
+}
+/// String::AsIntegerIndex: at most 2^53 - 1, or NOT_FOUND.
+@inline(always)
+pub fn string_as_integer_index(iso: Iso, s: Val) -> u64 needs { Rt } {
+    let h = name_raw_hash(iso, s)
+    if h & 3 != 0 { return NOT_FOUND }
+    if h & CACHED_INDEX_MASK == 0 { return ((h >> 2) & 0xff_ffff).to_u64() }
+    string_as_integer_index_slow(iso, s)
+}
+@cold
+fn string_as_integer_index_slow(iso: Iso, s: Val) -> u64 needs { Rt } {
+    let f = flatten(iso, s)
+    let i = parse_integer_index(flat_chars(f))
+    keep_alive(f)
+    i
+}
+
+// ---- equality
+
+/// String::Equals
+pub fn string_equals(iso: Iso, a0: Val, b0: Val) -> bool needs { Rt } {
+    if a0 == b0 { return true }
+    let a = unwrap_thin(a0)
+    let b = unwrap_thin(b0)
+    if a == b { return true }
+    if is_internalized(a) && is_internalized(b) { return false }
+    let n = str_len(a)
+    if n != str_len(b) { return false }
+    if n == 0 { return true }
+    if name_has_hash(a) && name_has_hash(b) && a.u32_at(NAME_RAW_HASH_FIELD) != b.u32_at(NAME_RAW_HASH_FIELD) { return false }
+    if char_at(a, 0) != char_at(b, 0) { return false }
+    let fa = flatten(iso, a)
+    let fb = flatten(iso, b)
+    let r = chars_equal(flat_chars(fa), flat_chars(fb))
+    keep_alive(fa)
+    keep_alive(fb)
+    r
+}
+
+/// String::Equals without allocation, for flat strings and cons strings (StringComparator).
+pub fn string_equals_no_gc(a0: Val, b0: Val) -> bool needs { Rt } {
+    let a = unwrap_thin(a0)
+    let b = unwrap_thin(b0)
+    if a == b { return true }
+    if (is_internalized(a) && is_internalized(b)) || str_len(a) != str_len(b) { return false }
+    if is_flat(a) && is_flat(b) { return chars_equal(flat_chars(a), flat_chars(b)) }
+    for i in 0..str_len(a) { if char_at(a, i) != char_at(b, i) { return false } }
+    true
+}
+
+/// Whether the string is these ASCII characters (String::IsEqualTo).
+pub fn string_is(s: Val, text: str) -> bool needs { std.Unsafe } {
+    let b = std.bytes.of_str(text)
+    if str_len(s) != b.len() { return false }
+    for i in 0..b.len() { if char_at(s, i) != b[i].to_u16() { return false } }
+    true
+}

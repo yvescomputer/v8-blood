@@ -1,0 +1,290 @@
+/// Dictionaries: NameDictionary (named properties of slow objects), GlobalDictionary, NumberDictionary (slow elements) and the
+/// simple ones without property details.
+/// Port of V8 src/objects/dictionary.h, src/objects/dictionary-inl.h and the Dictionary templates of src/objects/objects.cc
+namespace v8
+
+/// PropertyDetails::kInitialIndex, and the largest enumeration index.
+const INITIAL_ENUMERATION_INDEX: u64 = 1
+const MAX_ENUMERATION_INDEX: u64 = 0x7f_ffff
+
+// NameDictionary and GlobalDictionary prefix
+const DICT_NEXT_ENUMERATION_INDEX: u64 = 3
+const DICT_OBJECT_HASH: u64 = 4
+const DICT_FLAGS: u64 = 5
+
+/// NameDictionary::New
+pub fn new_name_dictionary(iso: Iso, at_least: u64) -> Val needs { Rt } { new_name_dictionary_of_capacity(iso, compute_hash_capacity(at_least)) }
+pub fn new_name_dictionary_of_capacity(iso: Iso, capacity: u64) -> Val needs { Rt } {
+    let d = new_hash_table_of_capacity(iso, R_NAME_DICTIONARY_MAP, SHAPE_NAME_DICTIONARY, capacity)
+    fa_init(d, DICT_NEXT_ENUMERATION_INDEX, smi_u(INITIAL_ENUMERATION_INDEX))
+    fa_init(d, DICT_OBJECT_HASH, smi_u(NO_HASH_SENTINEL))
+    fa_init(d, DICT_FLAGS, SMI_ZERO)
+    d
+}
+/// GlobalDictionary::New
+pub fn new_global_dictionary(iso: Iso, at_least: u64) -> Val needs { Rt } {
+    let d = new_hash_table(iso, R_GLOBAL_DICTIONARY_MAP, SHAPE_GLOBAL_DICTIONARY, at_least)
+    fa_init(d, DICT_NEXT_ENUMERATION_INDEX, smi_u(INITIAL_ENUMERATION_INDEX))
+    fa_init(d, DICT_OBJECT_HASH, smi_u(NO_HASH_SENTINEL))
+    d
+}
+
+/// BaseNameDictionary::Hash and SetHash: the identity hash of the object the dictionary belongs to.
+pub fn dict_hash(d: Val) -> u64 needs { std.Unsafe } { fa_get(d, DICT_OBJECT_HASH).usmi() }
+pub fn dict_set_hash(d: Val, h: u64) needs { std.Unsafe } { fa_init(d, DICT_OBJECT_HASH, smi_u(h)) }
+pub fn nd_may_have_interesting(d: Val) -> bool needs { std.Unsafe } { fa_get(d, DICT_FLAGS).usmi() & 1 == 1 }
+pub fn nd_set_may_have_interesting(d: Val, on: bool) needs { std.Unsafe } { fa_init(d, DICT_FLAGS, smi_u(if on { 1 } else { 0 })) }
+
+// ---- NameDictionary
+
+@inline(always)
+pub fn nd_find(iso: Iso, d: Val, name: Val) -> u64 needs { Rt } { ht_find_identical(iso, d, SHAPE_NAME_DICTIONARY, name, name_hash(iso, name)) }
+@inline(always)
+pub fn nd_key(d: Val, e: u64) -> Val needs { std.Unsafe } { fa_get(d, ht_index(SHAPE_NAME_DICTIONARY, e)) }
+@inline(always)
+pub fn nd_value(d: Val, e: u64) -> Val needs { std.Unsafe } { fa_get(d, ht_index(SHAPE_NAME_DICTIONARY, e) + 1) }
+@inline(always)
+pub fn nd_details(d: Val, e: u64) -> Details needs { std.Unsafe } { details_of(fa_get(d, ht_index(SHAPE_NAME_DICTIONARY, e) + 2)) }
+pub fn nd_set_value(iso: Iso, d: Val, e: u64, v: Val) needs { Rt } { fa_set(iso, d, ht_index(SHAPE_NAME_DICTIONARY, e) + 1, v) }
+pub fn nd_set_details(d: Val, e: u64, x: Details) needs { std.Unsafe } { fa_init(d, ht_index(SHAPE_NAME_DICTIONARY, e) + 2, x.to_smi()) }
+
+/// BaseNameDictionary::NextEnumerationIndex: renumbers the entries when the indices are used up.
+fn dict_next_index(iso: Iso, d: Val, global: bool) -> u64 needs { Rt } {
+    let i = fa_get(d, DICT_NEXT_ENUMERATION_INDEX).usmi()
+    if i <= MAX_ENUMERATION_INDEX { return i }
+    let order = iteration_order(iso, d, global)
+    let n = order.len()
+    for j in 0..n {
+        let x = (INITIAL_ENUMERATION_INDEX + j).to_u32()
+        if global { gd_set_details(d, order[j], gd_details(d, order[j]).with_index(x)) } else { nd_set_details(d, order[j], nd_details(d, order[j]).with_index(x)) }
+    }
+    INITIAL_ENUMERATION_INDEX + n
+}
+
+/// BaseNameDictionary::IterationIndices: the entries in the order in which they were added.
+pub fn iteration_order(iso: Iso, d: Val, global: bool) -> Vec<u64> needs { Rt } {
+    let keyed: Vec<u64> = Vec.with_capacity(ht_nof(d))
+    for e in 0..hash_table_capacity(d) {
+        let k = ht_key(d, if global { SHAPE_GLOBAL_DICTIONARY } else { SHAPE_NAME_DICTIONARY }, e)
+        if !ht_is_key(iso, k) { continue }
+        let i = if global { gd_details(d, e) } else { nd_details(d, e) }.dictionary_index()
+        keyed.push((i.to_u64() << 32) | e)
+    }
+    keyed.sort()
+    for k in mut keyed { k = k & 0xffff_ffff }
+    keyed
+}
+
+/// NameDictionary::Add: `name` is not in the dictionary. Returns the dictionary to go on with.
+pub fn nd_add(iso: Iso, d0: Val, name: Val, value: Val, details: Details) -> Val needs { Rt } {
+    let index = dict_next_index(iso, d0, false)
+    if index > MAX_ENUMERATION_INDEX { return fatal<Val>("Too many properties to enumerate") }
+    let d = ht_ensure_capacity(iso, d0, SHAPE_NAME_DICTIONARY, 1)
+    let i = ht_index(SHAPE_NAME_DICTIONARY, ht_find_insertion_entry(iso, d, SHAPE_NAME_DICTIONARY, name_hash(iso, name)))
+    fa_set(iso, d, i, name)
+    fa_set(iso, d, i + 1, value)
+    fa_init(d, i + 2, details.with_index(index.to_u32()).to_smi())
+    ht_set_nof(d, ht_nof(d) + 1)
+    fa_init(d, DICT_NEXT_ENUMERATION_INDEX, smi_u(index + 1))
+    d
+}
+
+/// Dictionary::DeleteEntry
+pub fn nd_delete(iso: Iso, d: Val, e: u64) -> Val needs { Rt } {
+    let i = ht_index(SHAPE_NAME_DICTIONARY, e)
+    fa_init(d, i, iso.the_hole())
+    fa_init(d, i + 1, iso.the_hole())
+    fa_init(d, i + 2, SMI_ZERO)
+    hash_table_element_removed(d)
+    ht_shrink(iso, d, SHAPE_NAME_DICTIONARY)
+}
+
+// ---- GlobalDictionary: the entries are property cells
+
+@overflow(wrap)
+pub fn gd_find(iso: Iso, d: Val, name: Val) -> u64 needs { Rt } {
+    let cap = hash_table_capacity(d)
+    let e = name_hash(iso, name) & (cap - 1)
+    let count: u64 = 1
+    while true {
+        let c = gd_cell(d, e)
+        if c == iso.undefined() { return NOT_FOUND }
+        if c != iso.the_hole() && c.f(PROPERTY_CELL_NAME) == name { return e }
+        e = (e + count) & (cap - 1)
+        count += 1
+    }
+    NOT_FOUND
+}
+@inline(always)
+pub fn gd_cell(d: Val, e: u64) -> Val needs { std.Unsafe } { fa_get(d, ht_index(SHAPE_GLOBAL_DICTIONARY, e)) }
+/// Puts another cell into an entry that has the same name.
+pub fn gd_set_cell(iso: Iso, d: Val, e: u64, c: Val) needs { Rt } { fa_set(iso, d, ht_index(SHAPE_GLOBAL_DICTIONARY, e), c) }
+pub fn gd_details(d: Val, e: u64) -> Details needs { std.Unsafe } { details_of(gd_cell(d, e).f(PROPERTY_CELL_PROPERTY_DETAILS)) }
+fn gd_set_details(d: Val, e: u64, x: Details) needs { std.Unsafe } { store_init(gd_cell(d, e), PROPERTY_CELL_PROPERTY_DETAILS, x.to_smi()) }
+
+/// GlobalDictionary::Add. `cell` holds the name, value and details.
+pub fn gd_add(iso: Iso, d0: Val, name: Val, cell: Val) -> Val needs { Rt } {
+    let index = dict_next_index(iso, d0, true)
+    if index > MAX_ENUMERATION_INDEX { return fatal<Val>("Too many properties to enumerate") }
+    let d = ht_ensure_capacity(iso, d0, SHAPE_GLOBAL_DICTIONARY, 1)
+    let e = ht_find_insertion_entry(iso, d, SHAPE_GLOBAL_DICTIONARY, name_hash(iso, name))
+    fa_set(iso, d, ht_index(SHAPE_GLOBAL_DICTIONARY, e), cell)
+    gd_set_details(d, e, gd_details(d, e).with_index(index.to_u32()))
+    ht_set_nof(d, ht_nof(d) + 1)
+    fa_init(d, DICT_NEXT_ENUMERATION_INDEX, smi_u(index + 1))
+    d
+}
+/// The caller has invalidated the cell.
+pub fn gd_delete(iso: Iso, d: Val, e: u64) -> Val needs { Rt } {
+    fa_init(d, ht_index(SHAPE_GLOBAL_DICTIONARY, e), iso.the_hole())
+    hash_table_element_removed(d)
+    ht_shrink(iso, d, SHAPE_GLOBAL_DICTIONARY)
+}
+
+// ---- NumberDictionary: array indices to values. The prefix is the largest key and a flag.
+
+const NUMBER_DICT_MAX_KEY: u64 = 3
+/// NumberDictionary::kRequiresSlowElementsLimit
+pub const REQUIRES_SLOW_ELEMENTS_LIMIT: u64 = 0x1fff_ffff
+
+/// ComputeSeededHash
+pub fn number_key_hash(iso: Iso, key: u32) -> u64 needs { std.Unsafe } { smi_hash64(key.to_u64() ^ iso.g(ISO_HASH_SEED)) }
+
+pub fn new_number_dictionary(iso: Iso, at_least: u64) -> Val needs { Rt } {
+    let d = new_hash_table(iso, R_NUMBER_DICTIONARY_MAP, SHAPE_NUMBER_DICTIONARY, at_least)
+    fa_init(d, NUMBER_DICT_MAX_KEY, SMI_ZERO)
+    d
+}
+/// NumberDictionaryBaseShape::IsMatch, with the_hole and undefined already excluded.
+@inline(always)
+fn number_key_is(k: Val, key: u32) -> bool needs { std.Unsafe } {
+    if k.is_smi() { k == smi_u(key.to_u64()) } else { k.f64_at(HEAP_NUMBER_VALUE) == key.to_f64() }
+}
+@overflow(wrap)
+fn number_table_find(iso: Iso, d: Val, s: HashShape, key: u32) -> u64 needs { std.Unsafe } {
+    let cap = hash_table_capacity(d)
+    let e = number_key_hash(iso, key) & (cap - 1)
+    let count: u64 = 1
+    while true {
+        let k = ht_key(d, s, e)
+        if k == iso.undefined() { return NOT_FOUND }
+        if k != iso.the_hole() && number_key_is(k, key) { return e }
+        e = (e + count) & (cap - 1)
+        count += 1
+    }
+    NOT_FOUND
+}
+pub fn num_find(iso: Iso, d: Val, key: u32) -> u64 needs { std.Unsafe } { number_table_find(iso, d, SHAPE_NUMBER_DICTIONARY, key) }
+@inline(always)
+pub fn num_key(d: Val, e: u64) -> Val needs { std.Unsafe } { fa_get(d, ht_index(SHAPE_NUMBER_DICTIONARY, e)) }
+@inline(always)
+pub fn num_value(d: Val, e: u64) -> Val needs { std.Unsafe } { fa_get(d, ht_index(SHAPE_NUMBER_DICTIONARY, e) + 1) }
+@inline(always)
+pub fn num_details(d: Val, e: u64) -> Details needs { std.Unsafe } { details_of(fa_get(d, ht_index(SHAPE_NUMBER_DICTIONARY, e) + 2)) }
+pub fn num_set_value(iso: Iso, d: Val, e: u64, v: Val) needs { Rt } { fa_set(iso, d, ht_index(SHAPE_NUMBER_DICTIONARY, e) + 1, v) }
+pub fn num_set_details(d: Val, e: u64, x: Details) needs { std.Unsafe } { fa_init(d, ht_index(SHAPE_NUMBER_DICTIONARY, e) + 2, x.to_smi()) }
+
+/// NumberDictionary::Add: `key` is not in the dictionary.
+pub fn num_add(iso: Iso, d0: Val, key: u32, value: Val, details: Details) -> Val needs { Rt } {
+    let d = ht_ensure_capacity(iso, d0, SHAPE_NUMBER_DICTIONARY, 1)
+    let k = number_from_u32(iso, key)
+    let i = ht_index(SHAPE_NUMBER_DICTIONARY, ht_find_insertion_entry(iso, d, SHAPE_NUMBER_DICTIONARY, number_key_hash(iso, key)))
+    fa_set(iso, d, i, k)
+    fa_set(iso, d, i + 1, value)
+    fa_init(d, i + 2, details.to_smi())
+    ht_set_nof(d, ht_nof(d) + 1)
+    d
+}
+/// NumberDictionary::Set. `holder` is the object whose elements these are, or undefined.
+pub fn num_set(iso: Iso, d0: Val, key: u32, value: Val, holder: Val, details: Details) -> Val needs { Rt } {
+    let e = num_find(iso, d0, key)
+    let d = d0
+    if e == NOT_FOUND {
+        d = num_add(iso, d0, key, value, details)
+    } else {
+        num_set_value(iso, d, e, value)
+        num_set_details(d, e, details)
+    }
+    num_update_max_key(iso, d, key, holder)
+    d
+}
+/// Takes an entry out without giving the table a new size.
+pub fn num_clear_entry(iso: Iso, d: Val, e: u64) needs { std.Unsafe } {
+    let i = ht_index(SHAPE_NUMBER_DICTIONARY, e)
+    fa_init(d, i, iso.the_hole())
+    fa_init(d, i + 1, iso.the_hole())
+    fa_init(d, i + 2, SMI_ZERO)
+    hash_table_element_removed(d)
+}
+pub fn num_delete(iso: Iso, d: Val, e: u64) -> Val needs { Rt } {
+    num_clear_entry(iso, d, e)
+    ht_shrink(iso, d, SHAPE_NUMBER_DICTIONARY)
+}
+/// NumberDictionary::requires_slow_elements
+pub fn num_requires_slow(d: Val) -> bool needs { std.Unsafe } { fa_get(d, NUMBER_DICT_MAX_KEY).usmi() & 1 == 1 }
+/// NumberDictionary::max_number_key
+pub fn num_max_key(d: Val) -> u64 needs { std.Unsafe } { fa_get(d, NUMBER_DICT_MAX_KEY).usmi() >> 1 }
+pub fn num_set_requires_slow(d: Val) needs { std.Unsafe } { fa_init(d, NUMBER_DICT_MAX_KEY, smi_u(1)) }
+/// NumberDictionary::UpdateMaxNumberKey
+pub fn num_update_max_key(iso: Iso, d: Val, key: u32, holder: Val) needs { Rt } {
+    // Once slow elements are required, nothing else is remembered.
+    if num_requires_slow(d) { return }
+    if key.to_u64() > REQUIRES_SLOW_ELEMENTS_LIMIT {
+        if is_js_object(holder) { require_slow_elements(iso, holder, d) }
+        num_set_requires_slow(d)
+        return
+    }
+    if key.to_u64() > num_max_key(d) || fa_get(d, NUMBER_DICT_MAX_KEY) == SMI_ZERO { fa_init(d, NUMBER_DICT_MAX_KEY, smi_u(key.to_u64() << 1)) }
+}
+/// Dictionary::NumberOfEnumerableProperties
+pub fn num_enumerable_count(iso: Iso, d: Val) -> u64 needs { Rt } {
+    let n: u64 = 0
+    for e in 0..hash_table_capacity(d) { if ht_is_key(iso, num_key(d, e)) && !num_details(d, e).is_dont_enum() { n += 1 } }
+    n
+}
+
+// ---- SimpleNumberDictionary and SimpleNameDictionary: no details
+
+pub fn new_simple_number_dictionary(iso: Iso, at_least: u64) -> Val needs { Rt } {
+    new_hash_table(iso, R_SIMPLE_NUMBER_DICTIONARY_MAP, SHAPE_PAIRS, at_least)
+}
+pub fn new_simple_name_dictionary(iso: Iso, at_least: u64) -> Val needs { Rt } { new_hash_table(iso, R_SIMPLE_NAME_DICTIONARY_MAP, SHAPE_PAIRS, at_least) }
+/// SimpleNumberDictionary::FindEntry, then ValueAt; the hole if there is none.
+pub fn simple_number_lookup(iso: Iso, d: Val, key: u32) -> Val needs { std.Unsafe } {
+    let e = number_table_find(iso, d, SHAPE_PAIRS, key)
+    if e == NOT_FOUND { iso.the_hole() } else { fa_get(d, ht_index(SHAPE_PAIRS, e) + 1) }
+}
+fn simple_number_find(iso: Iso, d: Val, key: u32) -> u64 needs { std.Unsafe } { number_table_find(iso, d, SHAPE_PAIRS, key) }
+fn simple_number_value(d: Val, e: u64) -> Val needs { std.Unsafe } { fa_get(d, ht_index(SHAPE_PAIRS, e) + 1) }
+/// Stores a value into entry `e`, or removes the entry if the value is undefined. Never allocates.
+fn simple_number_set_or_clear(iso: Iso, d: Val, e: u64, value: Val) needs { Rt } {
+    let i = ht_index(SHAPE_PAIRS, e)
+    if value == iso.undefined() {
+        fa_init(d, i, iso.the_hole())
+        fa_init(d, i + 1, iso.the_hole())
+        hash_table_element_removed(d)
+    } else {
+        fa_set(iso, d, i + 1, value)
+    }
+}
+/// SimpleNumberDictionary::Shrink
+fn simple_number_shrink(iso: Iso, d: Val) -> Val needs { Rt } { ht_shrink(iso, d, SHAPE_PAIRS) }
+/// SimpleNumberDictionary::Set
+pub fn simple_number_set(iso: Iso, d: Val, key: u32, value: Val) -> Val needs { Rt } {
+    let e = number_table_find(iso, d, SHAPE_PAIRS, key)
+    if e != NOT_FOUND {
+        fa_set(iso, d, ht_index(SHAPE_PAIRS, e) + 1, value)
+        return d
+    }
+    pairs_add(iso, d, number_from_u32(iso, key), number_key_hash(iso, key), value)
+}
+pub fn simple_name_lookup(iso: Iso, d: Val, name: Val) -> Val needs { Rt } { registered_symbol_lookup(iso, d, name) }
+/// SimpleNameDictionary::Set
+pub fn simple_name_set(iso: Iso, d: Val, name: Val, value: Val) -> Val needs { Rt } {
+    let e = ht_find_identical(iso, d, SHAPE_PAIRS, name, name_hash(iso, name))
+    if e != NOT_FOUND {
+        fa_set(iso, d, ht_index(SHAPE_PAIRS, e) + 1, value)
+        return d
+    }
+    pairs_add(iso, d, name, name_hash(iso, name), value)
+}

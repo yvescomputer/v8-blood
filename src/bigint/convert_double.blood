@@ -1,0 +1,72 @@
+/// Port of V8 src/objects/bigint.cc (NewFromDouble, ToDouble, DecideRounding, CompareToDouble), on slices
+namespace v8.bigint
+
+/// The magnitude of the finite integer `value`, normalized.
+pub fn from_double(value: f64) -> Vec<u64> {
+    assert value.trunc() == value
+    if value == 0.0 { return [] }
+    let bits = value.to_bits()
+    let exponent = ((bits >> 52) & 0x7FF) - 0x3FF
+    assert exponent < 0x400
+    let mantissa = (bits & 0xF_FFFF_FFFF_FFFF) | (1u64 << 52)
+    let r = Vec.filled(exponent / DIGIT_BITS + 1, 0u64)
+    if exponent <= 52 {
+        r[0] = mantissa >> (52 - exponent)
+        return r
+    }
+    let shift = exponent - 52
+    let at = shift / DIGIT_BITS
+    let bit = shift % DIGIT_BITS
+    r[at] = mantissa << bit
+    if at + 1 < r.len() { r[at + 1] = mantissa >> (DIGIT_BITS - bit) }
+    r
+}
+
+/// The nearest double, ties to even, of a normalized `x`.
+pub fn to_double(x: [u64], negative: bool) -> f64 {
+    let n = x.len()
+    if n == 0 { return 0.0 }
+    let infinity = if negative { std.f64.NEG_INFINITY } else { std.f64.INFINITY }
+    let length = bit_length(x)
+    if length > 1024 { return infinity }
+    let exponent = length - 1
+    // The top 64 significant bits; those below only break ties.
+    let zeros = msd(x).leading_zeros()
+    let top = msd(x) << zeros
+    let sticky = false
+    if n > 1 {
+        if zeros != 0 { top = top | (x[n - 2] >> (DIGIT_BITS - zeros)) }
+        sticky = (x[n - 2] << zeros) != 0
+        for i in 0..n - 2 { sticky = sticky || x[i] != 0 }
+    }
+    let mantissa = (top >> 11) & 0xF_FFFF_FFFF_FFFF
+    let dropped = top & 0x7FF
+    if dropped > 0x400 || (dropped == 0x400 && (sticky || (mantissa & 1) == 1)) {
+        mantissa += 1
+        if (mantissa >> 52) != 0 {
+            mantissa = 0
+            exponent += 1
+            if exponent > 1023 { return infinity }
+        }
+    }
+    let sign = if negative { 1u64 << 63 } else { 0u64 }
+    std.f64.from_bits(sign | ((exponent + 0x3FF) << 52) | mantissa)
+}
+
+/// Compares a normalized `x` with `y`: negative, 0 or positive, or `.None` if `y` is NaN.
+pub fn compare_to_double(x: [u64], x_negative: bool, y: f64) -> Option<i32> {
+    if y.is_nan() { return .None }
+    let greater: i32 = if x_negative { -1 } else { 1 }
+    if y == std.f64.INFINITY { return .Some(-1) }
+    if y == std.f64.NEG_INFINITY { return .Some(1) }
+    let y_negative = y < 0.0
+    if x_negative != y_negative { return .Some(greater) }
+    if y == 0.0 { return .Some(if x.len() == 0 { 0 } else { 1 }) }
+    if x.len() == 0 { return .Some(-1) }
+    // Magnitudes: compare the integer parts, then see whether y has a fraction.
+    let ay = y.abs()
+    let integer = ay.trunc()
+    let c = compare_no_normalize(x, from_double(integer))
+    if c == 0 && integer != ay { c = -1 }
+    .Some(c * greater)
+}

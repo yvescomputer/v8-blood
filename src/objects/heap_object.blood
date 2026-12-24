@@ -1,0 +1,247 @@
+/// Heap numbers, big integers as values, cells, SameValue and hashes of any value.
+/// Port of V8 src/objects/heap-number-inl.h, src/objects/cell-inl.h, src/objects/objects-inl.h (GetSimpleHash, SameNumberValue),
+/// src/objects/objects.cc (GetOrCreateHash, SameValue, SameValueZero, StrictEquals), src/base/hashing.h, src/utils/utils.h (SmiHash)
+namespace v8
+
+// ---- numbers
+
+/// Factory::NewHeapNumber
+pub fn new_heap_number(iso: Iso, x: f64) -> Val needs { Rt } {
+    let n = allocate_raw(iso, HEAP_NUMBER_SIZE)
+    store_init(n, 0, iso.root(R_HEAP_NUMBER_MAP))
+    n.set_f64(HEAP_NUMBER_VALUE, x)
+    n
+}
+/// Factory::NewNumber: a Smi if the value is one (and not -0).
+@inline(always)
+pub fn new_number(iso: Iso, x: f64) -> Val needs { Rt } {
+    if v8.numbers.is_smi_double(x) { smi(x.to_i32()) } else { new_heap_number(iso, x) }
+}
+/// Factory::NewNumberFromUint
+@inline(always)
+pub fn number_from_u32(iso: Iso, x: u32) -> Val needs { Rt } {
+    if x <= 0x7fff_ffff { smi_u(x.to_u64()) } else { new_heap_number(iso, x.to_f64()) }
+}
+/// Factory::NewNumberFromSize, for values up to 2^53.
+pub fn number_from_u64(iso: Iso, x: u64) -> Val needs { Rt } { if x <= 0x7fff_ffff { smi_u(x) } else { new_heap_number(iso, x.to_f64()) } }
+
+/// Object::NumberValue
+@inline(always)
+pub fn number_value(v: Val) -> f64 needs { std.Unsafe } { if v.is_smi() { v.smi().to_f64() } else { v.f64_at(HEAP_NUMBER_VALUE) } }
+
+/// Object::ToArrayIndex: the array index a number is, or NOT_FOUND.
+pub fn number_as_array_index(v: Val) -> u64 needs { std.Unsafe } {
+    if v.is_smi() { return if v.smi() >= 0 { v.usmi() } else { NOT_FOUND } }
+    let x = v.f64_at(HEAP_NUMBER_VALUE)
+    if !(x >= 0.0 && x <= 4294967294.0) { return NOT_FOUND }
+    let i = x.to_u64()
+    if i.to_f64() == x { i } else { NOT_FOUND }
+}
+
+// ---- BigInt: sign and length in one word, then 64-bit digits
+
+pub fn bigint_len(b: Val) -> u64 needs { std.Unsafe } { (b.u32_at(BIG_INT_BITFIELD) >> 1).to_u64() }
+pub fn bigint_sign(b: Val) -> bool needs { std.Unsafe } { b.u32_at(BIG_INT_BITFIELD) & 1 == 1 }
+pub fn bigint_digit(b: Val, i: u64) -> u64 needs { std.Unsafe } { b.u64_at(BIG_INT_SIZE + i * 8) }
+pub fn is_bigint(v: Val) -> bool needs { std.Unsafe } { has_type(v, BIG_INT_TYPE) }
+/// MutableBigInt::MakeImmutable: from digits that may have leading zeros.
+pub fn new_bigint(iso: Iso, digits: [u64], negative: bool) -> Val needs { Rt } {
+    let n = digits.len()
+    while n > 0 && digits[n - 1] == 0 { n -= 1 }
+    let b = allocate_raw(iso, BIG_INT_SIZE + n * 8)
+    store_init(b, 0, iso.root(R_BIGINT_MAP))
+    b.set_u64(BIG_INT_BITFIELD, (n << 1) | if negative && n != 0 { 1 } else { 0 })
+    for i in 0..n { b.set_u64(BIG_INT_SIZE + i * 8, digits[i]) }
+    b
+}
+pub fn bigint_digits(b: Val) -> Vec<u64> needs { std.Unsafe } {
+    let v: Vec<u64> = Vec.with_capacity(bigint_len(b))
+    for i in 0..bigint_len(b) { v.push(bigint_digit(b, i)) }
+    v
+}
+/// BigInt::EqualToBigInt
+pub fn bigint_equal(a: Val, b: Val) -> bool needs { std.Unsafe } {
+    if a.u32_at(BIG_INT_BITFIELD) != b.u32_at(BIG_INT_BITFIELD) { return false }
+    for i in 0..bigint_len(a) { if bigint_digit(a, i) != bigint_digit(b, i) { return false } }
+    true
+}
+
+// ---- equality
+
+/// Object::SameNumberValue
+@inline(always)
+pub fn same_number_value(a: f64, b: f64) -> bool { a.to_bits() == b.to_bits() || (a != a && b != b) }
+
+/// Object::SameValue
+pub fn same_value(a: Val, b: Val) -> bool needs { Rt } {
+    if a == b { return true }
+    if a.is_smi() && b.is_smi() { return false }
+    if is_number(a) { return is_number(b) && same_number_value(number_value(a), number_value(b)) }
+    same_string_or_bigint(a, b)
+}
+/// Object::SameValueZero
+pub fn same_value_zero(a: Val, b: Val) -> bool needs { Rt } {
+    if a == b { return true }
+    if a.is_smi() && b.is_smi() { return false }
+    if is_number(a) {
+        if !is_number(b) { return false }
+        let x = number_value(a)
+        let y = number_value(b)
+        return x == y || (x != x && y != y)
+    }
+    same_string_or_bigint(a, b)
+}
+/// Object::StrictEquals
+pub fn strict_equals(a: Val, b: Val) -> bool needs { Rt } {
+    if is_number(a) { return is_number(b) && number_value(a) == number_value(b) }
+    if a == b { return true }
+    same_string_or_bigint(a, b)
+}
+fn same_string_or_bigint(a: Val, b: Val) -> bool needs { Rt } {
+    if a.is_smi() || b.is_smi() { return false }
+    let t = instance_type(a)
+    if t < FIRST_NONSTRING_TYPE { return instance_type(b) < FIRST_NONSTRING_TYPE && string_equals_no_gc(a, b) }
+    t == BIG_INT_TYPE && instance_type(b) == BIG_INT_TYPE && bigint_equal(a, b)
+}
+
+/// Object::BooleanValue
+pub fn boolean_value(iso: Iso, v: Val) -> bool needs { std.Unsafe } {
+    if v.is_smi() { return v != SMI_ZERO }
+    if v == iso.root(R_TRUE_VALUE) { return true }
+    let t = instance_type(v)
+    if t < FIRST_NONSTRING_TYPE { return str_len(v) != 0 }
+    if t == HEAP_NUMBER_TYPE {
+        let x = v.f64_at(HEAP_NUMBER_VALUE)
+        return x == x && x != 0.0
+    }
+    if t == BIG_INT_TYPE { return bigint_len(v) != 0 }
+    t != ODDBALL_TYPE && !map_bits1(v.map(), MAP_IS_UNDETECTABLE)
+}
+@inline(always)
+pub fn is_undefined(iso: Iso, v: Val) -> bool needs { std.Unsafe } { v == iso.undefined() }
+@inline(always)
+pub fn is_null_or_undefined(iso: Iso, v: Val) -> bool needs { std.Unsafe } { v == iso.undefined() || v == iso.null() }
+
+// ---- hashes
+
+/// base::hash64: one round of rapidhash with its default secret.
+@inline(always)
+pub fn hash64(k: u64) -> u64 { rapid_mix(k ^ v8.third_party.rapidhash.DEFAULT_SECRET[0], k ^ v8.third_party.rapidhash.DEFAULT_SECRET[1]) }
+/// SmiHash64, and SmiHash32 for keys of 32 bits.
+@inline(always)
+pub fn smi_hash64(k: u64) -> u64 { hash64(k) & SMI_HASH_MASK }
+
+/// Object::GetSimpleHash of anything but a receiver; NOT_FOUND for a receiver.
+pub fn simple_hash(iso: Iso, v: Val) -> u64 needs { Rt } {
+    if v.is_smi() { return smi_hash64(v.usmi()) }
+    let t = instance_type(v)
+    if t <= LAST_NAME_TYPE { return name_hash(iso, v) }
+    if t >= FIRST_JS_RECEIVER_TYPE { return NOT_FOUND }
+    match t {
+        HEAP_NUMBER_TYPE => {
+            let x = v.f64_at(HEAP_NUMBER_VALUE)
+            if x != x { return 0x7fff_ffff }
+            // Use the hash of an integer for an integer, -0 included.
+            if x >= -2147483648.0 && x <= 2147483647.0 && x.to_i32().to_f64() == x { return smi_hash64(smi(x.to_i32()).usmi()) }
+            smi_hash64(x.to_bits())
+        }
+        ODDBALL_TYPE => name_hash(iso, v.f(ODDBALL_TO_STRING)),
+        BIG_INT_TYPE => {
+            let n = bigint_len(v)
+            let h = hash64(n | if bigint_sign(v) { 1 << 30 } else { 0 }) ^ hash64(if n == 0 { 0 } else { bigint_digit(v, 0) })
+            h & 0x7fff_ffff
+        }
+        SCRIPT_TYPE => smi_hash64(v.f(SCRIPT_ID).usmi()),
+        SHARED_FUNCTION_INFO_TYPE => {
+            let script = v.f(SHARED_FUNCTION_INFO_SCRIPT)
+            let id = if has_type(script, SCRIPT_TYPE) { script.f(SCRIPT_ID).usmi() } else { 0 }
+            // base::hash_combine is not reproduced bit by bit; nothing depends on the value.
+            hash64((sfi_start_position(iso, v).to_u32().to_u64() << 32) | id) & 0x7fff_ffff
+        }
+        SCOPE_INFO_TYPE => hash64((v.f(SCOPE_INFO_POSITION_START).usmi() << 32) | v.f(SCOPE_INFO_POSITION_END).usmi()) & 0x7fff_ffff,
+        _ => fatal<u64>("GetSimpleHash of ${instance_type_name(t)}"),
+    }
+}
+/// Object::GetHash: NOT_FOUND for a receiver without an identity hash.
+pub fn simple_or_existing_hash(iso: Iso, v: Val) -> u64 needs { Rt } {
+    if is_js_receiver(v) {
+        let h = identity_hash(v)
+        return if h == NO_HASH_SENTINEL { NOT_FOUND } else { h }
+    }
+    simple_hash(iso, v)
+}
+fn existing_hash(iso: Iso, v: Val) -> u64 needs { Rt } {
+    let h = simple_or_existing_hash(iso, v)
+    check(h != NOT_FOUND, "key without a hash")
+    h
+}
+/// Object::GetOrCreateHash
+pub fn get_or_create_hash(iso: Iso, v: Val) -> u64 needs { Rt } { if is_js_receiver(v) { get_or_create_identity_hash(iso, v) } else { simple_hash(iso, v) } }
+
+/// GetIdentityHashHelper: 0 if there is none.
+pub fn identity_hash(o: Val) -> u64 needs { std.Unsafe } {
+    let p = o.f(JS_RECEIVER_PROPERTIES_OR_HASH)
+    if p.is_smi() { return p.usmi() }
+    match instance_type(p) {
+        PROPERTY_ARRAY_TYPE => pa_hash(p),
+        NAME_DICTIONARY_TYPE | GLOBAL_DICTIONARY_TYPE => dict_hash(p),
+        _ => NO_HASH_SENTINEL,
+    }
+}
+/// JSReceiver::GetOrCreateIdentityHash
+pub fn get_or_create_identity_hash(iso: Iso, o: Val) -> u64 needs { Rt } {
+    let h = identity_hash(o)
+    if h != NO_HASH_SENTINEL { return h }
+    let n = generate_identity_hash(iso, 0x1f_ffff)
+    set_properties_with_hash(iso, o, o.f(JS_RECEIVER_PROPERTIES_OR_HASH), n)
+    n
+}
+/// SetHashAndUpdateProperties
+fn set_properties_with_hash(iso: Iso, o: Val, p: Val, hash: u64) needs { Rt } {
+    if p.is_smi() || p == iso.empty_fixed_array() || p == iso.root(R_EMPTY_PROPERTY_ARRAY) || p == iso.root(R_EMPTY_PROPERTY_DICTIONARY) {
+        store_init(o, JS_RECEIVER_PROPERTIES_OR_HASH, smi_u(hash))
+        return
+    }
+    if instance_type(p) == PROPERTY_ARRAY_TYPE { pa_set_hash(p, hash) } else { dict_set_hash(p, hash) }
+    store_field(iso, o, JS_RECEIVER_PROPERTIES_OR_HASH, p)
+}
+/// JSReceiver::SetProperties: keeps the identity hash.
+pub fn set_properties(iso: Iso, o: Val, p: Val) needs { Rt } {
+    let h = identity_hash(o)
+    if h != NO_HASH_SENTINEL { set_properties_with_hash(iso, o, p, h) } else { store_field(iso, o, JS_RECEIVER_PROPERTIES_OR_HASH, p) }
+}
+/// JSReceiver::property_array
+pub fn property_array(iso: Iso, o: Val) -> Val needs { std.Unsafe } {
+    let p = o.f(JS_RECEIVER_PROPERTIES_OR_HASH)
+    if p.is_smi() || p == iso.empty_fixed_array() { iso.root(R_EMPTY_PROPERTY_ARRAY) } else { p }
+}
+/// JSReceiver::property_dictionary
+pub fn property_dictionary(iso: Iso, o: Val) -> Val needs { std.Unsafe } {
+    let p = o.f(JS_RECEIVER_PROPERTIES_OR_HASH)
+    if p.is_smi() { iso.root(R_EMPTY_PROPERTY_DICTIONARY) } else { p }
+}
+
+// ---- cells and small structs
+
+/// Factory::NewCell
+pub fn new_cell(iso: Iso, v: Val) -> Val needs { Rt } {
+    let c = allocate_raw(iso, CELL_SIZE)
+    store_init(c, 0, iso.root(R_CELL_MAP))
+    store_init(c, CELL_MAYBE_VALUE, v)
+    c
+}
+/// Factory::NewStruct: `size` bytes with every field undefined.
+pub fn new_struct(iso: Iso, map_root: u64, size: u64) -> Val needs { Rt } {
+    let s = allocate_raw(iso, size)
+    store_init(s, 0, iso.root(map_root))
+    fill_words(s.addr() + 8, iso.undefined().bits, size / 8 - 1)
+    s
+}
+/// Factory::NewAccessorPair: both null.
+pub fn new_accessor_pair(iso: Iso, getter: Val, setter: Val) -> Val needs { Rt } {
+    let p = allocate_raw(iso, ACCESSOR_PAIR_SIZE)
+    store_init(p, 0, iso.root(R_ACCESSOR_PAIR_MAP))
+    store_init(p, ACCESSOR_PAIR_GETTER, getter)
+    store_init(p, ACCESSOR_PAIR_SETTER, setter)
+    p
+}

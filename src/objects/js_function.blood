@@ -1,0 +1,445 @@
+/// Functions: creation, their maps, the prototype property with initial maps, names, and bound functions.
+/// Port of V8 src/objects/js-function.cc, src/objects/js-function-inl.h, and Factory::JSFunctionBuilder, CreateFunctionMap,
+/// NewFunctionPrototype and NewJSBoundFunction of src/heap/factory.cc
+namespace v8
+
+pub fn function_shared(f: Val) -> Val needs { std.Unsafe } { f.f(JS_FUNCTION_SHARED_FUNCTION_INFO) }
+pub fn function_context(f: Val) -> Val needs { std.Unsafe } { f.f(JS_FUNCTION_CONTEXT) }
+pub fn function_native_context(f: Val) -> Val needs { std.Unsafe } { context_native_context(function_context(f)) }
+/// JSFunction::has_prototype_slot
+pub fn has_prototype_slot(f: Val) -> bool needs { std.Unsafe } { is_js_function(f) && instance_type(f) != JS_FUNCTION_WITHOUT_PROTOTYPE_TYPE }
+
+/// Factory::JSFunctionBuilder::Build
+pub fn new_js_function(iso: Iso, shared: Val, context: Val) -> Val needs { Rt } { new_js_function_with_map(iso, shared, context, ctx_get(context_native_context(context), sfi_function_map_slot(shared)), NO_VAL) }
+/// The function of a map; `cell` is the feedback cell of the closure's site, or NO_VAL.
+pub fn new_js_function_with_map(iso: Iso, shared: Val, context: Val, m: Val, cell0: Val) -> Val needs { Rt } {
+    let cell = cell0
+    if cell == NO_VAL { cell = iso.root(R_MANY_CLOSURES_CELL) } else { feedback_cell_count_closure(iso, cell) }
+    let size = map_instance_size(m)
+    let f = allocate_raw(iso, size)
+    store_init(f, 0, m)
+    store_init(f, JS_RECEIVER_PROPERTIES_OR_HASH, iso.empty_fixed_array())
+    store_init(f, JS_OBJECT_ELEMENTS, iso.empty_fixed_array())
+    f.set_u64(JS_FUNCTION_DISPATCH_HANDLE, 0)
+    store_init(f, JS_FUNCTION_SHARED_FUNCTION_INFO, shared)
+    store_init(f, JS_FUNCTION_CONTEXT, context)
+    store_init(f, JS_FUNCTION_FEEDBACK_CELL, cell)
+    let header = JS_FUNCTION_SIZE
+    if map_type(m) != JS_FUNCTION_WITHOUT_PROTOTYPE_TYPE {
+        store_init(f, JS_FUNCTION_WITH_PROTOTYPE_PROTOTYPE_OR_INITIAL_MAP, iso.the_hole())
+        header = JS_FUNCTION_WITH_PROTOTYPE_SIZE
+    }
+    while header < size {
+        store_init(f, header, iso.undefined())
+        header += 8
+    }
+    f
+}
+
+// ---- the prototype and the initial map share a slot
+
+fn prototype_slot(f: Val) -> Val needs { std.Unsafe } {
+    let v = f.f(JS_FUNCTION_WITH_PROTOTYPE_PROTOTYPE_OR_INITIAL_MAP)
+    // With a prototype that is not an object: (the instances' prototype or the initial map, that value)
+    if has_type(v, TUPLE2_TYPE) { v.f(TUPLE2_VALUE1) } else { v }
+}
+/// JSFunction::initial_map, or NO_VAL
+pub fn function_initial_map(f: Val) -> Val needs { std.Unsafe } {
+    if !has_prototype_slot(f) { return NO_VAL }
+    let v = prototype_slot(f)
+    if is_map(v) { v } else { NO_VAL }
+}
+pub fn has_initial_map(f: Val) -> bool needs { std.Unsafe } { function_initial_map(f) != NO_VAL }
+/// JSFunction::has_instance_prototype
+fn has_instance_prototype(iso: Iso, f: Val) -> bool needs { std.Unsafe } { prototype_slot(f) != iso.the_hole() }
+/// JSFunction::instance_prototype: the prototype of objects made by the function.
+pub fn instance_prototype(f: Val) -> Val needs { std.Unsafe } {
+    let v = prototype_slot(f)
+    if is_map(v) { map_prototype(v) } else { v }
+}
+/// JSFunction::prototype: the value of the "prototype" property. It exists.
+pub fn function_prototype(f: Val) -> Val needs { std.Unsafe } {
+    let v = f.f(JS_FUNCTION_WITH_PROTOTYPE_PROTOTYPE_OR_INITIAL_MAP)
+    if has_type(v, TUPLE2_TYPE) { v.f(TUPLE2_VALUE2) } else { instance_prototype(f) }
+}
+/// JSFunction::GetFunctionPrototype
+pub fn get_function_prototype(iso: Iso, f: Val) -> Val needs { Rt } {
+    if !has_instance_prototype(iso, f) { function_set_prototype(iso, f, new_function_prototype(iso, f)) }
+    function_prototype(f)
+}
+/// Factory::NewFunctionPrototype
+pub fn new_function_prototype(iso: Iso, f: Val) -> Val needs { Rt } {
+    let native = function_native_context(f)
+    let kind = sfi_kind(function_shared(f))
+    if is_resumable_function(kind) { return new_js_object_from_map(iso, ctx_get(native, if is_async_generator_function(kind) { NC_ASYNC_GENERATOR_OBJECT_PROTOTYPE_MAP } else { NC_GENERATOR_OBJECT_PROTOTYPE_MAP })) }
+    let p = new_js_object_from_map(iso, function_initial_map(ctx_get(native, NC_OBJECT_FUNCTION)))
+    add_property(iso, p, iso.root(R_CONSTRUCTOR_STRING), f, DONT_ENUM)
+    p
+}
+/// JSFunction::SetPrototype
+pub fn function_set_prototype(iso: Iso, f: Val, v: Val) needs { Rt } {
+    let slot = JS_FUNCTION_WITH_PROTOTYPE_PROTOTYPE_OR_INITIAL_MAP
+    let old = f.f(slot)
+    let initial = function_initial_map(f)
+    let prototype = v
+    if !is_js_receiver(v) {
+        // Copy the map so this does not affect unrelated functions. Remove map transitions because they point to maps with a different prototype.
+        if has_type(old, TUPLE2_TYPE) { return store_field(iso, old, TUPLE2_VALUE2, v) }
+        prototype = intrinsic_default_prototype(f)
+        let first = prototype
+        if initial != NO_VAL && map_prototype(initial) == prototype {
+            first = initial
+            initial = NO_VAL
+        }
+        let t = new_struct(iso, R_TUPLE2_MAP, TUPLE2_SIZE)
+        store_init(t, TUPLE2_VALUE1, first)
+        store_init(t, TUPLE2_VALUE2, v)
+        store_field(iso, f, slot, t)
+    } else {
+        if initial != NO_VAL && map_prototype(initial) == v { return store_field(iso, f, slot, initial) }
+        store_field(iso, f, slot, v)
+        // JSObject::OptimizeAsPrototype
+        if is_js_object(v) && !is_js_global_proxy(v) { optimize_as_prototype(iso, v, true) }
+    }
+    if initial != NO_VAL { set_instance_prototype(iso, f, initial, prototype) }
+}
+/// SetInstancePrototype
+fn set_instance_prototype(iso: Iso, f: Val, initial: Val, prototype: Val) needs { Rt } {
+    if map_construction_counter(initial) != NO_SLACK_TRACKING { complete_slack_tracking(iso, initial) }
+    // For subclasses of builtins, whose instances are not ordinary objects, keep the shape of the initial map.
+    if is_bootstrapping(iso) || map_type(initial) != JS_OBJECT_TYPE { set_initial_map(iso, f, map_copy(iso, initial, SPECIAL_TRANSITION), prototype) }
+    // Deoptimize all code that embeds the previous initial map.
+    deoptimize_dependency_groups(iso, initial, MAP_DEPENDENT_CODE, DEP_INITIAL_MAP_CHANGED)
+}
+/// JSFunction::GetIntrinsicDefaultProto
+fn intrinsic_default_prototype(f: Val) -> Val needs { std.Unsafe } {
+    let native = function_native_context(f)
+    let kind = sfi_kind(function_shared(f))
+    if is_async_generator_function(kind) { ctx_get(native, NC_INITIAL_ASYNC_GENERATOR_PROTOTYPE) } else if is_generator_function(kind) { ctx_get(native, NC_INITIAL_GENERATOR_PROTOTYPE) } else { ctx_get(native, NC_INITIAL_OBJECT_PROTOTYPE) }
+}
+/// JSFunction::SetInitialMap
+pub fn set_initial_map(iso: Iso, f: Val, m: Val, prototype: Val) needs { Rt } { set_initial_map_of(iso, f, m, prototype, if is_resumable_function(sfi_kind(function_shared(f))) { ctx_get(function_native_context(f), NC_EMPTY_FUNCTION) } else { f }) }
+fn set_initial_map_of(iso: Iso, f: Val, m: Val, prototype: Val, constructor: Val) needs { Rt } {
+    if map_prototype(m) != prototype { map_set_prototype(iso, m, prototype, true) }
+    map_set_constructor(iso, m, constructor)
+    let old = f.f(JS_FUNCTION_WITH_PROTOTYPE_PROTOTYPE_OR_INITIAL_MAP)
+    if has_type(old, TUPLE2_TYPE) { store_field(iso, old, TUPLE2_VALUE1, m) } else { store_field(iso, f, JS_FUNCTION_WITH_PROTOTYPE_PROTOTYPE_OR_INITIAL_MAP, m) }
+}
+/// JSFunction::EnsureHasInitialMap
+pub fn ensure_initial_map(iso: Iso, f: Val) -> Val needs { Rt } {
+    let m = function_initial_map(f)
+    if m != NO_VAL { return m }
+    let kind = sfi_kind(function_shared(f))
+    let resumable = is_resumable_function(kind)
+    let t = if is_async_generator_function(kind) { JS_ASYNC_GENERATOR_OBJECT_TYPE } else if resumable { JS_GENERATOR_OBJECT_TYPE } else { JS_OBJECT_TYPE }
+    let n = instance_shape(t, if resumable { 0 } else { expected_properties(iso, f) })
+    m = new_js_map_in(iso, function_native_context(f), t, js_object_header_size(t) + n * 8, HOLEY_ELEMENTS, n)
+    let prototype = if has_instance_prototype(iso, f) { instance_prototype(f) } else { new_function_prototype(iso, f) }
+    map_set_prototype(iso, m, prototype, !resumable)
+    start_slack_tracking(m)
+    set_initial_map(iso, f, m, prototype)
+    m
+}
+/// JSFunction::CalculateExpectedNofProperties
+fn expected_properties(iso: Iso, f: Val) -> u64 needs { Rt } {
+    let n: u64 = 0
+    let at = f
+    while is_js_function(at) {
+        // V8 compiles functions that aren't yet: a compiler hooks in here.
+        if sfi_is_compiled(function_shared(at)) { n += function_shared(at).u8_at(SHARED_FUNCTION_INFO_EXPECTED_NOF_PROPERTIES).to_u64() }
+        at = map_prototype(at.map())
+    }
+    // Inobject slack tracking will reclaim redundant inobject space later, so we can afford to adjust the estimate generously.
+    if n > 0 { n += 8 }
+    std.num.min(n, MAX_INOBJECT_PROPERTIES)
+}
+/// JSObject::GetHeaderSize
+pub fn js_object_header_size(t: u16) -> u64 needs { Rt } {
+    match t {
+        JS_GENERATOR_OBJECT_TYPE | JS_ASYNC_GENERATOR_OBJECT_TYPE => JS_GENERATOR_OBJECT_SIZE,
+        JS_GLOBAL_PROXY_TYPE => JS_GLOBAL_PROXY_SIZE,
+        JS_GLOBAL_OBJECT_TYPE => JS_GLOBAL_OBJECT_SIZE,
+        JS_BOUND_FUNCTION_TYPE => JS_BOUND_FUNCTION_SIZE,
+        JS_FUNCTION_WITHOUT_PROTOTYPE_TYPE => JS_FUNCTION_SIZE,
+        JS_PRIMITIVE_WRAPPER_TYPE => JS_PRIMITIVE_WRAPPER_SIZE,
+        JS_DATE_TYPE => JS_DATE_SIZE,
+        JS_ARRAY_TYPE => JS_ARRAY_SIZE,
+        JS_ARRAY_BUFFER_TYPE => JS_ARRAY_BUFFER_SIZE,
+        JS_ARRAY_ITERATOR_TYPE => JS_ARRAY_ITERATOR_SIZE,
+        JS_TYPED_ARRAY_TYPE => JS_TYPED_ARRAY_SIZE,
+        JS_SET_TYPE | JS_MAP_TYPE | JS_WEAK_MAP_TYPE | JS_WEAK_SET_TYPE => JS_COLLECTION_SIZE,
+        JS_WEAK_REF_TYPE => JS_WEAK_REF_SIZE,
+        JS_FINALIZATION_REGISTRY_TYPE => JS_FINALIZATION_REGISTRY_SIZE,
+        JS_PROMISE_TYPE => JS_PROMISE_SIZE,
+        JS_REG_EXP_TYPE => JS_REG_EXP_SIZE,
+        JS_OBJECT_TYPE | JS_ERROR_TYPE | JS_ARGUMENTS_OBJECT_TYPE | JS_CONTEXT_EXTENSION_OBJECT_TYPE | JS_OBJECT_PROTOTYPE_TYPE => JS_OBJECT_SIZE,
+        _ => if is_js_function_type(t) { JS_FUNCTION_WITH_PROTOTYPE_SIZE } else { unimplemented<u64>("the header size of ${instance_type_name(t)}") },
+    }
+}
+/// JSFunction::CalculateInstanceSizeHelper: the in-object properties that fit
+fn instance_shape(t: u16, wanted: u64) -> u64 needs { Rt } { std.num.min(wanted, (MAX_INSTANCE_SIZE - js_object_header_size(t)) / 8) }
+
+/// JSFunction::GetDerivedMap: the map of what `new constructor` makes when it is called for `new_target`.
+pub fn derived_map(iso: Iso, constructor: Val, new_target: Val) -> Val needs { Rt } fails { JsThrow } {
+    let initial = ensure_initial_map(iso, constructor)
+    if new_target == constructor { return initial }
+    // Fast case, new.target is a subclass of constructor. The map is cacheable (and may already be cached).
+    if is_js_function(new_target) && fast_derived_map(iso, new_target, constructor, initial) { return function_initial_map(new_target) }
+    // Slow path, new.target is either a proxy or can't cache the map.
+    let prototype = if is_js_function(new_target) && has_prototype_slot(new_target) {
+        // Make sure the new.target.prototype is cached.
+        let _ = ensure_initial_map(iso, new_target)
+        function_prototype(new_target)
+    } else {
+        let p = get_named(iso, new_target, iso.root(R_PROTOTYPE_STRING))?
+        // The above property lookup may change the constructor's initial map.
+        initial = ensure_initial_map(iso, constructor)
+        p
+    }
+    if !is_js_receiver(prototype) {
+        // If prototype is not an object, fall back to the constructor's intrinsic default prototype in the realm of new.target.
+        let realm = function_realm(iso, new_target)?
+        let slot = get_data_property(iso, constructor, iso.root(R_NATIVE_CONTEXT_INDEX_SYMBOL))
+        prototype = function_prototype(ctx_get(realm, if slot.is_smi() { slot.usmi() } else { NC_OBJECT_FUNCTION }))
+    }
+    get_derived_map(iso, initial, prototype)
+}
+/// FastInitializeDerivedMap
+fn fast_derived_map(iso: Iso, new_target: Val, constructor: Val, initial: Val) -> bool needs { Rt } {
+    if !has_prototype_slot(new_target) { return false }
+    // Check that |function|'s initial map still in sync with the |constructor|, otherwise we must create a new initial map for |function|.
+    let m = function_initial_map(new_target)
+    if m != NO_VAL && map_constructor(m) == constructor { return true }
+    // Link initial map and constructor function if the new.target is actually a subclass constructor.
+    if !is_derived_constructor(sfi_kind(function_shared(new_target))) { return false }
+    let t = map_type(initial)
+    let expected = std.num.max(function_shared(constructor).u8_at(SHARED_FUNCTION_INFO_EXPECTED_NOF_PROPERTIES).to_u64(), expected_properties(iso, new_target))
+    // The header of an instance: what comes before its in-object properties, embedder fields included.
+    let header = map_inobject_start_in_words(initial) * 8
+    let used = map_inobject_properties(initial) - map_unused_property_fields(initial)
+    let n = std.num.max(std.num.min(expected, (MAX_INSTANCE_SIZE - header) / 8), used)
+    check(is_js_object_type(t), "the constructor makes objects")
+    let new = map_copy_initial(iso, initial, header + n * 8, n, n - used)
+    map_set_bits2(new, MAP_NEW_TARGET_IS_BASE, false)
+    map_set_construction_counter(new, NO_SLACK_TRACKING)
+    start_slack_tracking(new)
+    set_initial_map_of(iso, new_target, new, if has_instance_prototype(iso, new_target) { instance_prototype(new_target) } else { get_function_prototype(iso, new_target) }, constructor)
+    true
+}
+/// JSObject::New
+pub fn new_object_for(iso: Iso, constructor: Val, new_target: Val) -> Val needs { Rt } fails { JsThrow } { new_js_object_from_map(iso, derived_map(iso, constructor, new_target)?) }
+
+// ---- maps of functions
+
+// FunctionMode
+pub const FUNCTION_WITH_NAME: u32 = 1
+pub const FUNCTION_WITH_READ_ONLY_PROTOTYPE: u32 = 2
+pub const FUNCTION_WITH_WRITABLE_PROTOTYPE: u32 = 4
+
+/// Descriptor::AccessorConstant
+fn accessor_descriptor(name: Val, accessor: Val, attributes: u32) -> Descriptor needs { std.Unsafe } { Descriptor { key: name, value: accessor.strong(), details: descriptor_details(KIND_ACCESSOR, attributes, CONST, REP_TAGGED) } }
+/// Factory::CreateFunctionMap. `empty_function` is the prototype and constructor, or NO_VAL while there is none.
+pub fn create_function_map(iso: Iso, native: Val, mode: u32, empty_function: Val) -> Val needs { Rt } {
+    let prototype = mode & (FUNCTION_WITH_READ_ONLY_PROTOTYPE | FUNCTION_WITH_WRITABLE_PROTOTYPE) != 0
+    let named: u64 = if mode & FUNCTION_WITH_NAME != 0 { 1 } else { 0 }
+    let size = if prototype { JS_FUNCTION_WITH_PROTOTYPE_SIZE } else { JS_FUNCTION_SIZE }
+    let m = new_js_map_in(iso, native, if prototype { JS_FUNCTION_TYPE } else { JS_FUNCTION_WITHOUT_PROTOTYPE_TYPE }, size + named * 8, HOLEY_ELEMENTS, named)
+    map_set_bits1(m, MAP_IS_CONSTRUCTOR, prototype)
+    map_set_bits1(m, MAP_IS_CALLABLE, true)
+    if empty_function != NO_VAL {
+        map_set_constructor(iso, m, empty_function)
+        map_set_prototype(iso, m, empty_function, true)
+    }
+    ensure_descriptor_slack(iso, m, if prototype { 3 } else { 2 })
+    map_append_descriptor(iso, m, accessor_descriptor(iso.root(R_LENGTH_STRING), iso.root(R_FUNCTION_LENGTH_ACCESSOR), DONT_ENUM | READ_ONLY))
+    if named == 1 { map_append_descriptor(iso, m, data_field_descriptor(iso.root(R_NAME_STRING), next_free_field_location(m), DONT_ENUM | READ_ONLY)) } else { map_append_descriptor(iso, m, accessor_descriptor(iso.root(R_NAME_STRING), iso.root(R_FUNCTION_NAME_ACCESSOR), DONT_ENUM | READ_ONLY)) }
+    if prototype {
+        let a = if mode & FUNCTION_WITH_WRITABLE_PROTOTYPE != 0 { DONT_ENUM | DONT_DELETE } else { DONT_ENUM | DONT_DELETE | READ_ONLY }
+        map_append_descriptor(iso, m, accessor_descriptor(iso.root(R_PROTOTYPE_STRING), iso.root(R_FUNCTION_PROTOTYPE_ACCESSOR), a))
+    }
+    m
+}
+/// Factory::CreateClassFunctionMap
+pub fn create_class_function_map(iso: Iso, native: Val, empty_function: Val) -> Val needs { Rt } {
+    let m = new_js_map_in(iso, native, JS_CLASS_CONSTRUCTOR_TYPE, JS_FUNCTION_WITH_PROTOTYPE_SIZE, HOLEY_ELEMENTS, 0)
+    map_set_bits1(m, MAP_IS_CONSTRUCTOR | MAP_IS_CALLABLE, true)
+    map_set_bits3(m, MAP3_IS_PROTOTYPE_MAP, true)
+    map_set_constructor(iso, m, empty_function)
+    map_set_prototype(iso, m, empty_function, true)
+    ensure_descriptor_slack(iso, m, 2)
+    map_append_descriptor(iso, m, accessor_descriptor(iso.root(R_LENGTH_STRING), iso.root(R_FUNCTION_LENGTH_ACCESSOR), DONT_ENUM | READ_ONLY))
+    map_append_descriptor(iso, m, accessor_descriptor(iso.root(R_PROTOTYPE_STRING), iso.root(R_FUNCTION_PROTOTYPE_ACCESSOR), DONT_ENUM | DONT_DELETE | READ_ONLY))
+    m
+}
+
+// ---- names and lengths
+
+/// JSFunction::GetName
+pub fn function_name(iso: Iso, f: Val) -> Val needs { Rt } {
+    let s = function_shared(f)
+    if sfi_flags(s) & SFI_NAME_AS_ANONYMOUS != 0 { iso.root(R_ANONYMOUS_STRING) } else { sfi_name(iso, s) }
+}
+/// JSFunction::length
+pub fn function_length(f: Val) -> u64 needs { std.Unsafe } { sfi_len(function_shared(f)) }
+/// SharedFunctionInfo::DebugName
+pub fn sfi_debug_name(iso: Iso, s: Val) -> Val needs { Rt } {
+    let name = sfi_name(iso, s)
+    if str_len(name) > 0 { name } else { sfi_inferred_name(iso, s) }
+}
+/// JSFunction::GetDebugName
+pub fn function_debug_name(iso: Iso, f: Val) -> Val needs { Rt } {
+    let name = get_data_property(iso, f, iso.root(R_NAME_STRING))
+    if is_string(name) { name } else { sfi_debug_name(iso, function_shared(f)) }
+}
+/// Name::ToFunctionName: symbols get brackets
+pub fn to_function_name(iso: Iso, name: Val) -> Val needs { Rt } fails { JsThrow } {
+    if is_string(name) { return name }
+    // ES6 section 9.2.11 SetFunctionName, step 4.
+    let description = name.f(SYMBOL_DESCRIPTION)
+    if description == iso.undefined() { return iso.root(R_EMPTY_STRING) }
+    if is_any_private_name(name) { return description }
+    string_concat(iso, string_concat(iso, intern(iso, "["), description)?, intern(iso, "]"))?
+}
+/// JSFunction::SetName. `prefix`: "get", "set" or the empty string
+pub fn set_function_name(iso: Iso, f: Val, name: Val, prefix: Val) needs { Rt } fails { JsThrow } {
+    let n = to_function_name(iso, name)?
+    if str_len(prefix) > 0 { n = string_concat(iso, string_concat(iso, prefix, intern(iso, " "))?, n)? }
+    let l = lookup_own(iso, f, key_of_name(iso, iso.root(R_NAME_STRING)))
+    let _ = l.define_data(n, DONT_ENUM | READ_ONLY, .Throw, true, false, false)?
+}
+/// JSBoundFunction::GetName
+fn bound_function_name(iso: Iso, f0: Val) -> Val needs { Rt } fails { JsThrow } {
+    let f = f0
+    let prefix = iso.root(R_BOUND__STRING)
+    let name = prefix
+    while has_type(f.f(JS_BOUND_FUNCTION_BOUND_TARGET_FUNCTION), JS_BOUND_FUNCTION_TYPE) {
+        name = string_concat(iso, prefix, name)?
+        f = f.f(JS_BOUND_FUNCTION_BOUND_TARGET_FUNCTION)
+    }
+    let target = f.f(JS_BOUND_FUNCTION_BOUND_TARGET_FUNCTION)
+    if has_type(target, JS_WRAPPED_FUNCTION_TYPE) { return string_concat(iso, name, unimplemented<Val>("JSWrappedFunction::GetName"))? }
+    if is_js_function(target) { string_concat(iso, name, function_name(iso, target))? } else { name }
+}
+/// JSBoundFunction::GetLength
+fn bound_function_length(f0: Val) -> u64 needs { Rt } {
+    let f = f0
+    let bound = fa_len(f.f(JS_BOUND_FUNCTION_BOUND_ARGUMENTS))
+    while has_type(f.f(JS_BOUND_FUNCTION_BOUND_TARGET_FUNCTION), JS_BOUND_FUNCTION_TYPE) {
+        f = f.f(JS_BOUND_FUNCTION_BOUND_TARGET_FUNCTION)
+        bound += fa_len(f.f(JS_BOUND_FUNCTION_BOUND_ARGUMENTS))
+    }
+    let target = f.f(JS_BOUND_FUNCTION_BOUND_TARGET_FUNCTION)
+    if !is_js_function(target) { return unimplemented<u64>("JSWrappedFunction::GetLength") }
+    let n = function_length(target)
+    if n > bound { n - bound } else { 0 }
+}
+/// Code::kMaxArguments
+pub const MAX_ARGUMENTS: u64 = (1 << 16) - 2
+/// Factory::NewJSBoundFunction
+pub fn new_bound_function(iso: Iso, target: Val, bound_this: Val, args: [Val], prototype: Val) -> Val needs { Rt } fails { JsThrow } {
+    if args.len() >= MAX_ARGUMENTS { return range_error<Val>(iso, .TooManyArguments, [])? }
+    let bound = if args.len() == 0 { iso.empty_fixed_array() } else { new_fixed_array(iso, args.len()) }
+    for i in 0..args.len() { fa_set(iso, bound, i, args[i]) }
+    let native = map_native_context(target.map())
+    let m = ctx_get(native, if is_constructor(target) { NC_BOUND_FUNCTION_WITH_CONSTRUCTOR_MAP } else { NC_BOUND_FUNCTION_WITHOUT_CONSTRUCTOR_MAP })
+    if map_prototype(m) != prototype { m = map_root_transition_to_prototype(iso, m, prototype) }
+    let r = new_js_object_from_map(iso, m)
+    store_field(iso, r, JS_BOUND_FUNCTION_BOUND_TARGET_FUNCTION, target)
+    store_field(iso, r, JS_BOUND_FUNCTION_BOUND_THIS, bound_this)
+    store_field(iso, r, JS_BOUND_FUNCTION_BOUND_ARGUMENTS, bound)
+    r
+}
+/// JSFunctionOrBoundFunctionOrWrappedFunction::CopyNameAndLength. `prefix`: a string, or NO_VAL
+pub fn copy_name_and_length(iso: Iso, f: Val, target: Val, prefix: Val, arg_count: u64) needs { Rt } fails { JsThrow } {
+    // Setup the "length" property based on the "length" of the {target}. If the targets length is the default JSFunction accessor,
+    // we can keep the accessor that's installed by default on the JSBoundFunction. It lazily computes the value from the underlying internal length.
+    let l = lookup_own(iso, target, key_of_name(iso, iso.root(R_LENGTH_STRING)))
+    if !is_js_function(target) || l.state != .Accessor || l.value() != iso.root(R_FUNCTION_LENGTH_ACCESSOR) {
+        let length = SMI_ZERO
+        if l.attributes()? != ABSENT {
+            let v = l.get(false)?
+            if is_number(v) { length = new_number(iso, std.num.max(0.0, v8.numbers.double_to_integer(number_value(v)) - arg_count.to_f64())) }
+        }
+        let it = lookup_own(iso, f, key_of_name(iso, iso.root(R_LENGTH_STRING)))
+        let _ = it.define_data(length, it.details.attributes(), .Throw, true, false, false)?
+    }
+    // Setup the "name" property based on the "name" of the {target}.
+    let n = lookup(iso, target, key_of_name(iso, iso.root(R_NAME_STRING)))
+    if !is_js_function(target) || n.state != .Accessor || n.value() != iso.root(R_FUNCTION_NAME_ACCESSOR) || n.holder != target {
+        let v = n.get(false)?
+        let name = if is_string(v) {
+            let s = to_function_name(iso, v)?
+            if prefix == NO_VAL { s } else { string_concat(iso, prefix, s)? }
+        } else if prefix == NO_VAL { iso.root(R_EMPTY_STRING) } else { prefix }
+        let it = lookup_own(iso, f, key_of_name(iso, iso.root(R_NAME_STRING)))
+        let _ = it.define_data(name, it.details.attributes(), .Throw, true, false, false)?
+    }
+}
+
+// ---- small objects
+
+/// Factory::NewJSIteratorResult
+pub fn new_iterator_result(iso: Iso, v: Val, done: bool) -> Val needs { Rt } {
+    let r = new_js_object_from_map(iso, nc(iso, NC_ITERATOR_RESULT_MAP))
+    store_field(iso, r, JS_OBJECT_SIZE, v)
+    store_field(iso, r, JS_OBJECT_SIZE + 8, iso.boolean(done))
+    r
+}
+
+// ---- the accessors that arrays, functions and strings have
+
+/// The getters of V8 src/builtins/accessors.cc
+fn native_getter(iso: Iso, id: u64, holder: Val, name: Val) -> Val needs { Rt } fails { JsThrow } {
+    match id {
+        ACC_ARGUMENTS_ITERATOR => nc(iso, NC_ARRAY_VALUES_ITERATOR),
+        ACC_ARRAY_LENGTH => holder.f(JS_ARRAY_LENGTH),
+        ACC_STRING_LENGTH => smi_u(str_len(holder.f(JS_PRIMITIVE_WRAPPER_VALUE))),
+        ACC_FUNCTION_PROTOTYPE => get_function_prototype(iso, holder),
+        ACC_FUNCTION_LENGTH => smi_u(function_length(holder)),
+        ACC_FUNCTION_NAME => function_name(iso, holder),
+        ACC_BOUND_FUNCTION_LENGTH => smi_u(bound_function_length(holder)),
+        ACC_BOUND_FUNCTION_NAME => bound_function_name(iso, holder)?,
+        ACC_VALUE_UNAVAILABLE => {
+            throw_reference_error(iso, .AccessedUnavailableVariable, [name])?
+            iso.undefined()
+        }
+        ACC_MODULE_NAMESPACE_ENTRY => unimplemented<Val>("JSModuleNamespace::GetExport"),
+        ACC_WRAPPED_FUNCTION_LENGTH | ACC_WRAPPED_FUNCTION_NAME => unimplemented<Val>("wrapped functions of ShadowRealm"),
+        _ => unimplemented<Val>("native getter ${id}"),
+    }
+}
+/// The setters of V8 src/builtins/accessors.cc
+fn native_setter(iso: Iso, id: u64, holder: Val, name: Val, v: Val, f: OnFailure) -> bool needs { Rt } fails { JsThrow } {
+    match id {
+        ACC_RECONFIGURE_TO_DATA_PROPERTY => {
+            replace_accessor_with_data(iso, holder, name, v)
+            true
+        }
+        ACC_ARRAY_LENGTH => set_array_length_accessor(iso, holder, name, v, f)?,
+        ACC_FUNCTION_PROTOTYPE => {
+            function_set_prototype(iso, holder, v)
+            true
+        }
+        ACC_MODULE_NAMESPACE_ENTRY => write_to_read_only(iso, holder, name, f)?,
+        ACC_VALUE_UNAVAILABLE => {
+            throw_reference_error(iso, .AccessedUnavailableVariable, [name])?
+            false
+        }
+        _ => unimplemented<bool>("native setter ${id}"),
+    }
+}
+/// Accessors::ArrayLengthSetter
+fn set_array_length_accessor(iso: Iso, a: Val, name: Val, v: Val, f: OnFailure) -> bool needs { Rt } fails { JsThrow } {
+    let was_read_only = has_read_only_length(iso, a)
+    let n = to_array_length(iso, v)?
+    // AnythingToArrayLength() may have called setter re-entrantly and modified its property descriptor.
+    if !was_read_only && has_read_only_length(iso, a) {
+        // If we succeed in setting the length to its current value, we don't throw.
+        return if n == js_array_len(a) { true } else { write_to_read_only(iso, a, name, f)? }
+    }
+    js_array_set_length(iso, a, n)?
+    let actual = js_array_len(a)
+    // Fail if there were non-deletable elements.
+    if actual != n { return failure(iso, f, .StrictCannotDeleteProperty, [number_from_u64(iso, actual - 1), a])? }
+    true
+}

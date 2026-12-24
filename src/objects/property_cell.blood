@@ -1,0 +1,61 @@
+/// Property cells: the boxes that hold global variables, so that code can depend on them.
+/// Port of V8 src/objects/property-cell.h, property-cell-inl.h, and the PropertyCell functions of src/objects/objects.cc
+namespace v8
+
+/// Factory::NewPropertyCell
+pub fn new_property_cell(iso: Iso, name: Val, details: Details, value: Val) -> Val needs { Rt } {
+    let c = allocate_raw(iso, PROPERTY_CELL_SIZE)
+    store_init(c, 0, iso.root(R_GLOBAL_PROPERTY_CELL_MAP))
+    store_init(c, PROPERTY_CELL_NAME, name)
+    store_init(c, PROPERTY_CELL_PROPERTY_DETAILS, details.to_smi())
+    store_init(c, PROPERTY_CELL_VALUE, value)
+    store_init(c, PROPERTY_CELL_DEPENDENT_CODE, iso.root(R_EMPTY_WEAK_ARRAY_LIST))
+    c
+}
+pub fn cell_property_details(c: Val) -> Details needs { std.Unsafe } { details_of(c.f(PROPERTY_CELL_PROPERTY_DETAILS)) }
+pub fn cell_value(c: Val) -> Val needs { std.Unsafe } { c.f(PROPERTY_CELL_VALUE) }
+/// PropertyCell::Transition
+fn cell_transition(iso: Iso, c: Val, details: Details, value: Val) needs { Rt } {
+    store_field(iso, c, PROPERTY_CELL_VALUE, value)
+    store_init(c, PROPERTY_CELL_PROPERTY_DETAILS, details.to_smi())
+}
+/// PropertyCell::ClearAndInvalidate
+pub fn cell_clear_and_invalidate(iso: Iso, c: Val) needs { Rt } {
+    cell_transition(iso, c, cell_property_details(c).with_cell_type(CELL_CONSTANT), iso.root(R_PROPERTY_CELL_HOLE_VALUE))
+    deoptimize_dependency_groups(iso, c, PROPERTY_CELL_DEPENDENT_CODE, DEP_PROPERTY_CELL_CHANGED)
+}
+/// PropertyCell::InvalidateAndReplaceEntry. V8's cached accessor properties of API templates do not exist here.
+pub fn cell_invalidate_and_replace(iso: Iso, dictionary: Val, e: u64, details: Details, value: Val) -> Val needs { Rt } {
+    let c = gd_cell(dictionary, e)
+    let r = new_property_cell(iso, c.f(PROPERTY_CELL_NAME), details, value)
+    gd_set_cell(iso, dictionary, e, r)
+    cell_clear_and_invalidate(iso, c)
+    r
+}
+fn remains_constant_type(old: Val, value: Val) -> bool needs { std.Unsafe } {
+    if old.is_smi() || value.is_smi() { return old.is_smi() && value.is_smi() }
+    old.map() == value.map() && map_is_stable(value.map())
+}
+/// PropertyCell::InitialType
+pub fn cell_initial_type(iso: Iso, value: Val) -> u32 needs { std.Unsafe } { if value == iso.undefined() { CELL_UNDEFINED } else { CELL_CONSTANT } }
+/// PropertyCell::UpdatedType
+pub fn cell_updated_type(c: Val, value: Val, details: Details) -> u32 needs { std.Unsafe } {
+    let t = details.cell_type()
+    if t == CELL_UNDEFINED { return CELL_CONSTANT }
+    if t == CELL_CONSTANT && value == cell_value(c) { return CELL_CONSTANT }
+    if (t == CELL_CONSTANT || t == CELL_CONSTANT_TYPE) && remains_constant_type(cell_value(c), value) { CELL_CONSTANT_TYPE } else { CELL_MUTABLE }
+}
+/// PropertyCell::PrepareForAndSetValue
+pub fn cell_prepare_and_set(iso: Iso, dictionary: Val, e: u64, value: Val, details0: Details) -> Val needs { Rt } {
+    let c = gd_cell(dictionary, e)
+    let old = cell_property_details(c)
+    check(cell_value(c) != iso.root(R_PROPERTY_CELL_HOLE_VALUE), "a deleted property cell")
+    let t = cell_updated_type(c, value, old)
+    let details = details0.with_index(old.dictionary_index()).with_cell_type(t)
+    // Data accesses could be cached in ics or optimized code.
+    if !old.is_accessor() && details.is_accessor() { return cell_invalidate_and_replace(iso, dictionary, e, details, value) }
+    cell_transition(iso, c, details, value)
+    // Deopt when transitioning from a constant type or when making a writable property read-only.
+    if old.cell_type() != t || (!old.is_read_only() && details.is_read_only()) { deoptimize_dependency_groups(iso, c, PROPERTY_CELL_DEPENDENT_CODE, DEP_PROPERTY_CELL_CHANGED) }
+    c
+}

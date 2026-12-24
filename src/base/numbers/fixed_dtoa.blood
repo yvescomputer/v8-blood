@@ -1,0 +1,160 @@
+/// Port of V8 src/base/numbers/fixed-dtoa.cc, src/base/numbers/fixed-dtoa.h
+namespace v8.base.numbers
+
+priv fn fill_digits32_fixed_length(number0: u32, requested: u64, mut buffer: [u8], mut length: u64) {
+    let number = number0
+    let i = requested
+    while i > 0 {
+        i -= 1
+        buffer[length + i] = '0' + (number % 10).to_u8()
+        number = number / 10
+    }
+    length += requested
+}
+
+/// Writes no digits for zero.
+priv fn fill_digits32(number: u32, mut buffer: [u8], mut length: u64) {
+    let count: u64 = 0
+    let n = number
+    while n != 0 {
+        n = n / 10
+        count += 1
+    }
+    fill_digits32_fixed_length(number, count, mut buffer, mut length)
+}
+
+priv const TEN7: u64 = 10_000_000
+
+/// 17 digits.
+priv fn fill_digits64_fixed_length(number: u64, mut buffer: [u8], mut length: u64) {
+    let rest = number / TEN7
+    fill_digits32_fixed_length((rest / TEN7).to_u32(), 3, mut buffer, mut length)
+    fill_digits32_fixed_length((rest % TEN7).to_u32(), 7, mut buffer, mut length)
+    fill_digits32_fixed_length((number % TEN7).to_u32(), 7, mut buffer, mut length)
+}
+
+priv fn fill_digits64(number: u64, mut buffer: [u8], mut length: u64) {
+    let part2 = (number % TEN7).to_u32()
+    let rest = number / TEN7
+    let part1 = (rest % TEN7).to_u32()
+    let part0 = (rest / TEN7).to_u32()
+    if part0 != 0 {
+        fill_digits32(part0, mut buffer, mut length)
+        fill_digits32_fixed_length(part1, 7, mut buffer, mut length)
+        fill_digits32_fixed_length(part2, 7, mut buffer, mut length)
+    } else if part1 != 0 {
+        fill_digits32(part1, mut buffer, mut length)
+        fill_digits32_fixed_length(part2, 7, mut buffer, mut length)
+    } else {
+        fill_digits32(part2, mut buffer, mut length)
+    }
+}
+
+priv fn dtoa_round_up(mut buffer: [u8], mut length: u64, mut point: i32) {
+    if length == 0 {
+        buffer[0] = '1'
+        point = 1
+        length = 1
+        return
+    }
+    buffer[length - 1] += 1
+    if propagate_carry(mut buffer, length) { point += 1 }
+}
+
+/// Appends the digits of `fractionals * 2^exponent`, a number below 1, and rounds half up.
+/// `-128 <= exponent <= 0`.
+priv fn fill_fractionals(fractionals0: u64, exponent: i32, count: u64, mut buffer: [u8], mut length: u64, mut point: i32) {
+    assert -128 <= exponent && exponent <= 0
+    if -exponent <= 64 {
+        // The number has at most 53 bits, so multiplying by 5 can't overflow. The factor 2 of each
+        // decimal digit is taken by moving the binary point instead.
+        let fractionals = fractionals0
+        assert (fractionals >> 56) == 0
+        let bit = (-exponent).to_u64()
+        for _i in 0..count {
+            if fractionals == 0 { break }
+            fractionals *= 5
+            bit -= 1
+            let digit = fractionals >> bit
+            buffer[length] = '0' + digit.to_u8()
+            length += 1
+            fractionals -= digit << bit
+        }
+        if bit > 0 && ((fractionals >> (bit - 1)) & 1) == 1 { dtoa_round_up(mut buffer, mut length, mut point) }
+    } else {
+        // 128-bit fixed point: `hi:lo` with the binary point at bit 128.
+        let shift = (-exponent - 64).to_u64()
+        let hi = if shift == 64 { 0u64 } else { fractionals0 >> shift }
+        let lo = if shift == 0 { 0u64 } else { fractionals0 << (64 - shift) }
+        let bit: u64 = 128
+        for _i in 0..count {
+            if hi == 0 && lo == 0 { break }
+            let p = lo.mul_wide(5)
+            lo = p.lo
+            hi = hi * 5 + p.hi
+            bit -= 1
+            // `count` is at most 20, so the point never leaves the high word.
+            let digit = hi >> (bit - 64)
+            buffer[length] = '0' + digit.to_u8()
+            length += 1
+            hi -= digit << (bit - 64)
+        }
+        if ((hi >> (bit - 65)) & 1) == 1 { dtoa_round_up(mut buffer, mut length, mut point) }
+    }
+}
+
+/// Removes leading and trailing zeros.
+priv fn trim_zeros(mut buffer: [u8], mut length: u64, mut point: i32) {
+    while length > 0 && buffer[length - 1] == '0' { length -= 1 }
+    let first: u64 = 0
+    while first < length && buffer[first] == '0' { first += 1 }
+    if first != 0 {
+        for i in first..length { buffer[i - first] = buffer[i] }
+        length -= first
+        point -= first.to_i32()
+    }
+}
+
+/// Digits of `v` with `fractional_count` digits after the point, rounded half up, without leading
+/// or trailing zeros. Works for values below 1e22 or so with at most 20 fractional digits; `.None`
+/// otherwise. `v` must be non-negative.
+pub fn fast_fixed_dtoa(v: f64, fractional_count: u64, mut buffer: [u8]) -> Option<Decimal> {
+    let significand = Double.of(v).significand()
+    let exponent = Double.of(v).exponent()
+    if exponent > 20 || fractional_count > 20 { return .None }
+    let length: u64 = 0
+    let point: i32 = 0
+    if exponent + SIGNIFICAND_SIZE > 64 {
+        // The number doesn't fit in 64 bits: split it as quotient * 10^17 + remainder, dividing by
+        // 5^17 and handling 2^17 with shifts.
+        let five17: u64 = 0xB1_A2BC_2EC5
+        let dividend = significand
+        let divisor = five17
+        let shift: u64 = 17
+        if exponent > 17 {
+            dividend = dividend << (exponent - 17).to_u64()
+        } else {
+            divisor = divisor << (17 - exponent).to_u64()
+            shift = exponent.to_u64()
+        }
+        let quotient = (dividend / divisor).to_u32()
+        let remainder = (dividend % divisor) << shift
+        fill_digits32(quotient, mut buffer, mut length)
+        fill_digits64_fixed_length(remainder, mut buffer, mut length)
+        point = length.to_i32()
+    } else if exponent >= 0 {
+        fill_digits64(significand << exponent.to_u64(), mut buffer, mut length)
+        point = length.to_i32()
+    } else if exponent > -SIGNIFICAND_SIZE {
+        let shift = (-exponent).to_u64()
+        let integrals = significand >> shift
+        fill_digits64(integrals, mut buffer, mut length)
+        point = length.to_i32()
+        fill_fractionals(significand - (integrals << shift), exponent, fractional_count, mut buffer, mut length, mut point)
+    } else if exponent >= -128 {
+        fill_fractionals(significand, exponent, fractional_count, mut buffer, mut length, mut point)
+    }
+    trim_zeros(mut buffer, mut length, mut point)
+    if length == 0 { point = -fractional_count.to_i32() }
+    .Some(Decimal { length, point })
+}

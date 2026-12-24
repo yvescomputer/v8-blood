@@ -1,0 +1,384 @@
+/// Tests of field representations, types and constness, and of how maps change when they are generalized.
+/// Port of V8 test/unittests/objects/field-type-tracking-unittest.cc and cases of inobject-slack-tracking-unittest.cc
+namespace v8
+
+const PROP_COUNT: u64 = 7
+/// What a test expects of a data field (CRFTData).
+@derive(Copy)
+struct FieldFacts { constness: u32, rep: u32, field_type: Val }
+/// ChangeAlertMechanism
+@derive(Copy, Eq)
+enum Alert { Deprecation, FieldOwner, NoAlert }
+
+fn mutable_field(rep: u32, field_type: Val) -> FieldFacts { FieldFacts { constness: MUTABLE, rep: rep, field_type: field_type } }
+fn const_field(rep: u32, field_type: Val) -> FieldFacts { FieldFacts { constness: CONST, rep: rep, field_type: field_type } }
+
+/// Expectations: the data fields that a map should have.
+struct Expected { fields: Vec<FieldFacts>, attributes: Vec<u32>, kind: u8 }
+fn new_expected() -> Expected { Expected { fields: [], attributes: [], kind: HOLEY_ELEMENTS } }
+fn Expected.check(e: Expected, m: Val, n: u64) needs { Rt } {
+    assert !map_is_dictionary(m) && map_elements_kind(m) == e.kind && map_own_descriptors(m) == n
+    for i in 0..n {
+        let x = da_details(map_descriptors(m), i)
+        let want = e.fields[i]
+        if !(x.kind() == KIND_DATA && x.location() == LOCATION_FIELD && x.constness() == want.constness && x.representation() == want.rep && x.attributes() == e.attributes[i] && da_field_type(map_descriptors(m), i) == want.field_type) {
+            let _ = fatal<bool>("field $i: constness ${x.constness()} representation ${x.representation()} attributes ${x.attributes()}, but expected ${want.constness} ${want.rep} ${e.attributes[i]}")
+        }
+    }
+}
+fn prop_name(iso: Iso, i: u64) -> Val needs { Rt } { intern(iso, "prop$i") }
+fn Expected.push(mut e: Expected, x: FieldFacts, attributes: u32) {
+    e.fields.push(x)
+    e.attributes.push(attributes)
+}
+/// Expectations::AddDataField
+fn Expected.add(mut e: Expected, iso: Iso, m: Val, x: FieldFacts, attributes: u32) -> Val needs { Rt } {
+    let name = prop_name(iso, e.fields.len())
+    e.push(x, attributes)
+    map_copy_with_field(iso, m, name, RepType { rep: x.rep, field_type: x.field_type }, attributes, x.constness, true) ?? fatal<Val>("no room for a field")
+}
+fn Expected.duplicate(e: Expected) -> Expected {
+    let r = new_expected()
+    for i in 0..e.fields.len() { r.push(e.fields[i], e.attributes[i]) }
+    r.kind = e.kind
+    r
+}
+fn reconfigure(iso: Iso, m: Val, i: u64, attributes: u32, to: FieldFacts) -> Val needs { Rt } {
+    let u = MapUpdater.new(iso, m)
+    u.reconfigure_to_data_field(i, attributes, CONST, RepType { rep: to.rep, field_type: to.field_type })
+}
+fn map_stable(m: Val) -> bool needs { std.Unsafe } { map_is_stable(m) }
+
+/// Codes that depend on the type, the representation and the constness of a field.
+struct Codes { of_type: Val, of_rep: Val, of_const: Val }
+fn dummy_code(iso: Iso) -> Val needs { Rt } {
+    let c = allocate_raw(iso, CODE_SIZE)
+    store_init(c, 0, iso.root(R_CODE_MAP))
+    fill_words(c.addr() + 8, 0, CODE_SIZE / 8 - 1)
+    c
+}
+fn install_codes(iso: Iso, owner: Val) -> Codes needs { Rt } {
+    let c = Codes { of_type: dummy_code(iso), of_rep: dummy_code(iso), of_const: dummy_code(iso) }
+    install_dependency(iso, owner, MAP_DEPENDENT_CODE, c.of_type, DEP_FIELD_TYPE)
+    install_dependency(iso, owner, MAP_DEPENDENT_CODE, c.of_rep, DEP_FIELD_REPRESENTATION)
+    install_dependency(iso, owner, MAP_DEPENDENT_CODE, c.of_const, DEP_FIELD_CONST)
+    c
+}
+fn must_deopt(code: Val) -> bool needs { std.Unsafe } { code.u32_at(CODE_FLAGS) & CODE_MARKED_FOR_DEOPTIMIZATION != 0 }
+/// CheckCodeObjectForDeopt
+fn Codes.check(c: Codes, from: FieldFacts, expected: FieldFacts, deopt: bool) needs { Rt } {
+    assert must_deopt(c.of_type) == (deopt && from.field_type != expected.field_type)
+    assert must_deopt(c.of_rep) == (deopt && from.rep != expected.rep)
+    assert must_deopt(c.of_const) == (deopt && from.constness != expected.constness)
+}
+fn check_migration_target(iso: Iso, old: Val, new: Val) needs { Rt } {
+    let t = migration_target(old)
+    if t.is_heap() { assert t == new && map_try_update(iso, old) == t }
+}
+
+/// TestGeneralizeField with a property at which the map is cut off the transition tree, or NOT_FOUND.
+fn generalize_one(iso: Iso, detach_at: u64, at: u64, from: FieldFacts, to: FieldFacts, expected: FieldFacts, alert: Alert) needs { Rt } {
+    let detached = detach_at != NOT_FOUND
+    let e = new_expected()
+    let m = map_create(iso, 0)
+    let detach_point = m
+    for i in 0..PROP_COUNT {
+        m = e.add(iso, m, if i == at { from } else { const_field(REP_SMI, FIELD_TYPE_ANY) }, NONE)
+        if i == detach_at { detach_point = m }
+    }
+    assert !map_is_deprecated(m) && map_stable(m)
+    e.check(m, PROP_COUNT)
+    if detached {
+        let double = const_field(REP_DOUBLE, FIELD_TYPE_ANY)
+        detach_point = reconfigure(iso, detach_point, detach_at, NONE, double)
+        e.fields[detach_at] = double
+        assert map_is_deprecated(m)
+        e.check(detach_point, map_own_descriptors(detach_point))
+    }
+    let owner = map_find_field_owner(m, at)
+    let codes = install_codes(iso, owner)
+    let new = reconfigure(iso, m, at, NONE, to)
+    e.fields[at] = expected
+    assert !map_is_deprecated(new)
+    e.check(new, PROP_COUNT)
+    let deopt = alert == .FieldOwner
+    if detached {
+        assert !map_stable(m) && map_is_deprecated(m) && m != new
+        deopt = deopt && !map_is_deprecated(owner)
+    } else if alert == .Deprecation {
+        assert !map_stable(m) && map_is_deprecated(m) && map_is_deprecated(owner)
+    } else {
+        assert !map_is_deprecated(owner) && map_stable(m) && m == new
+    }
+    codes.check(from, expected, deopt)
+    // All previous maps are not stable.
+    let back = map_back_pointer(new)
+    while back.is_heap() {
+        assert !map_stable(back)
+        back = map_back_pointer(back)
+    }
+    // Deprecated maps are updated to the same one.
+    assert map_update(iso, m) == new
+    check_migration_target(iso, m, new)
+}
+fn generalize_all(iso: Iso, from: FieldFacts, to: FieldFacts, expected: FieldFacts, alert: Alert) needs { Rt } {
+    for at in [0u64, 2, PROP_COUNT - 1] { generalize_one(iso, NOT_FOUND, at, from, to, expected, alert) }
+    // "None -> anything" representation changes make sense only for maps in the tree.
+    if from.rep == REP_NONE { return }
+    for cut in [0u64, PROP_COUNT - 1] { generalize_one(iso, cut, 2, from, to, expected, alert) }
+    generalize_one(iso, NOT_FOUND, 2, from, from, from, .NoAlert)
+}
+/// FieldType::Class of a new map
+fn class_type(iso: Iso) -> Val needs { Rt } { map_create(iso, 0) }
+
+test "fields: Generalize*FieldTo*" { provide { std.Unsafe } { provide { Sys } {
+    assert with_realm(0) { iso =>
+        let any = FIELD_TYPE_ANY
+        let class = class_type(iso)
+        generalize_all(iso, mutable_field(REP_SMI, any), mutable_field(REP_DOUBLE, any), mutable_field(REP_DOUBLE, any), .Deprecation)
+        generalize_all(iso, mutable_field(REP_SMI, any), mutable_field(REP_HEAP_OBJECT, class), mutable_field(REP_TAGGED, any), .FieldOwner)
+        generalize_all(iso, mutable_field(REP_DOUBLE, any), mutable_field(REP_HEAP_OBJECT, class), mutable_field(REP_TAGGED, any), .FieldOwner)
+        generalize_all(iso, mutable_field(REP_HEAP_OBJECT, class), mutable_field(REP_SMI, any), mutable_field(REP_TAGGED, any), .FieldOwner)
+        let other = class_type(iso)
+        generalize_all(iso, mutable_field(REP_HEAP_OBJECT, class), mutable_field(REP_HEAP_OBJECT, other), mutable_field(REP_HEAP_OBJECT, any), .FieldOwner)
+        generalize_all(iso, mutable_field(REP_HEAP_OBJECT, any), mutable_field(REP_HEAP_OBJECT, class), mutable_field(REP_HEAP_OBJECT, any), .NoAlert)
+        let none = mutable_field(REP_NONE, FIELD_TYPE_NONE)
+        generalize_all(iso, none, mutable_field(REP_SMI, any), mutable_field(REP_SMI, any), .FieldOwner)
+        generalize_all(iso, none, mutable_field(REP_DOUBLE, any), mutable_field(REP_DOUBLE, any), .Deprecation)
+        generalize_all(iso, none, mutable_field(REP_HEAP_OBJECT, class), mutable_field(REP_HEAP_OBJECT, class), .FieldOwner)
+        generalize_all(iso, none, mutable_field(REP_TAGGED, any), mutable_field(REP_TAGGED, any), .FieldOwner)
+    }
+} } }
+
+/// TestReconfigureDataFieldAttribute_GeneralizeField
+fn reconfigure_attribute(iso: Iso, from: FieldFacts, to: FieldFacts, expected: FieldFacts, alert: Alert) needs { Rt } {
+    let e = new_expected()
+    let initial = map_create(iso, 0)
+    let m = initial
+    for _ in 0..PROP_COUNT { m = e.add(iso, m, from, NONE) }
+    assert !map_is_deprecated(m) && map_stable(m)
+    // Another branch, in which the property in the middle has other attributes
+    let split = PROP_COUNT / 2
+    let e2 = new_expected()
+    let m2 = initial
+    for i in 0..split {
+        e2.push(from, NONE)
+        m2 = search_transition(iso, m2, prop_name(iso, i), KIND_DATA, NONE)
+        assert m2 != NO_MAP
+    }
+    m2 = e2.add(iso, m2, to, READ_ONLY)
+    for _ in split + 1..PROP_COUNT { m2 = e2.add(iso, m2, to, NONE) }
+    assert !map_is_deprecated(m2) && map_stable(m2)
+    e2.check(m2, PROP_COUNT)
+    let codes = install_codes(iso, map_find_field_owner(m, split))
+    let source = install_codes(iso, map_find_field_owner(m2, split))
+    let new = reconfigure_existing_property(iso, m2, split, NONE, CONST)
+    // The second branch stays, but is not stable.
+    assert !map_stable(m2) && !map_is_deprecated(m2) && m2 != new && !must_deopt(source.of_const)
+    e2.check(m2, PROP_COUNT)
+    for i in split..PROP_COUNT { e.fields[i] = expected }
+    if alert == .Deprecation {
+        assert map_is_deprecated(m) && m != new && !map_is_deprecated(new)
+        assert !must_deopt(codes.of_type) && !must_deopt(codes.of_rep) && !must_deopt(codes.of_const)
+        e.check(new, PROP_COUNT)
+        assert map_update(iso, m) == new
+        check_migration_target(iso, m, new)
+    } else {
+        assert !map_is_deprecated(m) && m == new
+        codes.check(from, expected, alert == .FieldOwner)
+        e.check(new, PROP_COUNT)
+        assert map_update(iso, m) == new
+    }
+}
+
+test "fields: ReconfigureDataFieldAttribute_Generalize*" { provide { std.Unsafe } { provide { Sys } {
+    assert with_realm(0) { iso =>
+        let any = FIELD_TYPE_ANY
+        let class = class_type(iso)
+        let other = class_type(iso)
+        for a in [CONST, MUTABLE] {
+            for b in [CONST, MUTABLE] {
+                let both = generalize_constness(a, b)
+                let f = FieldFacts { constness: a, rep: REP_SMI, field_type: any }
+                let t = FieldFacts { constness: b, rep: REP_DOUBLE, field_type: any }
+                let r = FieldFacts { constness: both, rep: REP_DOUBLE, field_type: any }
+                reconfigure_attribute(iso, f, t, r, .Deprecation)
+                t.rep = REP_HEAP_OBJECT
+                t.field_type = class
+                r.rep = REP_TAGGED
+                reconfigure_attribute(iso, f, t, r, .FieldOwner)
+                f.rep = REP_DOUBLE
+                reconfigure_attribute(iso, f, t, r, .FieldOwner)
+                // HeapObject to HeapObject
+                r.rep = REP_HEAP_OBJECT
+                f.rep = REP_HEAP_OBJECT
+                f.field_type = other
+                reconfigure_attribute(iso, f, t, r, .FieldOwner)
+                f.field_type = any
+                reconfigure_attribute(iso, f, t, r, if a == both { .NoAlert } else { .FieldOwner })
+                // HeapObject to Tagged
+                f.field_type = class
+                t.rep = REP_SMI
+                t.field_type = any
+                r.rep = REP_TAGGED
+                reconfigure_attribute(iso, f, t, r, .FieldOwner)
+            }
+        }
+    }
+} } }
+
+/// TestGeneralizeFieldWithSpecialTransition for maps that are frozen, sealed or not extensible.
+fn generalize_across(iso: Iso, level: u32, marker: u64, kind: u8, forward: bool, from: FieldFacts, to: FieldFacts, expected: FieldFacts, alert: Alert) needs { Rt } {
+    let ea = new_expected()
+    let a = map_create(iso, 0)
+    for _ in 0..PROP_COUNT { a = ea.add(iso, a, from, NONE) }
+    let eb = ea.duplicate()
+    assert map_owns_descriptors(a)
+    let b = map_copy_for_prevent_extensions(iso, a, level, iso.root(marker), false)
+    eb.kind = kind
+    for i in 0..PROP_COUNT { eb.attributes[i] = level }
+    assert !map_is_deprecated(a) && !map_is_deprecated(b) && map_stable(b)
+    ea.check(a, PROP_COUNT)
+    eb.check(b, PROP_COUNT)
+    let changing = if forward { a } else { b }
+    let codes = install_codes(iso, map_find_field_owner(if forward { b } else { a }, 0))
+    let last = changing
+    let updated = RootList.new(iso)
+    for i in 0..PROP_COUNT {
+        // V8 passes NONE, but its MapUpdater compares attributes with those of the integrity level's source map.
+        let changed = reconfigure(iso, changing, i, NONE, to)
+        let _ = updated.push(changed)
+        ea.fields[i] = expected
+        eb.fields[i] = expected
+        if alert == .Deprecation {
+            assert map_is_deprecated(changing) && changing != changed
+            assert i == 0 || map_is_deprecated(updated.get(i - 1))
+            assert map_update(iso, changing) == changed
+            let new_a = map_update(iso, a)
+            let new_b = map_update(iso, b)
+            assert map_try_update(iso, a) == new_a && map_try_update(iso, b) == new_b
+            ea.check(new_a, PROP_COUNT)
+            eb.check(new_b, PROP_COUNT)
+            assert map_back_pointer(new_b).is_heap()
+        } else {
+            assert changed == changing && !map_is_deprecated(a) && !map_is_deprecated(b)
+            ea.check(a, PROP_COUNT)
+            eb.check(b, PROP_COUNT)
+        }
+        last = changed
+    }
+    codes.check(from, expected, alert == .FieldOwner)
+    assert map_update(iso, changing) == last
+    for i in 0..PROP_COUNT { assert map_update(iso, updated.get(i)) == last }
+    updated.release(iso)
+}
+test "fields: ElementsKindTransitionFromMapOwningDescriptor" { provide { std.Unsafe } { provide { Sys } {
+    assert with_realm(0) { iso =>
+        let any = FIELD_TYPE_ANY
+        let class = class_type(iso)
+        for forward in [true, false] {
+            for level in [FROZEN, SEALED, NONE] {
+                let marker = if level == FROZEN { R_FROZEN_SYMBOL } else if level == SEALED { R_SEALED_SYMBOL } else { R_NONEXTENSIBLE_SYMBOL }
+                let kind = if level == FROZEN { HOLEY_FROZEN_ELEMENTS } else if level == SEALED { HOLEY_SEALED_ELEMENTS } else { HOLEY_NONEXTENSIBLE_ELEMENTS }
+                generalize_across(iso, level, marker, kind, forward, mutable_field(REP_SMI, any), mutable_field(REP_HEAP_OBJECT, class), mutable_field(REP_TAGGED, any), .FieldOwner)
+                generalize_across(iso, level, marker, kind, forward, mutable_field(REP_DOUBLE, any), mutable_field(REP_HEAP_OBJECT, class), mutable_field(REP_TAGGED, any), .FieldOwner)
+                generalize_across(iso, level, marker, kind, forward, mutable_field(REP_SMI, any), mutable_field(REP_DOUBLE, any), mutable_field(REP_DOUBLE, any), .Deprecation)
+            }
+        }
+    }
+} } }
+
+test "fields: ReconfigureAccessorToNonExistingDataField" { provide { std.Unsafe } { provide { Sys } {
+    assert with_realm(0) { iso =>
+        let o = new_js_object_from_map(iso, map_create(iso, 0))
+        let f = test_function(iso, "", 0)
+        define_own_accessor(iso, o, key(iso, "prop0"), f, f, NONE)
+        let m = o.map()
+        assert map_stable(m) && da_details(map_descriptors(m), 0).is_accessor()
+        let none = mutable_field(REP_NONE, FIELD_TYPE_NONE)
+        let new = reconfigure(iso, m, 0, NONE, none)
+        assert !map_is_deprecated(m) && !map_stable(m) && !map_is_deprecated(new) && map_stable(new)
+        let e = new_expected()
+        e.push(none, NONE)
+        e.check(new, 1)
+        assert reconfigure(iso, m, 0, NONE, none) == new
+        // None to Smi is trivial: the map stays.
+        assert map_prepare_for_data_property(iso, new, 0, CONST, smi(0)) == new
+        e.fields[0] = mutable_field(REP_SMI, FIELD_TYPE_ANY)
+        e.check(new, 1)
+        // A migrated object's field is not initialized.
+        let p = new_js_object_from_map(iso, m)
+        migrate_to_map(iso, p, new)
+        assert raw_field(iso, p, da_details(map_descriptors(new), 0)) == iso.root(R_UNINITIALIZED_VALUE)
+        // ReconfigureAccessorToNonExistingDataFieldHeavy: through a definition
+        define(iso, o, "prop0", smi(42), NONE)
+        assert look(iso, o, "prop0") == smi(42) && o.map() == new
+    }
+} } }
+
+fn store_v(iso: Iso, o: Val, v: Val, assign: bool) needs { Rt } { if assign { put(iso, o, "v", v) } else { define(iso, o, "v", v, NONE) } }
+fn first_details(m: Val) -> Details needs { std.Unsafe } { da_details(map_descriptors(m), 0) }
+/// TestStoreToConstantField, with assignments and with definitions
+fn store_to_constant_field(iso: Iso, v1: Val, v2: Val, rep: u32, assign: bool, times: u64, expected: u32) needs { Rt } {
+    let initial = map_create(iso, 4)
+    let a = new_js_object_from_map(iso, initial)
+    for _ in 0..times { store_v(iso, a, v1, assign) }
+    let m = a.map()
+    assert !map_is_dictionary(m) && !map_is_deprecated(m) && map_own_descriptors(m) == 1
+    assert first_details(m).representation() == rep && first_details(m).constness() == CONST
+    let b = new_js_object_from_map(iso, initial)
+    store_v(iso, b, v2, assign)
+    assert b.map() == m && first_details(m).representation() == rep && first_details(m).constness() == CONST
+    store_v(iso, a, v2, assign)
+    assert a.map() == m && !map_is_deprecated(m) && first_details(m).representation() == rep && first_details(m).constness() == expected
+}
+test "fields: StoreToConstantField" { provide { std.Unsafe } { provide { Sys } {
+    assert with_realm(0) { iso =>
+        let nan1 = new_heap_number(iso, std.f64.from_bits(0x7ff8_0000_0000_0001))
+        let nan2 = new_heap_number(iso, std.f64.from_bits(0x7ff8_0000_0001_2301))
+        // A definition of what is there already does nothing, an assignment makes the field mutable.
+        store_to_constant_field(iso, new_heap_number(iso, -0.0), new_heap_number(iso, 0.5), REP_DOUBLE, true, 1, MUTABLE)
+        store_to_constant_field(iso, new_heap_number(iso, -0.0), new_heap_number(iso, 0.5), REP_DOUBLE, false, 1, MUTABLE)
+        store_to_constant_field(iso, nan1, nan2, REP_DOUBLE, true, 1, MUTABLE)
+        store_to_constant_field(iso, smi(1), smi(2), REP_SMI, true, 1, MUTABLE)
+    }
+} } }
+
+/// new A(), a constructor that makes three fields
+fn make_a(iso: Iso, f: Val, hold: RootList) -> Val needs { Rt } {
+    let o = new_js_object(iso, f)
+    put(iso, o, "a", smi(42))
+    put(iso, o, "d", new_number(iso, 4.2))
+    put(iso, o, "o", o)
+    let _ = hold.push(o)
+    o
+}
+// inobject-slack-tracking-unittest.cc JSObjectBasic
+test "slack tracking" { provide { std.Unsafe } { provide { Sys } {
+    assert with_realm(0) { iso =>
+        let f = test_function(iso, "A", 8)
+        let hold = RootList.new(iso)
+        let o = make_a(iso, f, hold)
+        let initial = function_initial_map(f)
+        let room = map_inobject_properties(initial)
+        assert room > 3 && map_construction_counter(initial) == 6
+        assert o.map() != initial && map_inobject_properties(o.map()) == room
+        for i in 0..6u64 {
+            assert map_inobject_properties(initial) == room
+            let _ = make_a(iso, f, hold)
+        }
+        // The seventh object ends it: every object has three fields, and that is how long they are now.
+        assert map_construction_counter(initial) == 0
+        assert map_inobject_properties(initial) == 3 && map_instance_size(initial) == JS_OBJECT_SIZE + 24
+        let last = make_a(iso, f, hold)
+        assert last.map() == o.map() && map_inobject_properties(o.map()) == 3 && map_instance_size(o.map()) == JS_OBJECT_SIZE + 24
+        assert map_unused_property_fields(o.map()) == 0
+        for i in 0..hold.len() {
+            assert look(iso, hold.get(i), "a") == smi(42) && number_value(look(iso, hold.get(i), "d")) == 4.2 && look(iso, hold.get(i), "o") == hold.get(i)
+        }
+        // One more property goes out of the object.
+        put(iso, last, "e", smi(5))
+        assert has_type(last.f(JS_RECEIVER_PROPERTIES_OR_HASH), PROPERTY_ARRAY_TYPE) && look(iso, last, "e") == smi(5)
+        hold.release(iso)
+    }
+} } }

@@ -1,0 +1,250 @@
+/// The insertion-ordered hash tables behind Map and Set. Buckets hold the first entry of a chain; deleted entries stay as holes until the
+/// table is rehashed, and a rehashed table points to its successor so that live iterators can move over.
+/// Port of V8 src/objects/ordered-hash-table.h, src/objects/ordered-hash-table-inl.h, src/objects/ordered-hash-table.cc.
+/// SmallOrderedHashTable and OrderedNameDictionary only serve configurations V8 does not ship and are left out.
+namespace v8
+
+// [elements or next table, deleted elements, buckets, bucket..., entry...]; an entry is its values and then the next entry of its chain.
+const OHT_ELEMENTS: u64 = 0
+const OHT_DELETED: u64 = 1
+const OHT_BUCKETS: u64 = 2
+const OHT_START: u64 = 3
+const OHT_INITIAL_CAPACITY: u64 = 4
+// Smi -1: no entry in a chain; as the number of deleted elements, a table that was cleared.
+const OHT_MINUS_ONE: u64 = 0xffff_ffff
+
+/// Values per entry without the chain link.
+const SET_ENTRY: u64 = 1
+const MAP_ENTRY: u64 = 2
+
+@inline(always)
+fn oht_width(iso: Iso, t: Val) -> u64 needs { std.Unsafe } { if t.map() == iso.root(R_ORDERED_HASH_SET_MAP) { SET_ENTRY } else { MAP_ENTRY } }
+
+/// OrderedHashTable::NumberOfElements
+@inline(always)
+pub fn oht_len(t: Val) -> u64 needs { std.Unsafe } { fa_get(t, OHT_ELEMENTS).usmi() }
+fn oht_deleted(t: Val) -> u64 needs { std.Unsafe } { fa_get(t, OHT_DELETED).usmi() }
+fn oht_buckets(t: Val) -> u64 needs { std.Unsafe } { fa_get(t, OHT_BUCKETS).usmi() }
+pub fn oht_capacity(t: Val) -> u64 needs { std.Unsafe } { oht_buckets(t) * 2 }
+/// OrderedHashTable::UsedCapacity: entries [0, this) are in use or deleted.
+pub fn oht_used(t: Val) -> u64 needs { std.Unsafe } { oht_len(t) + oht_deleted(t) }
+@overflow(wrap)
+fn oht_index(t: Val, width: u64, entry: u64) -> u64 needs { std.Unsafe } { OHT_START + oht_buckets(t) + entry * (width + 1) }
+/// The key of entry `e`; the hash table hole if it was deleted.
+pub fn ordered_set_key(t: Val, e: u64) -> Val needs { std.Unsafe } { fa_get(t, oht_index(t, SET_ENTRY, e)) }
+pub fn ordered_map_key(t: Val, e: u64) -> Val needs { std.Unsafe } { fa_get(t, oht_index(t, MAP_ENTRY, e)) }
+pub fn ordered_map_value(t: Val, e: u64) -> Val needs { std.Unsafe } { fa_get(t, oht_index(t, MAP_ENTRY, e) + 1) }
+pub fn ordered_map_set_value(iso: Iso, t: Val, e: u64, v: Val) needs { Rt } { fa_set(iso, t, oht_index(t, MAP_ENTRY, e) + 1, v) }
+
+/// OrderedHashTable::AllocateEmpty
+fn new_empty_ordered_table(iso: Iso, map_root: u64) -> Val needs { Rt } { new_tagged_array(iso, map_root, OHT_START, SMI_ZERO) }
+
+/// OrderedHashTable::Allocate
+fn new_ordered_table(iso: Iso, map_root: u64, width: u64, at_least: u64) -> Val needs { Rt } fails { JsThrow } {
+    let capacity = round_up_pow2(std.num.max(OHT_INITIAL_CAPACITY, at_least))
+    if capacity > (MAX_FIXED_ARRAY_CAPACITY - OHT_START) / (1 + (width + 1) * 2) * 2 {
+        throw_range_error(iso, .CollectionGrowFailed, [iso.root(R_EMPTY_STRING)])?
+    }
+    let buckets = capacity / 2
+    let t = new_tagged_array(iso, map_root, OHT_START + buckets + capacity * (width + 1), iso.undefined())
+    fa_init(t, OHT_ELEMENTS, SMI_ZERO)
+    fa_init(t, OHT_DELETED, SMI_ZERO)
+    fa_init(t, OHT_BUCKETS, smi_u(buckets))
+    fill_words(t.addr() + FIXED_ARRAY_BASE_SIZE + OHT_START * 8, smi(-1).bits, buckets)
+    t
+}
+/// Factory::NewOrderedHashSet
+pub fn new_ordered_hash_set(iso: Iso) -> Val needs { Rt } { try { new_ordered_table(iso, R_ORDERED_HASH_SET_MAP, SET_ENTRY, OHT_INITIAL_CAPACITY)? } catch { JsThrow { .. } => fatal<Val>("cannot allocate an ordered hash table") } }
+/// Factory::NewOrderedHashMap
+pub fn new_ordered_hash_map(iso: Iso) -> Val needs { Rt } { try { new_ordered_table(iso, R_ORDERED_HASH_MAP_MAP, MAP_ENTRY, OHT_INITIAL_CAPACITY)? } catch { JsThrow { .. } => fatal<Val>("cannot allocate an ordered hash table") } }
+
+/// OrderedHashTable::FindEntry for a key with hash `hash`
+fn oht_find(t: Val, width: u64, key: Val, hash: u64) -> u64 needs { Rt } {
+    if oht_len(t) == 0 { return NOT_FOUND }
+    let e = fa_get(t, OHT_START + (hash & (oht_buckets(t) - 1))).usmi()
+    while e != OHT_MINUS_ONE {
+        let i = oht_index(t, width, e)
+        if same_value_zero(fa_get(t, i), key) { return e }
+        e = fa_get(t, i + width).usmi()
+    }
+    NOT_FOUND
+}
+fn oht_find_entry(iso: Iso, t: Val, width: u64, key: Val) -> u64 needs { Rt } {
+    // Hashing a key can turn it into a flat string.
+    let hash = simple_or_existing_hash(iso, key)
+    if hash == NOT_FOUND { NOT_FOUND } else { oht_find(t, width, key, hash) }
+}
+/// OrderedHashSet::FindEntry; NOT_FOUND if there is none.
+pub fn ordered_set_find(iso: Iso, t: Val, key: Val) -> u64 needs { Rt } { oht_find_entry(iso, t, SET_ENTRY, key) }
+pub fn ordered_set_has(iso: Iso, t: Val, key: Val) -> bool needs { Rt } { ordered_set_find(iso, t, key) != NOT_FOUND }
+pub fn ordered_map_find(iso: Iso, t: Val, key: Val) -> u64 needs { Rt } { oht_find_entry(iso, t, MAP_ENTRY, key) }
+
+/// OrderedHashTable::EnsureCapacityForAdding
+fn oht_ensure_capacity(iso: Iso, t: Val, map_root: u64, width: u64) -> Val needs { Rt } fails { JsThrow } {
+    let nod = oht_deleted(t)
+    let capacity = oht_capacity(t)
+    if oht_len(t) + nod < capacity { return t }
+    // Don't need to grow if we can simply clear out deleted entries instead.
+    let new_capacity = if capacity == 0 { OHT_INITIAL_CAPACITY } else if nod >= capacity / 2 { capacity } else { capacity * 2 }
+    oht_rehash(iso, t, map_root, width, new_capacity)?
+}
+
+/// OrderedHashTable::Rehash. The old table keeps the indices of its deleted entries, for iterators.
+fn oht_rehash(iso: Iso, t: Val, map_root: u64, width: u64, new_capacity: u64) -> Val needs { Rt } fails { JsThrow } {
+    let to = new_ordered_table(iso, map_root, width, new_capacity)?
+    let hole = iso.root(R_HASH_TABLE_HOLE_VALUE)
+    let mask = oht_buckets(to) - 1
+    let new_entry: u64 = 0
+    let removed: u64 = 0
+    for e in 0..oht_used(t) {
+        let i = oht_index(t, width, e)
+        let key = fa_get(t, i)
+        if key == hole {
+            fa_init(t, OHT_START + removed, smi_u(e))
+            removed += 1
+            continue
+        }
+        let bucket = OHT_START + (existing_hash(iso, key) & mask)
+        let chain = fa_get(to, bucket)
+        fa_init(to, bucket, smi_u(new_entry))
+        let j = oht_index(to, width, new_entry)
+        for k in 0..width { fa_set(iso, to, j + k, fa_get(t, i + k)) }
+        fa_init(to, j + width, chain)
+        new_entry += 1
+    }
+    fa_init(to, OHT_ELEMENTS, smi_u(oht_len(t)))
+    // Don't try to modify the empty canonical table which lives in RO space.
+    if oht_buckets(t) > 0 { fa_set(iso, t, OHT_ELEMENTS, to) }
+    to
+}
+
+/// Appends an entry for a key that is not in the table and returns the index of its first value.
+fn oht_append(iso: Iso, t: Val, width: u64, key: Val, hash: u64) -> u64 needs { Rt } {
+    let bucket = OHT_START + (hash & (oht_buckets(t) - 1))
+    let n = oht_len(t)
+    let e = n + oht_deleted(t)
+    let i = oht_index(t, width, e)
+    fa_set(iso, t, i, key)
+    fa_init(t, i + width, fa_get(t, bucket))
+    fa_init(t, bucket, smi_u(e))
+    fa_init(t, OHT_ELEMENTS, smi_u(n + 1))
+    i
+}
+
+/// OrderedHashSet::Add. -0 is the caller's concern.
+pub fn ordered_set_add(iso: Iso, t: Val, key: Val) -> Val needs { Rt } fails { JsThrow } {
+    let hash = get_or_create_hash(iso, key)
+    if oht_find(t, SET_ENTRY, key, hash) != NOT_FOUND { return t }
+    let to = oht_ensure_capacity(iso, t, R_ORDERED_HASH_SET_MAP, SET_ENTRY)?
+    let _ = oht_append(iso, to, SET_ENTRY, key, hash)
+    to
+}
+/// Sets key to value: Map.prototype.set on the table (OrderedHashMap::Add plus the update of an existing entry).
+pub fn ordered_map_put(iso: Iso, t: Val, key: Val, value: Val) -> Val needs { Rt } fails { JsThrow } {
+    let hash = get_or_create_hash(iso, key)
+    let e = oht_find(t, MAP_ENTRY, key, hash)
+    if e != NOT_FOUND {
+        ordered_map_set_value(iso, t, e, value)
+        return t
+    }
+    let to = oht_ensure_capacity(iso, t, R_ORDERED_HASH_MAP_MAP, MAP_ENTRY)?
+    let i = oht_append(iso, to, MAP_ENTRY, key, hash)
+    fa_set(iso, to, i + 1, value)
+    to
+}
+
+/// OrderedHashTable::Delete. The caller shrinks.
+pub fn oht_delete(iso: Iso, t: Val, key: Val) -> bool needs { Rt } {
+    let width = oht_width(iso, t)
+    let e = oht_find_entry(iso, t, width, key)
+    if e == NOT_FOUND { return false }
+    let i = oht_index(t, width, e)
+    for k in 0..width { fa_init(t, i + k, iso.root(R_HASH_TABLE_HOLE_VALUE)) }
+    fa_init(t, OHT_DELETED, smi_u(oht_deleted(t) + 1))
+    fa_init(t, OHT_ELEMENTS, smi_u(oht_len(t) - 1))
+    true
+}
+/// OrderedHashTable::Shrink
+pub fn oht_shrink(iso: Iso, t: Val) -> Val needs { Rt } {
+    let capacity = oht_capacity(t)
+    if oht_len(t) >= capacity / 4 { return t }
+    let width = oht_width(iso, t)
+    try { oht_rehash(iso, t, if width == SET_ENTRY { R_ORDERED_HASH_SET_MAP } else { R_ORDERED_HASH_MAP_MAP }, width, capacity / 2)? } catch { JsThrow { .. } => fatal<Val>("cannot allocate an ordered hash table") }
+}
+/// OrderedHashTable::Clear
+pub fn oht_clear(iso: Iso, t: Val) -> Val needs { Rt } {
+    let to = if oht_width(iso, t) == SET_ENTRY { new_ordered_hash_set(iso) } else { new_ordered_hash_map(iso) }
+    if oht_buckets(t) > 0 {
+        fa_set(iso, t, OHT_ELEMENTS, to)
+        fa_init(t, OHT_DELETED, smi(-1))
+    }
+    to
+}
+
+/// OrderedHashSet::ConvertToKeysArray, without turning the table itself into the result. Integer keys become strings if `to_strings`.
+pub fn ordered_set_to_array(iso: Iso, t: Val, to_strings: bool) -> Val needs { Rt } {
+    let n = oht_used(t)
+    let result = new_fixed_array(iso, oht_len(t))
+    let hole = iso.root(R_HASH_TABLE_HOLE_VALUE)
+    let count: u64 = 0
+    for e in 0..n {
+        let key = ordered_set_key(t, e)
+        if key == hole { continue }
+        if to_strings && !is_name(key) { key = number_to_string(iso, key) }
+        fa_set(iso, result, count, key)
+        count += 1
+    }
+    result
+}
+
+// ---- OrderedHashTableIterator, on JSMapIterator and JSSetIterator
+
+/// OrderedHashTableIterator::Transition: moves an iterator off tables that were replaced.
+pub fn collection_iterator_transition(iso: Iso, it: Val) needs { Rt } {
+    let table = it.f(JS_COLLECTION_ITERATOR_TABLE)
+    if fa_get(table, OHT_ELEMENTS).is_smi() { return }
+    let index = it.f(JS_COLLECTION_ITERATOR_INDEX).usmi()
+    while !fa_get(table, OHT_ELEMENTS).is_smi() {
+        if index > 0 {
+            let nod = oht_deleted(table)
+            if nod == OHT_MINUS_ONE {
+                index = 0
+            } else {
+                let old_index = index
+                for i in 0..nod {
+                    if fa_get(table, OHT_START + i).usmi() >= old_index { break }
+                    index -= 1
+                }
+            }
+        }
+        table = fa_get(table, OHT_ELEMENTS)
+    }
+    store_field(iso, it, JS_COLLECTION_ITERATOR_TABLE, table)
+    store_init(it, JS_COLLECTION_ITERATOR_INDEX, smi_u(index))
+}
+
+/// OrderedHashTableIterator::HasMore: moves to the next live entry, or to the empty table if there is none.
+pub fn collection_iterator_has_more(iso: Iso, it: Val) -> bool needs { Rt } {
+    collection_iterator_transition(iso, it)
+    let table = it.f(JS_COLLECTION_ITERATOR_TABLE)
+    let index = it.f(JS_COLLECTION_ITERATOR_INDEX).usmi()
+    let width = oht_width(iso, table)
+    let hole = iso.root(R_HASH_TABLE_HOLE_VALUE)
+    let used = oht_used(table)
+    while index < used && fa_get(table, oht_index(table, width, index)) == hole { index += 1 }
+    store_init(it, JS_COLLECTION_ITERATOR_INDEX, smi_u(index))
+    if index < used { return true }
+    store_field(iso, it, JS_COLLECTION_ITERATOR_TABLE, iso.root(if width == SET_ENTRY { R_EMPTY_ORDERED_HASH_SET } else { R_EMPTY_ORDERED_HASH_MAP }))
+    false
+}
+/// OrderedHashTableIterator::MoveNext
+pub fn collection_iterator_move_next(it: Val) needs { std.Unsafe } {
+    store_init(it, JS_COLLECTION_ITERATOR_INDEX, smi_u(it.f(JS_COLLECTION_ITERATOR_INDEX).usmi() + 1))
+}
+/// OrderedHashTableIterator::CurrentKey, after collection_iterator_has_more
+pub fn collection_iterator_key(iso: Iso, it: Val) -> Val needs { std.Unsafe } {
+    let t = it.f(JS_COLLECTION_ITERATOR_TABLE)
+    fa_get(t, oht_index(t, oht_width(iso, t), it.f(JS_COLLECTION_ITERATOR_INDEX).usmi()))
+}
+/// JSMapIterator::CurrentValue
+pub fn collection_iterator_value(it: Val) -> Val needs { std.Unsafe } { ordered_map_value(it.f(JS_COLLECTION_ITERATOR_TABLE), it.f(JS_COLLECTION_ITERATOR_INDEX).usmi()) }

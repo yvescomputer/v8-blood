@@ -1,0 +1,202 @@
+/// Feedback vectors: what a function has seen at each of its feedback slots, with the metadata that says what the slots are for,
+/// and the feedback cells that closures share. The ICs that fill the slots build on this.
+/// Port of V8 src/objects/feedback-cell.h, src/objects/feedback-vector.h, src/objects/feedback-vector.cc (all but FeedbackNexus)
+namespace v8
+
+// FeedbackSlotKind
+pub const SLOT_INVALID: u32 = 0
+pub const SLOT_STORE_GLOBAL_SLOPPY: u32 = 1
+pub const SLOT_SET_NAMED_SLOPPY: u32 = 2
+pub const SLOT_SET_KEYED_SLOPPY: u32 = 3
+pub const SLOT_CALL: u32 = 4
+pub const SLOT_LOAD_PROPERTY: u32 = 5
+pub const SLOT_LOAD_GLOBAL_NOT_INSIDE_TYPEOF: u32 = 6
+pub const SLOT_LOAD_GLOBAL_INSIDE_TYPEOF: u32 = 7
+pub const SLOT_LOAD_KEYED: u32 = 8
+pub const SLOT_HAS_KEYED: u32 = 9
+pub const SLOT_STORE_GLOBAL_STRICT: u32 = 10
+pub const SLOT_SET_NAMED_STRICT: u32 = 11
+pub const SLOT_DEFINE_NAMED_OWN: u32 = 12
+pub const SLOT_DEFINE_KEYED_OWN: u32 = 13
+pub const SLOT_SET_KEYED_STRICT: u32 = 14
+pub const SLOT_STORE_IN_ARRAY_LITERAL: u32 = 15
+pub const SLOT_BINARY_OP: u32 = 16
+pub const SLOT_COMPARE_OP: u32 = 17
+pub const SLOT_DEFINE_KEYED_OWN_PROPERTY_IN_LITERAL: u32 = 18
+pub const SLOT_LITERAL: u32 = 19
+pub const SLOT_FOR_IN: u32 = 20
+pub const SLOT_INSTANCE_OF: u32 = 21
+pub const SLOT_TYPE_OF: u32 = 22
+pub const SLOT_CLONE_OBJECT: u32 = 23
+pub const SLOT_STRING_ADD_AND_INTERNALIZE: u32 = 24
+pub const SLOT_JUMP_LOOP: u32 = 25
+
+/// FeedbackMetadata::GetSlotSize
+pub fn feedback_slot_size(kind: u32) -> u64 needs { Rt } {
+    match kind {
+        SLOT_FOR_IN | SLOT_INSTANCE_OF | SLOT_TYPE_OF | SLOT_COMPARE_OP | SLOT_BINARY_OP | SLOT_LITERAL => 1,
+        _ => if kind == SLOT_INVALID || kind > SLOT_JUMP_LOOP { fatal<u64>("not a feedback slot kind: ${kind}") } else { 2 },
+    }
+}
+
+/// FeedbackVectorSpec: the slots a function needs, collected while its bytecode is generated.
+pub struct FeedbackSpec { pub kinds: Vec<u32>, pub closure_parameters: Vec<u16> }
+pub fn new_feedback_spec() -> FeedbackSpec { FeedbackSpec { kinds: [], closure_parameters: [] } }
+/// FeedbackVectorSpec::AddSlot
+pub fn FeedbackSpec.add(mut s: FeedbackSpec, kind: u32) -> u64 needs { Rt } {
+    let slot = s.kinds.len()
+    s.kinds.push(kind)
+    for _ in 1..feedback_slot_size(kind) { s.kinds.push(SLOT_INVALID) }
+    slot
+}
+/// FeedbackVectorSpec::AddCreateClosureParameterCount
+pub fn FeedbackSpec.add_closure(mut s: FeedbackSpec, parameter_count: u16) -> u64 {
+    s.closure_parameters.push(parameter_count)
+    s.closure_parameters.len() - 1
+}
+
+// ---- metadata: 5 bits for every slot, six to a word
+
+pub fn feedback_metadata_slots(m: Val) -> u64 needs { std.Unsafe } { m.u32_at(FEEDBACK_METADATA_SLOT_COUNT).to_u64() }
+pub fn feedback_metadata_closures(m: Val) -> u64 needs { std.Unsafe } { m.u32_at(FEEDBACK_METADATA_CREATE_CLOSURE_SLOT_COUNT).to_u64() }
+/// FeedbackMetadata::GetKind
+pub fn feedback_metadata_kind(m: Val, slot: u64) -> u32 needs { std.Unsafe } { (m.u32_at(FEEDBACK_METADATA_SIZE + slot / 6 * 4) >> (slot % 6 * 5).to_u32()) & 31 }
+fn closure_parameters_offset(m: Val, i: u64) -> u64 needs { std.Unsafe } { FEEDBACK_METADATA_SIZE + (feedback_metadata_slots(m) + 5) / 6 * 4 + i * 2 }
+/// FeedbackMetadata::GetCreateClosureParameterCount
+pub fn feedback_metadata_closure_parameters(m: Val, i: u64) -> u16 needs { std.Unsafe } { m.u16_at(closure_parameters_offset(m, i)) }
+/// FeedbackMetadata::New
+pub fn new_feedback_metadata(iso: Iso, s: FeedbackSpec) -> Val needs { Rt } {
+    let slots = s.kinds.len()
+    let closures = s.closure_parameters.len()
+    if slots == 0 && closures == 0 { return iso.root(R_EMPTY_FEEDBACK_METADATA) }
+    let size = feedback_metadata_size(slots, closures)
+    let m = allocate_raw(iso, size)
+    store_init(m, 0, iso.root(R_FEEDBACK_METADATA_MAP))
+    fill_words(m.addr() + 8, 0, size / 8 - 1)
+    m.set_u32(FEEDBACK_METADATA_SLOT_COUNT, slots.to_u32())
+    m.set_u32(FEEDBACK_METADATA_CREATE_CLOSURE_SLOT_COUNT, closures.to_u32())
+    for i in 0..slots {
+        let at = FEEDBACK_METADATA_SIZE + i / 6 * 4
+        m.set_u32(at, m.u32_at(at) | (s.kinds[i] << (i % 6 * 5).to_u32()))
+    }
+    for i in 0..closures { m.set_u16(closure_parameters_offset(m, i), s.closure_parameters[i]) }
+    m
+}
+/// SharedFunctionInfo::feedback_metadata
+pub fn sfi_feedback_metadata(iso: Iso, s: Val) -> Val needs { std.Unsafe } {
+    let m = s.f(SHARED_FUNCTION_INFO_OUTER_SCOPE_INFO_OR_FEEDBACK_METADATA)
+    if has_type(m, FEEDBACK_METADATA_TYPE) { m } else { iso.root(R_EMPTY_FEEDBACK_METADATA) }
+}
+pub fn sfi_set_feedback_metadata(iso: Iso, s: Val, m: Val) needs { Rt } { store_field(iso, s, SHARED_FUNCTION_INFO_OUTER_SCOPE_INFO_OR_FEEDBACK_METADATA, m) }
+
+// ---- cells
+
+/// Factory::NewNoClosuresCell and NewOneClosureCell
+pub fn new_feedback_cell(iso: Iso, value: Val, map_root: u64) -> Val needs { Rt } {
+    let c = allocate_raw(iso, FEEDBACK_CELL_SIZE)
+    store_init(c, 0, iso.root(map_root))
+    store_init(c, FEEDBACK_CELL_VALUE, value)
+    c.set_u64(FEEDBACK_CELL_DISPATCH_HANDLE, 0)
+    c
+}
+/// FeedbackCell::IncrementClosureCount
+pub fn feedback_cell_count_closure(iso: Iso, c: Val) needs { Rt } {
+    if c.map() == iso.root(R_NO_CLOSURES_CELL_MAP) { store_init(c, 0, iso.root(R_ONE_CLOSURE_CELL_MAP)) } else if c.map() == iso.root(R_ONE_CLOSURE_CELL_MAP) { store_init(c, 0, iso.root(R_MANY_CLOSURES_CELL_MAP)) }
+}
+/// ClosureFeedbackCellArray::New
+pub fn new_closure_feedback_cells(iso: Iso, shared: Val) -> Val needs { Rt } {
+    let n = feedback_metadata_closures(sfi_feedback_metadata(iso, shared))
+    if n == 0 { return iso.root(R_EMPTY_CLOSURE_FEEDBACK_CELL_ARRAY) }
+    let a = new_fixed_array(iso, n)
+    store_init(a, 0, iso.root(R_CLOSURE_FEEDBACK_CELL_ARRAY_MAP))
+    for i in 0..n { fa_set(iso, a, i, new_feedback_cell(iso, iso.undefined(), R_NO_CLOSURES_CELL_MAP)) }
+    a
+}
+
+// ---- vectors
+
+pub fn feedback_vector_len(v: Val) -> u64 needs { std.Unsafe } { v.u32_at(FEEDBACK_VECTOR_LENGTH).to_u64() }
+/// FeedbackVector::Get
+@inline(always)
+pub fn feedback_get(v: Val, slot: u64) -> MaybeVal needs { std.Unsafe } { v.mf(FEEDBACK_VECTOR_SIZE + slot * 8) }
+/// FeedbackVector::Set
+@inline(always)
+pub fn feedback_set(iso: Iso, v: Val, slot: u64, x: MaybeVal) needs { Rt } { store_maybe_weak_field(iso, v, FEEDBACK_VECTOR_SIZE + slot * 8, x) }
+pub fn feedback_vector_metadata(iso: Iso, v: Val) -> Val needs { std.Unsafe } { sfi_feedback_metadata(iso, v.f(FEEDBACK_VECTOR_SHARED_FUNCTION_INFO)) }
+/// FeedbackVector::GetKind
+pub fn feedback_kind(iso: Iso, v: Val, slot: u64) -> u32 needs { std.Unsafe } { feedback_metadata_kind(feedback_vector_metadata(iso, v), slot) }
+
+/// FeedbackVector::New
+pub fn new_feedback_vector(iso: Iso, shared: Val, closure_cells: Val, parent_cell: Val) -> Val needs { Rt } {
+    let m = sfi_feedback_metadata(iso, shared)
+    let n = feedback_metadata_slots(m)
+    let v = allocate_raw(iso, FEEDBACK_VECTOR_SIZE + n * 8)
+    store_init(v, 0, iso.root(R_FEEDBACK_VECTOR_MAP))
+    fill_words(v.addr() + 8, 0, FEEDBACK_VECTOR_SIZE / 8 - 1)
+    v.set_u32(FEEDBACK_VECTOR_LENGTH, n.to_u32())
+    store_init(v, FEEDBACK_VECTOR_SHARED_FUNCTION_INFO, shared)
+    store_init(v, FEEDBACK_VECTOR_CLOSURE_FEEDBACK_CELL_ARRAY, closure_cells)
+    store_init(v, FEEDBACK_VECTOR_PARENT_FEEDBACK_CELL, parent_cell)
+    let slot: u64 = 0
+    while slot < n {
+        let kind = feedback_metadata_kind(m, slot)
+        initialize_feedback_slot(iso, v, slot, kind)
+        slot += feedback_slot_size(kind)
+    }
+    store_field(iso, parent_cell, FEEDBACK_CELL_VALUE, v)
+    v
+}
+fn initialize_feedback_slot(iso: Iso, v: Val, slot: u64, kind: u32) needs { Rt } {
+    let uninitialized = iso.root(R_UNINITIALIZED_SYMBOL).strong()
+    let zero = SMI_ZERO.strong()
+    let first = match kind {
+        SLOT_LOAD_GLOBAL_INSIDE_TYPEOF | SLOT_LOAD_GLOBAL_NOT_INSIDE_TYPEOF | SLOT_STORE_GLOBAL_SLOPPY | SLOT_STORE_GLOBAL_STRICT | SLOT_JUMP_LOOP => CLEARED,
+        SLOT_FOR_IN | SLOT_COMPARE_OP | SLOT_BINARY_OP | SLOT_TYPE_OF | SLOT_LITERAL | SLOT_STRING_ADD_AND_INTERNALIZE => zero,
+        _ => uninitialized,
+    }
+    store_maybe_weak_field(iso, v, FEEDBACK_VECTOR_SIZE + slot * 8, first)
+    let extra = if kind == SLOT_CALL || kind == SLOT_JUMP_LOOP { zero } else { uninitialized }
+    for i in 1..feedback_slot_size(kind) { store_maybe_weak_field(iso, v, FEEDBACK_VECTOR_SIZE + (slot + i) * 8, extra) }
+}
+/// FeedbackVector::ClearSlots. Whether something changed.
+pub fn feedback_vector_clear(iso: Iso, v: Val) -> bool needs { Rt } {
+    let m = feedback_vector_metadata(iso, v)
+    let changed = false
+    let slot: u64 = 0
+    while slot < feedback_vector_len(v) {
+        let kind = feedback_metadata_kind(m, slot)
+        let old = feedback_get(v, slot)
+        initialize_feedback_slot(iso, v, slot, kind)
+        if feedback_get(v, slot).bits != old.bits { changed = true }
+        slot += feedback_slot_size(kind)
+    }
+    changed
+}
+
+// ---- functions
+
+pub fn function_feedback_cell(f: Val) -> Val needs { std.Unsafe } { f.f(JS_FUNCTION_FEEDBACK_CELL) }
+/// JSFunction::has_feedback_vector
+pub fn has_feedback_vector(f: Val) -> bool needs { std.Unsafe } { has_type(function_feedback_cell(f).f(FEEDBACK_CELL_VALUE), FEEDBACK_VECTOR_TYPE) }
+pub fn function_feedback_vector(f: Val) -> Val needs { std.Unsafe } { function_feedback_cell(f).f(FEEDBACK_CELL_VALUE) }
+/// JSFunction::closure_feedback_cell_array
+pub fn function_closure_cells(f: Val) -> Val needs { std.Unsafe } {
+    let v = function_feedback_cell(f).f(FEEDBACK_CELL_VALUE)
+    if has_type(v, FEEDBACK_VECTOR_TYPE) { v.f(FEEDBACK_VECTOR_CLOSURE_FEEDBACK_CELL_ARRAY) } else { v }
+}
+/// JSFunction::EnsureClosureFeedbackCellArray
+pub fn ensure_closure_cells(iso: Iso, f: Val) needs { Rt } {
+    let cell = function_feedback_cell(f)
+    let v = cell.f(FEEDBACK_CELL_VALUE)
+    if has_type(v, FEEDBACK_VECTOR_TYPE) || has_type(v, CLOSURE_FEEDBACK_CELL_ARRAY_TYPE) { return }
+    let cells = new_closure_feedback_cells(iso, function_shared(f))
+    // Many closure cell is used as a way to specify that there is no feedback cell for this function and a new feedback cell has to be allocated for this function.
+    if cell == iso.root(R_MANY_CLOSURES_CELL) { store_field(iso, f, JS_FUNCTION_FEEDBACK_CELL, new_feedback_cell(iso, cells, R_ONE_CLOSURE_CELL_MAP)) } else { store_field(iso, cell, FEEDBACK_CELL_VALUE, cells) }
+}
+/// JSFunction::EnsureFeedbackVector
+pub fn ensure_feedback_vector(iso: Iso, f: Val) -> Val needs { Rt } {
+    if has_feedback_vector(f) { return function_feedback_vector(f) }
+    check(sfi_is_compiled(function_shared(f)), "a compiled function")
+    ensure_closure_cells(iso, f)
+    new_feedback_vector(iso, function_shared(f), function_closure_cells(f), function_feedback_cell(f))
+}

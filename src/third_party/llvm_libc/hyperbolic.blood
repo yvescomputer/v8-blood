@@ -1,0 +1,285 @@
+/// Port of LLVM libc src/__support/math/sinh_double_eval.h, cosh_double_eval.h, tanh_double_eval.h, sinhcosh_utils.h, sinhcosh_accurate_128.h, tanh_accurate_128.h
+namespace v8.third_party.llvm_libc
+
+/// Gives `x` the sign of `s` too.
+@inline(always)
+priv fn xor_sign(x: f64, s: f64) -> f64 { f64.from_bits(x.to_bits() ^ (s.to_bits() & SIGN_MASK)) }
+
+@inline(always)
+priv fn normalized_mantissa(x: f64) -> u64 { ((x.to_bits() & FRACTION_MASK) | (1u64 << 52)) << 11 }
+
+/// sinh(x) = x + x^3 * P(x^2) for 2^-26 < |x| < 1/4.
+@cold
+priv fn sinh_small_accurate(x: f64) -> f64 {
+    let exp_x = biased_exponent(x.to_bits()) - EXP_BIAS
+    let mant = normalized_mantissa(x)
+    let m_x = U128 { lo: 0, hi: mant }
+    let sq = mant.mul_wide(mant)
+    let m_x2 = U128 { lo: sq.lo, hi: sq.hi }
+    let m_x3 = u128_mul(m_x2, m_x)
+    let shift = (-2 * exp_x - 2).to_u64()
+    let p = u128_polyeval(u128_shr(m_x2, shift), SINH_SMALL_POLY_128)
+    let y = u128_shr(u128_mul(m_x3, p), shift)
+    let (hi, lo, carry) = add_128(m_x.hi, m_x.lo, y.hi, y.lo)
+    let exponent = exp_x - 127
+    if carry != 0 {
+        lo = (lo >> 1) | (hi << 63)
+        hi = (hi >> 1) | SIGN_MASK
+        exponent += 1
+    }
+    dyadic_to_f64(Dyadic { neg: x < 0.0, exponent, hi, lo })
+}
+
+/// A polynomial whose coefficients of degree 0 to 3 have 128 bits and those from 4 to 6 have 64.
+priv fn mixed_polyeval(w: U128, t: [u64], low: [u64]) -> U128 {
+    let r = low[2]
+    r = mul_hi(r, w.hi).wrapping_add(low[1])
+    r = mul_hi(r, w.hi).wrapping_add(low[0])
+    r = mul_hi(r, w.hi).wrapping_add(t[6])
+    let p = U128 { lo: r, hi: t[7] }
+    for i in [2u64, 1, 0] { p = u128_add(u128_mul(p, w), u128_at(t, i)) }
+    p
+}
+
+/// sinh(x) or cosh(x), from a range reduction with 192 bits of log2(e).
+@cold
+priv fn exp_pm_accurate(x: f64, is_sinh: bool) -> f64 {
+    let exp_x = biased_exponent(x.to_bits()) - EXP_BIAS
+    let p = mul_3x1(LOG2_E_192, normalized_mantissa(x))
+    // |x| * log2(e) = k_p / 16 +- v / 32
+    let k_p: i32 = 0
+    let u_neg = false
+    let v = U128 { lo: p[2], hi: p[3] }
+    if exp_x >= -6 {
+        let shr = (57 - exp_x).to_u64()
+        let shl = (exp_x + 7).to_u64()
+        let k_twice = p[3] >> shr
+        k_p = ((k_twice + 1) >> 1).to_i32()
+        v = U128 { lo: (p[2] << shl) | (p[1] >> shr), hi: (p[3] << shl) | (p[2] >> shr) }
+        u_neg = (k_twice & 1) != 0
+        if u_neg { v = u128_not(v) }
+    } else {
+        v = u128_shr(v, (-7 - exp_x).to_u64())
+    }
+    let w = u128_mul(v, v)
+    let k_m = -k_p
+    let hi_p = k_p >> 4
+    let hi_m = k_m >> 4
+    let m_p = u128_shr(u128_at(EXP2_MID_FRAC128, (k_p & 15).to_u64()), 1)
+    let m_m = u128_shr(u128_at(EXP2_MID_FRAC128, (k_m & 15).to_u64()), (hi_p - hi_m + 1).to_u64())
+    let s = if is_sinh { u128_sub(m_p, m_m) } else { u128_add(m_p, m_m) }
+    let d = if is_sinh { u128_add(m_p, m_m) } else { u128_sub(m_p, m_m) }
+    let d_v = u128_mul(d, v)
+    let s_w = u128_mul(s, w)
+    let odd = u128_mul(d_v, mixed_polyeval(w, EXP2_SINH_W_128, EXP2_SINH_W_LO64))
+    let even = u128_add(s, u128_mul(s_w, mixed_polyeval(w, EXP2_COSH_W_128, EXP2_COSH_W_LO64)))
+    let r = if u_neg { u128_sub(even, odd) } else { u128_add(even, odd) }
+    dyadic_to_f64(dyadic_normalize(Dyadic { neg: is_sinh && x < 0.0, exponent: hi_p - 127, hi: r.hi, lo: r.lo }))
+}
+
+/// sinh(x) or cosh(x), as 2^(hi_p - 1) * (m_p * e^u -/+ m_m * e^-u).
+@inline
+priv fn exp_pm_eval(x: f64, is_sinh: bool) -> f64 {
+    let x_a = x.abs()
+    let biased = x_a * (128.0 * LOG2_E_HI) + ROUND_BIAS
+    let kd = fp_and(biased, ROUND_MASK) - ROUND_SHIFT
+    let k_p = ((biased.to_bits() >> 32) & 0x3FFFF).to_i32()
+    let k_m = -k_p
+    let hi_p = k_p >> 7
+    let hi_m = k_m >> 7
+    // Adding -2^11 to the exponent flips the sign.
+    let scale_m = std.num.max(hi_m - hi_p, -100) - (if is_sinh { 2048i32 } else { 0i32 })
+    let m_p = dd_at(EXP2_MID, (k_p & 127).to_u64())
+    let m_m = dd_at(EXP2_MID, (k_m & 127).to_u64())
+    m_m.lo *= add_exponent(1.0, scale_m)
+    m_m.hi = add_exponent(m_m.hi, scale_m)
+    let t1 = kd * MLOG_2_EXP2_HI + x_a
+    let u = kd * MLOG_2_EXP2_MID + t1
+    let u2 = u * u
+    let p_even = u2 * 0.041666680840917056 + 0.49999999999996786
+    let p_odd = u2 * 0.008333335849116903 + 0.16666666666665889
+    // Round the leading parts so that their products are exact.
+    let u_hi = (t1 + 12582912.0) - 12582912.0
+    let u_lo = kd * MLOG_2_EXP2_MID + (t1 - u_hi)
+    let mp_hi = (m_p.hi + 1610612736.0) - 1610612736.0
+    let mp_lo = (m_p.hi - mp_hi) + m_p.lo
+    let mm_hi = (m_m.hi + 1610612736.0) - 1610612736.0
+    let mm_lo = (m_m.hi - mm_hi) + m_m.lo
+    let s_hi = mp_hi + mm_hi
+    let d_hi = mp_hi - mm_hi
+    let r_hi = d_hi * u_hi + s_hi
+    let s_lo = mp_lo + mm_lo
+    let d_lo = mp_lo - mm_lo
+    let m_lo = d_lo * u_hi + s_lo
+    let s_m_hi = m_p.hi + m_m.hi
+    let d_m_hi = m_p.hi - m_m.hi
+    if x < 0.0 {
+        r_hi = -r_hi
+        s_m_hi = -s_m_hi
+        d_m_hi = -d_m_hi
+        m_lo = -m_lo
+    }
+    let even_lo = s_m_hi * (u2 * p_even) + m_lo
+    let u3 = u * u2
+    let odd_lo = u3 * p_odd + u_lo
+    let r_lo = d_m_hi * odd_lo + even_lo
+    let upper = r_hi + (r_lo + 6.776263578034403e-20)
+    let lower = r_hi + (r_lo - 6.776263578034403e-20)
+    if upper == lower { return add_exponent(upper, hi_p - 1) }
+    exp_pm_accurate(x, is_sinh)
+}
+
+/// The least number whose hyperbolic sine and cosine overflow.
+priv const SINH_OVERFLOW_BOUND: u64 = 0x4086_33CE_8FB9_F87E
+
+pub fn cosh(x: f64) -> f64 {
+    let x_abs = x.to_bits() & ~SIGN_MASK
+    if x_abs <= 0x3E40_0000_0000_0000 { return 1.0 }
+    if x_abs >= SINH_OVERFLOW_BOUND { return if x.is_nan() { x } else { std.f64.INFINITY } }
+    exp_pm_eval(x.abs(), false)
+}
+
+/// x^3 * (c0 + P(x^2)) with c0 of 11 bits, for small |x|.
+@inline(always)
+priv fn cubic_sum(x: f64, c0: f64, c: [f64; 6]) -> DoubleDouble {
+    // The high parts' products are exact.
+    let x_hi = fp_and(x, 0xFFFF_FF80_0000_0000)
+    let x_lo = x - x_hi
+    let x2 = x * x
+    let x2_hi = x_hi * x_hi
+    let x3_hi = x2_hi * x_hi
+    let y_hi = x3_hi * c0
+    let x2_mid = x * x_hi + x2
+    let x3_lo = x_lo * (x2_mid + x2_hi)
+    let x4 = x2 * x2
+    let p_rem = x4 * (x4 * (x2 * c[5] + c[4]) + (x2 * c[3] + c[2])) + (x2 * c[1] + c[0])
+    let p_full = c0 + p_rem
+    DoubleDouble { hi: y_hi, lo: x3_hi * p_rem + x3_lo * p_full }
+}
+
+pub fn sinh(x: f64) -> f64 {
+    let x_abs = x.to_bits() & ~SIGN_MASK
+    if x_abs < 0x3FD0_0000_0000_0000 {
+        if x_abs <= 0x3E50_0000_0000_0000 { return x }
+        let y = cubic_sum(x, 0.1666259765625, [
+            4.0690104166666664e-05, 0.008333333333333333, 0.00019841269841272226, 2.755731921104458e-06, 2.5052132576076998e-08, 1.6049142360016266e-10,
+        ])
+        let r = exact_add(x, y.hi)
+        let err = y.hi * 6.938893903907228e-18 + x * 9.860761315262648e-32
+        let upper = r.hi + (r.lo + (y.lo + err))
+        let lower = r.hi + (r.lo + (y.lo - err))
+        if upper == lower { return upper }
+        return sinh_small_accurate(x)
+    }
+    if x_abs >= SINH_OVERFLOW_BOUND { return if x.is_nan() { x } else { std.f64.copysign(std.f64.INFINITY, x) } }
+    exp_pm_eval(x, true)
+}
+
+/// tanh(x) = x - x^3 * P(64 * x^2) for 2^-27 < |x| < 1/8.
+@cold
+priv fn tanh_small_accurate(x: f64) -> f64 {
+    let exp_x = biased_exponent(x.to_bits()) - EXP_BIAS
+    let mant = normalized_mantissa(x)
+    let m_x = U128 { lo: 0, hi: mant }
+    let sq = mant.mul_wide(mant)
+    let m_x2 = U128 { lo: sq.lo, hi: sq.hi }
+    let m_x3 = u128_mul(m_x2, m_x)
+    let w = u128_shr(m_x2, (-2 * exp_x - 8).to_u64())
+    let r = TANH_SMALL_W_LO64[3]
+    for i in [2u64, 1, 0] { r = TANH_SMALL_W_LO64[i].wrapping_sub(mul_hi(r, w.hi)) }
+    r = TANH_SMALL_W_128[16].wrapping_sub(mul_hi(r, w.hi))
+    let p = U128 { lo: r, hi: TANH_SMALL_W_128[17] }
+    let i: u64 = 8
+    while i > 0 {
+        i -= 1
+        p = u128_sub(u128_at(TANH_SMALL_W_128, i), u128_mul(p, w))
+    }
+    let y = u128_shr(u128_mul(m_x3, p), (-2 * exp_x - 2).to_u64())
+    let d = u128_sub(m_x, y)
+    dyadic_to_f64(dyadic_normalize(Dyadic { neg: x < 0.0, exponent: exp_x - 127, hi: d.hi, lo: d.lo }))
+}
+
+/// tanh(|x|) = (e^(2|x|) - 1) / (e^(2|x|) + 1)
+@cold
+priv fn tanh_accurate(x: f64) -> f64 {
+    let exp_x = biased_exponent(x.to_bits()) - EXP_BIAS
+    let p = mul_3x1(LOG2_E_192, normalized_mantissa(x))
+    let shr = (57 - exp_x).to_u64()
+    let shl = (exp_x + 7).to_u64()
+    let k_p = p[3] >> shr
+    let u = u128_shr(U128 { lo: (p[2] << shl) | (p[1] >> shr), hi: (p[3] << shl) | (p[2] >> shr) }, 4)
+    let m_half = u128_shr(exp2_eval_frac128(k_p & 15, u), 1)
+    let one = U128 { lo: 0, hi: 1u64 << (62 - (k_p >> 4)) }
+    let num = u128_sub(m_half, one)
+    let den = u128_add(m_half, one)
+    let shift: u64 = if (den.hi >> 63) == 0 { 1 } else { 0 }
+    let d_norm = u128_shl(den, shift)
+    let n_norm = u128_shl(num, shift)
+    // The reciprocal of the denominator, by two steps of Newton and Raphson's method.
+    let d_d = ((d_norm.hi >> 11) + 1).to_i64().to_f64() * 2.220446049250313e-16
+    let r0 = U128 { lo: 0, hi: ((1.0 / d_d) * 4.611686018427388e+18).to_i64().to_u64() << 2 }
+    let r1 = u128_shl(u128_mul(r0, u128_not(u128_mul(d_norm, r0))), 1)
+    let r2 = u128_shl(u128_mul(r1, u128_not(u128_mul(d_norm, r1))), 1)
+    let q = u128_mul(n_norm, r2)
+    dyadic_to_f64(dyadic_normalize(Dyadic { neg: x < 0.0, exponent: -127, hi: q.hi, lo: q.lo }))
+}
+
+/// tanh(|x|) = 1 - 2 * m / (e^u + m), where m = 2^(-k/128) and u = 2|x| - k * log(2)/128.
+priv fn tanh_eval(x: f64) -> f64 {
+    let x_2 = 2.0 * x.abs()
+    let biased = x_2 * (128.0 * LOG2_E_HI) + ROUND_BIAS
+    let kd = fp_and(biased, ROUND_MASK) - ROUND_SHIFT
+    let k_m = -((biased.to_bits() >> 32) & 0x3FFFF).to_i32()
+    let hi_m = k_m >> 7
+    let m = dd_at(EXP2_MID, (k_m & 127).to_u64())
+    m.lo *= add_exponent(1.0, hi_m)
+    m.hi = add_exponent(m.hi, hi_m)
+    let t1 = kd * MLOG_2_EXP2_HI + x_2
+    let t2 = kd * MLOG_2_EXP2_MID
+    let u = t1 + t2
+    let u2 = u * u
+    let exp_lo = u2 * exp_poly(u, u2) + t2
+    let s = exact_add(1.0, m.hi)
+    let d1 = exact_add(s.hi, t1)
+    let d = exact_add(d1.hi, exp_lo)
+    let d_lo = ((s.lo + d1.lo) + d.lo) + m.lo
+    let two_m_hi = 2.0 * m.hi
+    let two_m_lo = 2.0 * m.lo
+    let y_hi = 1.0 / d.hi
+    let q_hi = two_m_hi * y_hi
+    // The remainder of the division.
+    let q_hi_hi = fp_and(q_hi, 0xFFFF_FFFF_F800_0000)
+    let q_hi_lo = q_hi - q_hi_hi
+    let d_hi_hi = fp_and(d.hi, 0xFFFF_FFFF_FC00_0000)
+    let d_hi_lo = d.hi - d_hi_hi
+    let rem_hi = (((two_m_hi - q_hi_hi * d_hi_hi) - q_hi_hi * d_hi_lo) - q_hi_lo * d_hi_hi) - q_hi_lo * d_hi_lo
+    let rem_lo = two_m_lo - q_hi * d_lo
+    let q_lo = (rem_hi + rem_lo) * y_hi
+    let hi = 1.0 - q_hi
+    let lo = ((1.0 - hi) - q_hi) - q_lo
+    let r_hi = xor_sign(hi, x)
+    let r_lo = xor_sign(lo, x)
+    let err = q_hi * 1.6263032587282567e-19 + 4.930380657631324e-32
+    let upper = r_hi + (r_lo + err)
+    let lower = r_hi + (r_lo - err)
+    if upper == lower { return upper }
+    tanh_accurate(x)
+}
+
+pub fn tanh(x: f64) -> f64 {
+    let x_abs = x.to_bits() & ~SIGN_MASK
+    if x_abs < 0x3FC0_0000_0000_0000 {
+        if x_abs <= 0x3E40_0000_0000_0000 { return x }
+        let y = cubic_sum(x, -0.333251953125, [
+            -8.138020833333333e-05, 0.13333333333330055, -0.053968253938492604, 0.021869479757589478, -0.008862104603498042, 0.0035258617361776223,
+        ])
+        let r = exact_add(x, y.hi)
+        let err = x * 9.860761315262648e-32 - y.hi * 8.326672684688674e-17
+        let upper = r.hi + (r.lo + (y.lo + err))
+        let lower = r.hi + (r.lo + (y.lo - err))
+        if upper == lower { return upper }
+        return tanh_small_accurate(x)
+    }
+    if x_abs >= 0x4033_0FC1_931F_09CA { return if x.is_nan() { x } else { std.f64.copysign(1.0, x) } }
+    tanh_eval(x)
+}
