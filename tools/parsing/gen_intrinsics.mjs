@@ -19,10 +19,10 @@ for (const line of lines) {
 const found = new Map();
 (function expand(name) {
   if (!(name in macros)) throw new Error('no macro ' + name);
-  for (const m of macros[name].matchAll(/\b(FOR_EACH_\w+)\(F, [FI]\)|\b([FI])\((\w+),\s*(-?\d+)/g)) {
-    if (m[1]) { expand(m[1]); continue; }
-    found.set(m[3], +m[4]);
-    if (m[2] === 'I') found.set('_' + m[3], +m[4]);
+  for (const m of macros[name].matchAll(/\b(FOR_EACH_\w+)\(F, [FI]\)|\bIF_WASM\((FOR_EACH_\w+), F, I\)|\b([FI])\((\w+),\s*(-?\d+)/g)) {
+    if (m[1] ?? m[2]) { expand(m[1] ?? m[2]); continue; }
+    found.set(m[4], +m[5]);
+    if (m[3] === 'I') found.set('_' + m[4], +m[5]);
   }
 })('FOR_EACH_INTRINSIC_IMPL');
 const items = [...found].sort(([a], [b]) => (a < b ? -1 : 1));
