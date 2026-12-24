@@ -1,7 +1,6 @@
 /// Uint8Array.fromBase64, setFromBase64, toBase64 and the same for hex.
 /// Port of the base64 and hex builtins of V8 src/builtins/builtins-typed-array.cc and of the portable loops of src/objects/simd.cc.
-/// V8 decodes base64 with the library simdutf, which is not part of its source tree: what is here is FromBase64 of
-/// https://tc39.es/ecma262/#sec-frombase64, which V8 wraps simdutf to agree with.
+/// The decoder of base64 is in base64.blood.
 namespace v8
 
 fn install_uint8_array_text(iso: Iso, native: Val) needs { Rt } {
@@ -54,21 +53,16 @@ fn text_option(iso: Iso, options: Val, name: Val, names: [str]) -> u64 needs { R
     if is_string(v) { for i in 0..names.len() { if string_is(flatten(iso, v), names[i]) { return i } } }
     type_error<u64>(iso, .InvalidOption, [v])?
 }
-@derive(Copy)
-struct Base64Options { url: bool, last: u64 }
-const LAST_CHUNK_STRICT: u64 = 1
-const LAST_CHUNK_STOP_BEFORE_PARTIAL: u64 = 2
 /// HandleOptionsBag
 fn base64_options(iso: Iso, v: Val) -> Base64Options needs { Rt } fails { JsThrow } {
     let options = options_object(iso, v)?
     let url = text_option(iso, options, iso.root(R_ALPHABET_STRING), ["base64", "base64url"])? == 1
-    Base64Options { url: url, last: text_option(iso, options, iso.root(R_LAST_CHUNK_HANDLING_STRING), ["loose", "strict", "stop-before-partial"])? }
+    let last = text_option(iso, options, iso.root(R_LAST_CHUNK_HANDLING_STRING), ["loose", "strict", "stop-before-partial"])?
+    Base64Options { url: url, last: if last == 0 { .Loose } else if last == 1 { .Strict } else { .StopBeforePartial } }
 }
 
 // ---- base64
 
-enum Base64Error { None, Character, Remainder, ExtraBits }
-struct Base64Result { read: u64, written: u64, error: Base64Error }
 fn throw_base64_error<T>(iso: Iso, e: Base64Error) -> T needs { Rt } fails { JsThrow } {
     syntax_error<T>(iso, match e {
         .Remainder => .Base64InputRemainder,
@@ -80,90 +74,8 @@ fn syntax_error<T>(iso: Iso, template: v8.common.MessageTemplate, args: [Val]) -
     throw(iso, new_error(iso, NC_SYNTAX_ERROR_FUNCTION, template, args))?
     fail JsThrow {}
 }
-const NOT_BASE64: u32 = 64
 fn base64_character(x: u32, url: bool) -> u8 {
     (if x < 26 { x + 0x41 } else if x < 52 { x - 26 + 0x61 } else if x < 62 { x - 52 + 0x30 } else if x == 62 { if url { 0x2du32 } else { 0x2bu32 } } else if url { 0x5fu32 } else { 0x2fu32 }).to_u8()
-}
-/// The value of a character, or NOT_BASE64
-fn base64_value(c: u32, url: bool) -> u32 {
-    if c >= 0x41 && c <= 0x5a { return c - 0x41 }
-    if c >= 0x61 && c <= 0x7a { return c - 0x61 + 26 }
-    if c >= 0x30 && c <= 0x39 { return c - 0x30 + 52 }
-    if c == (if url { 0x2du32 } else { 0x2b }) { return 62 }
-    if c == (if url { 0x5fu32 } else { 0x2f }) { return 63 }
-    NOT_BASE64
-}
-/// SkipAsciiWhitespace
-fn skip_ascii_whitespace(s: Chars, i0: u64) -> u64 needs { std.Unsafe } {
-    let i = i0
-    while i < s.len {
-        let c = s.at(i).to_u32()
-        if c != 0x20 && c != 0x9 && c != 0xa && c != 0xc && c != 0xd { break }
-        i += 1
-    }
-    i
-}
-/// FromBase64: decodes to memory at `to` with room for `max` bytes. What comes before an error is written.
-fn from_base64(s: Chars, o: Base64Options, to: u64, max: u64) -> Base64Result needs { std.Unsafe } {
-    let n = s.len
-    let read: u64 = 0
-    let written: u64 = 0
-    let chunk: u32 = 0
-    let count: u32 = 0
-    let i: u64 = 0
-    if max == 0 { return Base64Result { read: 0, written: 0, error: .None } }
-    loop {
-        i = skip_ascii_whitespace(s, i)
-        if i == n {
-            if count == 0 { return Base64Result { read: n, written: written, error: .None } }
-            if o.last == LAST_CHUNK_STOP_BEFORE_PARTIAL { return Base64Result { read: read, written: written, error: .None } }
-            if o.last == LAST_CHUNK_STRICT || count == 1 { return Base64Result { read: read, written: written, error: .Remainder } }
-            return Base64Result { read: n, written: written + write_last_base64_chunk(to + written, chunk, count), error: .None }
-        }
-        let c = s.at(i).to_u32()
-        i += 1
-        if c == 0x3d {
-            if count < 2 { return Base64Result { read: read, written: written, error: .Character } }
-            i = skip_ascii_whitespace(s, i)
-            if count == 2 {
-                if i == n {
-                    if o.last == LAST_CHUNK_STOP_BEFORE_PARTIAL { return Base64Result { read: read, written: written, error: .None } }
-                    return Base64Result { read: read, written: written, error: if o.last == LAST_CHUNK_STRICT { .Remainder } else { .Character } }
-                }
-                if s.at(i).to_u32() == 0x3d { i = skip_ascii_whitespace(s, i + 1) }
-            }
-            if i < n { return Base64Result { read: read, written: written, error: .Character } }
-            // The bits after the last whole byte
-            if o.last == LAST_CHUNK_STRICT && chunk & (if count == 2 { 0xfu32 } else { 0x3 }) != 0 { return Base64Result { read: read, written: written, error: .ExtraBits } }
-            return Base64Result { read: n, written: written + write_last_base64_chunk(to + written, chunk, count), error: .None }
-        }
-        let v = base64_value(c, o.url)
-        if v == NOT_BASE64 { return Base64Result { read: read, written: written, error: .Character } }
-        let left = max - written
-        if (left == 1 && count == 2) || (left == 2 && count == 3) { return Base64Result { read: read, written: written, error: .None } }
-        chunk = (chunk << 6) | v
-        count += 1
-        if count == 4 {
-            st8(to + written, ((chunk >> 16) & 0xff).to_u8())
-            st8(to + written + 1, ((chunk >> 8) & 0xff).to_u8())
-            st8(to + written + 2, (chunk & 0xff).to_u8())
-            written += 3
-            chunk = 0
-            count = 0
-            read = i
-            if written == max { return Base64Result { read: read, written: written, error: .None } }
-        }
-    }
-}
-/// DecodeFinalBase64Chunk: two characters are one byte, three are two.
-fn write_last_base64_chunk(to: u64, chunk: u32, count: u32) -> u64 needs { std.Unsafe } {
-    if count == 2 {
-        st8(to, ((chunk >> 4) & 0xff).to_u8())
-        return 1
-    }
-    st8(to, ((chunk >> 10) & 0xff).to_u8())
-    st8(to + 1, ((chunk >> 2) & 0xff).to_u8())
-    2
 }
 /// A new Uint8Array whose memory is not in the heap, as V8 makes it
 fn new_uint8_array(iso: Iso, n: u64, method: str) -> Val needs { Rt } fails { JsThrow } {
@@ -176,12 +88,13 @@ fn uint8_array_from_base64(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThro
     let s = text_input(iso, a)?
     let o = base64_options(iso, a.arg(iso, 1))?
     let chars = flat_chars(s)
-    let room = chars.len / 4 * 3 + 3
-    let memory = Sys.calloc(room, 1)
+    let rest = chars.len % 4
+    let room = chars.len / 4 * 3 + (if rest <= 1 { 0 } else { rest - 1 })
+    let memory = Sys.calloc(room + 1, 1)
     if memory == 0 { return range_error<Val>(iso, .OutOfMemory, [new_string(iso, "Uint8Array.fromBase64")])? }
-    let r = from_base64(chars, o, memory, room)
+    let r = decode_base64_chunk(chars, o, memory, room)
     keep_alive(s)
-    if r.error is .None {} else {
+    if !base64_ok(r) {
         Sys.free(memory)
         return throw_base64_error<Val>(iso, r.error)?
     }
@@ -199,10 +112,10 @@ fn uint8_array_set_from_base64(iso: Iso, a: Args) -> Val needs { Rt } fails { Js
     let o = base64_options(iso, a.arg(iso, 1))?
     let n = valid_uint8_length(iso, u, method)?
     if n == 0 { return new_set_result(iso, 0, 0) }
-    let r = from_base64(flat_chars(s), o, typed_data(u), n)
+    let r = decode_base64_chunk(flat_chars(s), o, typed_data(u), n)
     keep_alive(s)
     keep_alive(u)
-    if r.error is .None { new_set_result(iso, r.read, r.written) } else { throw_base64_error<Val>(iso, r.error)? }
+    if base64_ok(r) || r.error is .OutputTooSmall { new_set_result(iso, r.read, r.written) } else { throw_base64_error<Val>(iso, r.error)? }
 }
 /// Uint8ArrayPrototypeToBase64
 fn uint8_array_to_base64(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
