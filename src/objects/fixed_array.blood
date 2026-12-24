@@ -1,0 +1,367 @@
+/// Arrays of the engine's own: fixed, weak, byte, double and property arrays, and growable lists.
+/// Port of V8 src/objects/fixed-array.h, src/objects/fixed-array-inl.h, src/objects/fixed-array.cc, src/objects/property-array.h,
+/// src/objects/property-array-inl.h, and the array functions of src/heap/factory.cc and src/heap/factory-base.cc
+namespace v8
+
+pub const MAX_FIXED_ARRAY_CAPACITY: u64 = 0x400_0000
+/// The_hole and undefined in a double array: NaN patterns that no computation gives (src/common/globals.h).
+pub const HOLE_NAN_BITS: u64 = 0xfff7_ffff_fff7_ffff
+pub const UNDEFINED_NAN_BITS: u64 = 0xfff6_ffff_fff6_ffff
+pub const PROPERTY_ARRAY_MAX_LENGTH: u64 = 1023
+/// PropertyArray::kNoHashSentinel
+pub const NO_HASH_SENTINEL: u64 = 0
+
+// ---- FixedArray
+
+/// FixedArrayBase::length, of every array with a u32 length at +8.
+@inline(always)
+pub fn fa_len(a: Val) -> u64 needs { std.Unsafe } { a.u32_at(FIXED_ARRAY_BASE_LENGTH).to_u64() }
+@inline(always)
+@overflow(wrap)
+pub fn fa_get(a: Val, i: u64) -> Val needs { std.Unsafe } { a.f(FIXED_ARRAY_BASE_SIZE + i * 8) }
+@inline(always)
+@overflow(wrap)
+pub fn fa_set(iso: Iso, a: Val, i: u64, v: Val) needs { Rt } { store_field(iso, a, FIXED_ARRAY_BASE_SIZE + i * 8, v) }
+/// For Smis, read-only roots, and arrays that are newer than the last possible collection.
+@inline(always)
+@overflow(wrap)
+pub fn fa_init(a: Val, i: u64, v: Val) needs { std.Unsafe } { store_init(a, FIXED_ARRAY_BASE_SIZE + i * 8, v) }
+
+/// Storage of a fixed array with map R_`map_root` and every slot `fill`.
+pub fn new_tagged_array(iso: Iso, map_root: u64, len: u64, fill: Val) -> Val needs { Rt } {
+    if len > MAX_FIXED_ARRAY_CAPACITY { return fatal<Val>("Fatal JavaScript invalid size error $len") }
+    let a = allocate_raw(iso, FIXED_ARRAY_BASE_SIZE + len * 8)
+    store_init(a, 0, iso.root(map_root))
+    a.set_u64(FIXED_ARRAY_BASE_LENGTH, len)
+    fill_words(a.addr() + FIXED_ARRAY_BASE_SIZE, fill.bits, len)
+    keep_alive(fill)
+    a
+}
+
+/// Factory::NewFixedArray
+pub fn new_fixed_array(iso: Iso, len: u64) -> Val needs { Rt } {
+    if len == 0 { iso.empty_fixed_array() } else { new_tagged_array(iso, R_FIXED_ARRAY_MAP, len, iso.undefined()) }
+}
+/// Factory::NewFixedArrayWithHoles
+pub fn new_fixed_array_with_holes(iso: Iso, len: u64) -> Val needs { Rt } {
+    if len == 0 { iso.empty_fixed_array() } else { new_tagged_array(iso, R_FIXED_ARRAY_MAP, len, iso.the_hole()) }
+}
+
+/// A fixed array of the given values.
+pub fn fixed_array_of(iso: Iso, values: [Val]) -> Val needs { Rt } {
+    let a = new_fixed_array(iso, values.len())
+    for i in 0..values.len() { fa_init(a, i, values[i]) }
+    a
+}
+
+/// FixedArray::IsCowArray
+@inline(always)
+pub fn is_cow_array(iso: Iso, a: Val) -> bool needs { std.Unsafe } { a.map() == iso.root(R_FIXED_COW_ARRAY_MAP) }
+
+pub fn fa_fill(iso: Iso, a: Val, from: u64, to: u64, v: Val) needs { Rt } {
+    if from < to {
+        fill_words(a.addr() + FIXED_ARRAY_BASE_SIZE + from * 8, v.bits, to - from)
+        if v.is_heap() { barrier_range(iso, a) }
+    }
+}
+/// FixedArray::FillWithHoles
+pub fn fa_fill_holes(iso: Iso, a: Val, from: u64, to: u64) needs { Rt } { fa_fill(iso, a, from, to, iso.the_hole()) }
+
+/// TaggedArrayBase::CopyElements, and MoveElements: the ranges may overlap.
+pub fn fa_copy(iso: Iso, dst: Val, dst_index: u64, src: Val, src_index: u64, n: u64) needs { Rt } {
+    if n == 0 { return }
+    move_words(dst.addr() + FIXED_ARRAY_BASE_SIZE + dst_index * 8, src.addr() + FIXED_ARRAY_BASE_SIZE + src_index * 8, n)
+    barrier_range(iso, dst)
+}
+
+/// Factory::CopyFixedArray, CopyArrayWithMap: also hash tables and other arrays with a length at +8.
+pub fn copy_fixed_array(iso: Iso, a: Val) -> Val needs { Rt } { if fa_len(a) == 0 { a } else { copy_fixed_array_with_map(iso, a, a.map()) } }
+pub fn copy_fixed_array_with_map(iso: Iso, a: Val, map: Val) -> Val needs { Rt } {
+    let n = fa_len(a)
+    let r = allocate_raw(iso, FIXED_ARRAY_BASE_SIZE + n * 8)
+    store_init(r, 0, map)
+    move_words(r.addr() + 8, a.addr() + 8, n + 1)
+    keep_alive(a)
+    r
+}
+/// Factory::CopyFixedArrayAndGrow. The new slots are undefined.
+pub fn copy_fixed_array_and_grow(iso: Iso, a: Val, grow_by: u64) -> Val needs { Rt } {
+    let n = fa_len(a)
+    let r = new_fixed_array(iso, n + grow_by)
+    fa_copy(iso, r, 0, a, 0, n)
+    r
+}
+/// Factory::CopyFixedArrayUpTo
+pub fn copy_fixed_array_up_to(iso: Iso, a: Val, n: u64) -> Val needs { Rt } {
+    let r = new_fixed_array(iso, n)
+    fa_copy(iso, r, 0, a, 0, n)
+    r
+}
+/// FixedArray::Resize
+pub fn resize_fixed_array(iso: Iso, a: Val, n: u64) -> Val needs { Rt } {
+    let r = new_fixed_array(iso, n)
+    fa_copy(iso, r, 0, a, 0, std.num.min(n, fa_len(a)))
+    r
+}
+/// FixedArray::SetAndGrow
+pub fn fa_set_and_grow(iso: Iso, a0: Val, i: u64, v: Val) -> Val needs { Rt } {
+    let a = a0
+    let n = fa_len(a)
+    if i >= n {
+        // NewCapacityForIndex
+        let cap = n
+        while cap <= i { cap = cap + (cap >> 1) + 16 }
+        a = resize_fixed_array(iso, a, cap)
+        fa_fill_holes(iso, a, n, cap)
+    }
+    fa_set(iso, a, i, v)
+    a
+}
+/// FixedArray::RightTrimOrEmpty
+pub fn right_trim_or_empty(iso: Iso, a: Val, n: u64) -> Val needs { Rt } {
+    if n == 0 { return iso.empty_fixed_array() }
+    if n < fa_len(a) { right_trim_array(iso, a, n, fa_len(a)) }
+    a
+}
+
+// ---- FixedDoubleArray
+
+/// Factory::NewFixedDoubleArray; an empty one is the empty fixed array. Its contents are not initialized.
+pub fn new_fixed_double_array(iso: Iso, len: u64) -> Val needs { Rt } {
+    if len == 0 { return iso.empty_fixed_array() }
+    if len > MAX_FIXED_ARRAY_CAPACITY { return fatal<Val>("Fatal JavaScript invalid size error $len") }
+    let a = allocate_raw(iso, FIXED_ARRAY_BASE_SIZE + len * 8)
+    store_init(a, 0, iso.root(R_FIXED_DOUBLE_ARRAY_MAP))
+    a.set_u64(FIXED_ARRAY_BASE_LENGTH, len)
+    a
+}
+/// Factory::NewFixedDoubleArrayWithHoles
+pub fn new_fixed_double_array_with_holes(iso: Iso, len: u64) -> Val needs { Rt } {
+    let a = new_fixed_double_array(iso, len)
+    fda_fill_holes(a, 0, len)
+    a
+}
+@inline(always)
+@overflow(wrap)
+pub fn fda_bits(a: Val, i: u64) -> u64 needs { std.Unsafe } { a.u64_at(FIXED_ARRAY_BASE_SIZE + i * 8) }
+@inline(always)
+pub fn fda_is_hole(a: Val, i: u64) -> bool needs { std.Unsafe } { fda_bits(a, i) == HOLE_NAN_BITS }
+@inline(always)
+pub fn fda_get(a: Val, i: u64) -> f64 needs { std.Unsafe } { std.f64.from_bits(fda_bits(a, i)) }
+/// FixedDoubleArray::set: NaNs are made canonical, so that none looks like the hole.
+@inline(always)
+@overflow(wrap)
+pub fn fda_set(a: Val, i: u64, x: f64) needs { std.Unsafe } {
+    a.set_u64(FIXED_ARRAY_BASE_SIZE + i * 8, if x != x { 0x7ff8_0000_0000_0000 } else { x.to_bits() })
+}
+@inline(always)
+@overflow(wrap)
+pub fn fda_set_bits(a: Val, i: u64, bits: u64) needs { std.Unsafe } { a.set_u64(FIXED_ARRAY_BASE_SIZE + i * 8, bits) }
+pub fn fda_fill_holes(a: Val, from: u64, to: u64) needs { std.Unsafe } {
+    if from < to { fill_words(a.addr() + FIXED_ARRAY_BASE_SIZE + from * 8, HOLE_NAN_BITS, to - from) }
+}
+
+// ---- ByteArray
+
+/// Factory::NewByteArray. Zeroed.
+pub fn new_byte_array(iso: Iso, len: u64) -> Val needs { Rt } {
+    if len == 0 && iso.root(R_EMPTY_BYTE_ARRAY).bits != 0 { return iso.root(R_EMPTY_BYTE_ARRAY) }
+    if len > MAX_FIXED_ARRAY_CAPACITY * 8 { return fatal<Val>("Fatal JavaScript invalid size error $len") }
+    let size = align8(FIXED_ARRAY_BASE_SIZE + len)
+    let a = allocate_raw(iso, size)
+    store_init(a, 0, iso.root(R_BYTE_ARRAY_MAP))
+    a.set_u64(FIXED_ARRAY_BASE_LENGTH, len)
+    fill_words(a.addr() + FIXED_ARRAY_BASE_SIZE, 0, (size - FIXED_ARRAY_BASE_SIZE) / 8)
+    a
+}
+/// Address of the first byte.
+@inline(always)
+pub fn byte_array_data(a: Val) -> u64 needs { std.Unsafe } { a.addr() + FIXED_ARRAY_BASE_SIZE }
+
+// ---- WeakFixedArray
+
+/// WeakFixedArray::New: slots hold undefined.
+pub fn new_weak_fixed_array(iso: Iso, len: u64) -> Val needs { Rt } {
+    if len == 0 { iso.root(R_EMPTY_WEAK_FIXED_ARRAY) } else { new_tagged_array(iso, R_WEAK_FIXED_ARRAY_MAP, len, iso.undefined()) }
+}
+@inline(always)
+@overflow(wrap)
+pub fn wfa_get(a: Val, i: u64) -> MaybeVal needs { std.Unsafe } { a.mf(FIXED_ARRAY_BASE_SIZE + i * 8) }
+@inline(always)
+@overflow(wrap)
+pub fn wfa_set(iso: Iso, a: Val, i: u64, v: MaybeVal) needs { Rt } { store_maybe_weak_field(iso, a, FIXED_ARRAY_BASE_SIZE + i * 8, v) }
+
+// ---- ArrayList and WeakArrayList: capacity and length in the word after the map
+
+@inline(always)
+pub fn al_len(a: Val) -> u64 needs { std.Unsafe } { a.u32_at(ARRAY_LIST_LENGTH).to_u64() }
+@inline(always)
+pub fn al_capacity(a: Val) -> u64 needs { std.Unsafe } { a.u32_at(ARRAY_LIST_CAPACITY).to_u64() }
+@inline(always)
+pub fn al_set_len(a: Val, n: u64) needs { std.Unsafe } { a.set_u32(ARRAY_LIST_LENGTH, n.to_u32()) }
+@inline(always)
+@overflow(wrap)
+pub fn al_get(a: Val, i: u64) -> Val needs { std.Unsafe } { a.f(ARRAY_LIST_SIZE + i * 8) }
+@inline(always)
+@overflow(wrap)
+pub fn al_set(iso: Iso, a: Val, i: u64, v: Val) needs { Rt } { store_field(iso, a, ARRAY_LIST_SIZE + i * 8, v) }
+@inline(always)
+@overflow(wrap)
+pub fn wal_get(a: Val, i: u64) -> MaybeVal needs { std.Unsafe } { a.mf(ARRAY_LIST_SIZE + i * 8) }
+@inline(always)
+@overflow(wrap)
+pub fn wal_set(iso: Iso, a: Val, i: u64, v: MaybeVal) needs { Rt } { store_maybe_weak_field(iso, a, ARRAY_LIST_SIZE + i * 8, v) }
+
+fn new_list(iso: Iso, map_root: u64, capacity: u64) -> Val needs { Rt } {
+    if capacity > MAX_FIXED_ARRAY_CAPACITY { return fatal<Val>("Fatal JavaScript invalid size error $capacity") }
+    let a = allocate_raw(iso, ARRAY_LIST_SIZE + capacity * 8)
+    store_init(a, 0, iso.root(map_root))
+    a.set_u32(ARRAY_LIST_CAPACITY, capacity.to_u32())
+    a.set_u32(ARRAY_LIST_LENGTH, 0)
+    fill_words(a.addr() + ARRAY_LIST_SIZE, iso.undefined().bits, capacity)
+    a
+}
+/// ArrayList::New
+pub fn new_array_list(iso: Iso, capacity: u64) -> Val needs { Rt } {
+    if capacity == 0 { iso.root(R_EMPTY_ARRAY_LIST) } else { new_list(iso, R_ARRAY_LIST_MAP, capacity) }
+}
+/// Factory::NewWeakArrayList
+pub fn new_weak_array_list(iso: Iso, capacity: u64) -> Val needs { Rt } {
+    if capacity == 0 { iso.root(R_EMPTY_WEAK_ARRAY_LIST) } else { new_list(iso, R_WEAK_ARRAY_LIST_MAP, capacity) }
+}
+fn list_ensure_space(iso: Iso, a: Val, map_root: u64, n: u64) -> Val needs { Rt } {
+    if al_capacity(a) >= n { return a }
+    let r = new_list(iso, map_root, n + std.num.max(n / 2, 2))
+    move_words(r.addr() + ARRAY_LIST_SIZE, a.addr() + ARRAY_LIST_SIZE, al_len(a))
+    al_set_len(r, al_len(a))
+    keep_alive(a)
+    r
+}
+/// ArrayList::Add. Returns the list, which may be a new one.
+pub fn array_list_add(iso: Iso, a: Val, v: Val) -> Val needs { Rt } {
+    let n = al_len(a)
+    let r = list_ensure_space(iso, a, R_ARRAY_LIST_MAP, n + 1)
+    al_set(iso, r, n, v)
+    al_set_len(r, n + 1)
+    r
+}
+/// ArrayList::ToFixedArray
+pub fn array_list_to_fixed_array(iso: Iso, a: Val) -> Val needs { Rt } {
+    let n = al_len(a)
+    let r = new_fixed_array(iso, n)
+    if n != 0 { move_words(r.addr() + FIXED_ARRAY_BASE_SIZE, a.addr() + ARRAY_LIST_SIZE, n) }
+    keep_alive(a)
+    r
+}
+/// WeakArrayList::EnsureSpace
+pub fn weak_list_ensure_space(iso: Iso, a: Val, n: u64) -> Val needs { Rt } { list_ensure_space(iso, a, R_WEAK_ARRAY_LIST_MAP, n) }
+/// WeakArrayList::AddToEnd
+pub fn weak_list_add_to_end(iso: Iso, a: Val, v: MaybeVal) -> Val needs { Rt } {
+    let r = weak_list_ensure_space(iso, a, al_len(a) + 1)
+    // A collection may have cleared entries; it does not change the length.
+    let n = al_len(r)
+    wal_set(iso, r, n, v)
+    al_set_len(r, n + 1)
+    r
+}
+/// WeakArrayList::Append: reuses the slots of cleared entries when the list is full.
+pub fn weak_list_append(iso: Iso, a: Val, v: MaybeVal) -> Val needs { Rt } {
+    let n = al_len(a)
+    let r = a
+    if n >= al_capacity(a) {
+        let new_len = weak_list_live_elements(a) + 1
+        if new_len < n / 4 || 3 * (n / 4) < new_len {
+            r = compact_weak_list(iso, a, new_len + std.num.max(new_len / 2, 2))
+        } else {
+            weak_list_compact(iso, a)
+        }
+    }
+    let i = al_len(r)
+    wal_set(iso, r, i, v)
+    al_set_len(r, i + 1)
+    r
+}
+/// Factory::CompactWeakArrayList
+fn compact_weak_list(iso: Iso, a: Val, capacity: u64) -> Val needs { Rt } {
+    let r = new_weak_array_list(iso, capacity)
+    let n: u64 = 0
+    for i in 0..al_len(a) {
+        let v = wal_get(a, i)
+        if v.is_cleared() { continue }
+        wal_set(iso, r, n, v)
+        n += 1
+    }
+    al_set_len(r, n)
+    r
+}
+/// WeakArrayList::Compact
+fn weak_list_compact(iso: Iso, a: Val) needs { Rt } {
+    let n: u64 = 0
+    for i in 0..al_len(a) {
+        let v = wal_get(a, i)
+        if v.is_cleared() { continue }
+        if n != i { wal_set(iso, a, n, v) }
+        n += 1
+    }
+    al_set_len(a, n)
+}
+/// WeakArrayList::CountLiveElements
+pub fn weak_list_live_elements(a: Val) -> u64 needs { std.Unsafe } {
+    let n: u64 = 0
+    for i in 0..al_len(a) { if !wal_get(a, i).is_cleared() { n += 1 } }
+    n
+}
+/// WeakArrayList::RemoveOne
+pub fn weak_list_remove_one(iso: Iso, a: Val, v: MaybeVal) -> bool needs { Rt } {
+    let n = al_len(a)
+    let i = n
+    while i > 0 {
+        i -= 1
+        if wal_get(a, i) != v { continue }
+        wal_set(iso, a, i, wal_get(a, n - 1))
+        wal_set(iso, a, n - 1, CLEARED)
+        al_set_len(a, n - 1)
+        return true
+    }
+    false
+}
+/// WeakArrayList::Contains
+pub fn weak_list_contains(a: Val, v: MaybeVal) -> bool needs { std.Unsafe } {
+    for i in 0..al_len(a) { if wal_get(a, i) == v { return true } }
+    false
+}
+
+// ---- PropertyArray: the length in the low 10 bits of a Smi, the identity hash above it
+
+@inline(always)
+pub fn pa_len(a: Val) -> u64 needs { std.Unsafe } { a.f(PROPERTY_ARRAY_LENGTH_AND_HASH).usmi() & 0x3ff }
+/// PropertyArray::Hash
+@inline(always)
+pub fn pa_hash(a: Val) -> u64 needs { std.Unsafe } { a.f(PROPERTY_ARRAY_LENGTH_AND_HASH).usmi() >> 10 }
+pub fn pa_set_hash(a: Val, h: u64) needs { std.Unsafe } { store_init(a, PROPERTY_ARRAY_LENGTH_AND_HASH, smi_u(pa_len(a) | (h << 10))) }
+@inline(always)
+@overflow(wrap)
+pub fn pa_get(a: Val, i: u64) -> Val needs { std.Unsafe } { a.f(PROPERTY_ARRAY_SIZE + i * 8) }
+@inline(always)
+@overflow(wrap)
+pub fn pa_set(iso: Iso, a: Val, i: u64, v: Val) needs { Rt } { store_field(iso, a, PROPERTY_ARRAY_SIZE + i * 8, v) }
+
+/// Factory::NewPropertyArray
+pub fn new_property_array(iso: Iso, len: u64) -> Val needs { Rt } {
+    if len == 0 { return iso.root(R_EMPTY_PROPERTY_ARRAY) }
+    check(len <= PROPERTY_ARRAY_MAX_LENGTH, "property array length")
+    let a = allocate_raw(iso, PROPERTY_ARRAY_SIZE + len * 8)
+    store_init(a, 0, iso.root(R_PROPERTY_ARRAY_MAP))
+    store_init(a, PROPERTY_ARRAY_LENGTH_AND_HASH, smi_u(len))
+    fill_words(a.addr() + PROPERTY_ARRAY_SIZE, iso.undefined().bits, len)
+    a
+}
+/// Factory::CopyPropertyArrayAndGrow. Keeps the hash.
+pub fn copy_property_array_and_grow(iso: Iso, a: Val, grow_by: u64) -> Val needs { Rt } {
+    let n = pa_len(a)
+    let r = new_property_array(iso, n + grow_by)
+    move_words(r.addr() + PROPERTY_ARRAY_SIZE, a.addr() + PROPERTY_ARRAY_SIZE, n)
+    pa_set_hash(r, pa_hash(a))
+    keep_alive(a)
+    r
+}

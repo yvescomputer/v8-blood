@@ -1,0 +1,247 @@
+/// Creates an isolate: the read-only heap, the roots table and the initial mutable roots.
+/// Port of V8 src/heap/setup-heap-internal.cc, and Isolate::New/Delete of src/execution/isolate.cc
+namespace v8
+
+/// Oddball kinds (src/objects/oddball.h)
+pub const ODDBALL_KIND_FALSE: u64 = 0
+pub const ODDBALL_KIND_TRUE: u64 = 1
+pub const ODDBALL_KIND_NULL: u64 = 3
+pub const ODDBALL_KIND_UNDEFINED: u64 = 4
+
+/// Protectors::kProtectorValid and kProtectorInvalid
+pub const PROTECTOR_VALID: Val = Val { bits: 0x1_0000_0000 }
+pub const PROTECTOR_INVALID: Val = SMI_ZERO
+
+// ---- flags of an isolate
+
+@derive(Copy)
+pub struct IsolateOptions {
+    /// --random-seed; 0 takes one from the address space layout.
+    pub random_seed: u64
+    /// --hash-seed; 0 derives it from the random seed.
+    pub hash_seed: u64
+    /// Collects garbage at every n-th allocation. 0 turns it off.
+    pub stress_interval: u64
+    pub verify_heap: bool
+}
+pub fn IsolateOptions.new() -> IsolateOptions { IsolateOptions { random_seed: 0, hash_seed: 0, stress_interval: 0, verify_heap: false } }
+
+/// Isolate::New
+pub fn new_isolate(options: IsolateOptions) -> Iso needs { Rt } {
+    let iso = allocate_isolate_block()
+    init_heap(iso)
+    init_string_table(iso)
+    let seed = if options.random_seed != 0 { options.random_seed } else { hash64(iso.addr ^ iso.g(ISO_STACK_START)) }
+    iso.s(ISO_RNG0, hash64(seed))
+    iso.s(ISO_RNG1, hash64(hash64(seed) ^ 0x9e37_79b9_7f4a_7c15) | 1)
+    iso.s(ISO_HASH_SEED, if options.hash_seed != 0 { options.hash_seed } else { next_random(iso) })
+    for i in 0..3u64 { iso.s(ISO_HASH_SECRET + i * 8, v8.third_party.rapidhash.DEFAULT_SECRET[i]) }
+    iso.s(ISO_NO_GC_DEPTH, 1)
+    create_early_read_only_maps(iso)
+    create_strings_and_symbols(iso)
+    create_read_only_objects(iso)
+    create_internal_accessor_infos(iso)
+    seal_read_only_heap(iso)
+    create_mutable_roots(iso)
+    iso.s(ISO_NO_GC_DEPTH, 0)
+    iso.s(ISO_STRESS_INTERVAL, options.stress_interval)
+    iso.s(ISO_STRESS_COUNTDOWN, options.stress_interval)
+    iso.s(ISO_VERIFY_HEAP, if options.verify_heap { 1 } else { 0 })
+    if options.stress_interval != 0 { free_linear_area(iso) }
+    iso
+}
+
+/// Isolate::Delete. No value of the isolate may be used after it.
+pub fn Iso.dispose(iso: Iso) needs { Rt } {
+    free_heap(iso)
+    free_string_table(iso)
+    if iso.g(ISO_SCRATCH) != 0 { let _ = Sys.munmap(iso.g(ISO_SCRATCH), iso.g(ISO_SCRATCH_SIZE)) }
+    free_isolate_block(iso)
+}
+
+/// Heap::AllocatePartialMap, then FinalizePartialMap and InitializeMap for a map that has all its fields at once.
+fn create_early_read_only_maps(iso: Iso) needs { Rt } {
+    // Raw storage first, since the first objects need each other.
+    for i in 0..MAP_ROOT_COUNT { iso.set_root(FIRST_MAP_ROOT + i, allocate_raw(iso, MAP_SIZE)) }
+    let meta = iso.root(R_META_MAP)
+    iso.set_root(R_UNDEFINED_VALUE, allocate_raw(iso, ODDBALL_SIZE))
+    iso.set_root(R_NULL_VALUE, allocate_raw(iso, ODDBALL_SIZE))
+    iso.set_root(R_TRUE_VALUE, allocate_raw(iso, ODDBALL_SIZE))
+    iso.set_root(R_FALSE_VALUE, allocate_raw(iso, ODDBALL_SIZE))
+    for i in 0..HOLE_ROOT_COUNT {
+        let h = allocate_raw(iso, HOLE_SIZE)
+        store_init(h, 0, iso.root(R_HOLE_MAP))
+        iso.set_root(FIRST_HOLE_ROOT + i, h)
+    }
+    iso.set_root(R_EMPTY_FIXED_ARRAY, allocate_raw(iso, FIXED_ARRAY_BASE_SIZE))
+    store_init(iso.empty_fixed_array(), 0, iso.root(R_FIXED_ARRAY_MAP))
+    iso.empty_fixed_array().set_u64(FIXED_ARRAY_BASE_LENGTH, 0)
+    let list = allocate_raw(iso, ARRAY_LIST_SIZE)
+    store_init(list, 0, iso.root(R_WEAK_ARRAY_LIST_MAP))
+    list.set_u64(ARRAY_LIST_CAPACITY, 0)
+    iso.set_root(R_EMPTY_WEAK_ARRAY_LIST, list)
+    let cache = allocate_raw(iso, ENUM_CACHE_SIZE)
+    store_init(cache, 0, iso.root(R_ENUM_CACHE_MAP))
+    store_init(cache, ENUM_CACHE_KEYS, iso.empty_fixed_array())
+    store_init(cache, ENUM_CACHE_INDICES, iso.empty_fixed_array())
+    iso.set_root(R_EMPTY_ENUM_CACHE, cache)
+    iso.set_root(R_EMPTY_DESCRIPTOR_ARRAY, new_descriptor_array(iso, 0, 0))
+    let cell = new_cell(iso, SMI_ZERO)
+    cell.set_u64(CELL_MAYBE_VALUE, CLEARED.bits)
+    iso.set_root(R_INVALID_PROTOTYPE_VALIDITY_CELL, cell)
+    for i in 0..MAP_ROOT_COUNT {
+        let m = iso.root(FIRST_MAP_ROOT + i)
+        let t = MAP_ROOT_TYPES[i]
+        store_init(m, 0, meta)
+        initialize_map(iso, m, t, MAP_ROOT_SIZES[i], if t == FIXED_DOUBLE_ARRAY_TYPE { HOLEY_DOUBLE_ELEMENTS } else { TERMINAL_FAST_ELEMENTS_KIND }, 0)
+        if t < NOT_INTERNALIZED_TAG { continue }
+        // Strings change their map, so code may not depend on it.
+        if t < FIRST_NONSTRING_TYPE { map_set_bits3(m, MAP3_IS_UNSTABLE, true) }
+    }
+    for r in [R_NO_CLOSURES_CELL_MAP, R_ONE_CLOSURE_CELL_MAP] { map_set_bits3(iso.root(r), MAP3_IS_UNSTABLE, true) }
+    for r in [R_UNDEFINED_MAP, R_NULL_MAP] { map_set_bits1(iso.root(r), MAP_IS_UNDETECTABLE, true) }
+    // SetConstructorFunctionIndex of the primitive maps.
+    for i in 0..MAP_ROOT_COUNT {
+        let m = iso.root(FIRST_MAP_ROOT + i)
+        let slot = match MAP_ROOT_TYPES[i] {
+            SYMBOL_TYPE => NC_SYMBOL_FUNCTION,
+            HEAP_NUMBER_TYPE => NC_NUMBER_FUNCTION,
+            BIG_INT_TYPE => NC_BIGINT_FUNCTION,
+            _ => if MAP_ROOT_TYPES[i] < FIRST_NONSTRING_TYPE { NC_STRING_FUNCTION } else { 0 },
+        }
+        m.set_u8(MAP_INOBJECT_START_OR_CTOR_INDEX, slot.to_u8())
+    }
+    iso.root(R_BOOLEAN_MAP).set_u8(MAP_INOBJECT_START_OR_CTOR_INDEX, NC_BOOLEAN_FUNCTION.to_u8())
+}
+
+fn initialize_oddball(iso: Iso, o: Val, map_root: u64, text: str, number: Val, type_of: str, kind: u64) needs { Rt } {
+    store_init(o, 0, iso.root(map_root))
+    o.set_f64(ODDBALL_TO_NUMBER_RAW, number_value(number))
+    store_init(o, ODDBALL_TO_STRING, intern(iso, text))
+    store_init(o, ODDBALL_TO_NUMBER, number)
+    store_init(o, ODDBALL_TYPE_OF, intern(iso, type_of))
+    store_init(o, ODDBALL_KIND, smi_u(kind))
+}
+
+/// Heap::CreateReadOnlyObjects and CreateInitialReadOnlyObjects: numbers, oddballs, strings and symbols.
+fn create_strings_and_symbols(iso: Iso) needs { Rt } {
+    iso.set_root(R_NAN_VALUE, new_heap_number(iso, std.f64.from_bits(0x7ff8_0000_0000_0000)))
+    iso.set_root(R_UNDEFINED_NAN_VALUE, new_heap_number(iso, std.f64.from_bits(UNDEFINED_NAN_BITS)))
+    iso.set_root(R_HOLE_NAN_VALUE, new_heap_number(iso, std.f64.from_bits(HOLE_NAN_BITS)))
+    iso.set_root(R_INFINITY_VALUE, new_heap_number(iso, std.f64.from_bits(0x7ff0_0000_0000_0000)))
+    iso.set_root(R_MINUS_INFINITY_VALUE, new_heap_number(iso, std.f64.from_bits(0xfff0_0000_0000_0000)))
+    iso.set_root(R_MINUS_ZERO_VALUE, new_heap_number(iso, std.f64.from_bits(0x8000_0000_0000_0000)))
+    iso.set_root(R_MAX_SAFE_INTEGER, new_heap_number(iso, 9007199254740991.0))
+    iso.set_root(R_MAX_UINT_32, new_heap_number(iso, 4294967295.0))
+    iso.set_root(R_SMI_MIN_VALUE, new_heap_number(iso, -2147483648.0))
+    iso.set_root(R_SMI_MAX_VALUE_PLUS_ONE, new_heap_number(iso, 2147483648.0))
+    initialize_oddball(iso, iso.undefined(), R_UNDEFINED_MAP, "undefined", iso.root(R_NAN_VALUE), "undefined", ODDBALL_KIND_UNDEFINED)
+    initialize_oddball(iso, iso.null(), R_NULL_MAP, "null", SMI_ZERO, "object", ODDBALL_KIND_NULL)
+    initialize_oddball(iso, iso.root(R_TRUE_VALUE), R_BOOLEAN_MAP, "true", smi(1), "boolean", ODDBALL_KIND_TRUE)
+    initialize_oddball(iso, iso.root(R_FALSE_VALUE), R_BOOLEAN_MAP, "false", SMI_ZERO, "boolean", ODDBALL_KIND_FALSE)
+    for i in 0..256u64 {
+        let p = scratch(iso, 8)
+        st8(p, i.to_u8())
+        iso.set_root(R_SINGLE_CHARACTER_STRINGS + i, internalize_chars(iso, Chars { addr: p, len: 1, one_byte: true }))
+    }
+    for i in 0..STRING_ROOT_COUNT { iso.set_root(FIRST_STRING_ROOT + i, intern(iso, STRING_ROOT_TEXT[i])) }
+    for i in 0..PRIVATE_SYMBOL_ROOT_COUNT {
+        let s = new_symbol(iso)
+        s.set_u32(SYMBOL_FLAGS, SYMBOL_PRIVATE_INTERNAL)
+        store_init(s, SYMBOL_DESCRIPTION, intern(iso, PRIVATE_SYMBOL_ROOT_TEXT[i]))
+        iso.set_root(FIRST_PRIVATE_SYMBOL_ROOT + i, s)
+    }
+    for i in 0..PUBLIC_SYMBOL_ROOT_COUNT {
+        let s = new_symbol(iso)
+        let r = FIRST_PUBLIC_SYMBOL_ROOT + i
+        let flags = if PUBLIC_SYMBOL_ROOT_WELL_KNOWN[i] { SYMBOL_IS_WELL_KNOWN } else { 0 }
+        if r == R_TO_STRING_TAG_SYMBOL || r == R_TO_PRIMITIVE_SYMBOL { flags = flags | SYMBOL_IS_INTERESTING }
+        s.set_u32(SYMBOL_FLAGS, flags)
+        store_init(s, SYMBOL_DESCRIPTION, intern(iso, PUBLIC_SYMBOL_ROOT_TEXT[i]))
+        iso.set_root(r, s)
+    }
+}
+
+/// The empty collections and other shared constants.
+fn create_read_only_objects(iso: Iso) needs { Rt } {
+    let undefined = iso.undefined()
+    iso.set_root(R_EMPTY_PROPERTY_ARRAY, new_empty(iso, R_PROPERTY_ARRAY_MAP))
+    iso.set_root(R_EMPTY_BYTE_ARRAY, new_empty(iso, R_BYTE_ARRAY_MAP))
+    iso.set_root(R_EMPTY_OBJECT_BOILERPLATE_DESCRIPTION, new_empty(iso, R_OBJECT_BOILERPLATE_DESCRIPTION_MAP))
+    iso.set_root(R_EMPTY_CLOSURE_FEEDBACK_CELL_ARRAY, new_empty(iso, R_CLOSURE_FEEDBACK_CELL_ARRAY_MAP))
+    iso.set_root(R_EMPTY_WEAK_FIXED_ARRAY, new_empty(iso, R_WEAK_FIXED_ARRAY_MAP))
+    iso.set_root(R_EMPTY_ARRAY_LIST, new_empty(iso, R_ARRAY_LIST_MAP))
+    iso.set_root(R_EMPTY_FEEDBACK_METADATA, new_empty(iso, R_FEEDBACK_METADATA_MAP))
+    let d = new_struct(iso, R_ARRAY_BOILERPLATE_DESCRIPTION_MAP, ARRAY_BOILERPLATE_DESCRIPTION_SIZE)
+    store_init(d, ARRAY_BOILERPLATE_DESCRIPTION_FLAGS, smi_u(PACKED_SMI_ELEMENTS.to_u64()))
+    store_init(d, ARRAY_BOILERPLATE_DESCRIPTION_CONSTANT_ELEMENTS, iso.empty_fixed_array())
+    iso.set_root(R_EMPTY_ARRAY_BOILERPLATE_DESCRIPTION, d)
+    let slow = new_hash_table_of_capacity(iso, R_NUMBER_DICTIONARY_MAP, SHAPE_NUMBER_DICTIONARY, 1)
+    num_set_requires_slow(slow)
+    iso.set_root(R_EMPTY_SLOW_ELEMENT_DICTIONARY, slow)
+    iso.set_root(R_EMPTY_PROPERTY_DICTIONARY, new_name_dictionary_of_capacity(iso, 1))
+    iso.set_root(R_EMPTY_ORDERED_HASH_MAP, new_empty_ordered_table(iso, R_ORDERED_HASH_MAP_MAP))
+    iso.set_root(R_EMPTY_ORDERED_HASH_SET, new_empty_ordered_table(iso, R_ORDERED_HASH_SET_MAP))
+    iso.set_root(R_EMPTY_ORDERED_PROPERTY_DICTIONARY, new_empty_ordered_table(iso, R_ORDERED_NAME_DICTIONARY_MAP))
+    iso.set_root(R_EMPTY_SYMBOL_TABLE, new_hash_table_of_capacity(iso, R_REGISTERED_SYMBOL_TABLE_MAP, SHAPE_PAIRS, 1))
+    let many = allocate_raw(iso, FEEDBACK_CELL_SIZE)
+    store_init(many, 0, iso.root(R_MANY_CLOSURES_CELL_MAP))
+    store_init(many, FEEDBACK_CELL_VALUE, undefined)
+    many.set_u64(FEEDBACK_CELL_DISPATCH_HANDLE, 0)
+    iso.set_root(R_MANY_CLOSURES_CELL, many)
+    let i = new_struct(iso, R_INTERCEPTOR_INFO_MAP, INTERCEPTOR_INFO_SIZE)
+    fill_words(i.addr() + 8, 0, INTERCEPTOR_INFO_SIZE / 8 - 1)
+    iso.set_root(R_NOOP_INDEXED_INTERCEPTOR_INFO, i)
+    iso.set_root(R_BASIC_BLOCK_COUNTERS_MARKER, iso.root(R_SELF_REFERENCE_MARKER))
+    iso.set_root(R_PREALLOCATED_NUMBER_STRING_TABLE, undefined)
+    let c = allocate_raw(iso, CONTEXT_CELL_SIZE)
+    store_init(c, 0, iso.root(R_CONTEXT_CELL_MAP))
+    store_init(c, CONTEXT_CELL_TAGGED_VALUE, undefined)
+    store_init(c, CONTEXT_CELL_DEPENDENT_CODE, iso.root(R_EMPTY_WEAK_ARRAY_LIST))
+    c.set_u64(CONTEXT_CELL_STATE, 0)
+    c.set_u64(CONTEXT_CELL_DOUBLE_VALUE, 0)
+    iso.set_root(R_UNDEFINED_CONTEXT_CELL, c)
+    create_scope_info_roots(iso)
+}
+
+/// An object of a map, a length word of 0, and nothing else.
+fn new_empty(iso: Iso, map_root: u64) -> Val needs { Rt } {
+    let a = allocate_raw(iso, 16)
+    store_init(a, 0, iso.root(map_root))
+    a.set_u64(8, 0)
+    a
+}
+
+/// Heap::CreateInitialMutableObjects
+fn create_mutable_roots(iso: Iso) needs { Rt } {
+    let undefined = iso.undefined()
+    for i in FIRST_MUTABLE_ROOT..ROOT_COUNT { iso.set_root(i, undefined) }
+    for i in 0..PROTECTOR_ROOT_COUNT { iso.set_root(FIRST_PROTECTOR_ROOT + i, new_protector(iso)) }
+    for r in [R_STRING_SPLIT_CACHE, R_REGEXP_MULTIPLE_CACHE, R_REGEXP_MATCH_GLOBAL_ATOM_CACHE, R_REGEXP_SPLIT_CACHE] {
+        iso.set_root(r, new_tagged_array(iso, R_FIXED_ARRAY_MAP, 256, SMI_ZERO))
+    }
+    iso.set_root(R_SMI_STRING_CACHE, new_fixed_array(iso, NUMBER_STRING_CACHE_ENTRIES * 2))
+    iso.set_root(R_DOUBLE_STRING_CACHE, new_fixed_array(iso, NUMBER_STRING_CACHE_ENTRIES * 2))
+    for r in [R_PUBLIC_SYMBOL_TABLE, R_API_SYMBOL_TABLE, R_API_PRIVATE_SYMBOL_TABLE] { iso.set_root(r, iso.root(R_EMPTY_SYMBOL_TABLE)) }
+    for r in [R_SCRIPT_LIST, R_DETACHED_CONTEXTS] { iso.set_root(r, iso.root(R_EMPTY_WEAK_ARRAY_LIST)) }
+    iso.set_root(R_MATERIALIZED_OBJECTS, iso.empty_fixed_array())
+    iso.set_root(R_MESSAGE_LISTENERS, iso.root(R_EMPTY_ARRAY_LIST))
+    for r in [
+        R_LAST_SCRIPT_ID, R_LAST_DEBUGGING_ID, R_LAST_STACK_TRACE_ID, R_NEXT_TEMPLATE_SERIAL_NUMBER, R_CONSTRUCT_STUB_CREATE_DEOPT_PC_OFFSET,
+        R_CONSTRUCT_STUB_INVOKE_DEOPT_PC_OFFSET, R_DEOPT_PC_OFFSET_AFTER_ADAPT_SHADOW_STACK,
+    ] { iso.set_root(r, SMI_ZERO) }
+    iso.set_root(R_PENDING_EXCEPTION, iso.the_hole())
+    iso.set_root(R_PENDING_MESSAGE, iso.the_hole())
+    iso.set_root(R_CURRENT_CONTEXT, SMI_ZERO)
+    iso.set_root(R_EMPTY_SCRIPT, new_script(iso, iso.root(R_EMPTY_STRING)))
+}
+
+fn new_protector(iso: Iso) -> Val needs { Rt } {
+    let c = allocate_raw(iso, PROPERTY_CELL_SIZE)
+    store_init(c, 0, iso.root(R_GLOBAL_PROPERTY_CELL_MAP))
+    store_init(c, PROPERTY_CELL_NAME, iso.root(R_EMPTY_STRING))
+    store_init(c, PROPERTY_CELL_PROPERTY_DETAILS, cell_details(KIND_DATA, NONE, CELL_CONSTANT_TYPE).to_smi())
+    store_init(c, PROPERTY_CELL_VALUE, PROTECTOR_VALID)
+    store_init(c, PROPERTY_CELL_DEPENDENT_CODE, iso.root(R_EMPTY_WEAK_ARRAY_LIST))
+    c
+}

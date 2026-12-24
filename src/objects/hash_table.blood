@@ -1,0 +1,281 @@
+/// Open-addressing hash tables stored in fixed arrays, and the object tables: ObjectHashTable, ObjectHashSet,
+/// EphemeronHashTable, NameToIndexHashTable, RegisteredSymbolTable.
+/// Port of V8 src/objects/hash-table.h, src/objects/hash-table-inl.h, src/objects/hash-table.cc (HashTable, ObjectHashTableBase)
+/// and their templates in src/objects/objects.cc
+namespace v8
+
+// Slots: number of elements, number of deleted elements, capacity, the shape's prefix, then the entries.
+pub const HASH_TABLE_PREFIX_START: u64 = 3
+/// kElementsStartIndex of a shape without a prefix, which ephemeron tables are.
+pub const HASH_TABLE_ELEMENTS_START_INDEX: u64 = 3
+pub const HASH_TABLE_MAX_CAPACITY: u64 = 0x200_0000
+/// InternalIndex::NotFound
+pub const NOT_FOUND: u64 = 0xffff_ffff_ffff_ffff
+/// Hash of a value that can be a Smi: 30 bits.
+pub const SMI_HASH_MASK: u64 = 0x3fff_ffff
+
+/// What V8's Shape classes say about the memory of a table.
+@derive(Copy)
+pub struct HashShape { pub start: u64, pub entry: u64 }
+pub const SHAPE_NAME_DICTIONARY: HashShape = HashShape { start: 6, entry: 3 }
+pub const SHAPE_GLOBAL_DICTIONARY: HashShape = HashShape { start: 5, entry: 1 }
+pub const SHAPE_NUMBER_DICTIONARY: HashShape = HashShape { start: 4, entry: 3 }
+/// Simple dictionaries, ObjectHashTable, EphemeronHashTable, NameToIndexHashTable, RegisteredSymbolTable.
+pub const SHAPE_PAIRS: HashShape = HashShape { start: 3, entry: 2 }
+pub const SHAPE_SET: HashShape = HashShape { start: 3, entry: 1 }
+
+/// HashTableBase::NumberOfElements
+@inline(always)
+pub fn ht_nof(t: Val) -> u64 needs { std.Unsafe } { fa_get(t, 0).usmi() }
+@inline(always)
+pub fn ht_nod(t: Val) -> u64 needs { std.Unsafe } { fa_get(t, 1).usmi() }
+@inline(always)
+pub fn hash_table_capacity(t: Val) -> u64 needs { std.Unsafe } { fa_get(t, 2).usmi() }
+@inline(always)
+pub fn ht_set_nof(t: Val, n: u64) needs { std.Unsafe } { fa_init(t, 0, smi_u(n)) }
+@inline(always)
+fn ht_set_nod(t: Val, n: u64) needs { std.Unsafe } { fa_init(t, 1, smi_u(n)) }
+/// HashTableBase::ElementRemoved
+pub fn hash_table_element_removed(t: Val) needs { std.Unsafe } {
+    ht_set_nof(t, ht_nof(t) - 1)
+    ht_set_nod(t, ht_nod(t) + 1)
+}
+
+/// HashTableBase::ComputeCapacity
+pub fn compute_hash_capacity(at_least: u64) -> u64 { std.num.max(round_up_pow2(at_least + (at_least >> 1)), 4) }
+
+/// HashTable::New. `capacity` is final.
+pub fn new_hash_table_of_capacity(iso: Iso, map_root: u64, shape: HashShape, capacity: u64) -> Val needs { Rt } {
+    if capacity > HASH_TABLE_MAX_CAPACITY { return fatal<Val>("Fatal JavaScript invalid size error $capacity") }
+    let t = new_tagged_array(iso, map_root, shape.start + capacity * shape.entry, iso.undefined())
+    fa_init(t, 0, SMI_ZERO)
+    fa_init(t, 1, SMI_ZERO)
+    fa_init(t, 2, smi_u(capacity))
+    t
+}
+pub fn new_hash_table(iso: Iso, map_root: u64, shape: HashShape, at_least: u64) -> Val needs { Rt } {
+    new_hash_table_of_capacity(iso, map_root, shape, compute_hash_capacity(at_least))
+}
+
+/// Slot index of entry `e`.
+@inline(always)
+@overflow(wrap)
+pub fn ht_index(s: HashShape, e: u64) -> u64 { s.start + e * s.entry }
+@inline(always)
+pub fn ht_key(t: Val, s: HashShape, e: u64) -> Val needs { std.Unsafe } { fa_get(t, ht_index(s, e)) }
+/// HashTable::IsKey
+@inline(always)
+pub fn ht_is_key(iso: Iso, k: Val) -> bool needs { std.Unsafe } { k != iso.undefined() && k != iso.the_hole() }
+
+/// HashTable::FirstProbe, without hash spreading.
+@inline(always)
+@overflow(wrap)
+fn first_probe(hash: u64, cap: u64) -> u64 { hash & (cap - 1) }
+/// Ephemeron tables spread the 21 bits of an identity hash over a larger table.
+@overflow(wrap)
+fn first_probe_spread(hash: u64, cap: u64) -> u64 { if cap <= 1 << 21 { hash & (cap - 1) } else { (hash * (cap >> 21)) & (cap - 1) } }
+
+/// HashTable::FindEntry for keys that are equal only if identical: names, and receivers.
+@inline(always)
+@overflow(wrap)
+pub fn ht_find_identical(iso: Iso, t: Val, s: HashShape, key: Val, hash: u64) -> u64 needs { std.Unsafe } {
+    let cap = hash_table_capacity(t)
+    let undefined = iso.undefined()
+    let e = hash & (cap - 1)
+    let count: u64 = 1
+    while true {
+        let k = ht_key(t, s, e)
+        if k == key { return e }
+        if k == undefined { return NOT_FOUND }
+        e = (e + count) & (cap - 1)
+        count += 1
+    }
+    NOT_FOUND
+}
+
+/// HashTable::FindInsertionEntry
+@overflow(wrap)
+pub fn ht_find_insertion_entry(iso: Iso, t: Val, s: HashShape, hash: u64) -> u64 needs { std.Unsafe } {
+    let cap = hash_table_capacity(t)
+    let e = if instance_type(t) == EPHEMERON_HASH_TABLE_TYPE { first_probe_spread(hash, cap) } else { first_probe(hash, cap) }
+    let count: u64 = 1
+    while ht_is_key(iso, ht_key(t, s, e)) {
+        e = (e + count) & (cap - 1)
+        count += 1
+    }
+    e
+}
+
+/// Shape::HashForObject
+fn hash_for_object(iso: Iso, table_type: u16, k: Val) -> u64 needs { Rt } {
+    match table_type {
+        NAME_DICTIONARY_TYPE | SIMPLE_NAME_DICTIONARY_TYPE | NAME_TO_INDEX_HASH_TABLE_TYPE | REGISTERED_SYMBOL_TABLE_TYPE => name_hash(iso, k),
+        GLOBAL_DICTIONARY_TYPE => name_hash(iso, k.f(PROPERTY_CELL_NAME)),
+        NUMBER_DICTIONARY_TYPE | SIMPLE_NUMBER_DICTIONARY_TYPE => number_key_hash(iso, number_value(k).to_u32()),
+        _ => existing_hash(iso, k),
+    }
+}
+
+/// HashTable::Rehash into `to`, which is empty: copies the prefix and every entry.
+fn ht_rehash_into(iso: Iso, from: Val, to: Val, s: HashShape) needs { Rt } {
+    let table_type = instance_type(from)
+    for i in HASH_TABLE_PREFIX_START..s.start { fa_set(iso, to, i, fa_get(from, i)) }
+    for e in 0..hash_table_capacity(from) {
+        let k = ht_key(from, s, e)
+        if !ht_is_key(iso, k) { continue }
+        let to_entry = ht_find_insertion_entry(iso, to, s, hash_for_object(iso, table_type, k))
+        let a = ht_index(s, e)
+        let b = ht_index(s, to_entry)
+        for j in 0..s.entry { fa_set(iso, to, b + j, fa_get(from, a + j)) }
+    }
+    ht_set_nof(to, ht_nof(from))
+    ht_set_nod(to, 0)
+}
+
+/// HashTable::HasSufficientCapacityToAdd
+pub fn ht_has_capacity(capacity: u64, nof0: u64, nod: u64, add: u64) -> bool {
+    let nof = nof0 + add
+    // Half of the free slots may be deleted ones, and half of the elements must be free on top of them.
+    nof < capacity && nod <= (capacity - nof) / 2 && nof + nof / 2 <= capacity
+}
+
+fn map_root_of_table(iso: Iso, t: Val) -> u64 needs { Rt } {
+    let m = t.map()
+    for i in FIRST_MAP_ROOT..FIRST_MAP_ROOT + MAP_ROOT_COUNT { if iso.root(i) == m { return i } }
+    fatal<u64>("hash table map")
+}
+
+/// HashTable::EnsureCapacity
+pub fn ht_ensure_capacity(iso: Iso, t: Val, s: HashShape, n: u64) -> Val needs { Rt } {
+    if ht_has_capacity(hash_table_capacity(t), ht_nof(t), ht_nod(t), n) { return t }
+    let to = new_hash_table(iso, map_root_of_table(iso, t), s, ht_nof(t) + n)
+    ht_rehash_into(iso, t, to, s)
+    keep_alive(t)
+    to
+}
+
+/// HashTable::Shrink
+pub fn ht_shrink(iso: Iso, t: Val, s: HashShape) -> Val needs { Rt } {
+    let cap = hash_table_capacity(t)
+    let room = ht_nof(t)
+    if room > cap / 4 { return t }
+    let new_cap = compute_hash_capacity(room)
+    if new_cap < 16 || new_cap >= cap { return t }
+    let to = new_hash_table_of_capacity(iso, map_root_of_table(iso, t), s, new_cap)
+    ht_rehash_into(iso, t, to, s)
+    keep_alive(t)
+    to
+}
+
+/// HashTable::Rehash in place, for a table that has too many deleted entries: every entry moves towards its first free probe.
+pub fn ht_remove_deleted(iso: Iso, t: Val, s: HashShape) -> Val needs { Rt } {
+    let to = new_hash_table_of_capacity(iso, map_root_of_table(iso, t), s, hash_table_capacity(t))
+    ht_rehash_into(iso, t, to, s)
+    keep_alive(t)
+    to
+}
+
+// ---- Object hash tables: keys compared with SameValue
+
+fn object_table_find(iso: Iso, t: Val, s: HashShape, key: Val, hash: u64) -> u64 needs { Rt } {
+    let cap = hash_table_capacity(t)
+    let e = if instance_type(t) == EPHEMERON_HASH_TABLE_TYPE { first_probe_spread(hash, cap) } else { first_probe(hash, cap) }
+    let count: u64 = 1
+    while true {
+        let k = ht_key(t, s, e)
+        if k == iso.undefined() { return NOT_FOUND }
+        if k != iso.the_hole() && same_value(k, key) { return e }
+        e = (e + count) & (cap - 1)
+        count += 1
+    }
+    NOT_FOUND
+}
+
+/// ObjectHashTable::New
+pub fn new_object_hash_table(iso: Iso, at_least: u64) -> Val needs { Rt } { new_hash_table(iso, R_HASH_TABLE_MAP, SHAPE_PAIRS, at_least) }
+/// EphemeronHashTable::New
+pub fn new_ephemeron_table(iso: Iso, at_least: u64) -> Val needs { Rt } { new_hash_table(iso, R_EPHEMERON_HASH_TABLE_MAP, SHAPE_PAIRS, at_least) }
+
+/// ObjectHashTableBase::Lookup: the value of `key`, or the hole. Also for ephemeron tables.
+pub fn object_table_lookup(iso: Iso, t: Val, key: Val) -> Val needs { Rt } {
+    // A receiver without an identity hash was never put in a table.
+    let h = simple_or_existing_hash(iso, key)
+    if h == NOT_FOUND { return iso.the_hole() }
+    let e = object_table_find(iso, t, SHAPE_PAIRS, key, h)
+    if e == NOT_FOUND { iso.the_hole() } else { fa_get(t, ht_index(SHAPE_PAIRS, e) + 1) }
+}
+
+/// ObjectHashTableBase::Put
+pub fn object_table_put(iso: Iso, t0: Val, key: Val, value: Val) -> Val needs { Rt } {
+    let t = t0
+    let hash = get_or_create_hash(iso, key)
+    let e = object_table_find(iso, t, SHAPE_PAIRS, key, hash)
+    if e != NOT_FOUND {
+        fa_set(iso, t, ht_index(SHAPE_PAIRS, e) + 1, value)
+        return t
+    }
+    // More than a third of the elements are deleted: clean up before growing.
+    if (ht_nod(t) << 1) > ht_nof(t) { t = ht_remove_deleted(iso, t, SHAPE_PAIRS) }
+    if !ht_has_capacity(hash_table_capacity(t), ht_nof(t), ht_nod(t), 1) { t = ht_ensure_capacity(iso, t, SHAPE_PAIRS, 1) }
+    let i = ht_index(SHAPE_PAIRS, ht_find_insertion_entry(iso, t, SHAPE_PAIRS, hash))
+    fa_set(iso, t, i, key)
+    fa_set(iso, t, i + 1, value)
+    ht_set_nof(t, ht_nof(t) + 1)
+    t
+}
+
+/// ObjectHashTableBase::Remove. False if the key was not there; the table to go on with is `table`.
+@derive(Copy)
+pub struct Removed { pub table: Val, pub was_present: bool }
+pub fn object_table_remove(iso: Iso, t: Val, key: Val) -> Removed needs { Rt } {
+    let h = simple_or_existing_hash(iso, key)
+    if h == NOT_FOUND { return Removed { table: t, was_present: false } }
+    let e = object_table_find(iso, t, SHAPE_PAIRS, key, h)
+    if e == NOT_FOUND { return Removed { table: t, was_present: false } }
+    let i = ht_index(SHAPE_PAIRS, e)
+    fa_init(t, i, iso.the_hole())
+    fa_init(t, i + 1, iso.the_hole())
+    hash_table_element_removed(t)
+    Removed { table: ht_shrink(iso, t, SHAPE_PAIRS), was_present: true }
+}
+
+/// NameToIndexHashTable::Lookup: the index, or NOT_FOUND.
+pub fn name_to_index_lookup(iso: Iso, t: Val, name: Val) -> u64 needs { Rt } {
+    let e = ht_find_identical(iso, t, SHAPE_PAIRS, name, name_hash(iso, name))
+    if e == NOT_FOUND { NOT_FOUND } else { fa_get(t, ht_index(SHAPE_PAIRS, e) + 1).usmi() }
+}
+/// NameToIndexHashTable::Add
+pub fn name_to_index_add(iso: Iso, t0: Val, name: Val, index: u64) -> Val needs { Rt } { pairs_add(iso, t0, name, name_hash(iso, name), smi_u(index)) }
+
+/// Adds a key that is not in the table.
+fn pairs_add(iso: Iso, t0: Val, key: Val, hash: u64, value: Val) -> Val needs { Rt } {
+    let t = ht_ensure_capacity(iso, t0, SHAPE_PAIRS, 1)
+    let i = ht_index(SHAPE_PAIRS, ht_find_insertion_entry(iso, t, SHAPE_PAIRS, hash))
+    fa_set(iso, t, i, key)
+    fa_set(iso, t, i + 1, value)
+    ht_set_nof(t, ht_nof(t) + 1)
+    t
+}
+
+/// RegisteredSymbolTable: string to symbol. Returns the symbol or the hole.
+pub fn registered_symbol_lookup(iso: Iso, t: Val, key: Val) -> Val needs { Rt } {
+    let e = ht_find_identical(iso, t, SHAPE_PAIRS, key, name_hash(iso, key))
+    if e == NOT_FOUND { iso.the_hole() } else { fa_get(t, ht_index(SHAPE_PAIRS, e) + 1) }
+}
+/// RegisteredSymbolTable::Add. `key` is internalized.
+pub fn registered_symbol_add(iso: Iso, t: Val, key: Val, symbol: Val) -> Val needs { Rt } { pairs_add(iso, t, key, name_hash(iso, key), symbol) }
+
+/// ObjectHashSet::Has
+pub fn object_set_has(iso: Iso, t: Val, key: Val) -> bool needs { Rt } {
+    let h = simple_or_existing_hash(iso, key)
+    h != NOT_FOUND && object_table_find(iso, t, SHAPE_SET, key, h) != NOT_FOUND
+}
+/// ObjectHashSet::Add
+pub fn object_set_add(iso: Iso, t0: Val, key: Val) -> Val needs { Rt } {
+    if object_set_has(iso, t0, key) { return t0 }
+    let hash = get_or_create_hash(iso, key)
+    let t = ht_ensure_capacity(iso, t0, SHAPE_SET, 1)
+    fa_set(iso, t, ht_index(SHAPE_SET, ht_find_insertion_entry(iso, t, SHAPE_SET, hash)), key)
+    ht_set_nof(t, ht_nof(t) + 1)
+    t
+}
