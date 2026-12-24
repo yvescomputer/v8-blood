@@ -1,0 +1,414 @@
+/// Port of V8 src/diagnostics/x64/disasm-x64.cc
+///
+/// The decoder's state: opcode tables, prefix fields and register names. The printf-style buffer of
+/// V8 is a string that `append` extends; code is a byte vector and `data` an index into it.
+namespace v8.diagnostics.x64
+
+@derive(Copy, Eq) enum OperandOrder { Unset, RegOper, OperReg, OperXmmreg, XmmregOper, XmmregXmmoper, XmmoperXmmreg }
+@derive(Copy, Eq) enum InstructionType {
+    No, ZeroOperands, TwoOperands, JumpConditionalShort, Register, Pushpop, MoveReg, CallJump, ShortImmediate
+}
+@derive(Copy, Eq) enum OperandSize { Byte, Word, Doubleword, Quadword }
+/// Which register file a ModR/M register operand names.
+@derive(Copy, Eq) enum RegisterNaming { Cpu, ByteCpu, Xmm, Avx }
+
+const EVEX_PREFIX: i64 = 0x62
+const OPERAND_SIZE_OVERRIDE_PREFIX: i64 = 0x66
+const ADDRESS_SIZE_OVERRIDE_PREFIX: i64 = 0x67
+const VEX3_PREFIX: i64 = 0xc4
+const VEX2_PREFIX: i64 = 0xc5
+const REX2_PREFIX: i64 = 0xd5
+const LOCK_PREFIX: i64 = 0xf0
+const REP_PREFIX: i64 = 0xf3
+
+struct InstructionDesc { mnem: str, type: InstructionType, op_order: OperandOrder, byte_size_operation: bool }
+
+fn desc(mnem: str, type: InstructionType, op_order: OperandOrder, byte_size_operation: bool) -> InstructionDesc {
+    InstructionDesc { mnem: mnem.clone(), type, op_order, byte_size_operation }
+}
+/// V8's InstructionTable: what the one-byte opcodes do.
+fn instruction_desc(opcode: i64) -> InstructionDesc {
+    match opcode {
+        0x00 => desc("add", .TwoOperands, .OperReg, true),
+        0x01 => desc("add", .TwoOperands, .OperReg, false),
+        0x02 => desc("add", .TwoOperands, .RegOper, true),
+        0x03 => desc("add", .TwoOperands, .RegOper, false),
+        0x08 => desc("or", .TwoOperands, .OperReg, true),
+        0x09 => desc("or", .TwoOperands, .OperReg, false),
+        0x0a => desc("or", .TwoOperands, .RegOper, true),
+        0x0b => desc("or", .TwoOperands, .RegOper, false),
+        0x10 => desc("adc", .TwoOperands, .OperReg, true),
+        0x11 => desc("adc", .TwoOperands, .OperReg, false),
+        0x12 => desc("adc", .TwoOperands, .RegOper, true),
+        0x13 => desc("adc", .TwoOperands, .RegOper, false),
+        0x18 => desc("sbb", .TwoOperands, .OperReg, true),
+        0x19 => desc("sbb", .TwoOperands, .OperReg, false),
+        0x1a => desc("sbb", .TwoOperands, .RegOper, true),
+        0x1b => desc("sbb", .TwoOperands, .RegOper, false),
+        0x20 => desc("and", .TwoOperands, .OperReg, true),
+        0x21 => desc("and", .TwoOperands, .OperReg, false),
+        0x22 => desc("and", .TwoOperands, .RegOper, true),
+        0x23 => desc("and", .TwoOperands, .RegOper, false),
+        0x28 => desc("sub", .TwoOperands, .OperReg, true),
+        0x29 => desc("sub", .TwoOperands, .OperReg, false),
+        0x2a => desc("sub", .TwoOperands, .RegOper, true),
+        0x2b => desc("sub", .TwoOperands, .RegOper, false),
+        0x30 => desc("xor", .TwoOperands, .OperReg, true),
+        0x31 => desc("xor", .TwoOperands, .OperReg, false),
+        0x32 => desc("xor", .TwoOperands, .RegOper, true),
+        0x33 => desc("xor", .TwoOperands, .RegOper, false),
+        0x38 => desc("cmp", .TwoOperands, .OperReg, true),
+        0x39 => desc("cmp", .TwoOperands, .OperReg, false),
+        0x3a => desc("cmp", .TwoOperands, .RegOper, true),
+        0x3b => desc("cmp", .TwoOperands, .RegOper, false),
+        0x63 => desc("movsxl", .TwoOperands, .RegOper, false),
+        0x84 => desc("test", .TwoOperands, .RegOper, true),
+        0x85 => desc("test", .TwoOperands, .RegOper, false),
+        0x86 => desc("xchg", .TwoOperands, .RegOper, true),
+        0x87 => desc("xchg", .TwoOperands, .RegOper, false),
+        0x88 => desc("mov", .TwoOperands, .OperReg, true),
+        0x89 => desc("mov", .TwoOperands, .OperReg, false),
+        0x8a => desc("mov", .TwoOperands, .RegOper, true),
+        0x8b => desc("mov", .TwoOperands, .RegOper, false),
+        0x8d => desc("lea", .TwoOperands, .RegOper, false),
+        0xc3 => desc("ret", .ZeroOperands, .Unset, false),
+        0xc9 => desc("leave", .ZeroOperands, .Unset, false),
+        0xf4 => desc("hlt", .ZeroOperands, .Unset, false),
+        0xfc => desc("cld", .ZeroOperands, .Unset, false),
+        0xcc => desc("int3", .ZeroOperands, .Unset, false),
+        0x60 => desc("pushad", .ZeroOperands, .Unset, false),
+        0x61 => desc("popad", .ZeroOperands, .Unset, false),
+        0x9c => desc("pushfd", .ZeroOperands, .Unset, false),
+        0x9d => desc("popfd", .ZeroOperands, .Unset, false),
+        0x9e => desc("sahf", .ZeroOperands, .Unset, false),
+        0x99 => desc("cdq", .ZeroOperands, .Unset, false),
+        0x9b => desc("fwait", .ZeroOperands, .Unset, false),
+        0xab => desc("stos", .ZeroOperands, .Unset, false),
+        0xa4 => desc("movs", .ZeroOperands, .Unset, false),
+        0xa5 => desc("movs", .ZeroOperands, .Unset, false),
+        0xa6 => desc("cmps", .ZeroOperands, .Unset, false),
+        0xa7 => desc("cmps", .ZeroOperands, .Unset, false),
+        0xe8 => desc("call", .CallJump, .Unset, false),
+        0xe9 => desc("jmp", .CallJump, .Unset, false),
+        0x05 => desc("add", .ShortImmediate, .Unset, false),
+        0x0d => desc("or", .ShortImmediate, .Unset, false),
+        0x15 => desc("adc", .ShortImmediate, .Unset, false),
+        0x1d => desc("sbb", .ShortImmediate, .Unset, false),
+        0x25 => desc("and", .ShortImmediate, .Unset, false),
+        0x2d => desc("sub", .ShortImmediate, .Unset, false),
+        0x35 => desc("xor", .ShortImmediate, .Unset, false),
+        0x3d => desc("cmp", .ShortImmediate, .Unset, false),
+        0x50 | 0x51 | 0x52 | 0x53 | 0x54 | 0x55 | 0x56 | 0x57 => desc("push", .Pushpop, .Unset, false),
+        0x58 | 0x59 | 0x5a | 0x5b | 0x5c | 0x5d | 0x5e | 0x5f => desc("pop", .Pushpop, .Unset, false),
+        0xb8 | 0xb9 | 0xba | 0xbb | 0xbc | 0xbd | 0xbe | 0xbf => desc("mov", .MoveReg, .Unset, false),
+        0x70 | 0x71 | 0x72 | 0x73 | 0x74 | 0x75 | 0x76 | 0x77 | 0x78 | 0x79 | 0x7a | 0x7b | 0x7c | 0x7d | 0x7e | 0x7f => desc("", .JumpConditionalShort, .Unset, false),
+        _ => desc("(bad)", .No, .Unset, false),
+    }
+}
+
+const CONDITIONAL_CODE_SUFFIX: [str; 16] = [
+    "o", "no", "c", "nc", "z", "nz", "na", "a", "s", "ns", "pe", "po", "l", "ge", "le", "g",
+]
+const CMP_PSEUDO_OP: [str; 16] = [
+    "eq", "lt", "le", "unord", "neq", "nlt", "nle", "ord", "eq_uq", "nge", "ngt", "false", "neq_oq", "ge", "gt",
+    "true",
+]
+const CPU_REGS: [str; 32] = [
+    "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14",
+    "r15", "r16", "r17", "r18", "r19", "r20", "r21", "r22", "r23", "r24", "r25", "r26", "r27", "r28", "r29",
+    "r30", "r31",
+]
+const BYTE_CPU_REGS: [str; 32] = [
+    "al", "cl", "dl", "bl", "spl", "bpl", "sil", "dil", "r8l", "r9l", "r10l", "r11l", "r12l", "r13l", "r14l",
+    "r15l", "r16l", "r17l", "r18l", "r19l", "r20l", "r21l", "r22l", "r23l", "r24l", "r25l", "r26l", "r27l",
+    "r28l", "r29l", "r30l", "r31l",
+]
+
+fn conditional_code_suffix(code: i64) -> str { CONDITIONAL_CODE_SUFFIX[code.to_u64()].clone() }
+fn cmp_pseudo_op(predicate: i64) -> str { if predicate < 16 { CMP_PSEUDO_OP[predicate.to_u64()].clone() } else { "?" } }
+fn cmov_instructions(condition: i64) -> InstructionDesc {
+    desc("cmov${conditional_code_suffix(condition)}", .TwoOperands, .RegOper, false)
+}
+fn sf_str(index: i64) -> str { match index { 1 => "rl", 2 => "ra", 3 => "ll", _ => "" } }
+
+fn unreachable<T>() -> T { v8.codegen.fatal<T>("unreachable disassembler state") }
+/// `%x` of a 32-bit int.
+fn hex32(value: i64) -> str { v8.diagnostics.to_hex((value & 0xffff_ffff).to_u64()) }
+/// `%lx`.
+fn hex64(value: i64) -> str { v8.diagnostics.to_hex(value.to_u64()) }
+fn sign_extend_8(value: i64) -> i64 { if value >= 0x80 { value - 0x100 } else { value } }
+
+/// Decodes one instruction at a time (V8's DisassemblerX64).
+pub struct DecoderX64 {
+    pub names: v8.diagnostics.NameConverter,
+    /// The code being decoded and the address its first byte has when it runs.
+    code: Vec<u8>,
+    address: u64,
+    out: str = "",
+    abort_on_unimplemented: bool,
+    pub hit_unimplemented_opcode: bool = false,
+    rex_byte: i64 = 0,
+    /// 0x66 when the operand-size prefix is present.
+    operand_size_prefix: i64 = 0,
+    group_1_prefix: i64 = 0,
+    address_size_prefix: i64 = 0,
+    vex_byte0: i64 = 0,
+    vex_byte1: i64 = 0,
+    vex_byte2: i64 = 0,
+    evex_byte0: i64 = 0,
+    evex_byte1: i64 = 0,
+    evex_byte2: i64 = 0,
+    evex_byte3: i64 = 0,
+    rex2_byte0: i64 = 0,
+    rex2_byte1: i64 = 0,
+    byte_size_operand: bool = false,
+}
+
+/// Clears what the previous instruction left.
+fn DecoderX64.reset(mut d: DecoderX64) {
+    d.out = ""
+    d.rex_byte = 0
+    d.operand_size_prefix = 0
+    d.group_1_prefix = 0
+    d.address_size_prefix = 0
+    d.vex_byte0 = 0
+    d.vex_byte1 = 0
+    d.vex_byte2 = 0
+    d.evex_byte0 = 0
+    d.evex_byte1 = 0
+    d.evex_byte2 = 0
+    d.evex_byte3 = 0
+    d.rex2_byte0 = 0
+    d.rex2_byte1 = 0
+    d.byte_size_operand = false
+}
+fn DecoderX64.append(mut d: DecoderX64, text: str) { d.out.push(text) }
+fn DecoderX64.unimplemented_instruction(mut d: DecoderX64) {
+    d.hit_unimplemented_opcode = true
+    if d.abort_on_unimplemented { v8.codegen.fatal<()>("'Unimplemented Instruction'") }
+    d.append("'Unimplemented Instruction'")
+}
+
+/// The byte at `index`; zero past the end of the code.
+@inline fn DecoderX64.at(d: DecoderX64, index: i64) -> i64 {
+    let i = index.to_u64()
+    if i < d.code.len() { d.code[i].to_i64() } else { 0 }
+}
+fn DecoderX64.imm8(d: DecoderX64, data: i64) -> i64 { sign_extend_8(d.at(data)) }
+fn DecoderX64.imm8_u(d: DecoderX64, data: i64) -> i64 { d.at(data) }
+fn DecoderX64.imm16_u(d: DecoderX64, data: i64) -> i64 { d.at(data) | d.at(data + 1) << 8 }
+fn DecoderX64.imm16(d: DecoderX64, data: i64) -> i64 {
+    let value = d.imm16_u(data)
+    if value >= 0x8000 { value - 0x1_0000 } else { value }
+}
+fn DecoderX64.imm32_u(d: DecoderX64, data: i64) -> i64 { d.imm16_u(data) | d.imm16_u(data + 2) << 16 }
+fn DecoderX64.imm32(d: DecoderX64, data: i64) -> i64 {
+    let value = d.imm32_u(data)
+    if value >= 0x8000_0000 { value - 0x1_0000_0000 } else { value }
+}
+fn DecoderX64.imm64(d: DecoderX64, data: i64) -> i64 { d.imm32_u(data) | d.imm32(data + 4) << 32 }
+/// The run-time address of a code index.
+fn DecoderX64.address_of(d: DecoderX64, data: i64) -> i64 { d.address.to_i64() + data }
+
+// Prefix fields.
+fn DecoderX64.set_rex(mut d: DecoderX64, rex: i64) { d.rex_byte = rex }
+fn DecoderX64.base_reg(d: DecoderX64, low_bits: i64) -> i64 { low_bits | ((d.rex_byte & 0x01) << 3) | d.rex2_b4() }
+fn DecoderX64.rex_b(d: DecoderX64) -> bool { (d.rex_byte & 0x01) != 0 }
+fn DecoderX64.rex_x(d: DecoderX64) -> bool { (d.rex_byte & 0x02) != 0 }
+fn DecoderX64.rex_r(d: DecoderX64) -> bool { (d.rex_byte & 0x04) != 0 }
+fn DecoderX64.rex_w(d: DecoderX64) -> bool { (d.rex_byte & 0x08) != 0 }
+fn DecoderX64.vex_w(d: DecoderX64) -> bool {
+    if d.vex_byte0 == VEX3_PREFIX { (d.vex_byte2 & 0x80) != 0 } else { false }
+}
+fn DecoderX64.vex_128(d: DecoderX64) -> bool {
+    let checked = if d.vex_byte0 == VEX3_PREFIX { d.vex_byte2 } else { d.vex_byte1 }
+    (checked & 4) == 0
+}
+fn DecoderX64.vex_256(d: DecoderX64) -> bool {
+    let checked = if d.vex_byte0 == VEX3_PREFIX { d.vex_byte2 } else { d.vex_byte1 }
+    (checked & 4) != 0
+}
+fn DecoderX64.vex_none(d: DecoderX64) -> bool {
+    let checked = if d.vex_byte0 == VEX3_PREFIX { d.vex_byte2 } else { d.vex_byte1 }
+    (checked & 3) == 0
+}
+fn DecoderX64.vex_66(d: DecoderX64) -> bool {
+    let checked = if d.vex_byte0 == VEX3_PREFIX { d.vex_byte2 } else { d.vex_byte1 }
+    (checked & 3) == 1
+}
+fn DecoderX64.vex_f3(d: DecoderX64) -> bool {
+    let checked = if d.vex_byte0 == VEX3_PREFIX { d.vex_byte2 } else { d.vex_byte1 }
+    (checked & 3) == 2
+}
+fn DecoderX64.vex_f2(d: DecoderX64) -> bool {
+    let checked = if d.vex_byte0 == VEX3_PREFIX { d.vex_byte2 } else { d.vex_byte1 }
+    (checked & 3) == 3
+}
+fn DecoderX64.vex_0f(d: DecoderX64) -> bool {
+    if d.vex_byte0 == VEX2_PREFIX { return true }
+    (d.vex_byte1 & 3) == 1
+}
+fn DecoderX64.vex_0f38(d: DecoderX64) -> bool {
+    if d.vex_byte0 == VEX2_PREFIX { return false }
+    (d.vex_byte1 & 3) == 2
+}
+fn DecoderX64.vex_0f3a(d: DecoderX64) -> bool {
+    if d.vex_byte0 == VEX2_PREFIX { return false }
+    (d.vex_byte1 & 3) == 3
+}
+fn DecoderX64.vex_vreg(d: DecoderX64) -> i64 {
+    let checked = if d.vex_byte0 == VEX3_PREFIX { d.vex_byte2 } else { d.vex_byte1 }
+    ~(checked >> 3) & 0xF
+}
+fn DecoderX64.is_evex(d: DecoderX64) -> bool { d.evex_byte0 == EVEX_PREFIX }
+fn DecoderX64.evex_map1(d: DecoderX64) -> bool { (d.evex_byte1 & 0x07) == 1 }
+fn DecoderX64.evex_map2(d: DecoderX64) -> bool { (d.evex_byte1 & 0x07) == 2 }
+fn DecoderX64.evex_map3(d: DecoderX64) -> bool { (d.evex_byte1 & 0x07) == 3 }
+fn DecoderX64.evex_map4(d: DecoderX64) -> bool { (d.evex_byte1 & 0x07) == 4 }
+fn DecoderX64.evex_map5(d: DecoderX64) -> bool { (d.evex_byte1 & 0x07) == 5 }
+fn DecoderX64.evex_map6(d: DecoderX64) -> bool { (d.evex_byte1 & 0x07) == 6 }
+fn DecoderX64.evex_w(d: DecoderX64) -> bool { (d.evex_byte2 & 0x80) != 0 }
+fn DecoderX64.evex_pp(d: DecoderX64) -> i64 { d.evex_byte2 & 0x3 }
+fn DecoderX64.evex_pp_none(d: DecoderX64) -> bool { d.evex_pp() == 0 }
+fn DecoderX64.evex_pp_66(d: DecoderX64) -> bool { d.evex_pp() == 1 }
+fn DecoderX64.evex_pp_f3(d: DecoderX64) -> bool { d.evex_pp() == 2 }
+fn DecoderX64.evex_pp_f2(d: DecoderX64) -> bool { d.evex_pp() == 3 }
+fn DecoderX64.evex_vvvv(d: DecoderX64) -> i64 { (~d.evex_byte2 >> 3) & 0xF }
+fn DecoderX64.evex_nd(d: DecoderX64) -> bool { (d.evex_byte3 & 0x10) != 0 }
+fn DecoderX64.evex_nf(d: DecoderX64) -> bool { (d.evex_byte3 & 0x04) == 0 }
+fn DecoderX64.evex_scc(d: DecoderX64) -> i64 { d.evex_byte3 & 0x0F }
+fn DecoderX64.evex_v4(d: DecoderX64) -> i64 { if (d.evex_byte3 & 0x08) != 0 { 0 } else { 16 } }
+fn DecoderX64.evex_ndd_reg(d: DecoderX64) -> i64 { d.evex_vvvv() | d.evex_v4() }
+fn DecoderX64.evex_aaa(d: DecoderX64) -> i64 { d.evex_byte3 & 0x7 }
+fn DecoderX64.evex_z(d: DecoderX64) -> bool { (d.evex_byte3 & 0x80) != 0 }
+fn DecoderX64.evex_b4(d: DecoderX64) -> i64 { if d.is_evex() && (d.evex_byte1 & 0x08) != 0 { 16 } else { 0 } }
+fn DecoderX64.evex_x4(d: DecoderX64) -> i64 { if d.is_evex() && (d.evex_byte2 & 0x04) == 0 { 16 } else { 0 } }
+fn DecoderX64.is_rex2(d: DecoderX64) -> bool { d.rex2_byte0 == REX2_PREFIX }
+fn DecoderX64.rex2_r4(d: DecoderX64) -> i64 { if (d.rex2_byte1 & 0x40) != 0 { 16 } else { 0 } }
+fn DecoderX64.rex2_x4(d: DecoderX64) -> i64 { if (d.rex2_byte1 & 0x20) != 0 { 16 } else { 0 } }
+fn DecoderX64.rex2_b4(d: DecoderX64) -> i64 { if (d.rex2_byte1 & 0x10) != 0 { 16 } else { 0 } }
+fn DecoderX64.rex2_m(d: DecoderX64) -> bool { (d.rex2_byte1 & 0x80) != 0 }
+fn DecoderX64.rex2_w(d: DecoderX64) -> bool { (d.rex2_byte1 & 0x08) != 0 }
+fn DecoderX64.simd_prefix_none(d: DecoderX64) -> bool { if d.is_evex() { d.evex_pp_none() } else { d.vex_none() } }
+fn DecoderX64.simd_prefix_66(d: DecoderX64) -> bool { if d.is_evex() { d.evex_pp_66() } else { d.vex_66() } }
+fn DecoderX64.simd_prefix_f3(d: DecoderX64) -> bool { if d.is_evex() { d.evex_pp_f3() } else { d.vex_f3() } }
+fn DecoderX64.simd_prefix_f2(d: DecoderX64) -> bool { if d.is_evex() { d.evex_pp_f2() } else { d.vex_f2() } }
+fn DecoderX64.leading_0f(d: DecoderX64) -> bool { if d.is_evex() { d.evex_map1() } else { d.vex_0f() } }
+fn DecoderX64.leading_0f38(d: DecoderX64) -> bool { if d.is_evex() { d.evex_map2() } else { d.vex_0f38() } }
+fn DecoderX64.leading_0f3a(d: DecoderX64) -> bool { if d.is_evex() { d.evex_map3() } else { d.vex_0f3a() } }
+fn DecoderX64.get_vreg(d: DecoderX64) -> i64 {
+    if d.is_evex() { (d.evex_vvvv() | d.evex_v4()) } else { d.vex_vreg() }
+}
+fn DecoderX64.vector_w(d: DecoderX64) -> bool { if d.is_evex() { d.evex_w() } else { d.vex_w() } }
+fn DecoderX64.evex_vector_length(d: DecoderX64) -> i64 { match (d.evex_byte3 >> 5) & 0x3 { 1 => 32, 2 => 64, _ => 16 } }
+fn DecoderX64.evex_operand_size(d: DecoderX64) -> OperandSize {
+    if d.evex_pp_66() { return .Word }
+    if d.evex_w() { .Quadword } else { .Doubleword }
+}
+fn DecoderX64.operand_size(d: DecoderX64) -> OperandSize {
+    if d.byte_size_operand { return .Byte }
+    if d.rex_w() { return .Quadword }
+    if d.operand_size_prefix != 0 { .Word } else { .Doubleword }
+}
+fn size_letter(size: OperandSize) -> str { match size { .Byte => "b", .Word => "w", .Doubleword => "l", .Quadword => "q" } }
+fn DecoderX64.evex_operand_size_code(d: DecoderX64) -> str { size_letter(d.evex_operand_size()) }
+fn DecoderX64.operand_size_code(d: DecoderX64) -> str { size_letter(d.operand_size()) }
+fn DecoderX64.float_size_code(d: DecoderX64) -> str { if d.rex_w() { "d" } else { "s" } }
+
+// Register and address names.
+fn DecoderX64.name_of_cpu_register(d: DecoderX64, reg: i64) -> str {
+    if reg >= 0 && reg < 32 { CPU_REGS[reg.to_u64()].clone() } else { "noreg" }
+}
+fn DecoderX64.name_of_byte_cpu_register(d: DecoderX64, reg: i64) -> str {
+    if reg >= 0 && reg < 32 { BYTE_CPU_REGS[reg.to_u64()].clone() } else { "noreg" }
+}
+fn DecoderX64.name_of_xmm_register(d: DecoderX64, reg: i64) -> str { "xmm${if d.is_rex2() { reg & 0xf } else { reg }}" }
+fn DecoderX64.name_of_avx_register(d: DecoderX64, reg: i64) -> str {
+    if d.is_evex() { return match d.evex_vector_length() { 32 => "ymm$reg", 64 => "zmm$reg", _ => "xmm$reg" } }
+    if d.vex_256() { "ymm$reg" } else { "xmm$reg" }
+}
+fn DecoderX64.name_of_k_register(d: DecoderX64, reg: i64) -> str { "k$reg" }
+fn DecoderX64.register_name(d: DecoderX64, naming: RegisterNaming, reg: i64) -> str {
+    match naming {
+        .Cpu => d.name_of_cpu_register(reg),
+        .ByteCpu => d.name_of_byte_cpu_register(reg),
+        .Xmm => d.name_of_xmm_register(reg),
+        .Avx => d.name_of_avx_register(reg),
+    }
+}
+fn DecoderX64.evex_masking(d: DecoderX64) -> str {
+    if !d.is_evex() || d.evex_aaa() == 0 { return "" }
+    if d.evex_z() { "{k${d.evex_aaa()}}{z}" } else { "{k${d.evex_aaa()}}" }
+}
+fn DecoderX64.name_of_address(d: DecoderX64, address: i64) -> str { d.names.name_of_address(address.to_u64()) }
+
+/// The mod, reg and r/m fields with their extension bits.
+fn DecoderX64.get_modrm(d: DecoderX64, data: i64) -> (i64, i64, i64) {
+    let mod = (data >> 6) & 3
+    let regop = ((data & 0x38) >> 3) | (if d.rex_r() { 8 } else { 0 })
+    let rm = (data & 7) | (if d.rex_b() { 8 } else { 0 })
+    if d.is_evex() {
+        regop |= if (d.evex_byte1 & 0x10) != 0 { 0 } else { 16 }
+        if mod == 3 && !d.evex_map4() {
+            rm |= if d.rex_x() { 16 } else { 0 }
+        } else {
+            rm |= d.evex_b4()
+        }
+    }
+    (mod, regop | d.rex2_r4(), rm | d.rex2_b4())
+}
+/// The scale, index and base fields with their extension bits.
+fn DecoderX64.get_sib(d: DecoderX64, data: i64) -> (i64, i64, i64) {
+    let index = ((data >> 3) & 7) | (if d.rex_x() { 8 } else { 0 }) | d.rex2_x4() | d.evex_x4()
+    let base = (data & 7) | (if d.rex_b() { 8 } else { 0 }) | d.rex2_b4() | d.evex_b4()
+    ((data >> 6) & 3, index, base)
+}
+
+/// One decoded instruction: its length in bytes and its text.
+pub struct DecodedInstruction { pub length: u64, pub text: str }
+
+/// A decoder for `code`, whose first byte runs at `address`.
+pub fn DecoderX64.new(
+    move names: v8.diagnostics.NameConverter,
+    move code: Vec<u8>,
+    address: u64,
+    action: v8.diagnostics.UnimplementedOpcodeAction,
+) -> DecoderX64 {
+    DecoderX64 { names, code, address, abort_on_unimplemented: action == .AbortOnUnimplementedOpcode }
+}
+/// Decodes the instruction at byte `start`.
+pub fn DecoderX64.decode(mut d: DecoderX64, start: u64) -> DecodedInstruction {
+    let length = d.instruction_decode(start.to_i64()).to_u64()
+    DecodedInstruction { length, text: d.out.clone() }
+}
+/// V8's Disassembler::InstructionDecode: the bytes in hex, padded to twenty columns, then the text.
+pub fn DecoderX64.decode_with_bytes(mut d: DecoderX64, start: u64) -> DecodedInstruction {
+    let decoded = d.decode(start)
+    let line = d.hex_bytes(start, decoded.length)
+    while line.len() < 20 { line.push("  ") }
+    line.push(" ${decoded.text}")
+    DecodedInstruction { length: decoded.length, text: line }
+}
+fn DecoderX64.hex_bytes(d: DecoderX64, start: u64, length: u64) -> str {
+    let out = ""
+    for i in start..start + length { out.push(v8.diagnostics.hex_byte(d.at(i.to_i64()).to_u8())) }
+    out
+}
+
+/// V8's Disassembler::Disassemble: one line per instruction with address, bytes and text.
+pub fn disassemble(code: Vec<u8>, address: u64, action: v8.diagnostics.UnimplementedOpcodeAction) -> str {
+    let size = code.len()
+    let d = DecoderX64.new(v8.diagnostics.NameConverter.new(), code.clone(), address, action)
+    let out = ""
+    let pc = 0u64
+    while pc < size {
+        let decoded = d.decode_with_bytes(pc)
+        let length = decoded.length
+        out.push("0x${v8.diagnostics.to_hex(address + pc)}    ${d.hex_bytes(pc, length)}")
+        let column = length
+        while column <= 6 { out.push("  "); column += 1 }
+        out.push("  ${decoded.text}\n")
+        pc += length
+    }
+    out
+}

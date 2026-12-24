@@ -1,0 +1,805 @@
+/// Port of V8 src/diagnostics/x64/disasm-x64.cc
+///
+/// VEX- and EVEX-encoded instructions.
+namespace v8.diagnostics.x64
+
+/// Prints `<mnemonic> <reg>,<rm>`.
+fn DecoderX64.print_avx_rm(mut d: DecoderX64, mnem: str, regop: i64, current: i64) -> i64 {
+    d.append("$mnem ${d.name_of_avx_register(regop)},")
+    d.print_right_avx_operand(current)
+}
+/// Prints `<mnemonic> <reg>,<vvvv>,<rm>`.
+fn DecoderX64.print_avx_rvm(mut d: DecoderX64, mnem: str, regop: i64, vvvv: i64, current: i64) -> i64 {
+    d.append("$mnem ${d.name_of_avx_register(regop)},${d.name_of_avx_register(vvvv)},")
+    d.print_right_avx_operand(current)
+}
+/// The same with an xmm register or memory source.
+fn DecoderX64.print_xmm_rm(mut d: DecoderX64, mnem: str, regop: i64, current: i64) -> i64 {
+    d.append("$mnem ${d.name_of_avx_register(regop)},")
+    d.print_right_xmm_operand(current)
+}
+fn DecoderX64.print_xmm_rvm(mut d: DecoderX64, mnem: str, regop: i64, vvvv: i64, current: i64) -> i64 {
+    d.append("$mnem ${d.name_of_avx_register(regop)},${d.name_of_avx_register(vvvv)},")
+    d.print_right_xmm_operand(current)
+}
+/// The same with a byte register or memory source.
+fn DecoderX64.print_byte_rvm(mut d: DecoderX64, mnem: str, regop: i64, vvvv: i64, current: i64) -> i64 {
+    d.append("$mnem ${d.name_of_avx_register(regop)},${d.name_of_avx_register(vvvv)},")
+    d.print_right_byte_operand(current)
+}
+
+fn DecoderX64.avx_vector_instruction(mut d: DecoderX64, data: i64) -> i64 {
+    let opcode = d.at(data)
+    let current = data + 1
+    if d.is_evex() {
+        let synth_rex: i64 = 0x40
+        if (d.evex_byte1 & 0x80) == 0 { synth_rex |= 0x04 }
+        if (d.evex_byte1 & 0x40) == 0 { synth_rex |= 0x02 }
+        if (d.evex_byte1 & 0x20) == 0 { synth_rex |= 0x01 }
+        if d.evex_w() { synth_rex |= 0x08 }
+        d.set_rex(synth_rex)
+    }
+    let is_round = d.is_evex() && d.evex_map3() && d.evex_pp_none() && opcode == 0x08
+    if d.is_evex() && (d.evex_map5() || d.evex_map6() || is_round) {
+        let mnemonic = ""
+        let is_unary = is_round || (d.evex_map5() && opcode == 0x51)
+        if is_round {
+            mnemonic = "vrndscaleph"
+        } else if d.evex_map5() && d.evex_pp_none() {
+            if opcode == 0x51 { mnemonic = "vsqrtph" }
+            if opcode == 0x58 { mnemonic = "vaddph" }
+            if opcode == 0x59 { mnemonic = "vmulph" }
+            if opcode == 0x5c { mnemonic = "vsubph" }
+            if opcode == 0x5d { mnemonic = "vminph" }
+            if opcode == 0x5e { mnemonic = "vdivph" }
+            if opcode == 0x5f { mnemonic = "vmaxph" }
+        } else if d.evex_map6() && d.evex_pp_66() {
+            if opcode == 0xa8 { mnemonic = "vfmadd213ph" }
+            if opcode == 0xac { mnemonic = "vfnmadd213ph" }
+        }
+        if mnemonic != "" && !d.evex_w() && (d.evex_byte3 & 0xd7) == 0 && (!is_unary || d.get_vreg() == 0) {
+            let (_, regop, _) = d.get_modrm(d.at(current))
+            d.append("$mnemonic ${d.name_of_avx_register(regop)},")
+            if !is_unary { d.append("${d.name_of_avx_register(d.get_vreg())},") }
+            current += d.print_right_evex_operand(current, .Full)
+            if is_round { d.append(",0x${hex32(d.at(current))}"); current += 1 }
+        } else {
+            d.unimplemented_instruction()
+        }
+        return current - data
+    }
+    if d.is_evex() && d.evex_pp_none() && d.leading_0f3a() && opcode == 0xc2 && !d.evex_w() && (d.evex_byte3 & 0xd7) == 0 {
+        let (_, regop, _) = d.get_modrm(d.at(current))
+        d.append("vcmpph ${d.name_of_k_register(regop & 0x7)},${d.name_of_avx_register(d.get_vreg())},")
+        current += d.print_right_evex_operand(current, .Full)
+        let imm = d.at(current)
+        current += 1
+        if imm < 16 { d.append(",(${cmp_pseudo_op(imm)})") } else { d.append(",0x${hex32(imm)}") }
+        return current - data
+    }
+    if d.is_evex() && d.evex_pp_f3() && d.leading_0f38() && opcode == 0x28 && d.evex_w() && (d.evex_byte3 & 0xd7) == 0 && d.get_vreg() == 0 {
+        let (mod, regop, rm) = d.get_modrm(d.at(current))
+        if mod == 3 {
+            d.append("vpmovm2w ${d.name_of_avx_register(regop)},${d.name_of_k_register(rm & 0x7)}")
+            current += 1
+        } else {
+            d.unimplemented_instruction()
+        }
+        return current - data
+    }
+    if d.simd_prefix_66() && d.leading_0f38() {
+        let vvvv = d.get_vreg()
+        let (_, regop, _) = d.get_modrm(d.at(current))
+        match opcode {
+            0x13 => { current += d.print_xmm_rm("vcvtph2ps", regop, current) }
+            0x18 => { current += d.print_xmm_rm("vbroadcastss", regop, current) }
+            0x19 => { current += d.print_xmm_rm("vbroadcastsd", regop, current) }
+            0x1F => {
+                if d.is_evex() && d.evex_w() {
+                    d.append("vpabsq ${d.name_of_avx_register(regop)},")
+                    current += d.print_right_evex_operand(current, .Full)
+                } else {
+                    d.unimplemented_instruction()
+                }
+            }
+            0x54 => {
+                if d.is_evex() && !d.evex_w() {
+                    d.append("vpopcntb ${d.name_of_avx_register(regop)},")
+                    current += d.print_right_evex_operand(current, .FullMem)
+                } else {
+                    d.unimplemented_instruction()
+                }
+            }
+            0xF7 => {
+                d.append("shlx${d.operand_size_code()} ${d.name_of_cpu_register(regop)},")
+                current += d.print_right_operand(current)
+                d.append(",${d.name_of_cpu_register(vvvv)}")
+            }
+            0x50 => { current += d.print_avx_rvm("vpdpbusd", regop, vvvv, current) }
+            0x00 => { current += d.print_avx_rvm("vpshufb", regop, vvvv, current) }
+            0x01 => { current += d.print_avx_rvm("vphaddw", regop, vvvv, current) }
+            0x02 => { current += d.print_avx_rvm("vphaddd", regop, vvvv, current) }
+            0x04 => { current += d.print_avx_rvm("vpmaddubsw", regop, vvvv, current) }
+            0x08 => { current += d.print_avx_rvm("vpsignb", regop, vvvv, current) }
+            0x09 => { current += d.print_avx_rvm("vpsignw", regop, vvvv, current) }
+            0x0A => { current += d.print_avx_rvm("vpsignd", regop, vvvv, current) }
+            0x0B => { current += d.print_avx_rvm("vpmulhrsw", regop, vvvv, current) }
+            0x28 => { current += d.print_avx_rvm("vpmuldq", regop, vvvv, current) }
+            0x29 => { current += d.print_avx_rvm("vpcmpeqq", regop, vvvv, current) }
+            0x2B => { current += d.print_avx_rvm("vpackusdw", regop, vvvv, current) }
+            0x38 => { current += d.print_avx_rvm("vpminsb", regop, vvvv, current) }
+            0x39 => {
+                if d.is_evex() && d.evex_w() {
+                    d.append("vpminsq ${d.name_of_avx_register(regop)},${d.name_of_avx_register(vvvv)},")
+                    current += d.print_right_evex_operand(current, .Full)
+                } else {
+                    current += d.print_avx_rvm("vpminsd", regop, vvvv, current)
+                }
+            }
+            0x3A => { current += d.print_avx_rvm("vpminuw", regop, vvvv, current) }
+            0x3B => { current += d.print_avx_rvm("vpminud", regop, vvvv, current) }
+            0x3C => { current += d.print_avx_rvm("vpmaxsb", regop, vvvv, current) }
+            0x3D => { current += d.print_avx_rvm("vpmaxsd", regop, vvvv, current) }
+            0x3E => { current += d.print_avx_rvm("vpmaxuw", regop, vvvv, current) }
+            0x3F => { current += d.print_avx_rvm("vpmaxud", regop, vvvv, current) }
+            0x40 => {
+                if d.is_evex() && d.evex_w() {
+                    d.append("vpmullq ${d.name_of_avx_register(regop)},${d.name_of_avx_register(vvvv)},")
+                    current += d.print_right_evex_operand(current, .Full)
+                } else {
+                    current += d.print_avx_rvm("vpmulld", regop, vvvv, current)
+                }
+            }
+            0x37 => { current += d.print_avx_rvm("vpcmpgtq", regop, vvvv, current) }
+            0x1C => { current += d.print_avx_rm("vpabsb", regop, current) }
+            0x1D => { current += d.print_avx_rm("vpabsw", regop, current) }
+            0x1E => { current += d.print_avx_rm("vpabsd", regop, current) }
+            0x17 => { current += d.print_avx_rm("vptest", regop, current) }
+            0x20 => { current += d.print_avx_rm("vpmovsxbw", regop, current) }
+            0x23 => { current += d.print_avx_rm("vpmovsxwd", regop, current) }
+            0x25 => { current += d.print_avx_rm("vpmovsxdq", regop, current) }
+            0x30 => { current += d.print_avx_rm("vpmovzxbw", regop, current) }
+            0x31 => { current += d.print_avx_rm("vpmovzxbd", regop, current) }
+            0x33 => { current += d.print_avx_rm("vpmovzxwd", regop, current) }
+            0x35 => { current += d.print_avx_rm("vpmovzxdq", regop, current) }
+            0x78 => { current += d.print_xmm_rm("vpbroadcastb", regop, current) }
+            0x79 => { current += d.print_xmm_rm("vpbroadcastw", regop, current) }
+            0x58 => { current += d.print_xmm_rm("vpbroadcastd", regop, current) }
+            0x59 => { current += d.print_xmm_rm("vpbroadcastq", regop, current) }
+            _ => {
+                if d.rex_w() {
+                    match opcode {
+                        0x99 => { current += d.print_avx_rvm("vfmadd132sd", regop, vvvv, current) }
+                        0xa9 => { current += d.print_avx_rvm("vfmadd213sd", regop, vvvv, current) }
+                        0xb9 => { current += d.print_avx_rvm("vfmadd231sd", regop, vvvv, current) }
+                        0x9b => { current += d.print_avx_rvm("vfmsub132sd", regop, vvvv, current) }
+                        0xab => { current += d.print_avx_rvm("vfmsub213sd", regop, vvvv, current) }
+                        0xbb => { current += d.print_avx_rvm("vfmsub231sd", regop, vvvv, current) }
+                        0x9d => { current += d.print_avx_rvm("vfnmadd132sd", regop, vvvv, current) }
+                        0xad => { current += d.print_avx_rvm("vfnmadd213sd", regop, vvvv, current) }
+                        0xbd => { current += d.print_avx_rvm("vfnmadd231sd", regop, vvvv, current) }
+                        0x9f => { current += d.print_avx_rvm("vfnmsub132sd", regop, vvvv, current) }
+                        0xaf => { current += d.print_avx_rvm("vfnmsub213sd", regop, vvvv, current) }
+                        0xbf => { current += d.print_avx_rvm("vfnmsub231sd", regop, vvvv, current) }
+                        0x98 => { current += d.print_avx_rvm("vfmadd132pd", regop, vvvv, current) }
+                        0xa8 => { current += d.print_avx_rvm("vfmadd213pd", regop, vvvv, current) }
+                        0xb8 => { current += d.print_avx_rvm("vfmadd231pd", regop, vvvv, current) }
+                        0x9c => { current += d.print_avx_rvm("vfnmadd132pd", regop, vvvv, current) }
+                        0xac => { current += d.print_avx_rvm("vfnmadd213pd", regop, vvvv, current) }
+                        0xbc => { current += d.print_avx_rvm("vfnmadd231pd", regop, vvvv, current) }
+                        _ => { d.unimplemented_instruction() }
+                    }
+                } else {
+                    match opcode {
+                        0x99 => { current += d.print_avx_rvm("vfmadd132ss", regop, vvvv, current) }
+                        0xa9 => { current += d.print_avx_rvm("vfmadd213ss", regop, vvvv, current) }
+                        0xb9 => { current += d.print_avx_rvm("vfmadd231ss", regop, vvvv, current) }
+                        0x9b => { current += d.print_avx_rvm("vfmsub132ss", regop, vvvv, current) }
+                        0xab => { current += d.print_avx_rvm("vfmsub213ss", regop, vvvv, current) }
+                        0xbb => { current += d.print_avx_rvm("vfmsub231ss", regop, vvvv, current) }
+                        0x9d => { current += d.print_avx_rvm("vfnmadd132ss", regop, vvvv, current) }
+                        0xad => { current += d.print_avx_rvm("vfnmadd213ss", regop, vvvv, current) }
+                        0xbd => { current += d.print_avx_rvm("vfnmadd231ss", regop, vvvv, current) }
+                        0x9f => { current += d.print_avx_rvm("vfnmsub132ss", regop, vvvv, current) }
+                        0xaf => { current += d.print_avx_rvm("vfnmsub213ss", regop, vvvv, current) }
+                        0xbf => { current += d.print_avx_rvm("vfnmsub231ss", regop, vvvv, current) }
+                        0x98 => { current += d.print_avx_rvm("vfmadd132ps", regop, vvvv, current) }
+                        0xa8 => { current += d.print_avx_rvm("vfmadd213ps", regop, vvvv, current) }
+                        0xb8 => { current += d.print_avx_rvm("vfmadd231ps", regop, vvvv, current) }
+                        0x9c => { current += d.print_avx_rvm("vfnmadd132ps", regop, vvvv, current) }
+                        0xac => { current += d.print_avx_rvm("vfnmadd213ps", regop, vvvv, current) }
+                        0xbc => { current += d.print_avx_rvm("vfnmadd231ps", regop, vvvv, current) }
+                        _ => { d.unimplemented_instruction() }
+                    }
+                }
+            }
+        }
+    } else if d.simd_prefix_66() && d.leading_0f3a() {
+        let vvvv = d.get_vreg()
+        let (_, regop, _) = d.get_modrm(d.at(current))
+        match opcode {
+            0x00 => {
+                current += d.print_avx_rm("vpermq", regop, current)
+                d.append(",0x${hex32(d.at(current))}")
+                current += 1
+            }
+            0x06 => {
+                current += d.print_avx_rvm("vperm2f128", regop, vvvv, current)
+                d.append(",0x${hex32(d.at(current))}")
+                current += 1
+            }
+            0x08 => {
+                current += d.print_avx_rm("vroundps", regop, current)
+                d.append(",0x${hex32(d.at(current))}")
+                current += 1
+            }
+            0x09 => {
+                current += d.print_avx_rm("vroundpd", regop, current)
+                d.append(",0x${hex32(d.at(current))}")
+                current += 1
+            }
+            0x0A => {
+                current += d.print_avx_rvm("vroundss", regop, vvvv, current)
+                d.append(",0x${hex32(d.at(current))}")
+                current += 1
+            }
+            0x0B => {
+                current += d.print_avx_rvm("vroundsd", regop, vvvv, current)
+                d.append(",0x${hex32(d.at(current))}")
+                current += 1
+            }
+            0x0E => {
+                current += d.print_avx_rvm("vpblendw", regop, vvvv, current)
+                d.append(",0x${hex32(d.at(current))}")
+                current += 1
+            }
+            0x0F => {
+                current += d.print_avx_rvm("vpalignr", regop, vvvv, current)
+                d.append(",0x${hex32(d.at(current))}")
+                current += 1
+            }
+            0x14 => {
+                d.append("vpextrb ")
+                current += d.print_right_byte_operand(current)
+                d.append(",${d.name_of_avx_register(regop)},0x${hex32(d.at(current))}")
+                current += 1
+            }
+            0x15 => {
+                d.append("vpextrw ")
+                current += d.print_right_operand(current)
+                d.append(",${d.name_of_avx_register(regop)},0x${hex32(d.at(current))}")
+                current += 1
+            }
+            0x16 => {
+                let text = if d.rex_w() { "q" } else { "d" }
+                d.append("vpextr$text ")
+                current += d.print_right_operand(current)
+                d.append(",${d.name_of_avx_register(regop)},0x${hex32(d.at(current))}")
+                current += 1
+            }
+            0x17 => {
+                d.append("vextractps ")
+                current += d.print_right_operand(current)
+                d.append(",${d.name_of_avx_register(regop)},0x${hex32(d.at(current))}")
+                current += 1
+            }
+            0x19 => {
+                d.append("vextractf128 ")
+                current += d.print_right_xmm_operand(current)
+                d.append(",${d.name_of_avx_register(regop)},0x${hex32(d.at(current))}")
+                current += 1
+            }
+            0x1D => {
+                d.append("vcvtps2ph ")
+                current += d.print_right_xmm_operand(current)
+                d.append(",${d.name_of_avx_register(regop)},0x${hex32(d.at(current))}")
+                current += 1
+            }
+            0x20 => {
+                current += d.print_byte_rvm("vpinsrb", regop, vvvv, current)
+                d.append(",0x${hex32(d.at(current))}")
+                current += 1
+            }
+            0x21 => {
+                current += d.print_avx_rvm("vinsertps", regop, vvvv, current)
+                d.append(",0x${hex32(d.at(current))}")
+                current += 1
+            }
+            0x22 => {
+                let text = if d.rex_w() { "q" } else { "d" }
+                d.append("vpinsr$text ${d.name_of_avx_register(regop)},${d.name_of_avx_register(vvvv)},")
+                current += d.print_right_operand(current)
+                d.append(",0x${hex32(d.at(current))}")
+                current += 1
+            }
+            0x25 => {
+                if d.is_evex() {
+                    let text = if d.evex_w() { "q" } else { "d" }
+                    d.append("vpternlog$text ${d.name_of_avx_register(regop)}${d.evex_masking()},${d.name_of_avx_register(vvvv)},")
+                    current += d.print_right_evex_operand(current, .Full)
+                    d.append(",0x${hex32(d.at(current))}")
+                    current += 1
+                } else {
+                    d.unimplemented_instruction()
+                }
+            }
+            0x38 => {
+                current += d.print_xmm_rvm("vinserti128", regop, vvvv, current)
+                d.append(",0x${hex32(d.at(current))}")
+                current += 1
+            }
+            0x3F => {
+                if d.is_evex() {
+                    d.append("vpcmpb ${d.name_of_k_register(regop & 0x7)},${d.name_of_avx_register(vvvv)},")
+                    current += d.print_right_evex_operand(current, .FullMem)
+                    d.append(",0x${hex32(d.at(current))}")
+                    current += 1
+                } else {
+                    d.unimplemented_instruction()
+                }
+            }
+            0x4A => {
+                current += d.print_avx_rvm("vblendvps", regop, vvvv, current)
+                d.append(",${d.name_of_avx_register((d.at(current)) >> 4)}")
+                current += 1
+            }
+            0x4B => {
+                current += d.print_avx_rvm("vblendvpd", regop, vvvv, current)
+                d.append(",${d.name_of_avx_register((d.at(current)) >> 4)}")
+                current += 1
+            }
+            0x4C => {
+                current += d.print_avx_rvm("vpblendvb", regop, vvvv, current)
+                d.append(",${d.name_of_avx_register((d.at(current)) >> 4)}")
+                current += 1
+            }
+            _ => { d.unimplemented_instruction() }
+        }
+    } else if d.simd_prefix_f3() && d.leading_0f() {
+        let vvvv = d.get_vreg()
+        let (mod, regop, _) = d.get_modrm(d.at(current))
+        match opcode {
+            0x10 => {
+                d.append("vmovss ${d.name_of_avx_register(regop)},")
+                if mod == 3 { d.append("${d.name_of_avx_register(vvvv)},") }
+                current += d.print_right_avx_operand(current)
+            }
+            0x11 => {
+                d.append("vmovss ")
+                current += d.print_right_avx_operand(current)
+                if mod == 3 { d.append(",${d.name_of_avx_register(vvvv)}") }
+                d.append(",${d.name_of_avx_register(regop)}")
+            }
+            0x16 => { current += d.print_avx_rm("vmovshdup", regop, current) }
+            0x2A => {
+                let text = if d.vector_w() { "vcvtqsi2ss" } else { "vcvtlsi2ss" }
+                d.append("$text ${d.name_of_avx_register(regop)},${d.name_of_avx_register(vvvv)},")
+                current += d.print_right_operand(current)
+            }
+            0x2C => {
+                let text = if d.vector_w() { "q" } else { "" }
+                d.append("vcvttss2si$text ${d.name_of_cpu_register(regop)},")
+                current += d.print_right_avx_operand(current)
+            }
+            0x51 => { current += d.print_avx_rvm("vsqrtss", regop, vvvv, current) }
+            0x58 => { current += d.print_avx_rvm("vaddss", regop, vvvv, current) }
+            0x59 => { current += d.print_avx_rvm("vmulss", regop, vvvv, current) }
+            0x5A => { current += d.print_avx_rvm("vcvtss2sd", regop, vvvv, current) }
+            0x5B => { current += d.print_avx_rm("vcvttps2dq", regop, current) }
+            0x5C => { current += d.print_avx_rvm("vsubss", regop, vvvv, current) }
+            0x5D => { current += d.print_avx_rvm("vminss", regop, vvvv, current) }
+            0x5E => { current += d.print_avx_rvm("vdivss", regop, vvvv, current) }
+            0x5F => { current += d.print_avx_rvm("vmaxss", regop, vvvv, current) }
+            0x6F => { current += d.print_avx_rm("vmovdqu", regop, current) }
+            0x70 => {
+                current += d.print_avx_rm("vpshufhw", regop, current)
+                d.append(",0x${hex32(d.at(current))}")
+                current += 1
+            }
+            0x7F => {
+                d.append("vmovdqu ")
+                current += d.print_right_avx_operand(current)
+                d.append(",${d.name_of_avx_register(regop)}")
+            }
+            0xE6 => { current += d.print_xmm_rm("vcvtdq2pd", regop, current) }
+            0xC2 => {
+                current += d.print_avx_rvm("vcmpss", regop, vvvv, current)
+                d.append(",(${cmp_pseudo_op(d.at(current))})")
+                current += 1
+            }
+            _ => { d.unimplemented_instruction() }
+        }
+    } else if d.simd_prefix_f2() && d.leading_0f() {
+        let vvvv = d.get_vreg()
+        let (mod, regop, rm) = d.get_modrm(d.at(current))
+        match opcode {
+            0x10 => {
+                d.append("vmovsd ${d.name_of_avx_register(regop)},")
+                if mod == 3 { d.append("${d.name_of_avx_register(vvvv)},") }
+                current += d.print_right_avx_operand(current)
+            }
+            0x11 => {
+                d.append("vmovsd ")
+                current += d.print_right_avx_operand(current)
+                if mod == 3 { d.append(",${d.name_of_avx_register(vvvv)}") }
+                d.append(",${d.name_of_avx_register(regop)}")
+            }
+            0x12 => { current += d.print_avx_rm("vmovddup", regop, current) }
+            0x2A => {
+                let text = if d.vector_w() { "vcvtqsi2sd" } else { "vcvtlsi2sd" }
+                d.append("$text ${d.name_of_avx_register(regop)},${d.name_of_avx_register(vvvv)},")
+                current += d.print_right_operand(current)
+            }
+            0x2C => {
+                let text = if d.vector_w() { "q" } else { "" }
+                d.append("vcvttsd2si$text ${d.name_of_cpu_register(regop)},")
+                current += d.print_right_avx_operand(current)
+            }
+            0x2D => {
+                let text = if d.vector_w() { "q" } else { "" }
+                d.append("vcvtsd2si$text ${d.name_of_cpu_register(regop)},")
+                current += d.print_right_avx_operand(current)
+            }
+            0xF0 => { current += d.print_avx_rm("vlddqu", regop, current) }
+            0x70 => {
+                current += d.print_avx_rm("vpshuflw", regop, current)
+                d.append(",0x${hex32(d.at(current))}")
+                current += 1
+            }
+            0x7C => { current += d.print_avx_rvm("vhaddps", regop, vvvv, current) }
+            0xC2 => {
+                current += d.print_avx_rvm("vcmpsd", regop, vvvv, current)
+                d.append(",(${cmp_pseudo_op(d.at(current))})")
+                current += 1
+            }
+            0x92 => {
+                d.append("kmovd ${d.name_of_k_register(regop & 0x7)},${d.name_of_cpu_register(rm)}")
+                current += 1
+            }
+            0x93 => {
+                d.append("kmovd ${d.name_of_cpu_register(rm)},${d.name_of_k_register(regop & 0x7)}")
+                current += 1
+            }
+            0x51 => { current += d.print_avx_rvm("vsqrtsd", regop, vvvv, current) }
+            0x58 => { current += d.print_avx_rvm("vaddsd", regop, vvvv, current) }
+            0x59 => { current += d.print_avx_rvm("vmulsd", regop, vvvv, current) }
+            0x5A => { current += d.print_avx_rvm("vcvtsd2ss", regop, vvvv, current) }
+            0x5C => { current += d.print_avx_rvm("vsubsd", regop, vvvv, current) }
+            0x5D => { current += d.print_avx_rvm("vminsd", regop, vvvv, current) }
+            0x5E => { current += d.print_avx_rvm("vdivsd", regop, vvvv, current) }
+            0x5F => { current += d.print_avx_rvm("vmaxsd", regop, vvvv, current) }
+            _ => { d.unimplemented_instruction() }
+        }
+    } else if d.simd_prefix_none() && d.leading_0f38() {
+        let vvvv = d.get_vreg()
+        let (_, regop, _) = d.get_modrm(d.at(current))
+        let mnem = "?"
+        match opcode {
+            0xF2 => {
+                d.append("andn${d.operand_size_code()} ${d.name_of_cpu_register(regop)},${d.name_of_cpu_register(vvvv)},")
+                current += d.print_right_operand(current)
+            }
+            0xF5 => {
+                d.append("bzhi${d.operand_size_code()} ${d.name_of_cpu_register(regop)},")
+                current += d.print_right_operand(current)
+                d.append(",${d.name_of_cpu_register(vvvv)}")
+            }
+            0xF7 => {
+                d.append("bextr${d.operand_size_code()} ${d.name_of_cpu_register(regop)},")
+                current += d.print_right_operand(current)
+                d.append(",${d.name_of_cpu_register(vvvv)}")
+            }
+            0xF3 => {
+                match regop & 0x7 {
+                    1 => { mnem = "blsr" }
+                    2 => { mnem = "blsmsk" }
+                    3 => { mnem = "blsi" }
+                    _ => { d.unimplemented_instruction() }
+                }
+                d.append("$mnem${d.operand_size_code()} ${d.name_of_cpu_register(vvvv)},")
+                current += d.print_right_operand(current)
+                mnem = "?"
+            }
+            _ => { d.unimplemented_instruction() }
+        }
+    } else if d.simd_prefix_f2() && d.leading_0f38() {
+        let vvvv = d.get_vreg()
+        let (_, regop, _) = d.get_modrm(d.at(current))
+        match opcode {
+            0xF5 => {
+                d.append("pdep${d.operand_size_code()} ${d.name_of_cpu_register(regop)},${d.name_of_cpu_register(vvvv)},")
+                current += d.print_right_operand(current)
+            }
+            0xF6 => {
+                d.append("mulx${d.operand_size_code()} ${d.name_of_cpu_register(regop)},${d.name_of_cpu_register(vvvv)},")
+                current += d.print_right_operand(current)
+            }
+            0xF7 => {
+                d.append("shrx${d.operand_size_code()} ${d.name_of_cpu_register(regop)},")
+                current += d.print_right_operand(current)
+                d.append(",${d.name_of_cpu_register(vvvv)}")
+            }
+            0x50 => { current += d.print_avx_rvm("vpdpbssd", regop, vvvv, current) }
+            _ => { d.unimplemented_instruction() }
+        }
+    } else if d.simd_prefix_f3() && d.leading_0f38() {
+        let vvvv = d.get_vreg()
+        let (_, regop, _) = d.get_modrm(d.at(current))
+        match opcode {
+            0xF5 => {
+                d.append("pext${d.operand_size_code()} ${d.name_of_cpu_register(regop)},${d.name_of_cpu_register(vvvv)},")
+                current += d.print_right_operand(current)
+            }
+            0xF7 => {
+                d.append("sarx${d.operand_size_code()} ${d.name_of_cpu_register(regop)},")
+                current += d.print_right_operand(current)
+                d.append(",${d.name_of_cpu_register(vvvv)}")
+            }
+            _ => { d.unimplemented_instruction() }
+        }
+    } else if d.simd_prefix_f2() && d.leading_0f3a() {
+        let (_, regop, _) = d.get_modrm(d.at(current))
+        match opcode {
+            0xF0 => {
+                d.append("rorx${d.operand_size_code()} ${d.name_of_cpu_register(regop)},")
+                current += d.print_right_operand(current)
+                match d.operand_size() {
+                    .Doubleword => { d.append(",${d.at(current) & 0x1F}") }
+                    .Quadword => { d.append(",${d.at(current) & 0x3F}") }
+                    _ => { d.unimplemented_instruction() }
+                }
+                current += 1
+            }
+            _ => { d.unimplemented_instruction() }
+        }
+    } else if d.simd_prefix_none() && d.leading_0f() {
+        if !d.is_evex() && opcode == 0x77 {
+            d.append(if d.vex_256() { "vzeroall" } else { "vzeroupper" })
+            return current - data
+        }
+        let vvvv = d.get_vreg()
+        let (mod, regop, _) = d.get_modrm(d.at(current))
+        match opcode {
+            0x10 => { current += d.print_avx_rm("vmovups", regop, current) }
+            0x11 => {
+                d.append("vmovups ")
+                current += d.print_right_avx_operand(current)
+                d.append(",${d.name_of_avx_register(regop)}")
+            }
+            0x12 => {
+                if mod == 0b11 {
+                    current += d.print_avx_rvm("vmovhlps", regop, vvvv, current)
+                } else {
+                    current += d.print_avx_rvm("vmovlps", regop, vvvv, current)
+                }
+            }
+            0x13 => {
+                d.append("vmovlps ")
+                current += d.print_right_avx_operand(current)
+                d.append(",${d.name_of_avx_register(regop)}")
+            }
+            0x16 => {
+                if mod == 0b11 {
+                    current += d.print_avx_rvm("vmovlhps", regop, vvvv, current)
+                } else {
+                    current += d.print_avx_rvm("vmovhps", regop, vvvv, current)
+                }
+            }
+            0x17 => {
+                d.append("vmovhps ")
+                current += d.print_right_avx_operand(current)
+                d.append(",${d.name_of_avx_register(regop)}")
+            }
+            0x28 => { current += d.print_avx_rm("vmovaps", regop, current) }
+            0x29 => {
+                d.append("vmovaps ")
+                current += d.print_right_avx_operand(current)
+                d.append(",${d.name_of_avx_register(regop)}")
+            }
+            0x2E => { current += d.print_avx_rm("vucomiss", regop, current) }
+            0x50 => {
+                d.append("vmovmskps ${d.name_of_cpu_register(regop)},")
+                current += d.print_right_avx_operand(current)
+            }
+            0xC2 => {
+                current += d.print_avx_rvm("vcmpps", regop, vvvv, current)
+                d.append(",(${cmp_pseudo_op(d.at(current))})")
+                current += 1
+            }
+            0xC6 => {
+                current += d.print_avx_rvm("vshufps", regop, vvvv, current)
+                d.append(",0x${hex32(d.at(current))}")
+                current += 1
+            }
+            0x51 => { current += d.print_avx_rm("vsqrtps", regop, current) }
+            0x52 => { current += d.print_avx_rm("vrsqrtps", regop, current) }
+            0x53 => { current += d.print_avx_rm("vrcpps", regop, current) }
+            0x5A => { current += d.print_avx_rm("vcvtps2pd", regop, current) }
+            0x5B => { current += d.print_avx_rm("vcvtdq2ps", regop, current) }
+            0x14 => { current += d.print_avx_rvm("vunpcklps", regop, vvvv, current) }
+            0x54 => { current += d.print_avx_rvm("vandps", regop, vvvv, current) }
+            0x55 => { current += d.print_avx_rvm("vandnps", regop, vvvv, current) }
+            0x56 => { current += d.print_avx_rvm("vorps", regop, vvvv, current) }
+            0x57 => { current += d.print_avx_rvm("vxorps", regop, vvvv, current) }
+            0x58 => { current += d.print_avx_rvm("vaddps", regop, vvvv, current) }
+            0x59 => { current += d.print_avx_rvm("vmulps", regop, vvvv, current) }
+            0x5C => { current += d.print_avx_rvm("vsubps", regop, vvvv, current) }
+            0x5D => { current += d.print_avx_rvm("vminps", regop, vvvv, current) }
+            0x5E => { current += d.print_avx_rvm("vdivps", regop, vvvv, current) }
+            0x5F => { current += d.print_avx_rvm("vmaxps", regop, vvvv, current) }
+            _ => { d.unimplemented_instruction() }
+        }
+    } else if d.simd_prefix_66() && d.leading_0f() {
+        let vvvv = d.get_vreg()
+        let (_, regop, _) = d.get_modrm(d.at(current))
+        match opcode {
+            0x10 => { current += d.print_avx_rm("vmovupd", regop, current) }
+            0x11 => {
+                d.append("vmovupd ")
+                current += d.print_right_avx_operand(current)
+                d.append(",${d.name_of_avx_register(regop)}")
+            }
+            0x28 => { current += d.print_avx_rm("vmovapd", regop, current) }
+            0x29 => {
+                d.append("vmovapd ")
+                current += d.print_right_avx_operand(current)
+                d.append(",${d.name_of_avx_register(regop)}")
+            }
+            0x50 => {
+                d.append("vmovmskpd ${d.name_of_cpu_register(regop)},")
+                current += d.print_right_avx_operand(current)
+            }
+            0x6E => {
+                let text = if d.vector_w() { "q" } else { "d" }
+                d.append("vmov$text ${d.name_of_avx_register(regop)},")
+                current += d.print_right_operand(current)
+            }
+            0x6F => { current += d.print_avx_rm("vmovdqa", regop, current) }
+            0x70 => {
+                current += d.print_avx_rm("vpshufd", regop, current)
+                d.append(",0x${hex32(d.at(current))}")
+                current += 1
+            }
+            0x71 => {
+                d.append("vps${sf_str((regop & 7) / 2)}w ${d.name_of_avx_register(vvvv)},")
+                current += d.print_right_avx_operand(current)
+                d.append(",${d.at(current)}")
+                current += 1
+            }
+            0x72 => {
+                if d.is_evex() && d.evex_w() && (regop & 0x7) == 4 {
+                    d.append("vpsraq ${d.name_of_avx_register(vvvv)},")
+                    current += d.print_right_evex_operand(current, .Full)
+                    d.append(",${d.at(current)}")
+                    current += 1
+                } else {
+                    d.append("vps${sf_str((regop & 7) / 2)}d ${d.name_of_avx_register(vvvv)},")
+                    current += d.print_right_avx_operand(current)
+                    d.append(",${d.at(current)}")
+                    current += 1
+                }
+            }
+            0x73 => {
+                d.append("vps${sf_str((regop & 7) / 2)}q ${d.name_of_avx_register(vvvv)},")
+                current += d.print_right_avx_operand(current)
+                d.append(",${d.at(current)}")
+                current += 1
+            }
+            0x7E => {
+                let text = if d.vector_w() { "q" } else { "d" }
+                d.append("vmov$text ")
+                current += d.print_right_operand(current)
+                d.append(",${d.name_of_avx_register(regop)}")
+            }
+            0xC2 => {
+                current += d.print_avx_rvm("vcmppd", regop, vvvv, current)
+                d.append(",(${cmp_pseudo_op(d.at(current))})")
+                current += 1
+            }
+            0xC4 => {
+                d.append("vpinsrw ${d.name_of_avx_register(regop)},${d.name_of_avx_register(vvvv)},")
+                current += d.print_right_operand(current)
+                d.append(",0x${hex32(d.at(current))}")
+                current += 1
+            }
+            0xC5 => {
+                d.append("vpextrw ${d.name_of_cpu_register(regop)},")
+                current += d.print_right_avx_operand(current)
+                d.append(",0x${hex32(d.at(current))}")
+                current += 1
+            }
+            0xD7 => {
+                d.append("vpmovmskb ${d.name_of_cpu_register(regop)},")
+                current += d.print_right_avx_operand(current)
+            }
+            0x54 => { current += d.print_avx_rvm("vandpd", regop, vvvv, current) }
+            0x55 => { current += d.print_avx_rvm("vandnpd", regop, vvvv, current) }
+            0x56 => { current += d.print_avx_rvm("vorpd", regop, vvvv, current) }
+            0x57 => { current += d.print_avx_rvm("vxorpd", regop, vvvv, current) }
+            0x58 => { current += d.print_avx_rvm("vaddpd", regop, vvvv, current) }
+            0x59 => { current += d.print_avx_rvm("vmulpd", regop, vvvv, current) }
+            0x5C => { current += d.print_avx_rvm("vsubpd", regop, vvvv, current) }
+            0x5D => { current += d.print_avx_rvm("vminpd", regop, vvvv, current) }
+            0x5E => { current += d.print_avx_rvm("vdivpd", regop, vvvv, current) }
+            0x5F => { current += d.print_avx_rvm("vmaxpd", regop, vvvv, current) }
+            0x60 => { current += d.print_avx_rvm("vpunpcklbw", regop, vvvv, current) }
+            0x61 => { current += d.print_avx_rvm("vpunpcklwd", regop, vvvv, current) }
+            0x62 => { current += d.print_avx_rvm("vpunpckldq", regop, vvvv, current) }
+            0x63 => { current += d.print_avx_rvm("vpacksswb", regop, vvvv, current) }
+            0x64 => { current += d.print_avx_rvm("vpcmpgtb", regop, vvvv, current) }
+            0x65 => { current += d.print_avx_rvm("vpcmpgtw", regop, vvvv, current) }
+            0x66 => { current += d.print_avx_rvm("vpcmpgtd", regop, vvvv, current) }
+            0x67 => { current += d.print_avx_rvm("vpackuswb", regop, vvvv, current) }
+            0x68 => { current += d.print_avx_rvm("vpunpckhbw", regop, vvvv, current) }
+            0x69 => { current += d.print_avx_rvm("vpunpckhwd", regop, vvvv, current) }
+            0x6A => { current += d.print_avx_rvm("vpunpckhdq", regop, vvvv, current) }
+            0x6B => { current += d.print_avx_rvm("vpackssdw", regop, vvvv, current) }
+            0x6C => { current += d.print_avx_rvm("vpunpcklqdq", regop, vvvv, current) }
+            0x6D => { current += d.print_avx_rvm("vpunpckhqdq", regop, vvvv, current) }
+            0x74 => { current += d.print_avx_rvm("vpcmpeqb", regop, vvvv, current) }
+            0x75 => { current += d.print_avx_rvm("vpcmpeqw", regop, vvvv, current) }
+            0x76 => { current += d.print_avx_rvm("vpcmpeqd", regop, vvvv, current) }
+            0xD4 => { current += d.print_avx_rvm("vpaddq", regop, vvvv, current) }
+            0xD5 => { current += d.print_avx_rvm("vpmullw", regop, vvvv, current) }
+            0xD8 => { current += d.print_avx_rvm("vpsubusb", regop, vvvv, current) }
+            0xD9 => { current += d.print_avx_rvm("vpsubusw", regop, vvvv, current) }
+            0xDA => { current += d.print_avx_rvm("vpminub", regop, vvvv, current) }
+            0xDB => { current += d.print_avx_rvm("vpand", regop, vvvv, current) }
+            0xDC => { current += d.print_avx_rvm("vpaddusb", regop, vvvv, current) }
+            0xDD => { current += d.print_avx_rvm("vpaddusw", regop, vvvv, current) }
+            0xDE => { current += d.print_avx_rvm("vpmaxub", regop, vvvv, current) }
+            0xDF => { current += d.print_avx_rvm("vpandn", regop, vvvv, current) }
+            0xE0 => { current += d.print_avx_rvm("vpavgb", regop, vvvv, current) }
+            0xE3 => { current += d.print_avx_rvm("vpavgw", regop, vvvv, current) }
+            0xE4 => { current += d.print_avx_rvm("vpmulhuw", regop, vvvv, current) }
+            0xE5 => { current += d.print_avx_rvm("vpmulhw", regop, vvvv, current) }
+            0xE8 => { current += d.print_avx_rvm("vpsubsb", regop, vvvv, current) }
+            0xE9 => { current += d.print_avx_rvm("vpsubsw", regop, vvvv, current) }
+            0xEA => { current += d.print_avx_rvm("vpminsw", regop, vvvv, current) }
+            0xEB => { current += d.print_avx_rvm("vpor", regop, vvvv, current) }
+            0xEC => { current += d.print_avx_rvm("vpaddsb", regop, vvvv, current) }
+            0xED => { current += d.print_avx_rvm("vpaddsw", regop, vvvv, current) }
+            0xEE => { current += d.print_avx_rvm("vpmaxsw", regop, vvvv, current) }
+            0xEF => { current += d.print_avx_rvm("vpxor", regop, vvvv, current) }
+            0xF4 => { current += d.print_avx_rvm("vpmuludq", regop, vvvv, current) }
+            0xF5 => { current += d.print_avx_rvm("vpmaddwd", regop, vvvv, current) }
+            0xF8 => { current += d.print_avx_rvm("vpsubb", regop, vvvv, current) }
+            0xF9 => { current += d.print_avx_rvm("vpsubw", regop, vvvv, current) }
+            0xFA => { current += d.print_avx_rvm("vpsubd", regop, vvvv, current) }
+            0xFB => { current += d.print_avx_rvm("vpsubq", regop, vvvv, current) }
+            0xFC => { current += d.print_avx_rvm("vpaddb", regop, vvvv, current) }
+            0xFD => { current += d.print_avx_rvm("vpaddw", regop, vvvv, current) }
+            0xFE => { current += d.print_avx_rvm("vpaddd", regop, vvvv, current) }
+            0xD1 => { current += d.print_avx_rvm("vpsrlw", regop, vvvv, current) }
+            0xD2 => { current += d.print_avx_rvm("vpsrld", regop, vvvv, current) }
+            0xD3 => { current += d.print_avx_rvm("vpsrlq", regop, vvvv, current) }
+            0xE1 => { current += d.print_avx_rvm("vpsraw", regop, vvvv, current) }
+            0xE2 => {
+                if d.is_evex() && d.evex_w() {
+                    d.append("vpsraq ${d.name_of_avx_register(regop)},${d.name_of_avx_register(vvvv)},")
+                    current += d.print_right_evex_operand(current, .Mem128)
+                } else {
+                    current += d.print_avx_rvm("vpsrad", regop, vvvv, current)
+                }
+            }
+            0xF1 => { current += d.print_avx_rvm("vpsllw", regop, vvvv, current) }
+            0xF2 => { current += d.print_avx_rvm("vpslld", regop, vvvv, current) }
+            0xF3 => { current += d.print_avx_rvm("vpsllq", regop, vvvv, current) }
+            0x2E => { current += d.print_avx_rm("vucomisd", regop, current) }
+            0x51 => { current += d.print_avx_rm("vsqrtpd", regop, current) }
+            0x5A => {
+                d.append("vcvtpd2ps ${d.name_of_xmm_register(regop)},")
+                current += d.print_right_avx_operand(current)
+            }
+            0x5B => { current += d.print_avx_rm("vcvtps2dq", regop, current) }
+            0xE6 => {
+                d.append("vcvttpd2dq ${d.name_of_xmm_register(regop)},")
+                current += d.print_right_avx_operand(current)
+            }
+            _ => { d.unimplemented_instruction() }
+        }
+    } else {
+        d.unimplemented_instruction()
+    }
+    current - data
+}
