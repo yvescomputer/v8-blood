@@ -1,0 +1,538 @@
+/// Port of V8 src/regexp/experimental/experimental-interpreter.h,
+/// src/regexp/experimental/experimental-interpreter.cc
+///
+/// Runs the linear engine's bytecode breadth first: all threads share one subject position, so the time is linear in
+/// the subject's length. To get the match a backtracking engine would find, threads are ordered by priority. When a
+/// thread accepts, those with a lower priority are dropped and the others go on.
+///
+/// Lookarounds: if the pattern only has lookbehinds without captures, their automata run as threads beside the main one
+/// and set `lookbehind_table` when they match at the current position. Otherwise each lookaround's automaton first runs
+/// over the whole subject and fills `lookaround_table` for every position, from the last (innermost) to the first;
+/// after a match, a second automaton recovers the captures of each lookaround from the position where it matched.
+namespace v8.regexp
+
+/// `InterpreterThread`. The arrays of a thread are at index `slot` times their length in the interpreter's pools.
+@derive(Copy)
+struct NfaThread {
+    pc: u32
+    slot: u32
+    /// Iterations of a quantifier must not match the empty string, so threads have to know whether they consumed
+    /// something since they entered the loop body.
+    consumed: bool = true
+}
+
+/// `LookaroundInfo`
+@derive(Copy)
+struct NfaLookaround { match_pc: u32 = 0, capture_pc: u32 = 0, ahead: bool = false }
+
+const NO_POSITION: i32 = -1
+
+/// `NfaInterpreter`
+struct NfaInterpreter {
+    register_count: u64
+    quantifier_count: u64 = 0
+    capture_group_opt: bool
+    max_memory: u64
+    position: i32
+    /// Counts executed instructions
+    clock: u64 = 0
+    /// Per pc and per value of `NfaThread.consumed`, the last position at which a thread ran there
+    last_position: Vec<i32>
+    /// From low to high priority
+    active: Vec<NfaThread> = []
+    /// Threads that wait for a character, from high to low priority
+    blocked: Vec<NfaThread> = []
+    best: Option<NfaThread> = .None
+    lookarounds: Vec<NfaLookaround> = []
+    /// Per lookaround and position, whether it matches there
+    lookaround_table: Vec<Vec<bool>> = []
+    lookbehind_table: Vec<bool> = []
+    only_captureless_lookbehinds: bool = true
+    /// Going from the end of the subject to its start
+    reverse: bool = false
+    current_lookaround: u64 = 0
+    /// Pc of the first `Filter*` instruction
+    filter_pc: Option<u32> = .None
+
+    slot_count: u32 = 0
+    free_slots: Vec<u32> = []
+    registers: Vec<i32> = []
+    quantifier_clocks: Vec<u64> = []
+    capture_clocks: Vec<u64> = []
+    lookaround_clocks: Vec<u64> = []
+    lookaround_positions: Vec<i32> = []
+}
+
+/// The approximate memory use is above the limit; V8 throws a stack overflow.
+struct NfaOutOfMemory {}
+
+/// `SatisfiesAssertion`
+fn nfa_satisfies_assertion<C: CodeUnit + Copy>(code: u32, subject: [C], position: u64) -> bool {
+    let n = subject.len()
+    match code {
+        // StartOfLine, StartOfInput, EndOfLine, EndOfInput, Boundary, NonBoundary
+        0 => position == 0 || is_line_terminator(subject[position - 1].unit())
+        1 => position == 0
+        2 => position == n || is_line_terminator(subject[position].unit())
+        3 => position == n
+        _ => {
+            let before = position > 0 && is_word_character(subject[position - 1].unit())
+            let after = position < n && is_word_character(subject[position].unit())
+            (before != after) == (code == 4)
+        }
+    }
+}
+
+fn is_line_terminator(c: u32) -> bool { c == '\n' || c == '\r' || c == 0x2028 || c == 0x2029 }
+
+fn NfaInterpreter.new_slot(mut m: NfaInterpreter) -> u32 {
+    if m.free_slots.len() > 0 {
+        let slot = m.free_slots[m.free_slots.len() - 1]
+        m.free_slots.truncate(m.free_slots.len() - 1)
+        return slot
+    }
+    for _ in 0..m.register_count { m.registers.push(-1) }
+    if m.capture_group_opt {
+        for _ in 0..m.quantifier_count { m.quantifier_clocks.push(0) }
+        for _ in 0..m.register_count { m.capture_clocks.push(0) }
+        if !m.only_captureless_lookbehinds {
+            for _ in 0..m.lookarounds.len() {
+                m.lookaround_clocks.push(0)
+                m.lookaround_positions.push(NO_POSITION)
+            }
+        }
+    }
+    m.slot_count += 1
+    m.slot_count - 1
+}
+
+/// `NewEmptyThread`
+fn NfaInterpreter.new_thread(mut m: NfaInterpreter, pc: u32) -> NfaThread {
+    let slot = m.new_slot()
+    let s = slot.to_u64()
+    for i in 0..m.register_count { m.registers[s * m.register_count + i] = -1 }
+    if m.capture_group_opt {
+        for i in 0..m.quantifier_count { m.quantifier_clocks[s * m.quantifier_count + i] = 0 }
+        for i in 0..m.register_count { m.capture_clocks[s * m.register_count + i] = 0 }
+        if !m.only_captureless_lookbehinds {
+            let n = m.lookarounds.len()
+            for i in 0..n {
+                m.lookaround_clocks[s * n + i] = 0
+                m.lookaround_positions[s * n + i] = NO_POSITION
+            }
+        }
+    }
+    NfaThread { pc, slot }
+}
+
+/// A copy of a thread with another pc.
+fn NfaInterpreter.fork(mut m: NfaInterpreter, t: NfaThread, pc: u32) -> NfaThread {
+    let slot = m.new_slot()
+    let to = slot.to_u64()
+    let from = t.slot.to_u64()
+    for i in 0..m.register_count { m.registers[to * m.register_count + i] = m.registers[from * m.register_count + i] }
+    if m.capture_group_opt {
+        let q = m.quantifier_count
+        for i in 0..q { m.quantifier_clocks[to * q + i] = m.quantifier_clocks[from * q + i] }
+        let r = m.register_count
+        for i in 0..r { m.capture_clocks[to * r + i] = m.capture_clocks[from * r + i] }
+        if !m.only_captureless_lookbehinds {
+            let n = m.lookarounds.len()
+            for i in 0..n {
+                m.lookaround_clocks[to * n + i] = m.lookaround_clocks[from * n + i]
+                m.lookaround_positions[to * n + i] = m.lookaround_positions[from * n + i]
+            }
+        }
+    }
+    NfaThread { pc, slot, consumed: t.consumed }
+}
+
+/// `DestroyThread`
+fn NfaInterpreter.destroy(mut m: NfaInterpreter, t: NfaThread) { m.free_slots.push(t.slot) }
+
+fn NfaInterpreter.destroy_active(mut m: NfaInterpreter) {
+    for i in 0..m.active.len() { m.free_slots.push(m.active[i].slot) }
+    m.active.clear()
+}
+fn NfaInterpreter.destroy_blocked(mut m: NfaInterpreter) {
+    for i in 0..m.blocked.len() { m.free_slots.push(m.blocked[i].slot) }
+    m.blocked.clear()
+}
+
+fn NfaInterpreter.set_best(mut m: NfaInterpreter, t: NfaThread) {
+    if m.best is .Some(b) { m.destroy(b) }
+    m.best = .Some(t)
+    // The remaining active threads have a lower priority.
+    m.destroy_active()
+}
+
+fn NfaInterpreter.reset_last_positions(mut m: NfaInterpreter) {
+    for i in 0..m.last_position.len() { m.last_position[i] = NO_POSITION }
+}
+
+/// The constructor of `NfaInterpreter`
+fn NfaInterpreter.new(code: [NfaInstruction], register_count: u64, length: u64, start: i32, config: Config) -> NfaInterpreter {
+    let m = NfaInterpreter {
+        register_count, capture_group_opt: config.experimental_capture_group_opt
+        max_memory: config.experimental_capture_group_opt_max_memory_usage * 1048576, position: start
+        last_position: Vec.filled(code.len() * 2, NO_POSITION)
+    }
+    let in_lookaround = false
+    let current = NfaLookaround {}
+    let current_index: u64 = 0
+    // Like V8, this leaves out the last instruction, which is never one of these.
+    for i in 0..code.len() - 1 {
+        let inst = code[i]
+        match inst.op {
+            .StartLookaround => {
+                in_lookaround = true
+                current_index = inst.lookaround_index().to_u64()
+                current = NfaLookaround { match_pc: i.to_u32(), ahead: inst.lookaround_type() is .Lookahead }
+                if current.ahead { m.only_captureless_lookbehinds = false }
+            }
+            .SetRegisterToCp => { if in_lookaround { m.only_captureless_lookbehinds = false } }
+            .WriteLookaroundTable => {
+                current.capture_pc = i.to_u32() + 1
+                while m.lookarounds.len() <= current_index { m.lookarounds.push(NfaLookaround {}) }
+                m.lookarounds[current_index] = current
+            }
+            .EndLookaround => in_lookaround = false
+            .SetQuantifierToClock => m.quantifier_count = std.num.max(m.quantifier_count, inst.payload.to_u64() + 1)
+            _ => {}
+        }
+        if m.filter_pc is .None && inst.op.is_filter() { m.filter_pc = .Some(i.to_u32()) }
+    }
+    if m.only_captureless_lookbehinds {
+        m.lookbehind_table = Vec.filled(m.lookarounds.len(), false)
+    } else {
+        for _ in 0..m.lookarounds.len() { m.lookaround_table.push(Vec.filled(length + 1, false)) }
+    }
+    m
+}
+
+/// `CheckMemoryConsumption`, on V8's estimate of the size of a thread.
+fn NfaInterpreter.check_memory(m: NfaInterpreter) fails { NfaOutOfMemory } {
+    let l = m.lookarounds.len()
+    let per_thread = m.register_count * 12 + m.quantifier_count * 8 + l * 12 + 56
+    if (m.blocked.len() + m.active.len()) * per_thread >= m.max_memory { fail NfaOutOfMemory {} }
+}
+
+/// `RunActiveThread`: runs a thread until it needs a character, accepts or dies.
+fn nfa_run_thread<C: CodeUnit + Copy>(
+    mut m: NfaInterpreter, code: [NfaInstruction], subject: [C], thread: NfaThread
+) fails { NfaOutOfMemory } {
+    let t = thread
+    loop {
+        m.clock += 1
+        // Of two threads at the same pc and position, only the one with the higher priority matters, and that one ran
+        // first.
+        let seen = t.pc.to_u64() * 2 + if t.consumed { 0 } else { 1 }
+        if m.last_position[seen] == m.position {
+            m.destroy(t)
+            return
+        }
+        m.last_position[seen] = m.position
+        let inst = code[t.pc.to_u64()]
+        let slot = t.slot.to_u64()
+        match inst.op {
+            .ConsumeRange | .RangeCount => {
+                m.blocked.push(t)
+                return
+            }
+            .Assertion => {
+                if !nfa_satisfies_assertion(inst.payload, subject, m.position.to_u64()) {
+                    m.destroy(t)
+                    return
+                }
+                t.pc += 1
+            }
+            .Fork => {
+                let f = m.fork(t, inst.payload)
+                m.active.push(f)
+                if m.capture_group_opt { m.check_memory()? }
+                t.pc += 1
+            }
+            .Jmp => t.pc = inst.payload
+            .Accept | .EndLookaround => {
+                m.set_best(t)
+                return
+            }
+            .SetQuantifierToClock => {
+                m.quantifier_clocks[slot * m.quantifier_count + inst.payload.to_u64()] = m.clock
+                t.pc += 1
+            }
+            .ClearRegister => {
+                m.registers[slot * m.register_count + inst.payload.to_u64()] = -1
+                t.pc += 1
+            }
+            .SetRegisterToCp => {
+                let r = slot * m.register_count + inst.payload.to_u64()
+                m.registers[r] = m.position
+                if m.capture_group_opt { m.capture_clocks[r] = m.clock }
+                t.pc += 1
+            }
+            .FilterQuantifier | .FilterGroup | .FilterLookaround | .FilterChild => trap<()>("unreachable: filter code")
+            .BeginLoop => {
+                t.consumed = false
+                t.pc += 1
+            }
+            .EndLoop => {
+                if !t.consumed {
+                    m.destroy(t)
+                    return
+                }
+                t.pc += 1
+            }
+            .StartLookaround => t.pc += 1
+            .WriteLookaroundTable => {
+                if m.only_captureless_lookbehinds {
+                    m.lookbehind_table[inst.payload.to_u64()] = true
+                } else {
+                    m.lookaround_table[m.current_lookaround][m.position.to_u64()] = true
+                }
+                m.destroy(t)
+                return
+            }
+            .ReadLookaroundTable => {
+                let index = inst.lookaround_index().to_u64()
+                let matched = if m.only_captureless_lookbehinds {
+                    m.lookbehind_table[index]
+                } else {
+                    m.lookaround_table[index][m.position.to_u64()]
+                }
+                if matched != inst.lookaround_is_positive() {
+                    m.destroy(t)
+                    return
+                }
+                if matched && !m.only_captureless_lookbehinds {
+                    // For recovering the captures
+                    let l = slot * m.lookarounds.len() + index
+                    m.lookaround_clocks[l] = m.clock
+                    m.lookaround_positions[l] = m.position
+                }
+                t.pc += 1
+            }
+        }
+    }
+}
+
+/// `RunActiveThreads`
+fn nfa_run_active<C: CodeUnit + Copy>(mut m: NfaInterpreter, code: [NfaInstruction], subject: [C]) fails { NfaOutOfMemory } {
+    while m.active.len() > 0 {
+        let t = m.active[m.active.len() - 1]
+        m.active.truncate(m.active.len() - 1)
+        nfa_run_thread(mut m, code, subject, t)?
+    }
+}
+
+/// `FlushBlockedThreads`: feeds a character to the blocked threads. The position is already the one after it.
+fn NfaInterpreter.flush_blocked(mut m: NfaInterpreter, code: [NfaInstruction], c: u32) {
+    let i = m.blocked.len()
+    while i > 0 {
+        i -= 1
+        let t = m.blocked[i]
+        let ranges: u32 = 1
+        if code[t.pc.to_u64()].op is .RangeCount {
+            ranges = code[t.pc.to_u64()].payload
+            t.pc += 1
+        }
+        let next = t.pc + ranges
+        let matched = false
+        for pc in t.pc..next {
+            let inst = code[pc.to_u64()]
+            if c >= inst.range_min() && c <= inst.range_max() {
+                matched = true
+                break
+            }
+        }
+        if matched {
+            t.pc = next
+            t.consumed = true
+            m.active.push(t)
+        } else {
+            m.destroy(t)
+        }
+    }
+    m.blocked.clear()
+}
+
+/// `RunActiveThreadsToEnd`
+fn nfa_run_to_end<C: CodeUnit + Copy>(mut m: NfaInterpreter, code: [NfaInstruction], subject: [C]) fails { NfaOutOfMemory } {
+    nfa_run_active(mut m, code, subject)?
+    let length = subject.len().to_i32()
+    loop {
+        // Stop at the end of the input, or if no thread is left that could produce a better match.
+        if if m.reverse { m.position <= 0 } else { m.position >= length } { break }
+        if m.best is .Some(_) && m.blocked.len() == 0 { break }
+        if m.only_captureless_lookbehinds {
+            for i in 0..m.lookbehind_table.len() { m.lookbehind_table[i] = false }
+        }
+        if m.reverse { m.position -= 1 }
+        let c = subject[m.position.to_u64()].unit()
+        if !m.reverse { m.position += 1 }
+        m.flush_blocked(code, c)
+        nfa_run_active(mut m, code, subject)?
+    }
+}
+
+/// `FillLookaroundTable`
+fn nfa_fill_lookaround_table<C: CodeUnit + Copy>(
+    mut m: NfaInterpreter, code: [NfaInstruction], subject: [C]
+) fails { NfaOutOfMemory } {
+    if m.lookarounds.len() == 0 { return }
+    m.reset_last_positions()
+    let old_position = m.position
+    let i = m.lookarounds.len()
+    while i > 0 {
+        i -= 1
+        m.destroy_blocked()
+        m.destroy_active()
+        m.current_lookaround = i
+        m.reverse = m.lookarounds[i].ahead
+        m.position = if m.reverse { subject.len().to_i32() } else { 0 }
+        let t = m.new_thread(m.lookarounds[i].match_pc)
+        m.active.push(t)
+        nfa_run_to_end(mut m, code, subject)?
+    }
+    m.reverse = false
+    m.position = old_position
+}
+
+/// `FillLookaroundCaptures`: from parents to children, because the match position of a child is only known then.
+fn nfa_fill_lookaround_captures<C: CodeUnit + Copy>(
+    mut m: NfaInterpreter, code: [NfaInstruction], subject: [C], main: NfaThread
+) -> NfaThread fails { NfaOutOfMemory } {
+    let thread = main
+    let n = m.lookarounds.len()
+    for i in 0..n {
+        let position = m.lookaround_positions[thread.slot.to_u64() * n + i]
+        if position == NO_POSITION { continue }
+        m.reset_last_positions()
+        m.destroy_blocked()
+        m.destroy_active()
+        m.best = .None
+        m.reverse = !m.lookarounds[i].ahead
+        m.position = position
+        // Going on with the same thread merges the results.
+        thread.pc = m.lookarounds[i].capture_pc
+        thread.consumed = true
+        m.active.push(thread)
+        nfa_run_to_end(mut m, code, subject)?
+        // The lookaround has already matched here once.
+        thread = m.best ?? trap<NfaThread>("unreachable: lookaround without a match")
+    }
+    thread
+}
+
+/// `FindNextMatch`
+fn nfa_find_next_match<C: CodeUnit + Copy>(
+    mut m: NfaInterpreter, code: [NfaInstruction], subject: [C]
+) fails { NfaOutOfMemory } {
+    m.reset_last_positions()
+    m.destroy_blocked()
+    m.destroy_active()
+    if m.best is .Some(b) { m.destroy(b) }
+    m.best = .None
+    let t = m.new_thread(0)
+    m.active.push(t)
+    if m.only_captureless_lookbehinds {
+        for i in 0..m.lookarounds.len() {
+            let l = m.new_thread(m.lookarounds[i].match_pc)
+            m.active.push(l)
+        }
+    }
+    nfa_run_to_end(mut m, code, subject)?
+}
+
+/// `FilterGroups`: copies the registers of the thread that were set in the last iteration of the quantifiers and groups
+/// around them, by comparing clocks. Every other capture is undefined.
+fn NfaInterpreter.filter_groups(m: NfaInterpreter, code: [NfaInstruction], first: u32, t: NfaThread) -> Vec<i32> {
+    let slot = t.slot.to_u64()
+    let registers = slot * m.register_count
+    let quantifiers = slot * m.quantifier_count
+    let lookarounds = slot * m.lookarounds.len()
+    let out: Vec<i32> = Vec.filled(m.register_count, -1i32)
+    out[0] = m.registers[registers]
+    out[1] = m.registers[registers + 1]
+    // The pcs to return to with the clock of the last quantifier there
+    let stack: Vec<(u64, u64)> = [(first.to_u64(), 0u64)]
+    let pc = first.to_u64()
+    let max_clock: u64 = 0
+    while stack.len() > 0 {
+        let inst = code[pc]
+        let at_node_end = pc + 1 == code.len() || !(code[pc + 1].op is .FilterChild)
+        let payload = inst.payload.to_u64()
+        // A node that is dropped is dropped with its children.
+        let keep = match inst.op {
+            .FilterChild => {
+                if !at_node_end { stack.push((pc + 1, max_clock)) }
+                pc = payload
+                continue
+            }
+            .FilterGroup => {
+                let kept = m.capture_clocks[registers + 2 * payload] >= max_clock
+                if kept {
+                    out[2 * payload] = m.registers[registers + 2 * payload]
+                    out[2 * payload + 1] = m.registers[registers + 2 * payload + 1]
+                }
+                kept
+            }
+            .FilterQuantifier => {
+                let kept = m.quantifier_clocks[quantifiers + payload] >= max_clock
+                if kept { max_clock = m.quantifier_clocks[quantifiers + payload] }
+                kept
+            }
+            .FilterLookaround => m.only_captureless_lookbehinds || m.lookaround_clocks[lookarounds + payload] >= max_clock
+            _ => trap<bool>("unreachable: not a filter instruction")
+        }
+        if keep && !at_node_end {
+            pc += 1
+        } else {
+            let top = stack[stack.len() - 1]
+            stack.truncate(stack.len() - 1)
+            pc = top.0
+            max_clock = top.1
+        }
+    }
+    out
+}
+
+/// `ExperimentalRegExpInterpreter::FindMatches`: fills `output` with as many matches as fit and returns their number.
+pub fn nfa_find_matches<C: CodeUnit + Copy>(
+    code: [NfaInstruction], subject: [C], start: i32, mut output: [i32], register_count: i32, config: Config
+) -> i32 fails { ExecError } {
+    let per_match = register_count.to_u64()
+    let max_matches = output.len() / per_match
+    let m = NfaInterpreter.new(code, per_match, subject.len(), start, config)
+    if !m.only_captureless_lookbehinds {
+        if (try nfa_fill_lookaround_table(mut m, code, subject)) is .Err(_) { fail .StackOverflow }
+    }
+    let count: u64 = 0
+    while count < max_matches {
+        if (try nfa_find_next_match(mut m, code, subject)) is .Err(_) { fail .StackOverflow }
+        let .Some(best) = m.best else { break }
+        let t = best
+        if !m.only_captureless_lookbehinds {
+            t = match (try nfa_fill_lookaround_captures(mut m, code, subject, best)) {
+                .Ok(x) => x
+                .Err(_) => fail .StackOverflow
+            }
+            m.reverse = false
+        }
+        let base = t.slot.to_u64() * per_match
+        let registers: Vec<i32> = if m.filter_pc is .Some(pc) {
+            m.filter_groups(code, pc, t)
+        } else {
+            [m.registers[base + i] for i in 0..per_match]
+        }
+        for i in 0..per_match { output[count * per_match + i] = registers[i] }
+        count += 1
+        m.position = registers[1]
+        if registers[0] == registers[1] {
+            // A zero-length match; go on after the next character.
+            if registers[1] == subject.len().to_i32() { break }
+            m.position += 1
+        }
+    }
+    count.to_i32()
+}

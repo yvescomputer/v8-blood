@@ -20,7 +20,7 @@ function subjectFor(pattern, latin1) {
   return s;
 }
 
-const corpus = corpusPatterns();
+const corpus = process.env.CORPUS === '0' ? [] : corpusPatterns();
 for (const c of corpus) {
   const subjects = new Set(['', 'a', ...c.strings.slice(0, 25)]);
   for (let i = 0; i < 4; i++) subjects.add(subjectFor(c.pattern, i % 2 === 0));
