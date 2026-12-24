@@ -1,0 +1,402 @@
+/// Port of V8 src/regexp/regexp-bytecode-generator.h, src/regexp/regexp-bytecode-generator-inl.h,
+/// src/regexp/regexp-bytecode-generator.cc
+///
+/// `BytecodeWriter` holds the code and the jump edges; `BytecodeGenerator` is the `Masm` that emits bytecode.
+namespace v8.regexp
+
+/// `RegExp::RE_FAILURE`, `RE_SUCCESS`, `RE_EXCEPTION`, `RE_RETRY`, `RE_FALLBACK_TO_EXPERIMENTAL`
+pub const RE_FAILURE: i32 = 0
+pub const RE_SUCCESS: i32 = 1
+pub const RE_EXCEPTION: i32 = -1
+pub const RE_RETRY: i32 = -2
+pub const RE_FALLBACK_TO_EXPERIMENTAL: i32 = -3
+
+/// No jump starts at this word.
+pub const NO_JUMP: u32 = 0xffffffff
+
+const INVALID_PC: u32 = 0xffffffff
+
+/// Emits bytecodes into a buffer. `jumps` has one entry per 4 bytes of code: the target of the jump operand stored
+/// there, or `NO_JUMP` (V8 keeps an ordered map from source to target).
+pub struct BytecodeWriter { code: Vec<u8> = [], jumps: Vec<u32> = [] }
+
+@inline
+pub fn BytecodeWriter.pc(w: BytecodeWriter) -> u32 { w.code.len().to_u32() }
+
+/// `EmitBytecode` and `Finalize`: appends a bytecode with zeroed operands. Returns its offset.
+pub fn BytecodeWriter.emit_bytecode(mut w: BytecodeWriter, bc: u8) -> u32 {
+    let pc = w.pc()
+    for i in 0..(bytecode_size(bc) / 4) {
+        w.code.push_u32_le(if i == 0 { bc.to_u32() } else { 0 })
+        w.jumps.push(NO_JUMP)
+    }
+    pc
+}
+
+/// `EmitOperand` for operands of up to 4 bytes, at an absolute offset. Out-of-range values trap: truncating one would
+/// silently change what the code matches.
+pub fn BytecodeWriter.emit_operand(mut w: BytecodeWriter, t: u8, value: u32, at: u32) {
+    let i = at.to_u64()
+    let signed = value.to_i32()
+    match t {
+        's' | 'k' => {
+            assert value <= 0xff
+            w.code[i] = value.to_u8()
+        }
+        'c' | 'r' => {
+            assert value <= 0xffff
+            w.code.put_u16_le(i, value.to_u16())
+        }
+        'o' | 'h' => {
+            assert signed >= -0x8000 && signed <= 0x7fff
+            w.code.put_u16_le(i, value.to_u16())
+        }
+        'j' => {
+            w.code.put_u32_le(i, value)
+            w.jumps[i / 4] = value
+        }
+        _ => w.code.put_u32_le(i, value)
+    }
+}
+
+/// `EmitOperand<kBitTable>`: 128 booleans become 16 bytes.
+pub fn BytecodeWriter.emit_bit_table(mut w: BytecodeWriter, table: [u8], at: u32) {
+    for i in 0..16u64 {
+        let byte: u8 = 0
+        for j in 0..8u64 {
+            if table[i * 8 + j] != 0 { byte = byte | (1u8 << j.to_u8()) }
+        }
+        w.code[at.to_u64() + i] = byte
+    }
+}
+
+/// `PatchJump`
+pub fn BytecodeWriter.patch_jump(mut w: BytecodeWriter, target: u32, at: u32) {
+    assert w.jumps[at.to_u64() / 4] != NO_JUMP
+    w.code.put_u32_le(at.to_u64(), target)
+    w.jumps[at.to_u64() / 4] = target
+}
+
+/// `ResetPc`: drops everything from `pc` on.
+pub fn BytecodeWriter.reset_pc(mut w: BytecodeWriter, pc: u32) {
+    w.code.truncate(pc.to_u64())
+    w.jumps.truncate(pc.to_u64() / 4)
+}
+
+/// `EmitRawBytecodeStream`: copies code and the jumps that start in it.
+pub fn BytecodeWriter.emit_raw(mut w: BytecodeWriter, src: BytecodeWriter, from: u32, length: u32) {
+    assert length % 4 == 0
+    for i in from.to_u64()..(from + length).to_u64() { w.code.push(src.code[i]) }
+    for i in (from / 4).to_u64()..((from + length) / 4).to_u64() { w.jumps.push(src.jumps[i]) }
+}
+
+/// Label positions use V8's encoding: 0 is unused, `p > 0` is linked with the last fixup at `p`, and `p < 0` is bound
+/// at `-p - 1`. Fixups of a linked label form a chain through their operand slots that ends with 0.
+pub struct BytecodeGenerator {
+    w: BytecodeWriter = BytecodeWriter {}
+    mode: MasmBase
+    labels: Vec<i32> = []
+    /// Where `NO_LABEL` goes: a `Backtrack` at the end of the code
+    backtrack_label: u32 = 0
+    advance_current_start: u32 = 0
+    advance_current_offset: i32 = 0
+    advance_current_end: u32 = 0xffffffff
+}
+
+pub fn BytecodeGenerator.new(one_byte: bool, can_read_unaligned: bool) -> BytecodeGenerator {
+    BytecodeGenerator { mode: MasmBase { one_byte, can_read_unaligned }, labels: [0] }
+}
+
+priv fn BytecodeGenerator.link(mut g: BytecodeGenerator, label: u32, at: u32) {
+    let l = (if label == NO_LABEL { g.backtrack_label } else { label }).to_u64()
+    let pos = g.labels[l]
+    if pos < 0 {
+        g.w.emit_operand('j', (-pos - 1).to_u32(), at)
+        return
+    }
+    g.w.code.put_u32_le(at.to_u64(), pos.to_u32())
+    g.labels[l] = at.to_i32()
+}
+
+/// `Emit<bytecode>`: operands in declaration order; `j` operands are label ids, and a `t` operand is `table`.
+priv fn BytecodeGenerator.emit(mut g: BytecodeGenerator, bc: u8, operands: [u32], table: [u8]) {
+    let types = std.bytes.of_str(BYTECODES[bc.to_u64()].types)
+    assert types.len() == operands.len()
+    let pc = g.w.emit_bytecode(bc)
+    let offset: u32 = 1
+    for i in 0..types.len() {
+        let t = types[i]
+        let size = operand_type_size(t)
+        let alignment: u32 = if t == 't' { 1 } else { size }
+        offset = (offset + alignment - 1) / alignment * alignment
+        if offset % 4 + size > 4 { offset = (offset + 3) / 4 * 4 }
+        match t {
+            'j' => g.link(operands[i], pc + offset)
+            't' => g.w.emit_bit_table(table, pc + offset)
+            _ => g.w.emit_operand(t, operands[i], pc + offset)
+        }
+        offset += size
+    }
+}
+
+/// `GetCode`, without the peephole optimization.
+pub fn BytecodeGenerator.finish(mut g: BytecodeGenerator) {
+    let l = g.backtrack_label
+    g.bind(l)
+    g.backtrack()
+}
+
+/// The jump target operand slots of the code are final once every label is bound.
+pub fn BytecodeGenerator.into_writer(move g: BytecodeGenerator) -> BytecodeWriter { g.w }
+
+impl Masm for BytecodeGenerator {
+    fn base(m: BytecodeGenerator) -> MasmBase { m.mode }
+    fn set_base(mut m: BytecodeGenerator, b: MasmBase) { m.mode = b }
+    fn new_label(mut m: BytecodeGenerator) -> u32 {
+        m.labels.push(0)
+        (m.labels.len() - 1).to_u32()
+    }
+    fn is_bound(m: BytecodeGenerator, label: u32) -> bool { m.labels[label.to_u64()] < 0 }
+    fn is_linked(m: BytecodeGenerator, label: u32) -> bool { m.labels[label.to_u64()] > 0 }
+
+    fn bind(mut m: BytecodeGenerator, label: u32) {
+        m.advance_current_end = INVALID_PC
+        let l = label.to_u64()
+        let pos = m.labels[l]
+        assert pos >= 0
+        let pc = m.w.pc()
+        while pos != 0 {
+            let fixup = pos.to_u32()
+            pos = std.bytes.load_u32_le(m.w.code, fixup.to_u64()).to_i32()
+            m.w.emit_operand('j', pc, fixup)
+        }
+        m.labels[l] = -(pc.to_i32()) - 1
+    }
+
+    fn pop_register(mut m: BytecodeGenerator, reg: i32) { m.emit(BC_POP_REGISTER, [reg.to_u32()], []) }
+    fn push_register(mut m: BytecodeGenerator, reg: i32, check_stack_limit: bool) {
+        m.emit(BC_PUSH_REGISTER, [reg.to_u32(), if check_stack_limit { 1u32 } else { 0 }], [])
+    }
+    fn write_current_position_to_register(mut m: BytecodeGenerator, reg: i32, cp_offset: i32) {
+        m.emit(BC_WRITE_CURRENT_POSITION_TO_REGISTER, [reg.to_u32(), cp_offset.to_u32()], [])
+    }
+    fn clear_registers(mut m: BytecodeGenerator, reg_from: i32, reg_to: i32) {
+        m.emit(BC_CLEAR_REGISTERS, [reg_from.to_u32(), reg_to.to_u32()], [])
+    }
+    fn read_current_position_from_register(mut m: BytecodeGenerator, reg: i32) {
+        m.emit(BC_READ_CURRENT_POSITION_FROM_REGISTER, [reg.to_u32()], [])
+    }
+    fn write_stack_pointer_to_register(mut m: BytecodeGenerator, reg: i32) {
+        m.emit(BC_WRITE_STACK_POINTER_TO_REGISTER, [reg.to_u32()], [])
+    }
+    fn read_stack_pointer_from_register(mut m: BytecodeGenerator, reg: i32) {
+        m.emit(BC_READ_STACK_POINTER_FROM_REGISTER, [reg.to_u32()], [])
+    }
+    fn set_current_position_from_end(mut m: BytecodeGenerator, by: i32) {
+        m.emit(BC_SET_CURRENT_POSITION_FROM_END, [by.to_u32()], [])
+    }
+    fn set_register(mut m: BytecodeGenerator, reg: i32, to: i32) {
+        m.emit(BC_SET_REGISTER, [reg.to_u32(), to.to_u32()], [])
+    }
+    fn advance_register(mut m: BytecodeGenerator, reg: i32, by: i32) {
+        m.emit(BC_ADVANCE_REGISTER, [reg.to_u32(), by.to_u32()], [])
+    }
+    fn pop_current_position(mut m: BytecodeGenerator) { m.emit(BC_POP_CURRENT_POSITION, [], []) }
+    fn push_current_position(mut m: BytecodeGenerator) { m.emit(BC_PUSH_CURRENT_POSITION, [], []) }
+    fn backtrack(mut m: BytecodeGenerator) {
+        let code = if m.mode.can_fallback { RE_FALLBACK_TO_EXPERIMENTAL } else { RE_FAILURE }
+        m.emit(BC_BACKTRACK, [code.to_u32()], [])
+    }
+    fn go_to(mut m: BytecodeGenerator, label: u32) {
+        if m.advance_current_end == m.w.pc() {
+            // Fuse the preceding AdvanceCurrentPosition into AdvanceCpAndGoto.
+            m.w.reset_pc(m.advance_current_start)
+            m.emit(BC_ADVANCE_CP_AND_GOTO, [m.advance_current_offset.to_u32(), label], [])
+            m.advance_current_end = INVALID_PC
+        } else {
+            m.emit(BC_GO_TO, [label], [])
+        }
+    }
+    fn push_backtrack(mut m: BytecodeGenerator, label: u32) { m.emit(BC_PUSH_BACKTRACK, [label], []) }
+    fn succeed(mut m: BytecodeGenerator) -> bool {
+        m.emit(BC_SUCCEED, [], [])
+        // Restarting the match for global regexps is not supported.
+        false
+    }
+    fn fail_match(mut m: BytecodeGenerator) { m.emit(BC_FAIL, [], []) }
+    fn advance_current_position(mut m: BytecodeGenerator, by: i32) {
+        m.advance_current_start = m.w.pc()
+        m.advance_current_offset = by
+        m.emit(BC_ADVANCE_CURRENT_POSITION, [by.to_u32()], [])
+        m.advance_current_end = m.w.pc()
+    }
+    fn check_fixed_length_loop(mut m: BytecodeGenerator, on_tos_equals_current_position: u32) {
+        m.emit(BC_CHECK_FIXED_LENGTH_LOOP, [on_tos_equals_current_position], [])
+    }
+    fn check_position(mut m: BytecodeGenerator, cp_offset: i32, on_outside_input: u32) {
+        m.emit(BC_CHECK_POSITION, [cp_offset.to_u32(), on_outside_input], [])
+    }
+    fn check_special_class_ranges(mut m: BytecodeGenerator, set: StandardCharacterSet, on_no_match: u32) {
+        assert can_optimize_special_class_ranges(set, m.mode.one_byte)
+        m.emit(BC_CHECK_SPECIAL_CLASS_RANGES, [set.char().to_u32(), on_no_match], [])
+    }
+    fn load_current_character_impl(
+        mut m: BytecodeGenerator, cp_offset: i32, on_end_of_input: u32, check_bounds: bool, characters: i32
+        bounds_check_offset: i32
+    ) {
+        assert cp_offset >= K_MIN_CP_OFFSET && cp_offset <= K_MAX_CP_OFFSET
+        if check_bounds {
+            let bc = match characters {
+                4 => BC_LOAD_4_CURRENT_CHARS
+                2 => BC_LOAD_2_CURRENT_CHARS
+                _ => BC_LOAD_CURRENT_CHARACTER
+            }
+            m.emit(bc, [cp_offset.to_u32(), bounds_check_offset.to_u32(), on_end_of_input], [])
+        } else {
+            let bc = match characters {
+                4 => BC_LOAD_4_CURRENT_CHARS_UNCHECKED
+                2 => BC_LOAD_2_CURRENT_CHARS_UNCHECKED
+                _ => BC_LOAD_CURRENT_CHARACTER_UNCHECKED
+            }
+            m.emit(bc, [cp_offset.to_u32()], [])
+        }
+    }
+    fn check_character_lt(mut m: BytecodeGenerator, limit: u32, on_less: u32) {
+        m.emit(BC_CHECK_CHARACTER_LT, [limit, on_less], [])
+    }
+    fn check_character_gt(mut m: BytecodeGenerator, limit: u32, on_greater: u32) {
+        m.emit(BC_CHECK_CHARACTER_GT, [limit, on_greater], [])
+    }
+    fn check_character(mut m: BytecodeGenerator, c: u32, on_equal: u32) {
+        m.emit(if c > 0xffff { BC_CHECK_4_CHARS } else { BC_CHECK_CHARACTER }, [c, on_equal], [])
+    }
+    fn check_at_start(mut m: BytecodeGenerator, cp_offset: i32, on_at_start: u32) {
+        m.emit(BC_CHECK_AT_START, [cp_offset.to_u32(), on_at_start], [])
+    }
+    fn check_not_at_start(mut m: BytecodeGenerator, cp_offset: i32, on_not_at_start: u32) {
+        m.emit(BC_CHECK_NOT_AT_START, [cp_offset.to_u32(), on_not_at_start], [])
+    }
+    fn check_not_character(mut m: BytecodeGenerator, c: u32, on_not_equal: u32) {
+        m.emit(if c > 0xffff { BC_CHECK_NOT_4_CHARS } else { BC_CHECK_NOT_CHARACTER }, [c, on_not_equal], [])
+    }
+    fn check_character_after_and(mut m: BytecodeGenerator, c: u32, and_with: u32, on_equal: u32) {
+        let bc = if c > 0xffff { BC_AND_CHECK_4_CHARS } else { BC_CHECK_CHARACTER_AFTER_AND }
+        m.emit(bc, [c, and_with, on_equal], [])
+    }
+    fn check_not_character_after_and(mut m: BytecodeGenerator, c: u32, and_with: u32, on_not_equal: u32) {
+        let bc = if c > 0xffff { BC_AND_CHECK_NOT_4_CHARS } else { BC_CHECK_NOT_CHARACTER_AFTER_AND }
+        m.emit(bc, [c, and_with, on_not_equal], [])
+    }
+    fn check_not_character_after_minus_and(
+        mut m: BytecodeGenerator, c: u32, minus: u32, and_with: u32, on_not_equal: u32
+    ) {
+        m.emit(BC_CHECK_NOT_CHARACTER_AFTER_MINUS_AND, [c, minus, and_with, on_not_equal], [])
+    }
+    fn check_character_in_range(mut m: BytecodeGenerator, from: u32, to: u32, on_in_range: u32) {
+        m.emit(BC_CHECK_CHARACTER_IN_RANGE, [from, to, on_in_range], [])
+    }
+    fn check_character_not_in_range(mut m: BytecodeGenerator, from: u32, to: u32, on_not_in_range: u32) {
+        m.emit(BC_CHECK_CHARACTER_NOT_IN_RANGE, [from, to, on_not_in_range], [])
+    }
+    fn check_character_in_range_array(mut _m: BytecodeGenerator, _ranges: [CharacterRange], _l: u32) -> bool { false }
+    fn check_character_not_in_range_array(mut _m: BytecodeGenerator, _ranges: [CharacterRange], _l: u32) -> bool {
+        false
+    }
+    fn check_bit_in_table(mut m: BytecodeGenerator, table: [u8], on_bit_set: u32) {
+        m.emit(BC_CHECK_BIT_IN_TABLE, [on_bit_set, 0], table)
+    }
+    fn skip_until_bit_in_table(
+        mut m: BytecodeGenerator, cp_offset: i32, table: [u8], _nibble_table: [u8], advance_by: i32
+        bounds_check_offset: i32, on_match: u32, on_no_match: u32
+    ) {
+        m.emit(
+            BC_SKIP_UNTIL_BIT_IN_TABLE
+            [cp_offset.to_u32(), advance_by.to_u32(), 0, bounds_check_offset.to_u32(), on_match, on_no_match], table
+        )
+    }
+    fn skip_until_char_and(
+        mut m: BytecodeGenerator, cp_offset: i32, advance_by: i32, c: u32, mask: u32, bounds_check_offset: i32
+        on_match: u32, on_no_match: u32
+    ) {
+        m.emit(
+            BC_SKIP_UNTIL_CHAR_AND
+            [cp_offset.to_u32(), advance_by.to_u32(), c, mask, bounds_check_offset.to_u32(), on_match, on_no_match], []
+        )
+    }
+    fn skip_until_char(
+        mut m: BytecodeGenerator, cp_offset: i32, advance_by: i32, c: u32, bounds_check_offset: i32, on_match: u32
+        on_no_match: u32
+    ) {
+        m.emit(
+            BC_SKIP_UNTIL_CHAR
+            [cp_offset.to_u32(), advance_by.to_u32(), c, bounds_check_offset.to_u32(), on_match, on_no_match], []
+        )
+    }
+    fn skip_until_char_or_char(
+        mut m: BytecodeGenerator, cp_offset: i32, advance_by: i32, char1: u32, char2: u32, bounds_check_offset: i32
+        on_match: u32, on_no_match: u32
+    ) {
+        m.emit(
+            BC_SKIP_UNTIL_CHAR_OR_CHAR
+            [cp_offset.to_u32(), advance_by.to_u32(), char1, char2, bounds_check_offset.to_u32(), on_match, on_no_match]
+            []
+        )
+    }
+    fn skip_until_gt_or_not_bit_in_table(
+        mut _m: BytecodeGenerator, _cp_offset: i32, _advance_by: i32, _c: u32, _table: [u8], _bounds_check_offset: i32
+        _on_match: u32, _on_no_match: u32
+    ) {
+        // Only generated by peephole optimization.
+        trap<()>("unreachable: skip_until_gt_or_not_bit_in_table")
+    }
+    fn skip_until_one_of_masked(
+        mut m: BytecodeGenerator, cp_offset: i32, advance_by: i32, both_chars: u32, both_mask: u32, max_offset: i32
+        chars1: u32, mask1: u32, chars2: u32, mask2: u32, on_match1: u32, on_match2: u32, on_failure: u32
+    ) {
+        m.emit(
+            BC_SKIP_UNTIL_ONE_OF_MASKED
+            [
+                cp_offset.to_u32(), advance_by.to_u32(), both_chars, both_mask, max_offset.to_u32(), chars1, mask1
+                chars2, mask2, on_match1, on_match2, on_failure
+            ]
+            []
+        )
+    }
+    fn skip_until_one_of_masked3(mut m: BytecodeGenerator, args: SkipUntilOneOfMasked3Args) {
+        // The nibble table is only for native code; it can be rebuilt from the boolean table.
+        m.emit(
+            BC_SKIP_UNTIL_ONE_OF_MASKED_3
+            [
+                args.bc0_cp_offset.to_u32(), args.bc0_advance_by.to_u32(), 0, args.bc1_bounds_check_offset.to_u32()
+                args.bc1_on_failure, args.bc1_cp_offset.to_u32(), args.bc2_characters, args.bc2_mask
+                args.bc3_by.to_u32(), args.bc4_bounds_check_offset.to_u32(), args.bc4_cp_offset.to_u32()
+                args.bc5_characters, args.bc5_mask, args.bc5_on_equal, args.bc6_characters, args.bc6_mask
+                args.bc6_on_equal, args.bc7_characters, args.bc7_mask, args.fallthrough_jump_target
+            ]
+            args.bc0_table
+        )
+    }
+    fn check_not_back_reference(mut m: BytecodeGenerator, start_reg: i32, read_backward: bool, on_no_match: u32) {
+        let bc = if read_backward { BC_CHECK_NOT_BACK_REF_BACKWARD } else { BC_CHECK_NOT_BACK_REF }
+        m.emit(bc, [start_reg.to_u32(), on_no_match], [])
+    }
+    fn check_not_back_reference_ignore_case(
+        mut m: BytecodeGenerator, start_reg: i32, read_backward: bool, unicode: bool, on_no_match: u32
+    ) {
+        let bc = if read_backward {
+            if unicode { BC_CHECK_NOT_BACK_REF_NO_CASE_UNICODE_BACKWARD } else { BC_CHECK_NOT_BACK_REF_NO_CASE_BACKWARD }
+        } else {
+            if unicode { BC_CHECK_NOT_BACK_REF_NO_CASE_UNICODE } else { BC_CHECK_NOT_BACK_REF_NO_CASE }
+        }
+        m.emit(bc, [start_reg.to_u32(), on_no_match], [])
+    }
+    fn if_register_lt(mut m: BytecodeGenerator, reg: i32, comparand: i32, if_lt: u32) {
+        m.emit(BC_IF_REGISTER_LT, [reg.to_u32(), comparand.to_u32(), if_lt], [])
+    }
+    fn if_register_ge(mut m: BytecodeGenerator, reg: i32, comparand: i32, if_ge: u32) {
+        m.emit(BC_IF_REGISTER_GE, [reg.to_u32(), comparand.to_u32(), if_ge], [])
+    }
+    fn if_register_eq_pos(mut m: BytecodeGenerator, reg: i32, if_eq: u32) {
+        m.emit(BC_IF_REGISTER_EQ_POS, [reg.to_u32(), if_eq], [])
+    }
+}
