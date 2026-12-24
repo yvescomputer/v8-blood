@@ -1,0 +1,407 @@
+/// A frame of a stack trace: where it was, and how it is shown.
+/// Port of V8 src/objects/call-site-info.h, src/objects/call-site-info.tq, src/objects/call-site-info.cc, and of the functions of
+/// src/objects/script.cc and src/objects/code.cc that only stack traces need. The parts for Wasm are left out.
+///
+/// The raw data of a stack trace is a FixedArray with CALL_SITE_FIELDS slots per frame.
+namespace v8
+
+// CallSiteInfo::Fields
+const CSF_RECEIVER: u64 = 0
+const CSF_FUNCTION: u64 = 1
+const CSF_CODE: u64 = 2
+const CSF_OFFSET: u64 = 3
+const CSF_FLAGS: u64 = 4
+pub const CALL_SITE_FIELDS: u64 = 5
+
+// CallSiteInfoFlags
+pub const CALL_SITE_IS_STRICT: u64 = 2
+pub const CALL_SITE_IS_CONSTRUCTOR: u64 = 4
+pub const CALL_SITE_IS_ASYNC: u64 = 8
+/// Whether the offset is a source position already.
+pub const CALL_SITE_IS_POSITION_COMPUTED: u64 = 32
+
+/// The frame that CallSiteBuilder::AppendFrame writes
+pub fn set_raw_call_site(iso: Iso, raw: Val, index: u64, receiver: Val, function: Val, code: Val, offset: u64, flags: u64) needs { Rt } {
+    let base = index * CALL_SITE_FIELDS
+    fa_set(iso, raw, base + CSF_RECEIVER, receiver)
+    fa_set(iso, raw, base + CSF_FUNCTION, function)
+    fa_set(iso, raw, base + CSF_CODE, code)
+    fa_set(iso, raw, base + CSF_OFFSET, smi_u(offset))
+    fa_set(iso, raw, base + CSF_FLAGS, smi_u(flags))
+}
+/// CallSiteInfo::ConstructFromRawData
+pub fn call_site_from_raw(iso: Iso, raw: Val, index: u64) -> Val needs { Rt } {
+    let base = index * CALL_SITE_FIELDS
+    let s = new_struct(iso, R_CALL_SITE_INFO_MAP, CALL_SITE_INFO_SIZE)
+    store_init(s, CALL_SITE_INFO_RECEIVER_OR_INSTANCE, fa_get(raw, base + CSF_RECEIVER))
+    store_init(s, CALL_SITE_INFO_FUNCTION, fa_get(raw, base + CSF_FUNCTION))
+    store_init(s, CALL_SITE_INFO_CODE_OBJECT, fa_get(raw, base + CSF_CODE))
+    store_init(s, CALL_SITE_INFO_CODE_OFFSET_OR_SOURCE_POSITION, fa_get(raw, base + CSF_OFFSET))
+    store_init(s, CALL_SITE_INFO_FLAGS, fa_get(raw, base + CSF_FLAGS))
+    store_init(s, CALL_SITE_INFO_PARAMETERS, iso.empty_fixed_array())
+    s
+}
+
+pub fn call_site_receiver(s: Val) -> Val needs { std.Unsafe } { s.f(CALL_SITE_INFO_RECEIVER_OR_INSTANCE) }
+pub fn call_site_function(s: Val) -> Val needs { std.Unsafe } { s.f(CALL_SITE_INFO_FUNCTION) }
+fn call_site_has(s: Val, flag: u64) -> bool needs { std.Unsafe } { s.f(CALL_SITE_INFO_FLAGS).usmi() & flag != 0 }
+pub fn call_site_is_strict(s: Val) -> bool needs { std.Unsafe } { call_site_has(s, CALL_SITE_IS_STRICT) }
+pub fn call_site_is_constructor(s: Val) -> bool needs { std.Unsafe } { call_site_has(s, CALL_SITE_IS_CONSTRUCTOR) }
+pub fn call_site_is_async(s: Val) -> bool needs { std.Unsafe } { call_site_has(s, CALL_SITE_IS_ASYNC) }
+/// CallSiteInfo::GetScript: undefined if there is none.
+fn call_site_script(iso: Iso, s: Val) -> Val needs { std.Unsafe } {
+    let script = function_shared(call_site_function(s)).f(SHARED_FUNCTION_INFO_SCRIPT)
+    if has_type(script, SCRIPT_TYPE) { script } else { iso.undefined() }
+}
+fn is_promise_combinator(s: Val, slot: u64) -> bool needs { std.Unsafe } {
+    let f = call_site_function(s)
+    call_site_is_async(s) && f == ctx_get(function_native_context(f), slot)
+}
+pub fn call_site_is_promise_all(s: Val) -> bool needs { std.Unsafe } { is_promise_combinator(s, NC_PROMISE_ALL) }
+/// IsPromiseAll, IsPromiseAllSettled or IsPromiseAny
+pub fn call_site_is_combinator(s: Val) -> bool needs { std.Unsafe } { is_promise_combinator(s, NC_PROMISE_ALL) || is_promise_combinator(s, NC_PROMISE_ALL_SETTLED) || is_promise_combinator(s, NC_PROMISE_ANY) }
+pub fn call_site_is_native(iso: Iso, s: Val) -> bool needs { std.Unsafe } {
+    let script = call_site_script(iso, s)
+    script != iso.undefined() && script.f(SCRIPT_SCRIPT_TYPE).usmi() == SCRIPT_TYPE_NATIVE
+}
+pub fn call_site_is_eval(iso: Iso, s: Val) -> bool needs { std.Unsafe } {
+    let script = call_site_script(iso, s)
+    script != iso.undefined() && script_has_eval_origin(script)
+}
+pub fn call_site_is_toplevel(iso: Iso, s: Val) -> bool needs { std.Unsafe } { is_js_global_proxy(call_site_receiver(s)) || is_null_or_undefined(iso, call_site_receiver(s)) }
+fn call_site_is_method_call(iso: Iso, s: Val) -> bool needs { std.Unsafe } { !call_site_is_toplevel(iso, s) && !call_site_is_constructor(s) }
+
+// ---- scripts
+
+/// Script::has_eval_origin: compiled by eval, or by a function constructor.
+pub fn script_has_eval_origin(script: Val) -> bool needs { std.Unsafe } { script_flags(script) & SCRIPT_COMPILATION_KIND_MASK != SCRIPT_HOST }
+fn script_origin_is_opaque(script: Val) -> bool needs { std.Unsafe } { (script_flags(script) >> SCRIPT_ORIGIN_OPTIONS_SHIFT) & 2 != 0 }
+fn script_origin_is_shared(script: Val) -> bool needs { std.Unsafe } { (script_flags(script) >> SCRIPT_ORIGIN_OPTIONS_SHIFT) & 1 != 0 }
+/// Script::IsOpaqueAndNotSharedCrossOrigin
+pub fn script_is_opaque(script: Val) -> bool needs { std.Unsafe } { script_origin_is_opaque(script) && !script_origin_is_shared(script) }
+fn is_nonempty_string(v: Val) -> bool needs { std.Unsafe } { is_string(v) && str_len(v) > 0 }
+/// Script::GetNameOrSourceURLForStackTrace
+pub fn script_name_or_source_url(script: Val) -> Val needs { std.Unsafe } {
+    if !script_is_opaque(script) && is_nonempty_string(script.f(SCRIPT_SOURCE_URL)) { script.f(SCRIPT_SOURCE_URL) } else { script.f(SCRIPT_NAME) }
+}
+fn script_has_source_url_comment(script: Val) -> bool needs { std.Unsafe } { !script_is_opaque(script) && is_nonempty_string(script.f(SCRIPT_SOURCE_URL)) }
+/// Script::GetScriptHash
+fn script_hash(iso: Iso, script: Val) -> Val needs { Rt } {
+    let empty = iso.root(R_EMPTY_STRING)
+    if script_origin_is_opaque(script) || !is_string(script.f(SCRIPT_SOURCE)) { return empty }
+    if is_nonempty_string(script.f(SCRIPT_SOURCE_HASH)) { return script.f(SCRIPT_SOURCE_HASH) }
+    let bytes = string_to_utf8(iso, script.f(SCRIPT_SOURCE), true)
+    // V8 hashes a C string: up to the first zero.
+    let n = 0u64
+    while n < bytes.len() && bytes[n] != 0 { n += 1 }
+    let hash = new_string(iso, format_bytes_to_hex(sha256_hash(bytes[0..n])))
+    store_field(iso, script, SCRIPT_SOURCE_HASH, hash)
+    hash
+}
+
+/// BytecodeArray::SourcePosition: the position of the last entry up to `offset`.
+pub fn bytecode_source_position(iso: Iso, code: Val, offset: u64) -> u64 needs { Rt } {
+    let table = code.f(BYTECODE_ARRAY_SOURCE_POSITION_TABLE)
+    if !has_type(table, BYTE_ARRAY_TYPE) { return 0 }
+    let bytes: Vec<u8> = Vec.with_capacity<u8>(byte_array_len(table))
+    for i in 0..byte_array_len(table) { bytes.push(table.u8_at(FIXED_ARRAY_BASE_SIZE + i)) }
+    let position = 0u64
+    let it = v8.codegen.SourcePositionTableIterator.new(bytes, .JavaScriptOnly, true)
+    while !it.done && it.current.code_offset <= offset.to_i32() {
+        position = it.source_position().script_offset().to_u64()
+        it.advance(bytes)
+    }
+    position
+}
+/// Script::GetEvalPosition. A negative position is the offset in the code of the function that called eval.
+fn script_eval_position(iso: Iso, script: Val) -> u64 needs { Rt } {
+    let position = script.f(SCRIPT_EVAL_FROM_POSITION).smi()
+    if position >= 0 { return position.to_u64() }
+    let shared = script.f(SCRIPT_EVAL_FROM_SHARED_OR_WRAPPED_ARGUMENTS)
+    let found = if has_type(shared, SHARED_FUNCTION_INFO_TYPE) && has_type(sfi_data(shared), BYTECODE_ARRAY_TYPE) { bytecode_source_position(iso, sfi_data(shared), (0 - position).to_u64()) } else { 0 }
+    store_init(script, SCRIPT_EVAL_FROM_POSITION, smi_u(found))
+    found
+}
+
+// ---- where it was
+
+/// CallSiteInfo::GetSourcePosition
+pub fn call_site_position(iso: Iso, s: Val) -> u64 needs { Rt } {
+    let offset = s.f(CALL_SITE_INFO_CODE_OFFSET_OR_SOURCE_POSITION).usmi()
+    if call_site_has(s, CALL_SITE_IS_POSITION_COMPUTED) { return offset }
+    let code = s.f(CALL_SITE_INFO_CODE_OBJECT)
+    let position = if has_type(code, BYTECODE_ARRAY_TYPE) { bytecode_source_position(iso, code, offset) } else { 0 }
+    store_init(s, CALL_SITE_INFO_CODE_OFFSET_OR_SOURCE_POSITION, smi_u(position))
+    store_init(s, CALL_SITE_INFO_FLAGS, smi_u(s.f(CALL_SITE_INFO_FLAGS).usmi() | CALL_SITE_IS_POSITION_COMPUTED))
+    position
+}
+/// CallSiteInfo::GetLineNumber and GetColumnNumber, from 1; 0 (Message::kNoLineNumberInfo) if there is no script.
+pub fn call_site_line_and_column(iso: Iso, s: Val) -> (u64, u64) needs { Rt } {
+    let script = call_site_script(iso, s)
+    if script == iso.undefined() { return (0, 0) }
+    let p = script_position_info(iso, script, call_site_position(iso, s), true)
+    let line = if p.valid { p.line + 1 } else { 0 }
+    let column = if p.valid { p.column + 1 } else { 0 }
+    if script_has_source_url_comment(script) {
+        let offset = script.f(SCRIPT_LINE_OFFSET).usmi()
+        if p.line == offset { column -= std.num.min(column, script.f(SCRIPT_COLUMN_OFFSET).usmi()) }
+        line -= std.num.min(line, offset)
+    }
+    (line, column)
+}
+/// CallSiteInfo::GetEnclosingLineNumber and GetEnclosingColumnNumber: those of the function's `function` token.
+pub fn call_site_enclosing_line_and_column(iso: Iso, s: Val) -> (u64, u64) needs { Rt } {
+    let script = call_site_script(iso, s)
+    if script == iso.undefined() { return (0, 0) }
+    let shared = function_shared(call_site_function(s))
+    let offset = shared.u16_at(SHARED_FUNCTION_INFO_FUNCTION_TOKEN_OFFSET)
+    if offset == FUNCTION_TOKEN_OUT_OF_RANGE { return (0, 0) }
+    let p = script_position_info(iso, script, (sfi_start_position(iso, shared) - offset.to_i32()).to_u64(), true)
+    if p.valid { (p.line + 1, p.column + 1) } else { (0, 0) }
+}
+/// CallSiteInfo::GetScriptName
+pub fn call_site_script_name(iso: Iso, s: Val) -> Val needs { Rt } {
+    let script = call_site_script(iso, s)
+    if script == iso.undefined() { iso.null() } else { script.f(SCRIPT_NAME) }
+}
+/// CallSiteInfo::GetScriptNameOrSourceURL
+pub fn call_site_script_name_or_source_url(iso: Iso, s: Val) -> Val needs { Rt } {
+    let script = call_site_script(iso, s)
+    if script == iso.undefined() { iso.null() } else { script_name_or_source_url(script) }
+}
+/// CallSiteInfo::GetScriptHash
+pub fn call_site_script_hash(iso: Iso, s: Val) -> Val needs { Rt } {
+    let script = call_site_script(iso, s)
+    if script == iso.undefined() { iso.root(R_EMPTY_STRING) } else { script_hash(iso, script) }
+}
+
+/// AppendEvalOrigin
+fn append_eval_origin(iso: Iso, mut b: StringBuilder, script: Val) needs { Rt } fails { JsThrow } {
+    let url = script_name_or_source_url(script)
+    if is_string(url) { return b.push_string(iso, url)? }
+    let current = script
+    let nesting = 0u64
+    while true {
+        b.push_text(iso, "eval at ")?
+        let shared = current.f(SCRIPT_EVAL_FROM_SHARED_OR_WRAPPED_ARGUMENTS)
+        if !has_type(shared, SHARED_FUNCTION_INFO_TYPE) {
+            b.push_text(iso, "<anonymous>")?
+            break
+        }
+        let name = sfi_debug_name(iso, shared)
+        if str_len(name) != 0 { b.push_string(iso, name)? } else { b.push_text(iso, "<anonymous>")? }
+        let outer = shared.f(SHARED_FUNCTION_INFO_SCRIPT)
+        if !has_type(outer, SCRIPT_TYPE) { break }
+        b.push_text(iso, " (")?
+        nesting += 1
+        if script_has_eval_origin(outer) {
+            // The eval's script comes from another eval.
+            let outer_url = script_name_or_source_url(outer)
+            if is_string(outer_url) {
+                b.push_string(iso, outer_url)?
+                break
+            }
+            current = outer
+            continue
+        }
+        if is_string(outer.f(SCRIPT_NAME)) {
+            b.push_string(iso, outer.f(SCRIPT_NAME))?
+            let p = script_position_info(iso, outer, script_eval_position(iso, current), false)
+            if p.valid { b.push_text(iso, ":${p.line + 1}:${p.column + 1}")? }
+        } else { b.push_text(iso, "unknown source")? }
+        break
+    }
+    for _ in 0..nesting { b.push_text(iso, ")")? }
+}
+/// CallSiteInfo::GetEvalOrigin
+pub fn call_site_eval_origin(iso: Iso, s: Val) -> Val needs { Rt } fails { JsThrow } {
+    if !call_site_is_eval(iso, s) { return iso.undefined() }
+    let script = call_site_script(iso, s)
+    if is_string(script_name_or_source_url(script)) { return script_name_or_source_url(script) }
+    let b = StringBuilder.new()
+    append_eval_origin(iso, mut b, script)?
+    b.finish(iso)
+}
+
+// ---- names
+
+/// CallSiteInfo::GetFunctionName: null if there is none.
+pub fn call_site_function_name(iso: Iso, s: Val) -> Val needs { Rt } {
+    let name = function_debug_name(iso, call_site_function(s))
+    if str_len(name) != 0 { return name }
+    if call_site_is_eval(iso, s) { iso.root(R_EVAL_STRING) } else { iso.null() }
+}
+/// The name so far with one more property that holds the function: null once there are two.
+fn infer_with(iso: Iso, name: Val, key: Val, details: Details, value: Val, f: Val) -> Val needs { std.Unsafe } {
+    if !is_string(key) || details.attributes() & DONT_ENUM != 0 { return name }
+    if value != f && !(has_type(value, ACCESSOR_PAIR_TYPE) && (value.f(ACCESSOR_PAIR_GETTER) == f || value.f(ACCESSOR_PAIR_SETTER) == f)) { return name }
+    if name == key { name } else if name == iso.undefined() { key } else { iso.null() }
+}
+/// InferMethodName: the enumerable property of the receiver or its prototypes that holds the function, if there is only one.
+fn infer_method_name(iso: Iso, receiver: Val, f: Val) -> Val needs { Rt } {
+    let name = iso.undefined()
+    let o = receiver
+    while is_js_receiver(o) && !has_type(o, JS_PROXY_TYPE) {
+        let m = o.map()
+        if map_bits1(m, MAP_IS_ACCESS_CHECK_NEEDED) { break }
+        if !map_is_dictionary(m) {
+            let descriptors = map_descriptors(m)
+            for i in 0..map_own_descriptors(m) {
+                let x = da_details(descriptors, i)
+                let value = if x.location() == LOCATION_FIELD { if x.representation() == REP_DOUBLE { iso.undefined() } else { field_value(iso, o, x) } } else { da_strong_value(descriptors, i) }
+                name = infer_with(iso, name, da_key(descriptors, i), x, value, f)
+            }
+        } else if has_type(o, JS_GLOBAL_OBJECT_TYPE) {
+            let d = global_dictionary(o)
+            for e in 0..hash_table_capacity(d) {
+                let cell = gd_cell(d, e)
+                if ht_is_key(iso, cell) { name = infer_with(iso, name, cell.f(PROPERTY_CELL_NAME), gd_details(d, e), cell.f(PROPERTY_CELL_VALUE), f) }
+            }
+        } else {
+            let d = property_dictionary(iso, o)
+            for e in 0..hash_table_capacity(d) {
+                if ht_is_key(iso, nd_key(d, e)) { name = infer_with(iso, name, nd_key(d, e), nd_details(d, e), nd_value(d, e), f) }
+            }
+        }
+        o = map_prototype(m)
+    }
+    if name == iso.undefined() { iso.null() } else { name }
+}
+/// CallSiteInfo::GetMethodName: null if there is none.
+pub fn call_site_method_name(iso: Iso, s: Val) -> Val needs { Rt } {
+    let f = call_site_function(s)
+    let shared = function_shared(f)
+    // A class members initializer is not a method.
+    if is_null_or_undefined(iso, call_site_receiver(s)) || is_class_initializer_function(sfi_kind(shared)) { return iso.null() }
+    let receiver = no_throw(iso, try to_object(iso, call_site_receiver(s), NO_VAL))
+    let name = flatten(iso, sfi_name(iso, shared))
+    let n = str_len(name)
+    let prefix = if n > 4 { substring(iso, name, 0, 4) } else { iso.root(R_EMPTY_STRING) }
+    if string_is(prefix, "get ") || string_is(prefix, "set ") {
+        // Getters and setters have a prefix in front of the property's name.
+        name = substring(iso, name, 4, n)
+    } else if n == 0 {
+        // The parser infers a name "o.foo" for `o.foo = function() {...}`.
+        name = flatten(iso, sfi_inferred_name(iso, shared))
+        for i in 0..str_len(name) {
+            let at = str_len(name) - 1 - i
+            if char_at(name, at) == 46 {
+                name = substring(iso, name, at + 1, str_len(name))
+                break
+            }
+        }
+    }
+    if str_len(name) != 0 {
+        let l = lookup(iso, receiver, no_throw(iso, try key_from(iso, name)))
+        if l.state == .Data && l.get_data() == f { return name }
+        if l.state == .Accessor {
+            let pair = l.value()
+            if has_type(pair, ACCESSOR_PAIR_TYPE) && (pair.f(ACCESSOR_PAIR_GETTER) == f || pair.f(ACCESSOR_PAIR_SETTER) == f) { return name }
+        }
+    }
+    infer_method_name(iso, receiver, f)
+}
+/// CallSiteInfo::GetTypeName: null if it is not a method call.
+pub fn call_site_type_name(iso: Iso, s: Val) -> Val needs { Rt } {
+    if !call_site_is_method_call(iso, s) { return iso.null() }
+    let receiver = no_throw(iso, try to_object(iso, call_site_receiver(s), NO_VAL))
+    if has_type(receiver, JS_PROXY_TYPE) { return iso.root(R_CAP_PROXY_STRING) }
+    if is_js_function(receiver) {
+        let class_name = function_debug_name(iso, receiver)
+        if str_len(class_name) != 0 { return class_name }
+    }
+    constructor_name(iso, receiver)
+}
+
+// ---- as text
+
+fn append_file_location(iso: Iso, mut b: StringBuilder, s: Val) needs { Rt } fails { JsThrow } {
+    let name = call_site_script_name_or_source_url(iso, s)
+    if !is_string(name) && call_site_is_eval(iso, s) {
+        append_eval_origin(iso, mut b, call_site_script(iso, s))?
+        b.push_text(iso, ", ")?
+    }
+    if is_nonempty_string(name) { b.push_string(iso, name)? } else { b.push_text(iso, "<anonymous>")? }
+    let (line, column) = call_site_line_and_column(iso, s)
+    if line != 0 {
+        b.push_text(iso, ":$line")?
+        if column != 0 { b.push_text(iso, ":$column")? }
+    }
+}
+/// StringEndsWithMethodName: whether `subject` is the pattern or ends with it after a dot or a space.
+fn ends_with_method_name(iso: Iso, subject: Val, pattern: Val) -> bool needs { Rt } {
+    if string_equals(iso, subject, pattern) { return true }
+    let n = str_len(subject)
+    let k = str_len(pattern)
+    if n < k + 1 { return false }
+    let before = char_at(flatten(iso, subject), n - k - 1)
+    (before == 46 || before == 32) && string_equals(iso, substring(iso, subject, n - k, n), pattern)
+}
+/// String::IsIdentifier
+fn string_is_identifier(iso: Iso, s0: Val) -> bool needs { Rt } {
+    let s = flatten(iso, s0)
+    let n = str_len(s)
+    let i = 0u64
+    let first = true
+    while i < n {
+        let c = char_at(s, i).to_u32()
+        i += 1
+        if c >= 0xd800 && c < 0xdc00 && i < n && char_at(s, i) >= 0xdc00 && char_at(s, i) < 0xe000 {
+            c = 0x1_0000 + ((c - 0xd800) << 10) + (char_at(s, i).to_u32() - 0xdc00)
+            i += 1
+        }
+        if !(if first { v8.strings.is_identifier_start(c) } else { v8.strings.is_identifier_part(c) }) { return false }
+        first = false
+    }
+    n > 0
+}
+fn append_method_call(iso: Iso, mut b: StringBuilder, s: Val) needs { Rt } fails { JsThrow } {
+    let type_name = call_site_type_name(iso, s)
+    let method_name = call_site_method_name(iso, s)
+    let function_name = call_site_function_name(iso, s)
+    if is_nonempty_string(function_name) {
+        if is_nonempty_string(type_name) && string_is_identifier(iso, function_name) && !string_equals(iso, function_name, type_name) {
+            b.push_string(iso, type_name)?
+            b.push_text(iso, ".")?
+        }
+        b.push_string(iso, function_name)?
+        if is_nonempty_string(method_name) && !ends_with_method_name(iso, function_name, method_name) {
+            b.push_text(iso, " [as ")?
+            b.push_string(iso, method_name)?
+            b.push_text(iso, "]")?
+        }
+        return
+    }
+    if is_nonempty_string(type_name) {
+        b.push_string(iso, type_name)?
+        b.push_text(iso, ".")?
+    }
+    if is_nonempty_string(method_name) { b.push_string(iso, method_name)? } else { b.push_text(iso, "<anonymous>")? }
+}
+/// SerializeJSStackFrame
+pub fn append_call_site(iso: Iso, mut b: StringBuilder, s: Val) needs { Rt } fails { JsThrow } {
+    let name = call_site_function_name(iso, s)
+    if call_site_is_async(s) {
+        b.push_text(iso, "async ")?
+        if call_site_is_combinator(s) {
+            if is_nonempty_string(name) {
+                b.push_text(iso, "Promise.")?
+                b.push_string(iso, name)?
+            } else { b.push_text(iso, "<anonymous>")? }
+            return b.push_text(iso, " (index ${call_site_position(iso, s)})")?
+        }
+    }
+    if call_site_is_method_call(iso, s) { append_method_call(iso, mut b, s)? } else if call_site_is_constructor(s) {
+        b.push_text(iso, "new ")?
+        if is_nonempty_string(name) { b.push_string(iso, name)? } else { b.push_text(iso, "<anonymous>")? }
+    } else if is_nonempty_string(name) { b.push_string(iso, name)? } else { return append_file_location(iso, mut b, s)? }
+    b.push_text(iso, " (")?
+    append_file_location(iso, mut b, s)?
+    b.push_text(iso, ")")?
+}
+/// SerializeCallSiteInfo
+pub fn call_site_to_string(iso: Iso, s: Val) -> Val needs { Rt } fails { JsThrow } {
+    let b = StringBuilder.new()
+    append_call_site(iso, mut b, s)?
+    b.finish(iso)
+}

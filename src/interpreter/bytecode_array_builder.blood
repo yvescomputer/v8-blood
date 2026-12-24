@@ -1,0 +1,515 @@
+/// Builds the bytecode of one function: picks bytecodes for operations, resolves registers through the optimizer, attaches source positions.
+/// Port of V8 src/interpreter/bytecode-array-builder.h, src/interpreter/bytecode-array-builder.cc, src/interpreter/handler-table-builder.h,
+/// src/interpreter/handler-table-builder.cc
+///
+/// V8 has an Output function for each bytecode; here `out` takes the bytecode and its operands, and converts each by its type:
+/// `r.op()` for registers, `l.op()` for register lists, numbers as they are. Only what does more than that has a function of its own.
+namespace v8
+
+pub struct BytecodeArrayBuilder {
+    pub writer: BytecodeArrayWriter
+    opt: RegisterOptimizer
+    pub allocator: RegisterAllocator
+    pub feedback: FeedbackSpec
+    pub handlers: Vec<HandlerEntry> = []
+    pub parameter_count: u64
+    pub max_arguments: u64 = 0
+    pub local_register_count: u64
+    pub latest_source: BytecodeSourceInfo
+    deferred_source: BytecodeSourceInfo
+    /// ThrowTrackingScope compares it before and after.
+    pub potentially_throwing: u64 = 0
+    filter_expression_positions: bool
+}
+/// HandlerTableBuilder::Entry
+@derive(Copy)
+pub struct HandlerEntry { pub range: HandlerRange, pub dropped: bool = false }
+
+/// The flags that change what the builder writes: FLAG_ignition_reo, FLAG_ignition_elide_noneffectful_bytecodes, FLAG_ignition_filter_expression_positions.
+@derive(Copy)
+pub struct BytecodeBuilderOptions { pub reo: bool = true, pub elide_noneffectful: bool = true, pub filter_expression_positions: bool = true, pub omit_source_positions: bool = false }
+
+/// `parameter_count` includes the receiver.
+pub fn new_bytecode_array_builder(parameter_count: u64, locals: u64, options: BytecodeBuilderOptions) -> BytecodeArrayBuilder {
+    BytecodeArrayBuilder {
+        writer: new_bytecode_array_writer(options.omit_source_positions, options.elide_noneffectful),
+        opt: new_register_optimizer(options.reo, locals, parameter_count),
+        allocator: RegisterAllocator { next: locals.to_i32(), max: locals.to_i32() },
+        feedback: new_feedback_spec(),
+        parameter_count: parameter_count, local_register_count: locals,
+        latest_source: BytecodeSourceInfo {}, deferred_source: BytecodeSourceInfo {},
+        filter_expression_positions: options.filter_expression_positions,
+    }
+}
+/// ToBytecodeArray's first part. Answers the number of registers.
+pub fn BytecodeArrayBuilder.finish(mut b: BytecodeArrayBuilder) -> u64 {
+    v8.base.check(b.writer.remainder_of_block_is_dead(), "RemainderOfBlockIsDead()")
+    v8.base.check(b.writer.unbound_jumps == 0, "unbound_jumps_ == 0")
+    if !b.opt.enabled { return b.allocator.max.to_u64() }
+    b.flush_registers()
+    (b.opt.max_register + 1).to_u64()
+}
+/// HandlerTableBuilder::ToHandlerTable, without the heap.
+pub fn BytecodeArrayBuilder.handler_ranges(b: BytecodeArrayBuilder) -> Vec<HandlerRange> {
+    let r: Vec<HandlerRange> = []
+    for h in b.handlers { if !h.dropped { r.push(h.range) } }
+    r
+}
+/// BytecodeArrayBuilder::Parameter, without the receiver.
+pub fn BytecodeArrayBuilder.parameter(b: BytecodeArrayBuilder, i: u64) -> Register { Register.from_parameter(i + 1) }
+
+// ---- source positions
+
+/// CurrentSourcePosition: statement positions need to be emitted immediately. Expression positions can be pushed back until a bytecode is found
+/// that can throw (if expression position filtering is turned on). We only invalidate the existing source position information if it is used.
+fn BytecodeArrayBuilder.current_source_position(mut b: BytecodeArrayBuilder, bytecode: u8) -> BytecodeSourceInfo {
+    let s = b.latest_source
+    if s.is_valid() && (s.is_statement() || !b.filter_expression_positions || !bc_is_without_external_side_effects(bytecode) || bc_is_jump_if_to_boolean(bytecode)) {
+        b.latest_source = BytecodeSourceInfo {}
+        return s
+    }
+    BytecodeSourceInfo {}
+}
+/// SetDeferredSourceInfo
+fn BytecodeArrayBuilder.defer_source_info(mut b: BytecodeArrayBuilder, bytecode: u8) {
+    let s = b.current_source_position(bytecode)
+    if s.is_valid() { b.deferred_source = s }
+}
+/// AttachOrEmitDeferredSourceInfo
+fn BytecodeArrayBuilder.attach_deferred(mut b: BytecodeArrayBuilder, mut n: BytecodeNode) {
+    let d = b.deferred_source
+    if !d.is_valid() { return }
+    if !n.source.is_valid() { n.source = d } else if d.is_statement() && n.source.is_expression() {
+        n.source = BytecodeSourceInfo { kind: .Statement, position: n.source.position }
+    }
+    b.deferred_source = BytecodeSourceInfo {}
+}
+pub fn BytecodeArrayBuilder.set_statement_position(mut b: BytecodeArrayBuilder, position: i32, breakable: bool) {
+    if position != v8.ast.kNoSourcePosition { b.latest_source = BytecodeSourceInfo { kind: .Statement, position: position, breakable: breakable } }
+}
+pub fn BytecodeArrayBuilder.set_expression_position(mut b: BytecodeArrayBuilder, position: i32) {
+    if position != v8.ast.kNoSourcePosition && !b.latest_source.is_statement() { b.latest_source = BytecodeSourceInfo { kind: .Expression, position: position } }
+}
+/// MaybePopSourcePosition
+pub fn BytecodeArrayBuilder.maybe_pop_source_position(mut b: BytecodeArrayBuilder, scope_start: i32) -> BytecodeSourceInfo {
+    let s = b.latest_source
+    if !s.is_valid() || s.position < scope_start { return BytecodeSourceInfo {} }
+    b.latest_source = BytecodeSourceInfo {}
+    s
+}
+/// BytecodeSourceInfo::ForceExpressionPosition
+fn BytecodeArrayBuilder.force_expression_position(mut b: BytecodeArrayBuilder, position: i32) {
+    b.latest_source.kind = .Expression
+    b.latest_source.position = position
+}
+pub fn BytecodeArrayBuilder.emit_function_start_source_position(mut b: BytecodeArrayBuilder, position: i32) {
+    b.writer.set_function_entry_source_position(position)
+    // Force an expression position to make sure we have one. If the next bytecode overwrites it, it's fine since it would mean the source position was set to something else.
+    b.force_expression_position(position)
+}
+
+// ---- output
+
+fn BytecodeArrayBuilder.write(mut b: BytecodeArrayBuilder, node: BytecodeNode) {
+    let n = node
+    b.attach_deferred(mut n)
+    if !bc_is_without_external_side_effects(n.bytecode) { b.potentially_throwing += 1 }
+    b.writer.write(n)
+}
+fn BytecodeArrayBuilder.output_ldar_raw(mut b: BytecodeArrayBuilder, r: Register) { b.write(new_bytecode_node(BC_LDAR, BytecodeSourceInfo {}, [r.to_operand().to_u32()])) }
+fn BytecodeArrayBuilder.output_star_raw(mut b: BytecodeArrayBuilder, r: Register) {
+    let n = match r.to_short_star() {
+        .Some(short) => new_bytecode_node(short, BytecodeSourceInfo {}, []),
+        .None => new_bytecode_node(BC_STAR, BytecodeSourceInfo {}, [r.to_operand().to_u32()]),
+    }
+    b.write(n)
+}
+fn BytecodeArrayBuilder.output_mov_raw(mut b: BytecodeArrayBuilder, from: Register, to: Register) {
+    b.write(new_bytecode_node(BC_MOV, BytecodeSourceInfo {}, [from.to_operand().to_u32(), to.to_operand().to_u32()]))
+}
+
+/// A register as an operand of `out`.
+@inline(always)
+pub fn Register.op(r: Register) -> i64 { r.index.to_i64() }
+/// A register list as an operand of `out`.
+@inline(always)
+pub fn RegisterList.op(l: RegisterList) -> i64 { l.count.to_i64() << 32 | l.first.to_u32().to_i64() }
+fn register_list_of_operand(x: i64) -> RegisterList { RegisterList { first: x.to_i32(), count: (x >> 32).to_u64() } }
+
+/// OperandHelper::Convert
+fn BytecodeArrayBuilder.convert_operand(mut b: BytecodeArrayBuilder, t: OperandType, x: i64) -> u32 {
+    match t {
+        .Reg => {
+            let r = register(x.to_i32())
+            b.check_register(r)
+            (if b.opt.enabled { b.input_register(r) } else { r }).to_operand().to_u32()
+        }
+        .RegOut | .RegInOut => {
+            let r = register(x.to_i32())
+            b.check_register(r)
+            if b.opt.enabled { b.prepare_output(b.opt.info_index(r)) }
+            r.to_operand().to_u32()
+        }
+        .RegList | .RegPair => {
+            let l = register_list_of_operand(x)
+            b.check_register_list(t, l)
+            (if b.opt.enabled { b.input_register_list(l) } else { l.first_register() }).to_operand().to_u32()
+        }
+        .RegOutList | .RegOutPair | .RegOutTriple => {
+            let l = register_list_of_operand(x)
+            b.check_register_list(t, l)
+            if b.opt.enabled { for i in 0..l.count { b.prepare_output(b.opt.info_index(l.at(i))) } }
+            l.first_register().to_operand().to_u32()
+        }
+        .Imm => x.to_u32(),
+        _ => {
+            let limit: i64 = match t.info() { .FixedUnsignedByte => 0xff, .FixedUnsignedShort => 0xffff, _ => 0xffff_ffff }
+            v8.base.check(x >= 0 && x <= limit, "IsValid(value)")
+            x.to_u32()
+        }
+    }
+}
+/// RegisterIsValid
+fn BytecodeArrayBuilder.check_register(b: BytecodeArrayBuilder, r: Register) {
+    let ok = if r.index <= REGISTER_FIRST_PARAMETER { r.to_parameter() < b.parameter_count } else if r.is_parameter() { r.is_current_context() || r.is_function_closure() } else { r.index < b.allocator.next }
+    v8.base.check(ok, "RegisterIsValid(reg)")
+}
+/// RegisterListIsValid, and the lengths that pairs and triples have.
+fn BytecodeArrayBuilder.check_register_list(b: BytecodeArrayBuilder, t: OperandType, l: RegisterList) {
+    if !t.is_register_list() { v8.base.check(l.count == t.register_count(), "reg_list.register_count()") }
+    if l.count > 0 {
+        b.check_register(l.first_register())
+        b.check_register(l.last_register())
+    }
+}
+/// BytecodeNodeBuilder::Make
+fn BytecodeArrayBuilder.make(mut b: BytecodeArrayBuilder, bytecode: u8, operands: [i64]) -> BytecodeNode {
+    b.prepare_for_bytecode(bytecode)
+    let source = b.current_source_position(bytecode)
+    v8.base.check(operands.len() == bc_operand_count(bytecode), "the operands of ${bc_name(bytecode)}")
+    let n = BytecodeNode { bytecode: bytecode, operands: [0u32; 5], scale: .Single, source: source }
+    for i in 0..operands.len() { n.set_operand(i, b.convert_operand(bc_operand_type(bytecode, i), operands[i])) }
+    n
+}
+/// OutputX: a bytecode with its operands.
+pub fn BytecodeArrayBuilder.out(mut b: BytecodeArrayBuilder, bytecode: u8, operands: [i64]) {
+    let n = b.make(bytecode, operands)
+    b.write(n)
+}
+/// OutputX for bytecodes without operands.
+pub fn BytecodeArrayBuilder.out0(mut b: BytecodeArrayBuilder, bytecode: u8) {
+    let n = b.make(bytecode, [])
+    b.write(n)
+}
+
+// ---- registers and literals
+
+/// LoadAccumulatorWithRegister. Defer source info so that if we elide the bytecode transfer, we attach the source info to a subsequent bytecode if it exists.
+pub fn BytecodeArrayBuilder.load(mut b: BytecodeArrayBuilder, r: Register) {
+    if !b.opt.enabled { return b.out(BC_LDAR, [r.op()]) }
+    b.defer_source_info(BC_LDAR)
+    b.register_transfer(b.opt.info_index(r), b.opt.accumulator)
+}
+/// StoreAccumulatorInRegister
+pub fn BytecodeArrayBuilder.store(mut b: BytecodeArrayBuilder, r: Register) {
+    if !b.opt.enabled { return b.output_star_raw(r) }
+    b.defer_source_info(BC_STAR)
+    b.register_transfer(b.opt.accumulator, b.opt.info_index(r))
+}
+/// MoveRegister
+pub fn BytecodeArrayBuilder.move_register(mut b: BytecodeArrayBuilder, from: Register, to: Register) {
+    v8.base.check(from != to, "from != to")
+    if !b.opt.enabled { return b.out(BC_MOV, [from.op(), to.op()]) }
+    b.defer_source_info(BC_MOV)
+    b.register_transfer(b.opt.info_index(from), b.opt.info_index(to))
+}
+/// LoadConstantPoolEntry
+pub fn BytecodeArrayBuilder.load_constant(mut b: BytecodeArrayBuilder, entry: u64) { b.out(BC_LDA_CONSTANT, [entry.to_i64()]) }
+/// LoadLiteral(Smi)
+pub fn BytecodeArrayBuilder.load_smi(mut b: BytecodeArrayBuilder, value: i32) { if value == 0 { b.out0(BC_LDA_ZERO) } else { b.out(BC_LDA_SMI, [value.to_i64()]) } }
+/// LoadLiteral(double)
+pub fn BytecodeArrayBuilder.load_number(mut b: BytecodeArrayBuilder, x: f64) {
+    // DoubleToSmiInteger
+    let i = x.to_i32()
+    if i.to_f64().to_bits() == x.to_bits() { return b.load_smi(i) }
+    let entry = b.writer.constants.insert_number(x)
+    b.load_constant(entry)
+}
+/// GetConstantPoolEntry(AstRawString)
+pub fn BytecodeArrayBuilder.string_entry(mut b: BytecodeArrayBuilder, s: v8.ast.StringId) -> i64 { b.writer.constants.insert_string(s).to_i64() }
+/// GetConstantPoolEntry(Scope)
+pub fn BytecodeArrayBuilder.scope_entry(mut b: BytecodeArrayBuilder, s: v8.ast.ScopeId) -> i64 { b.writer.constants.insert_scope(s).to_i64() }
+/// The ConstantPoolEntry getters of the singletons.
+pub fn BytecodeArrayBuilder.singleton_entry(mut b: BytecodeArrayBuilder, s: SingletonConstant) -> i64 { b.writer.constants.insert_singleton(s).to_i64() }
+/// LoadLiteral(AstRawString)
+pub fn BytecodeArrayBuilder.load_string(mut b: BytecodeArrayBuilder, s: v8.ast.StringId) {
+    let entry = b.string_entry(s)
+    b.out(BC_LDA_CONSTANT, [entry])
+}
+pub fn BytecodeArrayBuilder.load_boolean(mut b: BytecodeArrayBuilder, value: bool) { b.out0(if value { BC_LDA_TRUE } else { BC_LDA_FALSE }) }
+/// AllocateDeferredConstantPoolEntry
+pub fn BytecodeArrayBuilder.deferred_entry(mut b: BytecodeArrayBuilder) -> u64 { b.writer.constants.insert_deferred() }
+
+// ---- operators
+
+/// BinaryOperation. `op` is the binary operator.
+pub fn BytecodeArrayBuilder.binary_operation(mut b: BytecodeArrayBuilder, op: v8.parsing.Token, r: Register) {
+    b.out(match op {
+        .Add => BC_ADD, .Sub => BC_SUB, .Mul => BC_MUL, .Div => BC_DIV, .Mod => BC_MOD, .Exp => BC_EXP, .BitOr => BC_BITWISE_OR, .BitXor => BC_BITWISE_XOR,
+        .BitAnd => BC_BITWISE_AND, .Shl => BC_SHIFT_LEFT, .Sar => BC_SHIFT_RIGHT, .Shr => BC_SHIFT_RIGHT_LOGICAL,
+        _ => v8.base.fatal<u8>("not a binary operator"),
+    }, [r.op(), 0])
+}
+/// BinaryOperationSmiLiteral
+pub fn BytecodeArrayBuilder.binary_operation_smi(mut b: BytecodeArrayBuilder, op: v8.parsing.Token, value: i32) {
+    b.out(match op {
+        .Add => BC_ADD_SMI, .Sub => BC_SUB_SMI, .Mul => BC_MUL_SMI, .Div => BC_DIV_SMI, .Mod => BC_MOD_SMI, .Exp => BC_EXP_SMI, .BitOr => BC_BITWISE_OR_SMI,
+        .BitXor => BC_BITWISE_XOR_SMI, .BitAnd => BC_BITWISE_AND_SMI, .Shl => BC_SHIFT_LEFT_SMI, .Sar => BC_SHIFT_RIGHT_SMI, .Shr => BC_SHIFT_RIGHT_LOGICAL_SMI,
+        _ => v8.base.fatal<u8>("not a binary operator"),
+    }, [value.to_i64(), 0])
+}
+/// UnaryOperation
+pub fn BytecodeArrayBuilder.unary_operation(mut b: BytecodeArrayBuilder, op: v8.parsing.Token) {
+    b.out(match op { .Inc => BC_INC, .Dec => BC_DEC, .Add => BC_TO_NUMBER, .Sub => BC_NEGATE, .BitNot => BC_BITWISE_NOT, _ => v8.base.fatal<u8>("not a unary operator") }, [0])
+}
+/// ToBooleanMode: whether the accumulator holds a boolean for sure.
+@derive(Copy, Eq) @repr(u8)
+pub enum ToBooleanMode { ConvertToBoolean, AlreadyBoolean }
+pub fn BytecodeArrayBuilder.logical_not(mut b: BytecodeArrayBuilder, mode: ToBooleanMode) { b.out0(if mode == .AlreadyBoolean { BC_LOGICAL_NOT } else { BC_TO_BOOLEAN_LOGICAL_NOT }) }
+pub fn BytecodeArrayBuilder.to_boolean(mut b: BytecodeArrayBuilder, mode: ToBooleanMode) { if mode == .ConvertToBoolean { b.out0(BC_TO_BOOLEAN) } }
+/// CompareOperation. `slot` counts for `instanceof` and `in`; the others have their feedback in the bytecode.
+pub fn BytecodeArrayBuilder.compare_operation(mut b: BytecodeArrayBuilder, op: v8.parsing.Token, r: Register, slot: u64) {
+    let has_slot = op == .InstanceOf || op == .In
+    b.out(match op {
+        .Eq => BC_TEST_EQUAL, .EqStrict => BC_TEST_EQUAL_STRICT, .LessThan => BC_TEST_LESS_THAN, .GreaterThan => BC_TEST_GREATER_THAN, .LessThanEq => BC_TEST_LESS_THAN_OR_EQUAL,
+        .GreaterThanEq => BC_TEST_GREATER_THAN_OR_EQUAL, .InstanceOf => BC_TEST_INSTANCE_OF, .In => BC_TEST_IN,
+        _ => v8.base.fatal<u8>("not a comparison"),
+    }, [r.op(), if has_slot { slot.to_i64() } else { 0i64 }])
+}
+/// CompareNil. `nil_is_undefined` tells kUndefinedValue from kNullValue.
+pub fn BytecodeArrayBuilder.compare_nil(mut b: BytecodeArrayBuilder, op: v8.parsing.Token, nil_is_undefined: bool) {
+    b.out0(if op == .Eq { BC_TEST_UNDETECTABLE } else if nil_is_undefined { BC_TEST_UNDEFINED } else { BC_TEST_NULL })
+}
+
+// ---- variables and properties
+
+/// LoadContextSlot
+pub fn BytecodeArrayBuilder.load_context_slot(mut b: BytecodeArrayBuilder, context: Register, v: v8.ast.Variable, has_context_cells: bool, depth: i64) {
+    let here = context.is_current_context() && depth == 0
+    let slot = v.index.to_i64()
+    let bytecode = if !v.maybe_assigned { if here { BC_LDA_IMMUTABLE_CURRENT_CONTEXT_SLOT } else { BC_LDA_IMMUTABLE_CONTEXT_SLOT } }
+        else if has_context_cells { if here { BC_LDA_CURRENT_CONTEXT_SLOT } else { BC_LDA_CONTEXT_SLOT } }
+        else if here { BC_LDA_CURRENT_CONTEXT_SLOT_NO_CELL } else { BC_LDA_CONTEXT_SLOT_NO_CELL }
+    if here { b.out(bytecode, [slot]) } else { b.out(bytecode, [context.op(), slot, depth]) }
+}
+/// StoreContextSlot
+pub fn BytecodeArrayBuilder.store_context_slot(mut b: BytecodeArrayBuilder, context: Register, v: v8.ast.Variable, has_context_cells: bool, depth: i64) {
+    let here = context.is_current_context() && depth == 0
+    let slot = v.index.to_i64()
+    let bytecode = if v.maybe_assigned && has_context_cells { if here { BC_STA_CURRENT_CONTEXT_SLOT } else { BC_STA_CONTEXT_SLOT } }
+        else if here { BC_STA_CURRENT_CONTEXT_SLOT_NO_CELL } else { BC_STA_CONTEXT_SLOT_NO_CELL }
+    if here { b.out(bytecode, [slot]) } else { b.out(bytecode, [context.op(), slot, depth]) }
+}
+/// LoadNamedProperty
+pub fn BytecodeArrayBuilder.load_named_property(mut b: BytecodeArrayBuilder, object: Register, name: v8.ast.StringId, slot: u64) {
+    let entry = b.string_entry(name)
+    b.out(BC_GET_NAMED_PROPERTY, [object.op(), entry, slot.to_i64()])
+}
+/// LoadIteratorProperty, LoadAsyncIteratorProperty, LoadDisposeProperty, LoadClassFieldsInitializer
+pub fn BytecodeArrayBuilder.load_symbol_property(mut b: BytecodeArrayBuilder, object: Register, name: SingletonConstant, slot: u64) {
+    let entry = b.singleton_entry(name)
+    b.out(BC_GET_NAMED_PROPERTY, [object.op(), entry, slot.to_i64()])
+}
+/// SetNamedProperty, DefineNamedOwnProperty, DefineNamedOwnPropertyInLiteral
+pub fn BytecodeArrayBuilder.store_named(mut b: BytecodeArrayBuilder, bytecode: u8, object: Register, name: v8.ast.StringId, slot: u64) {
+    let entry = b.string_entry(name)
+    b.out(bytecode, [object.op(), entry, slot.to_i64()])
+}
+
+// ---- calls
+
+/// CallProperty
+pub fn BytecodeArrayBuilder.call_property(mut b: BytecodeArrayBuilder, callable: Register, args: RegisterList, slot: u64) {
+    let s = slot.to_i64()
+    match args.count {
+        1 => b.out(BC_CALL_PROPERTY0, [callable.op(), args.at(0).op(), s]),
+        2 => b.out(BC_CALL_PROPERTY1, [callable.op(), args.at(0).op(), args.at(1).op(), s]),
+        3 => b.out(BC_CALL_PROPERTY2, [callable.op(), args.at(0).op(), args.at(1).op(), args.at(2).op(), s]),
+        _ => b.out(BC_CALL_PROPERTY, [callable.op(), args.op(), args.count.to_i64(), s]),
+    }
+}
+/// CallUndefinedReceiver
+pub fn BytecodeArrayBuilder.call_undefined_receiver(mut b: BytecodeArrayBuilder, callable: Register, args: RegisterList, slot: u64) {
+    let s = slot.to_i64()
+    match args.count {
+        0 => b.out(BC_CALL_UNDEFINED_RECEIVER0, [callable.op(), s]),
+        1 => b.out(BC_CALL_UNDEFINED_RECEIVER1, [callable.op(), args.at(0).op(), s]),
+        2 => b.out(BC_CALL_UNDEFINED_RECEIVER2, [callable.op(), args.at(0).op(), args.at(1).op(), s]),
+        _ => b.out(BC_CALL_UNDEFINED_RECEIVER, [callable.op(), args.op(), args.count.to_i64(), s]),
+    }
+}
+/// CallAnyReceiver, CallWithSpread, Construct, ConstructWithSpread
+pub fn BytecodeArrayBuilder.call_with(mut b: BytecodeArrayBuilder, bytecode: u8, callable: Register, args: RegisterList, slot: u64) {
+    b.out(bytecode, [callable.op(), args.op(), args.count.to_i64(), slot.to_i64()])
+}
+/// UpdateMaxArguments
+pub fn BytecodeArrayBuilder.update_max_arguments(mut b: BytecodeArrayBuilder, count: u64) { if count > b.max_arguments { b.max_arguments = count } }
+/// CallRuntime
+pub fn BytecodeArrayBuilder.call_runtime(mut b: BytecodeArrayBuilder, id: u64, args: RegisterList) {
+    b.update_max_arguments(args.count)
+    if intrinsic_from_runtime_id(id) is .Some(i) { b.out(BC_INVOKE_INTRINSIC, [i.to_i64(), args.op(), args.count.to_i64()]) } else { b.out(BC_CALL_RUNTIME, [id.to_i64(), args.op(), args.count.to_i64()]) }
+}
+pub fn BytecodeArrayBuilder.call_runtime1(mut b: BytecodeArrayBuilder, id: u64, arg: Register) { b.call_runtime(id, RegisterList.of(arg)) }
+pub fn BytecodeArrayBuilder.call_runtime0(mut b: BytecodeArrayBuilder, id: u64) { b.call_runtime(id, RegisterList.empty()) }
+/// CallRuntimeForPair
+pub fn BytecodeArrayBuilder.call_runtime_for_pair(mut b: BytecodeArrayBuilder, id: u64, args: RegisterList, pair: RegisterList) {
+    b.update_max_arguments(args.count)
+    b.out(BC_CALL_RUNTIME_FOR_PAIR, [id.to_i64(), args.op(), args.count.to_i64(), pair.op()])
+}
+/// CallJSRuntime
+pub fn BytecodeArrayBuilder.call_js_runtime(mut b: BytecodeArrayBuilder, context_index: u64, args: RegisterList) {
+    b.update_max_arguments(args.count)
+    b.out(BC_CALL_JS_RUNTIME, [context_index.to_i64(), args.op(), args.count.to_i64()])
+}
+
+// ---- control flow
+
+pub fn BytecodeArrayBuilder.new_label(mut b: BytecodeArrayBuilder) -> BytecodeLabel {
+    b.writer.labels.push(LabelState { jumps: [], used: false, bound: false })
+    BytecodeLabel { id: b.writer.labels.len().to_u32() - 1 }
+}
+/// BytecodeLabels::empty: no jump to it was asked for.
+pub fn BytecodeArrayBuilder.label_is_unused(b: BytecodeArrayBuilder, l: BytecodeLabel) -> bool { !b.writer.labels[l.id.to_u64()].used }
+pub fn BytecodeArrayBuilder.label_is_bound(b: BytecodeArrayBuilder, l: BytecodeLabel) -> bool { b.writer.labels[l.id.to_u64()].bound }
+fn BytecodeArrayBuilder.start_block(mut b: BytecodeArrayBuilder) {
+    // Flush the register optimizer when starting a basic block to ensure all expected registers are valid when jumped to.
+    if !b.opt.enabled { return }
+    b.flush_registers()
+    b.reset_type_hint_for_accumulator()
+}
+/// Bind(BytecodeLabel*)
+pub fn BytecodeArrayBuilder.bind(mut b: BytecodeArrayBuilder, l: BytecodeLabel) {
+    let i = l.id.to_u64()
+    b.writer.labels[i].bound = true
+    // Don't treat a label that nobody jumps to as a block.
+    if b.writer.labels[i].jumps.is_empty() { return }
+    b.start_block()
+    b.writer.bind_label(l)
+}
+pub fn BytecodeArrayBuilder.new_loop_header(mut b: BytecodeArrayBuilder) -> BytecodeLoopHeader {
+    b.writer.loop_headers.push(0)
+    BytecodeLoopHeader { id: b.writer.loop_headers.len().to_u32() - 1 }
+}
+pub fn BytecodeArrayBuilder.bind_loop_header(mut b: BytecodeArrayBuilder, h: BytecodeLoopHeader) {
+    b.start_block()
+    b.writer.bind_loop_header(h)
+}
+/// Bind(BytecodeJumpTable*, int)
+pub fn BytecodeArrayBuilder.bind_case(mut b: BytecodeArrayBuilder, t: BytecodeJumpTable, case_value: i32) {
+    b.start_block()
+    b.writer.bind_jump_table_entry(t, case_value)
+}
+/// Jump, and the conditional jumps without another operand.
+pub fn BytecodeArrayBuilder.jump(mut b: BytecodeArrayBuilder, bytecode: u8, l: BytecodeLabel) {
+    let n = b.make(bytecode, [0])
+    b.attach_deferred(mut n)
+    b.writer.write_jump(n, l)
+}
+pub fn BytecodeArrayBuilder.jump_if_true(mut b: BytecodeArrayBuilder, mode: ToBooleanMode, l: BytecodeLabel) { b.jump(if mode == .AlreadyBoolean { BC_JUMP_IF_TRUE } else { BC_JUMP_IF_TO_BOOLEAN_TRUE }, l) }
+pub fn BytecodeArrayBuilder.jump_if_false(mut b: BytecodeArrayBuilder, mode: ToBooleanMode, l: BytecodeLabel) { b.jump(if mode == .AlreadyBoolean { BC_JUMP_IF_FALSE } else { BC_JUMP_IF_TO_BOOLEAN_FALSE }, l) }
+/// JumpIfNil
+pub fn BytecodeArrayBuilder.jump_if_nil(mut b: BytecodeArrayBuilder, l: BytecodeLabel, op: v8.parsing.Token, nil_is_undefined: bool) {
+    if op == .Eq {
+        b.out0(BC_TEST_UNDETECTABLE)
+        return b.jump_if_true(.AlreadyBoolean, l)
+    }
+    b.jump(if nil_is_undefined { BC_JUMP_IF_UNDEFINED } else { BC_JUMP_IF_NULL }, l)
+}
+/// JumpIfNotNil
+pub fn BytecodeArrayBuilder.jump_if_not_nil(mut b: BytecodeArrayBuilder, l: BytecodeLabel, op: v8.parsing.Token, nil_is_undefined: bool) {
+    if op == .Eq {
+        b.out0(BC_TEST_UNDETECTABLE)
+        return b.jump_if_false(.AlreadyBoolean, l)
+    }
+    b.jump(if nil_is_undefined { BC_JUMP_IF_NOT_UNDEFINED } else { BC_JUMP_IF_NOT_NULL }, l)
+}
+/// JumpIfForInDone
+pub fn BytecodeArrayBuilder.jump_if_for_in_done(mut b: BytecodeArrayBuilder, l: BytecodeLabel, index: Register, cache_length: Register) {
+    let n = b.make(BC_JUMP_IF_FOR_IN_DONE, [0, index.op(), cache_length.op()])
+    b.attach_deferred(mut n)
+    b.writer.write_jump(n, l)
+}
+/// JumpLoop
+pub fn BytecodeArrayBuilder.jump_loop(mut b: BytecodeArrayBuilder, h: BytecodeLoopHeader, loop_depth: u64, position: i32, slot: u64) {
+    if position != v8.ast.kNoSourcePosition {
+        // We need to attach a non-breakable source position to JumpLoop for its implicit stack check, so we simply add it as expression position. There can be a prior statement position from constructs like: do var x; while (false); A Nop could be inserted for empty statements, but since no code is associated with these positions, instead we force the jump loop's expression position which eliminates the empty statement's position.
+        b.force_expression_position(position)
+    }
+    let n = b.make(BC_JUMP_LOOP, [0, loop_depth.to_i64(), slot.to_i64()])
+    b.attach_deferred(mut n)
+    b.potentially_throwing += 1
+    b.writer.write_jump_loop(n, h)
+}
+/// AllocateJumpTable
+pub fn BytecodeArrayBuilder.allocate_jump_table(mut b: BytecodeArrayBuilder, size: u64, case_value_base: i32) -> BytecodeJumpTable {
+    v8.base.check(size > 0 && !b.writer.remainder_of_block_is_dead(), "a jump table in live code")
+    let index = b.writer.constants.insert_jump_table(size)
+    b.writer.jump_tables.push(JumpTableState { constant_pool_index: index, size: size, case_value_base: case_value_base })
+    BytecodeJumpTable { id: b.writer.jump_tables.len().to_u32() - 1 }
+}
+/// TrimJumpTable
+pub fn BytecodeArrayBuilder.trim_jump_table(mut b: BytecodeArrayBuilder, t: BytecodeJumpTable, size: u64) { if size != b.writer.jump_tables[t.id.to_u64()].size { b.writer.patch_jump_table_size(t, size) } }
+/// SwitchOnSmiNoFeedback
+pub fn BytecodeArrayBuilder.switch_on_smi(mut b: BytecodeArrayBuilder, t: BytecodeJumpTable) {
+    let s = b.writer.jump_tables[t.id.to_u64()]
+    let n = b.make(BC_SWITCH_ON_SMI_NO_FEEDBACK, [s.constant_pool_index.to_i64(), s.size.to_i64(), s.case_value_base.to_i64()])
+    b.attach_deferred(mut n)
+    b.writer.write_switch(n, t)
+}
+/// SwitchOnGeneratorState
+pub fn BytecodeArrayBuilder.switch_on_generator_state(mut b: BytecodeArrayBuilder, generator: Register, t: BytecodeJumpTable) {
+    let s = b.writer.jump_tables[t.id.to_u64()]
+    let n = b.make(BC_SWITCH_ON_GENERATOR_STATE, [generator.op(), s.constant_pool_index.to_i64(), s.size.to_i64()])
+    b.attach_deferred(mut n)
+    b.writer.write_switch(n, t)
+}
+pub fn BytecodeArrayBuilder.is_dead(b: BytecodeArrayBuilder) -> bool { b.writer.remainder_of_block_is_dead() }
+
+// ---- exception handlers
+
+/// NewHandlerEntry
+pub fn BytecodeArrayBuilder.new_handler_entry(mut b: BytecodeArrayBuilder) -> u64 {
+    b.handlers.push(HandlerEntry { range: HandlerRange { start: 0, end: 0, offset: 0, prediction: .Uncaught, data: NO_REGISTER } })
+    b.handlers.len() - 1
+}
+/// MarkHandler
+pub fn BytecodeArrayBuilder.mark_handler(mut b: BytecodeArrayBuilder, id: u64, prediction: v8.common.CatchPrediction) {
+    b.handlers[id].range.offset = b.writer.bind_handler_target()
+    b.handlers[id].range.prediction = prediction
+}
+/// MarkTryBegin
+pub fn BytecodeArrayBuilder.mark_try_begin(mut b: BytecodeArrayBuilder, id: u64, context: Register) {
+    // Flush registers to make sure everything visible to the handler is written.
+    if b.opt.enabled { b.flush_registers() }
+    b.handlers[id].range.start = b.writer.bind_try_region()
+    b.handlers[id].range.data = context.index
+}
+/// MarkTryEnd
+pub fn BytecodeArrayBuilder.mark_try_end(mut b: BytecodeArrayBuilder, id: u64) {
+    b.reset_type_hint_for_accumulator()
+    b.handlers[id].range.end = b.writer.bind_try_region()
+}
+/// DropHandlerEntry
+pub fn BytecodeArrayBuilder.drop_handler_entry(mut b: BytecodeArrayBuilder, id: u64) { b.handlers[id].dropped = true }
+/// SetExpressionAsStatementPosition: of a comma expression, the position of its first part
+pub fn BytecodeArrayBuilder.set_expression_as_statement_position(mut b: BytecodeArrayBuilder, a: v8.ast.Ast, n: v8.ast.NodeId, breakable: bool) {
+    let e = n
+    loop {
+        match a.kind(e) {
+            .BinaryOperation { op: .Comma, left, .. } => { e = left }
+            .NaryOperation { op: .Comma, first, .. } => { e = first }
+            _ => { break }
+        }
+    }
+    b.set_statement_position(a.pos(e), breakable)
+}

@@ -1,0 +1,328 @@
+/// Stores without a handler, and the handlers for the next time.
+/// Port of V8 src/ic/ic.cc: StoreIC, StoreGlobalIC, KeyedStoreIC, StoreInArrayLiteralIC and the DefineOwn ones. See ic.blood.
+namespace v8
+
+/// StoreGlobalIC::Store
+fn Ic.store_global(mut c: Ic, name: Val, v: Val, f: OnFailure) needs { Rt } fails { JsThrow } {
+    let iso = c.iso
+    let global = global_object(iso)
+    let x = script_context_table_lookup(iso, nc(iso, NC_SCRIPT_CONTEXT_TABLE), name)
+    if x.context_index != NOT_FOUND {
+        let context = sct_get(nc(iso, NC_SCRIPT_CONTEXT_TABLE), x.context_index)
+        if is_immutable_mode(x.info.mode()) { return type_error<()>(iso, .ConstAssign, [])? }
+        if ctx_get(context, x.slot_index) == iso.root(R_TDZ_HOLE_VALUE) {
+            let _ = throw_reference_error(iso, .AccessedUninitializedVariable, [name])?
+        }
+        if c.uses_feedback() && !configure_lexical_variable(iso, c.vector, c.slot, x.context_index, x.slot_index, false) {
+            c.map = global.map()
+            c.set_cache(name, handler_smi(SH_SLOW))
+        }
+        return context_store(iso, context, x.slot_index, v)
+    }
+    c.store(global, name, v, f)?
+}
+/// StoreIC::Store, also for DefineNamedOwnIC and for the names of DefineKeyedOwnIC
+fn Ic.store(mut c: Ic, o: Val, name: Val, v: Val, f: OnFailure) needs { Rt } fails { JsThrow } {
+    let iso = c.iso
+    let k = key_of_name(iso, name)
+    c.update_state(o, name)
+    if is_null_or_undefined(iso, o) {
+        if c.uses_feedback() {
+            c.map = o.map()
+            c.set_cache(name, handler_smi(SH_SLOW))
+        }
+        return type_error<()>(iso, .NonObjectPropertyStoreWithProperty, [o, name])?
+    }
+    let private = is_any_private_name(name)
+    if !migrate_deprecated(iso, o) && c.uses_feedback() && !(is_symbol(name) && is_private_internal(name) && is_js_proxy(o)) {
+        make_prototypes_fast(iso, o, false)
+        c.map = map_of(iso, o)
+        c.update_store_cache(o, k, name, v)
+    }
+    if private {
+        let _ = if c.is_define_own() { define_private_field(iso, o, name, v)? } else { set_private_member(iso, o, name, v)? }
+    } else if c.is_define_own() {
+        let _ = create_data_property(iso, o, k, v, .Throw)?
+    } else {
+        let _ = set_property(iso, o, k, v, f)?
+    }
+}
+/// MayHaveTypedArrayInPrototypeChain
+fn may_have_typed_array_in_chain(iso: Iso, o: Val) -> bool needs { std.Unsafe } {
+    let p = map_prototype(o.map())
+    while p != iso.null() {
+        if is_js_proxy(p) || is_js_typed_array(p) { return true }
+        p = map_prototype(p.map())
+    }
+    false
+}
+/// StoreIC::UpdateCaches
+fn Ic.update_store_cache(mut c: Ic, o: Val, k: Key, name: Val, v: Val) needs { Rt } {
+    let iso = c.iso
+    let l = lookup_from(iso, o, k, o, c.is_define_own())
+    let handler = handler_smi(SH_SLOW)
+    if l.is_element() && !c.is_define_own() && is_js_object(o) && may_have_typed_array_in_chain(iso, o) || !is_js_receiver(o) { return c.set_cache(name, handler) }
+    if c.lookup_for_write(mut l, o, v) {
+        if c.is_global() && l.state == .Data && l.receiver == l.holder {
+            configure_property_cell(iso, c.vector, c.slot, l.property_cell())
+            c.vector_set = true
+            return
+        }
+        handler = c.store_handler(l, name)
+    }
+    c.set_cache(name, handler)
+}
+/// StoreIC::LookupForWrite: whether a handler can do the store. Finds the map that the object gets.
+fn Ic.lookup_for_write(mut c: Ic, mut l: Lookup, o: Val, v: Val) -> bool needs { Rt } {
+    let iso = c.iso
+    if is_js_proxy(o) { return true }
+    if !is_js_object(o) { return false }
+    while true {
+        match l.state {
+            .JsProxy => return true,
+            .Accessor => return !l.details.is_read_only(),
+            .Data => {
+                if l.details.is_read_only() || (c.is_define_own() && l.details.attributes() != NONE) { return false }
+                if l.holder == o {
+                    if l.is_element() { return true }
+                    l.prepare_for_value(v)
+                    c.map = o.map()
+                    return true
+                }
+                // Receiver != holder.
+                if is_js_global_proxy(o) { return l.holder == map_prototype(o.map()) }
+                break
+            }
+            .NotFound => {
+                // The property is not found on any prototype: a contextual store in strict mode has to throw.
+                if c.kind == SLOT_STORE_GLOBAL_STRICT { return false }
+                break
+            }
+            .ModuleNamespace | .TypedArrayIndexNotFound | .StringStart | .Transition => return false,
+        }
+    }
+    let target = if l.state == .NotFound { l.store_target() } else { o }
+    if l.is_element() || !is_js_object(target) || l.extending_non_extensible(target) || is_js_global_proxy(target) { return false }
+    l.prepare_transition(target, v, NONE, c.is_keyed())
+    // LookupIterator::IsCacheableTransition
+    has_type(l.transition, PROPERTY_CELL_TYPE) || (map_is_dictionary(l.transition) && !map_is_prototype(l.transition)) || map_back_pointer(l.transition).is_heap()
+}
+/// StoreIC::ComputeHandler
+fn Ic.store_handler(c: Ic, l: Lookup, name: Val) -> MaybeVal needs { Rt } {
+    let iso = c.iso
+    let slow = handler_smi(SH_SLOW)
+    match l.state {
+        .Transition => {
+            if has_type(l.transition, PROPERTY_CELL_TYPE) { return slow }
+            if c.is_define_own() { return store_own_transition(l.transition) }
+            // A dictionary object needs the whole addition when the names of its map matter.
+            store_transition(iso, l.transition)
+        }
+        .Accessor => {
+            if c.is_define_own() || !has_fast_properties(l.holder) || l.is_element() { return slow }
+            let a = l.value()
+            if !has_type(a, ACCESSOR_PAIR_TYPE) { return if l.holder == l.receiver { handler_smi(SH_NATIVE_DATA_PROPERTY) } else { slow } }
+            let setter = a.f(ACCESSOR_PAIR_SETTER)
+            if !is_callable_js_function(setter) { return slow }
+            if l.holder == l.receiver { a.weak() } else { store_through_prototype(iso, c.map, SH_ACCESSOR_FROM_PROTOTYPE, setter.weak()) }
+        }
+        .Data => {
+            if l.is_element() { return slow }
+            if map_is_dictionary(l.holder.map()) {
+                if is_js_global_object(l.holder) { return if c.is_define_own() || c.is_global() { slow } else { store_through_prototype(iso, c.map, SH_GLOBAL_PROXY, l.property_cell().weak()) } }
+                return handler_smi(SH_NORMAL)
+            }
+            if l.details.location() == LOCATION_FIELD { handler_smi(store_field_handler(l.number, l.details)) } else { slow }
+        }
+        .JsProxy => {
+            if c.is_define_own() { return slow }
+            if l.holder == l.receiver { handler_smi(SH_PROXY) } else { store_through_prototype(iso, c.map, SH_PROXY, l.holder.weak()) }
+        }
+        _ => slow,
+    }
+}
+
+// ---- KeyedStoreIC
+
+/// GetStoreMode
+fn keyed_store_mode(iso: Iso, o: Val, index: u64) -> u32 needs { Rt } {
+    let out_of_bounds = is_out_of_bounds_access(o, index)
+    if is_js_array(o) && out_of_bounds && index <= 0xffff_fffe && !would_convert_to_slow_elements(iso, o, index) { return STORE_GROW_AND_HANDLE_COW }
+    if is_typed_array_or_rab_gsab_kind(js_elements_kind(o)) && out_of_bounds { return STORE_IGNORE_TYPED_ARRAY_OOB }
+    if js_elements(o).is_heap() && js_elements(o).map() == iso.root(R_FIXED_COW_ARRAY_MAP) { STORE_HANDLE_COW } else { STORE_IN_BOUNDS }
+}
+/// JSObject::WouldConvertToSlowElements
+fn would_convert_to_slow_elements(iso: Iso, o: Val, index: u64) -> bool needs { std.Unsafe } { is_fast_kind(js_elements_kind(o)) && new_capacity_unless_slow(iso, o, fa_len(js_elements(o)), index) is .None }
+/// JSArray::MayHaveReadOnlyLength
+fn may_have_read_only_length(m: Val) -> bool needs { std.Unsafe } { map_is_dictionary(m) || da_details(map_descriptors(m), 0).is_read_only() }
+
+/// Runtime::SetObjectProperty
+pub fn runtime_set_property(iso: Iso, o: Val, key: Val, v: Val, f: OnFailure) needs { Rt } fails { JsThrow } {
+    if is_null_or_undefined(iso, o) { return type_error<()>(iso, .NonObjectPropertyStoreWithProperty, [o, no_side_effects_to_string(iso, key)])? }
+    if is_any_private_name(key) {
+        let _ = set_private_member(iso, o, key, v)?
+        return
+    }
+    let _ = set_property(iso, o, key_from(iso, key)?, v, f)?
+}
+/// Runtime::DefineObjectOwnProperty
+pub fn runtime_define_own_property(iso: Iso, o: Val, key: Val, v: Val) needs { Rt } fails { JsThrow } {
+    if is_null_or_undefined(iso, o) { return type_error<()>(iso, .NonObjectPropertyStoreWithProperty, [o, no_side_effects_to_string(iso, key)])? }
+    let k = key_from(iso, key)?
+    if is_any_private_name(key) {
+        let _ = define_private_field(iso, o, key, v)?
+        return
+    }
+    let _ = create_data_property(iso, o, k, v, .Throw)?
+}
+/// KeyedStoreIC::Store
+fn Ic.keyed_store(mut c: Ic, o: Val, key: Val, v: Val, f: OnFailure) needs { Rt } fails { JsThrow } {
+    let iso = c.iso
+    c.update_state(o, key)
+    if migrate_deprecated(iso, o) { return runtime_set_property(iso, o, key, v, f)? }
+    match convert_ic_key(iso, key) {
+        .Name(name) => {
+            c.store(o, name, v, f)?
+            if c.uses_feedback() && !c.vector_set { c.configure_megamorphic(key) }
+        }
+        .Index(i) => {
+            make_prototypes_fast(iso, o, false)
+            let ok = c.uses_feedback() && is_js_object(o) && !is_string_wrapper(o) && !is_js_global_proxy(o) && !is_in_array_prototype_chain(o.map()) && i >= 0 && (i <= MAX_ELEMENT_INDEX.to_i64() || is_js_typed_array(o))
+            if !ok {
+                runtime_set_property(iso, o, key, v, f)?
+            } else {
+                let old_map = o.map()
+                let arguments = has_type(o, JS_ARGUMENTS_OBJECT_TYPE)
+                let mode = if arguments { STORE_IN_BOUNDS } else { keyed_store_mode(iso, o, i.to_u64()) }
+                runtime_set_property(iso, o, key, v, f)?
+                let grow_read_only = is_js_array(o) && mode == STORE_GROW_AND_HANDLE_COW && has_read_only_length(iso, o)
+                if !arguments && !grow_read_only && !may_have_typed_array_in_chain(iso, o) && !map_is_abandoned_prototype(old_map) && (is_dictionary_kind(map_elements_kind(old_map)) || !should_check_for_read_only_elements(iso, old_map)) {
+                    c.update_store_element(old_map, mode, o.map())
+                }
+            }
+            if c.uses_feedback() && !c.vector_set { c.configure_megamorphic(key) }
+        }
+        .Other => {
+            make_prototypes_fast(iso, o, false)
+            runtime_set_property(iso, o, key, v, f)?
+            if c.uses_feedback() { c.configure_megamorphic(key) }
+        }
+    }
+}
+/// DefineKeyedOwnIC: elements are defined without a handler.
+fn Ic.define_keyed_own(mut c: Ic, o: Val, key: Val, v: Val) needs { Rt } fails { JsThrow } {
+    match convert_ic_key(c.iso, key) {
+        .Name(name) => {
+            c.store(o, name, v, .Throw)?
+            if c.uses_feedback() && !c.vector_set { c.configure_megamorphic(key) }
+        }
+        _ => {
+            runtime_define_own_property(c.iso, o, key, v)?
+            if c.uses_feedback() { c.configure_megamorphic(key) }
+        }
+    }
+}
+/// StoreInArrayLiteralIC::Store
+fn Ic.store_in_array_literal(mut c: Ic, a: Val, index: Val, v: Val) needs { Rt } fails { JsThrow } {
+    let iso = c.iso
+    c.update_state(a, index)
+    if !c.uses_feedback() || migrate_deprecated(iso, a) || !index.is_smi() {
+        let _ = create_data_property(iso, a, key_from(iso, index)?, v, .Throw)?
+        if c.uses_feedback() { c.configure_megamorphic(index) }
+        return
+    }
+    let mode = keyed_store_mode(iso, a, index.usmi())
+    let old_map = a.map()
+    let _ = create_data_property(iso, a, key_of_index(index.usmi()), v, .Throw)?
+    c.update_store_element(old_map, mode, a.map())
+    if !c.vector_set { c.configure_megamorphic(index) }
+}
+/// KeyedStoreIC::StoreElementHandler
+fn Ic.element_store_handler(c: Ic, m: Val, mode: u32, old: MaybeVal) -> MaybeVal needs { Rt } {
+    let iso = c.iso
+    let t = map_type(m)
+    let slow = handler_smi(SH_SLOW)
+    if !is_js_object_type(t) || map_bits1(m, MAP_IS_ACCESS_CHECK_NEEDED) || is_in_array_prototype_chain(m) { return if t == JS_PROXY_TYPE && c.kind != SLOT_DEFINE_KEYED_OWN { handler_smi(SH_PROXY) } else { slow } }
+    let kind = map_elements_kind(m)
+    let config = (mode << 6) | (kind.to_u32() << SH_ELEMENTS_KIND_SHIFT) | (if t == JS_ARRAY_TYPE { SH_IS_JS_ARRAY } else { 0 })
+    if is_sloppy_arguments_kind(kind) { config |= SH_SLOPPY_ARGUMENTS } else if is_typed_array_or_rab_gsab_kind(kind) { return handler_smi(config | SH_ELEMENT) } else if is_fast_kind(kind) || is_sealed_kind(kind) || is_nonextensible_kind(kind) {
+        config |= SH_ELEMENT
+        if t == JS_ARGUMENTS_OBJECT_TYPE && is_fast_packed_kind(kind) { config &= ~(3 << 6) }
+    } else { return slow }
+    if c.kind == SLOT_STORE_IN_ARRAY_LITERAL || c.is_define_own() { return handler_smi(config) }
+    let cell = if old.is_strong() { old.val().f(LOAD_HANDLER_VALIDITY_CELL) } else { get_or_create_validity_cell(iso, m) }
+    if cell == NO_VALIDITY_CELL { handler_smi(config) } else { store_element_handler_with_cell(iso, config, cell, SMI_ZERO.strong()) }
+}
+/// KeyedStoreIC::GetKeyedAccessStoreMode
+fn Ic.current_store_mode(c: Ic) -> u32 needs { std.Unsafe } {
+    for x in feedback_maps(c.iso, c.vector, c.slot) {
+        let h = if x.handler.is_strong() { x.handler.val().f(LOAD_HANDLER_SMI_HANDLER) } else if x.handler.is_smi() { x.handler.val() } else { continue }
+        let config = h.usmi().to_u32()
+        if config & H_KIND_MASK >= SH_ELEMENT && (config >> 6) & 3 != STORE_IN_BOUNDS { return (config >> 6) & 3 }
+    }
+    STORE_IN_BOUNDS
+}
+/// KeyedStoreIC::UpdateStoreElement
+fn Ic.update_store_element(mut c: Ic, m: Val, mode0: u32, new_map: Val) needs { Rt } {
+    if !c.can_update_element() { return }
+    let iso = c.iso
+    let mode = mode0
+    let maps: Vec<MapAndHandler> = Vec.new()
+    for x in feedback_maps(iso, c.vector, c.slot) {
+        let up_to_date = map_try_update(iso, x.map)
+        if up_to_date != NO_MAP { maps.push(MapAndHandler { map: up_to_date, handler: x.handler }) }
+    }
+    if maps.len() == 0 {
+        // Transition to monomorphic. If the store had to change the kind of the elements, the new map is the better target.
+        let target = if is_transition_of_target(iso, m, new_map) { new_map } else { m }
+        return c.configure(NO_VAL, [MapAndHandler { map: target, handler: c.element_store_handler(target, mode, CLEARED) }])
+    }
+    for x in maps { if map_type(x.map) == JS_PRIMITIVE_WRAPPER_TYPE { return } }
+    let old_mode = c.current_store_mode()
+    let previous = maps[0].map
+    if c.state == IC_MONOMORPHIC {
+        if is_transition_of_target(iso, previous, new_map) { return c.configure(NO_VAL, [MapAndHandler { map: new_map, handler: c.element_store_handler(new_map, mode, CLEARED) }]) }
+        if m == previous && new_map == m && old_mode == STORE_IN_BOUNDS && mode != STORE_IN_BOUNDS {
+            // A "normal" IC that handles stores out of bounds or to copy-on-write elements from now on.
+            if map_type(m) == JS_ARRAY_TYPE && may_have_read_only_length(m) { return }
+            return c.configure(NO_VAL, [MapAndHandler { map: m, handler: c.element_store_handler(m, mode, CLEARED) }])
+        }
+    }
+    let added = add_map_if_missing(mut maps, m)
+    if is_transition_of_target(iso, m, new_map) && add_map_if_missing(mut maps, new_map) { added = true }
+    if !added || maps.len() > MAX_POLYMORPHIC_MAP_COUNT { return }
+    if old_mode != STORE_IN_BOUNDS { if mode == STORE_IN_BOUNDS { mode = old_mode } else if mode != old_mode { return } }
+    if mode != STORE_IN_BOUNDS {
+        let external: u64 = 0
+        for x in maps { if map_type(x.map) == JS_ARRAY_TYPE && may_have_read_only_length(x.map) { return } else if is_typed_array_or_rab_gsab_kind(map_elements_kind(x.map)) { external += 1 } }
+        if external != 0 && external != maps.len() { return }
+    }
+    // StoreElementPolymorphicHandlers. The handlers are held by a list until all are in the feedback.
+    let hold = RootList.new(iso)
+    let all: Vec<Val> = Vec.new()
+    for x in maps { all.push(x.map) }
+    for i in 0..maps.len() {
+        let x = maps[i].map
+        let h = handler_smi(SH_SLOW)
+        if is_js_receiver_type(map_type(x)) && !should_check_for_read_only_elements(iso, x) {
+            let to = find_elements_kind_transitioned_map(iso, x, all)
+            if to != NO_MAP && to != x {
+                let kind = map_elements_kind(x)
+                let cell = if maps[i].handler.is_strong() { maps[i].handler.val().f(LOAD_HANDLER_VALIDITY_CELL) } else { get_or_create_validity_cell(iso, x) }
+                h = store_element_handler_with_cell(iso, SH_ELEMENTS_TRANSITION | (mode << 6) | (if map_type(x) == JS_ARRAY_TYPE { SH_IS_JS_ARRAY } else { 0 }) | (kind.to_u32() << SH_ELEMENTS_KIND_SHIFT), cell, to.weak())
+            } else { h = c.element_store_handler(x, mode, maps[i].handler) }
+        }
+        let _ = hold.push(x)
+        if h.is_heap() { let _ = hold.push(h.val()) }
+        maps[i] = MapAndHandler { map: x, handler: h }
+    }
+    c.configure(NO_VAL, maps)
+    hold.release(iso)
+}
+/// AddOneReceiverMapIfMissing
+fn add_map_if_missing(mut maps: Vec<MapAndHandler>, m: Val) -> bool needs { std.Unsafe } {
+    if map_is_deprecated(m) { return false }
+    for x in maps { if x.map == m { return false } }
+    maps.push(MapAndHandler { map: m, handler: CLEARED })
+    true
+}

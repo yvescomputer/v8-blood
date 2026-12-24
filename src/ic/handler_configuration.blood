@@ -1,0 +1,148 @@
+/// Handlers: what an inline cache keeps next to the map that it saw, so that the next access with that map needs no lookup.
+/// Port of V8 src/ic/handler-configuration.cc and src/ic/handler-configuration-inl.h
+///
+/// A handler is one of
+/// - a Smi with a kind and its details, for the object itself;
+/// - a weak AccessorPair: an accessor of the object itself;
+/// - a weak map, for stores: the map that the object gets when the property is added;
+/// - a LoadHandler or StoreHandler: a Smi handler, the validity cell of the prototype chain, and the holder or value (weak).
+/// Where V8 has a builtin as the handler, this port has more kinds of Smi handlers: LH_CODE with its LC_* and the last SH_*.
+namespace v8
+
+// LoadHandler::Kind
+pub const LH_ELEMENT: u32 = 0
+pub const LH_INDEXED_STRING: u32 = 2
+pub const LH_NORMAL: u32 = 3
+pub const LH_GLOBAL: u32 = 4
+pub const LH_FIELD: u32 = 5
+pub const LH_CONSTANT_FROM_PROTOTYPE: u32 = 6
+pub const LH_ACCESSOR_FROM_PROTOTYPE: u32 = 7
+pub const LH_NATIVE_DATA_PROPERTY: u32 = 8
+pub const LH_SLOW: u32 = 11
+pub const LH_PROXY: u32 = 12
+pub const LH_NON_EXISTENT: u32 = 13
+pub const LH_CODE: u32 = 15
+
+pub const H_KIND_MASK: u32 = 0xf
+/// DoAccessCheckOnLookupStartObjectBits: the validity cell must be of this native context.
+pub const H_ACCESS_CHECK: u32 = 0x10
+/// LookupOnLookupStartObjectBits: the object is in dictionary mode, so that it can have got the property itself.
+pub const H_LOOKUP_ON_START: u32 = 0x20
+
+// Loads of fields: the offset in words from bit 6, and
+pub const LH_FIELD_OFFSET_SHIFT: u32 = 6
+pub const LH_FIELD_OFFSET_MASK: u32 = 0x7ff
+pub const LH_FIELD_IN_OBJECT: u32 = 0x2_0000
+pub const LH_FIELD_IS_DOUBLE: u32 = 0x4_0000
+
+// Loads of elements: KeyedAccessLoadMode and the elements kind
+pub const LH_ALLOW_OUT_OF_BOUNDS: u32 = 0x40
+pub const LH_IS_JS_ARRAY: u32 = 0x80
+pub const LH_ALLOW_HOLE: u32 = 0x100
+pub const LH_ELEMENTS_KIND_SHIFT: u32 = 9
+
+// The LoadIC_* and KeyedLoadIC_* builtins that are handlers, from bit 6
+pub const LC_STRING_LENGTH: u32 = 0
+pub const LC_STRING_WRAPPER_LENGTH: u32 = 1
+pub const LC_FUNCTION_PROTOTYPE: u32 = 2
+pub const LC_FUNCTION_NAME: u32 = 3
+pub const LC_SLOPPY_ARGUMENTS: u32 = 4
+
+// StoreHandler::Kind
+pub const SH_FIELD: u32 = 0
+pub const SH_CONST_FIELD: u32 = 1
+pub const SH_ACCESSOR_FROM_PROTOTYPE: u32 = 2
+pub const SH_NATIVE_DATA_PROPERTY: u32 = 3
+pub const SH_GLOBAL_PROXY: u32 = 5
+pub const SH_NORMAL: u32 = 6
+pub const SH_SLOW: u32 = 8
+pub const SH_PROXY: u32 = 9
+// The StoreFastElementIC, KeyedStoreIC_SloppyArguments and ElementsTransitionAndStore builtins
+pub const SH_ELEMENT: u32 = 11
+pub const SH_SLOPPY_ARGUMENTS: u32 = 12
+pub const SH_ELEMENTS_TRANSITION: u32 = 13
+
+// Stores of fields: the descriptor from bit 6 (10 bits), and
+pub const SH_FIELD_IN_OBJECT: u32 = 0x1_0000
+pub const SH_REPRESENTATION_SHIFT: u32 = 17
+pub const SH_FIELD_OFFSET_SHIFT: u32 = 20
+pub const SH_FIELD_OFFSET_MASK: u32 = 0x7ff
+
+// KeyedAccessStoreMode, from bit 6
+pub const STORE_IN_BOUNDS: u32 = 0
+pub const STORE_GROW_AND_HANDLE_COW: u32 = 1
+pub const STORE_IGNORE_TYPED_ARRAY_OOB: u32 = 2
+pub const STORE_HANDLE_COW: u32 = 3
+pub const SH_IS_JS_ARRAY: u32 = 0x100
+pub const SH_ELEMENTS_KIND_SHIFT: u32 = 9
+
+/// A Smi handler
+@inline(always)
+pub fn handler_smi(config: u32) -> MaybeVal { MaybeVal { bits: config.to_u64() << 32 } }
+
+/// LoadHandler::LoadField
+pub fn load_field_handler(x: Details) -> u32 {
+    LH_FIELD | (x.offset_in_words().to_u32() << LH_FIELD_OFFSET_SHIFT) | (if x.is_in_object() { LH_FIELD_IN_OBJECT } else { 0 }) | (if x.representation() == REP_DOUBLE { LH_FIELD_IS_DOUBLE } else { 0 })
+}
+/// LoadHandler::LoadElement
+pub fn load_element_handler(kind: u8, js_array: bool, mode: u32) -> u32 { LH_ELEMENT | mode | (if js_array { LH_IS_JS_ARRAY } else { 0 }) | (kind.to_u32() << LH_ELEMENTS_KIND_SHIFT) }
+/// StoreHandler::StoreField
+pub fn store_field_handler(descriptor: u64, x: Details) -> u32 {
+    (if x.constness() == CONST { SH_CONST_FIELD } else { SH_FIELD }) | (descriptor.to_u32() << 6) | (if x.is_in_object() { SH_FIELD_IN_OBJECT } else { 0 }) | (x.representation() << SH_REPRESENTATION_SHIFT) | (x.offset_in_words().to_u32() << SH_FIELD_OFFSET_SHIFT)
+}
+
+/// InitPrototypeChecks: what the handler has to check about the object before it goes to the prototypes.
+fn start_object_checks(m: Val) -> u32 needs { std.Unsafe } {
+    if !is_js_receiver_type(map_type(m)) || map_bits1(m, MAP_IS_ACCESS_CHECK_NEEDED) { return H_ACCESS_CHECK }
+    if map_is_dictionary(m) && map_type(m) != JS_GLOBAL_OBJECT_TYPE { H_LOOKUP_ON_START } else { 0 }
+}
+fn new_handler(iso: Iso, map_root: u64, config: u32, cell: Val, data1: MaybeVal) -> Val needs { Rt } {
+    let h = new_struct(iso, map_root, LOAD_HANDLER_SIZE)
+    store_init(h, LOAD_HANDLER_SMI_HANDLER, smi_u(config.to_u64()))
+    store_init(h, LOAD_HANDLER_VALIDITY_CELL, cell)
+    h.set_u64(LOAD_HANDLER_DATA1, data1.bits)
+    h.set_u64(LOAD_HANDLER_DATA2, 0)
+    h.set_u64(LOAD_HANDLER_DATA3, 0)
+    h
+}
+/// LoadHandler::LoadFromPrototype. `data` is the holder unless the kind of the handler needs something else.
+pub fn load_from_prototype(iso: Iso, m: Val, config: u32, data: MaybeVal) -> MaybeVal needs { Rt } {
+    let cell = get_or_create_validity_cell(iso, m)
+    new_handler(iso, R_LOAD_HANDLER_MAP, config | start_object_checks(m), cell, data).strong()
+}
+/// LoadHandler::LoadNonExistent
+pub fn load_non_existent(iso: Iso, m: Val) -> MaybeVal needs { Rt } {
+    let config = LH_NON_EXISTENT | start_object_checks(m)
+    let cell = get_or_create_validity_cell(iso, m)
+    if cell == NO_VALIDITY_CELL && config & H_LOOKUP_ON_START == 0 { return handler_smi(config) }
+    new_handler(iso, R_LOAD_HANDLER_MAP, config, cell, iso.null().strong()).strong()
+}
+/// StoreHandler::StoreThroughPrototype
+pub fn store_through_prototype(iso: Iso, m: Val, config: u32, data: MaybeVal) -> MaybeVal needs { Rt } {
+    let cell = get_or_create_validity_cell(iso, m)
+    new_handler(iso, R_STORE_HANDLER_MAP, config | start_object_checks(m), cell, data).strong()
+}
+/// StoreHandler::StoreTransition
+pub fn store_transition(iso: Iso, t: Val) -> MaybeVal needs { Rt } {
+    if map_is_dictionary(t) {
+        // Store normal with enabled lookup on receiver.
+        let cell = get_or_create_validity_cell(iso, t)
+        return new_handler(iso, R_STORE_HANDLER_MAP, SH_NORMAL | H_LOOKUP_ON_START, cell, SMI_ZERO.strong()).strong()
+    }
+    if !map_validity_cell_is_valid(t) {
+        // Ensure the transition map contains a valid prototype validity cell.
+        store_field(iso, t, MAP_PROTOTYPE_VALIDITY_CELL, get_or_create_validity_cell(iso, t))
+    }
+    t.weak()
+}
+/// StoreHandler::StoreOwnTransition does not involve any prototype checks.
+pub fn store_own_transition(t: Val) -> MaybeVal needs { std.Unsafe } { if map_is_dictionary(t) { handler_smi(SH_NORMAL) } else { t.weak() } }
+/// StoreHandler::StoreElementTransition, or a handler for elements with the validity cell of the prototype chain
+pub fn store_element_handler_with_cell(iso: Iso, config: u32, cell: Val, transition: MaybeVal) -> MaybeVal needs { Rt } { new_handler(iso, R_STORE_HANDLER_MAP, config, cell, transition).strong() }
+
+/// Whether the prototype chain that a LoadHandler or StoreHandler was made for is unchanged
+@inline(always)
+pub fn handler_is_valid(h: Val) -> bool needs { std.Unsafe } {
+    let c = h.f(LOAD_HANDLER_VALIDITY_CELL)
+    c == NO_VALIDITY_CELL || c.f(CELL_MAYBE_VALUE).bits != CLEARED_WEAK
+}

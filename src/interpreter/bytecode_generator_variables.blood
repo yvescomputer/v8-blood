@@ -1,0 +1,293 @@
+/// Bytecode that loads and assigns variables, with their checks for the hole, and the cache of feedback slots.
+/// Port of V8 src/interpreter/bytecode-generator.cc (BuildVariableLoad, BuildVariableAssignment and what they use)
+namespace v8
+
+/// FeedbackSlotCache: the slot kind, the index of a variable and an id of a variable or a string
+@derive(Copy, Eq, Hash)
+struct SlotKey { kind: u32, index: i32, id: u32 }
+
+/// The register of a parameter or local variable.
+fn BytecodeGenerator.variable_register(g: BytecodeGenerator, v: v8.ast.VarId) -> Register {
+    let var = g.ast.vars[v.ix()]
+    if var.location == .Local { return register(var.index) }
+    if var.is_receiver() { Register.receiver() } else { g.b.parameter(var.index.to_u64()) }
+}
+/// VariableNeedsHoleCheckInCurrentBlock
+fn BytecodeGenerator.needs_hole_check(g: BytecodeGenerator, v: v8.ast.VarId, required: bool) -> bool { required && !g.ast.variable(v).has_remembered_hole_check(g.hole_checks) }
+/// RememberHoleCheckInCurrentBlock
+fn BytecodeGenerator.remember_hole_check(mut g: BytecodeGenerator, v: v8.ast.VarId) {
+    // The first N-1 variables that need hole checks may be cached in a bitmap to elide subsequent hole checks in the same basic block, where N is Variable::kHoleCheckBitmapBits.
+    //
+    // This numbering is done during bytecode generation instead of scope analysis for 2 reasons:
+    //
+    // 1. There may be multiple eagerly compiled inner functions during a single run of scope analysis, so a global numbering will result in fewer variables with cacheable hole checks.
+    //
+    // 2. Compiler::CollectSourcePositions reparses functions and checks that the recompiled bytecode is identical. Therefore the numbering must be kept identical regardless of whether a function is eagerly compiled as part of an outer compilation or recompiled during source position collection. The simplest way to guarantee identical numbering is to scope it to the compilation instead of scope analysis.
+    if g.ast.flags.ignition_elide_redundant_tdz_checks { g.ast.remember_hole_check_in_bitmap(v, mut g.hole_checks, mut g.hole_check_vars) }
+}
+/// BuildThrowIfTdzHole
+fn BytecodeGenerator.build_throw_if_tdz_hole(mut g: BytecodeGenerator, v: v8.ast.VarId) {
+    let var = g.ast.vars[v.ix()]
+    if var.is_this() { g.b.out0(BC_THROW_SUPER_NOT_CALLED_IF_TDZ_HOLE) } else {
+        let entry = g.b.string_entry(var.name)
+        g.b.out(BC_THROW_REFERENCE_ERROR_IF_TDZ_HOLE, [entry])
+    }
+    g.remember_hole_check(v)
+}
+/// BuildVariableLoad. `needs_check` is HoleCheckMode::kRequired, `inside_typeof` TypeofMode::kInside.
+fn BytecodeGenerator.build_variable_load(mut g: BytecodeGenerator, v: v8.ast.VarId, needs_check: bool, inside_typeof: bool) {
+    let var = g.ast.vars[v.ix()]
+    match var.location {
+        .Local | .Parameter => {
+            // We need to load the variable into the accumulator, even when in a VisitForRegisterScope, in order to avoid register aliasing if subsequent expressions assign to the same variable.
+            g.b.load(g.variable_register(v))
+            if g.needs_hole_check(v, needs_check) { g.build_throw_if_tdz_hole(v) }
+        }
+        .Unallocated => {
+            // The global identifier "undefined" is immutable. Everything else could be reassigned. For performance, we do a pointer comparison rather than checking if the raw_name is really undefined.
+            if var.name == v8.ast.kUndefinedString { g.b.out0(BC_LDA_UNDEFINED) } else { g.build_load_global(v, inside_typeof) }
+        }
+        .Context => {
+            let (context, depth) = g.context_at(var.scope)
+            let is_immutable = !var.maybe_assigned && var.mode != .Var
+            let acc = Register.virtual_accumulator()
+            if is_immutable && g.b.is_variable_in_register(v, acc) { return }
+            g.b.load_context_slot(context, var, g.ast.scope(var.scope).has_context_cells, depth)
+            if g.needs_hole_check(v, needs_check) { g.build_throw_if_tdz_hole(v) }
+            if is_immutable { g.b.set_variable_in_register(v, acc) }
+        }
+        .Lookup => {
+            let name = g.b.string_entry(var.name)
+            match var.mode {
+                .DynamicLocal => {
+                    let local = var.local_if_not_shadowed
+                    let local_var = g.ast.variable(local)
+                    let depth = g.context_depth(local_var.scope)
+                    let bytecode = if g.ast.scope(local_var.scope).has_context_cells { if inside_typeof { BC_LDA_LOOKUP_CONTEXT_SLOT_INSIDE_TYPEOF } else { BC_LDA_LOOKUP_CONTEXT_SLOT } }
+                        else if inside_typeof { BC_LDA_LOOKUP_CONTEXT_SLOT_NO_CELL_INSIDE_TYPEOF } else { BC_LDA_LOOKUP_CONTEXT_SLOT_NO_CELL }
+                    g.b.out(bytecode, [name, local_var.index.to_i64(), depth])
+                    if g.needs_hole_check(local, needs_check) { g.build_throw_if_tdz_hole(local) }
+                }
+                .DynamicGlobal => {
+                    let depth = g.ast.context_chain_length_until_outermost_sloppy_eval(g.current_scope)
+                    let slot = g.b.feedback.add(if inside_typeof { SLOT_LOAD_GLOBAL_INSIDE_TYPEOF } else { SLOT_LOAD_GLOBAL_NOT_INSIDE_TYPEOF })
+                    g.b.out(if inside_typeof { BC_LDA_LOOKUP_GLOBAL_SLOT_INSIDE_TYPEOF } else { BC_LDA_LOOKUP_GLOBAL_SLOT }, [name, slot.to_i64(), depth.to_i64()])
+                }
+                // Normally, private names should not be looked up dynamically, but we make an exception in debug-evaluate, in that case the lookup will be done in %SetPrivateMember() and %GetPrivateMember() calls, not here.
+                _ => g.b.out(if inside_typeof { BC_LDA_LOOKUP_SLOT_INSIDE_TYPEOF } else { BC_LDA_LOOKUP_SLOT }, [name])
+            }
+        }
+        .Module => {
+            let depth = g.context_depth(var.scope)
+            g.b.out(BC_LDA_MODULE_VARIABLE, [var.index.to_i64(), depth])
+            if g.needs_hole_check(v, needs_check) { g.build_throw_if_tdz_hole(v) }
+        }
+        // REPL globals are loaded like global variables: a later script may have declared them anew.
+        .ReplGlobal => g.build_load_global(v, inside_typeof)
+    }
+}
+fn BytecodeGenerator.build_load_global(mut g: BytecodeGenerator, v: v8.ast.VarId, inside_typeof: bool) {
+    // Ensure that typeof mode is in sync with the IC slot kind.
+    let kind = if inside_typeof { SLOT_LOAD_GLOBAL_INSIDE_TYPEOF } else { SLOT_LOAD_GLOBAL_NOT_INSIDE_TYPEOF }
+    let slot = g.cached_slot(SlotKey { kind: kind, index: 0, id: v.raw }, kind)
+    let name = g.b.string_entry(g.ast.variable(v).name)
+    g.b.out(if inside_typeof { BC_LDA_GLOBAL_INSIDE_TYPEOF } else { BC_LDA_GLOBAL }, [name, slot.to_i64()])
+}
+/// BuildVariableLoadForAccumulatorValue
+fn BytecodeGenerator.build_variable_load_for_accumulator(mut g: BytecodeGenerator, v: v8.ast.VarId, needs_check: bool, inside_typeof: bool) {
+    g.enter_result(.Value)
+    g.build_variable_load(v, needs_check, inside_typeof)
+    let _ = g.leave_result()
+}
+/// BuildThisVariableLoad
+fn BytecodeGenerator.build_this_variable_load(mut g: BytecodeGenerator) {
+    let s = g.ast.receiver_scope(g.closure_scope)
+    // TODO(littledan): implement 'this' hole check elimination.
+    let receiver = g.ast.scope(s).receiver
+    let derived = g.ast.scope(s).function_kind.is_derived_constructor()
+    g.build_variable_load(receiver, derived, false)
+}
+/// The `var`, `const` and `using` errors of BuildVariableAssignment
+fn BytecodeGenerator.build_throw_assign_error(mut g: BytecodeGenerator, mode: v8.common.VariableMode) {
+    g.b.call_runtime0(match mode { .Using => RT_THROW_USING_ASSIGN_ERROR, .AwaitUsing => RT_THROW_AWAIT_USING_ASSIGN_ERROR, _ => RT_THROW_CONST_ASSIGN_ERROR })
+}
+/// VariableNeedsHoleCheckInCurrentBlockForAssignment
+fn BytecodeGenerator.needs_hole_check_for_assignment(g: BytecodeGenerator, v: v8.ast.VarId, op: v8.parsing.Token, required: bool) -> bool {
+    let var = g.ast.vars[v.ix()]
+    g.needs_hole_check(v, required) || var.is_this() && var.mode == .Const && op == .Init
+}
+/// BuildHoleCheckForVariableAssignment, once the variable is in the accumulator
+fn BytecodeGenerator.build_hole_check_for_assignment(mut g: BytecodeGenerator, v: v8.ast.VarId) {
+    // Perform an initialization check for 'this'. 'this' variable is the only variable able to trigger bind operations outside the TDZ via 'super' calls.
+    if g.ast.variable(v).is_this() { g.b.out0(BC_THROW_SUPER_ALREADY_CALLED_IF_NOT_TDZ_HOLE) } else {
+        // Perform an initialization check for let/const declared variables. E.g. let x = (x = 20); is not allowed.
+        g.build_throw_if_tdz_hole(v)
+    }
+}
+fn BytecodeGenerator.before_initializing(mut g: BytecodeGenerator, v: v8.ast.VarId) {
+    if g.ast.variable(v).force_hole_initialization & v8.ast.kHasHoleCheckUseInSameClosureScope != 0 {
+        // After initializing a variable it won't be the hole anymore, so elide subsequent checks.
+        g.remember_hole_check(v)
+    }
+    g.add_disposable_value(v)
+}
+/// BuildVariableAssignment. `legacy_sloppy` is LookupHoistingMode::kLegacySloppy.
+fn BytecodeGenerator.build_variable_assignment(mut g: BytecodeGenerator, v: v8.ast.VarId, op: v8.parsing.Token, needs_check: bool, legacy_sloppy: bool) {
+    let var = g.ast.vars[v.ix()]
+    let mode = var.mode
+    let mark = g.register_mark()
+    match var.location {
+        .Parameter | .Local => {
+            let destination = g.variable_register(v)
+            if g.needs_hole_check_for_assignment(v, op, needs_check) {
+                // Load destination to check for hole.
+                let value = g.b.new_register()
+                g.b.store(value)
+                g.b.load(destination)
+                g.build_hole_check_for_assignment(v)
+                g.b.load(value)
+            }
+            if !mode.is_immutable_lexical() || op == .Init {
+                if op == .Init { g.before_initializing(v) }
+                g.b.store(destination)
+            } else if var.throw_on_const_assignment(g.language_mode()) { g.build_throw_assign_error(mode) }
+        }
+        .Unallocated => g.build_store_global(v)
+        .Context => {
+            let (context, depth) = g.context_at(var.scope)
+            let cells = g.ast.scope(var.scope).has_context_cells
+            if g.needs_hole_check_for_assignment(v, op, needs_check) {
+                let value = g.b.new_register()
+                g.b.store(value)
+                g.b.load_context_slot(context, var, cells, depth)
+                g.build_hole_check_for_assignment(v)
+                g.b.load(value)
+            }
+            if !mode.is_immutable_lexical() || op == .Init {
+                if op == .Init { g.before_initializing(v) }
+                g.b.store_context_slot(context, var, cells, depth)
+            } else if var.throw_on_const_assignment(g.language_mode()) { g.build_throw_assign_error(mode) }
+        }
+        .Lookup => {
+            let name = g.b.string_entry(var.name)
+            g.b.out(BC_STA_LOOKUP_SLOT, [name, encode_store_lookup_slot_flags(g.language_mode(), legacy_sloppy).to_i64()])
+        }
+        .Module => {
+            if mode.is_immutable_lexical() && op != .Init { g.build_throw_assign_error(mode) } else {
+                // If we don't throw above, we know that it's an export and not an import.
+                let depth = g.context_depth(var.scope)
+                if g.needs_hole_check_for_assignment(v, op, needs_check) {
+                    let value = g.b.new_register()
+                    g.b.store(value)
+                    g.b.out(BC_LDA_MODULE_VARIABLE, [var.index.to_i64(), depth])
+                    g.build_hole_check_for_assignment(v)
+                    g.b.load(value)
+                }
+                if op == .Init { g.before_initializing(v) }
+                g.b.out(BC_STA_MODULE_VARIABLE, [var.index.to_i64(), depth])
+            }
+        }
+        .ReplGlobal => {
+            // A let or const declaration like 'let x = 7' is effectively translated to: <top of the script>: ScriptContext.x = TheHole; ... <where the actual 'let' is>: ScriptContextTable.x = 7; // no hole check
+            //
+            // The ScriptContext slot for 'x' that we store to here is not necessarily the ScriptContext of this script, but rather the first ScriptContext that has a slot for name 'x'.
+            if op == .Init {
+                let args = g.b.new_register_list(2)
+                g.b.store(args.at(1))
+                g.b.load_string(var.name)
+                g.b.store(args.at(0))
+                g.b.call_runtime(RT_STORE_GLOBAL_NO_HOLE_CHECK_FOR_REPL_LET_OR_CONST, args)
+            } else if mode.is_immutable_lexical() { g.build_throw_assign_error(mode) } else { g.build_store_global(v) }
+        }
+    }
+    g.b.release_registers(mark)
+}
+/// Keeps the accumulator around a store whose value counts. Answers the register, or an invalid one.
+fn BytecodeGenerator.save_value(mut g: BytecodeGenerator) -> Register {
+    if g.is_effect() { return Register.invalid() }
+    let value = g.b.new_register()
+    g.b.store(value)
+    value
+}
+/// BuildStoreGlobal
+fn BytecodeGenerator.build_store_global(mut g: BytecodeGenerator, v: v8.ast.VarId) {
+    let value = g.save_value()
+    // TODO(ishell): consider using FeedbackSlotCache for variables here.
+    let kind = if g.language_mode() == .Strict { SLOT_STORE_GLOBAL_STRICT } else { SLOT_STORE_GLOBAL_SLOPPY }
+    let slot = g.cached_slot(SlotKey { kind: kind, index: 0, id: v.raw }, kind)
+    let name = g.b.string_entry(g.ast.variable(v).name)
+    g.b.out(BC_STA_GLOBAL, [name, slot.to_i64()])
+    g.restore_accumulator(value)
+}
+/// AddDisposableValue
+fn BytecodeGenerator.add_disposable_value(mut g: BytecodeGenerator, v: v8.ast.VarId) {
+    let mode = g.ast.variable(v).mode
+    if mode != .Using && mode != .AwaitUsing { return }
+    if mode == .Using && g.current_sync_disposables >= 0 { return g.add_sync_disposable_value(v) }
+    let args = g.b.new_register_list(2)
+    g.b.move_register(g.current_disposables_stack, args.at(0))
+    g.b.store(args.at(1))
+    g.b.call_runtime(if mode == .Using { RT_ADD_DISPOSABLE_VALUE } else { RT_ADD_ASYNC_DISPOSABLE_VALUE }, args)
+}
+/// AddSyncDisposableValue
+fn BytecodeGenerator.add_sync_disposable_value(mut g: BytecodeGenerator, v: v8.ast.VarId) {
+    let d = g.current_sync_disposables.to_u64()
+    let i: u64 = 0
+    while g.sync_disposables[d].variables[i] != v { i += 1 }
+    let value = g.sync_disposables[d].value(i)
+    let mark = g.register_mark()
+    let method = g.b.new_register()
+    let is_object = g.b.new_label()
+    let is_callable = g.b.new_label()
+    let done = g.b.new_label()
+    g.b.store(value)
+    g.b.jump(BC_JUMP_IF_UNDEFINED_OR_NULL, done)
+    g.b.jump(BC_JUMP_IF_JS_RECEIVER, is_object)
+    g.b.call_runtime0(RT_THROW_EXPECT_AN_OBJECT_WITH_USING)
+    g.b.bind(is_object)
+    let slot = g.b.feedback.add(SLOT_LOAD_PROPERTY)
+    g.b.load_symbol_property(value, .DisposeSymbol, slot)
+    g.b.store(method)
+    g.b.out(BC_TEST_TYPE_OF, [TYPEOF_FUNCTION.to_i64()])
+    g.b.jump_if_true(.AlreadyBoolean, is_callable)
+    g.b.call_runtime1(RT_CHECK_SYNC_DISPOSE_METHOD, method)
+    g.b.bind(is_callable)
+    g.b.move_register(method, g.sync_disposables[d].method(i))
+    g.b.bind(done)
+    g.b.load(value)
+    g.b.release_registers(mark)
+}
+
+// ---- feedback slots
+
+fn BytecodeGenerator.cached_slot(mut g: BytecodeGenerator, key: SlotKey, kind: u32) -> u64 {
+    if g.slot_cache.lookup(key) is .Some(slot) { return slot }
+    let slot = g.b.feedback.add(kind)
+    g.slot_cache.insert(key, slot)
+    slot
+}
+/// AddKeyedStoreICSlot(language_mode())
+fn BytecodeGenerator.add_keyed_store_slot(mut g: BytecodeGenerator) -> u64 { g.b.feedback.add(if g.language_mode() == .Strict { SLOT_SET_KEYED_STRICT } else { SLOT_SET_KEYED_SLOPPY }) }
+/// AddStoreICSlot(language_mode())
+fn BytecodeGenerator.add_store_slot(mut g: BytecodeGenerator) -> u64 { g.b.feedback.add(if g.language_mode() == .Strict { SLOT_SET_NAMED_STRICT } else { SLOT_SET_NAMED_SLOPPY }) }
+/// GetCachedLoadICSlot
+fn BytecodeGenerator.cached_load_slot(mut g: BytecodeGenerator, object: v8.ast.NodeId, name: v8.ast.StringId) -> u64 {
+    if !g.flags.share_named_property_feedback || !g.ast.is_variable_proxy(object) { return g.b.feedback.add(SLOT_LOAD_PROPERTY) }
+    let index = g.ast.variable(g.ast.proxy_var(object)).index
+    g.cached_slot(SlotKey { kind: SLOT_LOAD_PROPERTY, index, id: name.raw }, SLOT_LOAD_PROPERTY)
+}
+/// GetCachedLoadSuperICSlot
+fn BytecodeGenerator.cached_load_super_slot(mut g: BytecodeGenerator, name: v8.ast.StringId) -> u64 {
+    if !g.flags.share_named_property_feedback { return g.b.feedback.add(SLOT_LOAD_PROPERTY) }
+    // SLOT_INVALID stands for kLoadSuperProperty.
+    g.cached_slot(SlotKey { kind: SLOT_INVALID, index: 0, id: name.raw }, SLOT_LOAD_PROPERTY)
+}
+/// GetCachedStoreICSlot
+fn BytecodeGenerator.cached_store_slot(mut g: BytecodeGenerator, object: v8.ast.NodeId, name: v8.ast.StringId) -> u64 {
+    if !g.flags.share_named_property_feedback || !g.ast.is_variable_proxy(object) { return g.add_store_slot() }
+    let kind = if g.language_mode() == .Strict { SLOT_SET_NAMED_STRICT } else { SLOT_SET_NAMED_SLOPPY }
+    let index = g.ast.variable(g.ast.proxy_var(object)).index
+    g.cached_slot(SlotKey { kind: kind, index, id: name.raw }, kind)
+}
+/// GetNewClosureSlot. The parameter count includes the receiver.
+pub fn BytecodeGenerator.new_closure_slot(mut g: BytecodeGenerator, function: v8.ast.NodeId) -> u64 { g.b.feedback.add_closure(g.ast.function(function).parameter_count.to_u16() + 1) }

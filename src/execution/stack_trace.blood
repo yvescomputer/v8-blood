@@ -1,0 +1,177 @@
+/// Takes the stack trace that an error keeps: which functions were running, and after those the async functions that wait for them.
+/// Port of CallSiteBuilder, VisitStack_ForCallSiteBuilder, CaptureAsyncStackTrace, CaptureSimpleStackTrace, CaptureAndSetErrorStack and
+/// GetStackTraceLimit of V8 src/execution/isolate.cc. The inspector's detailed stack traces are left out.
+namespace v8
+
+/// Not zero while a user's Error.prepareStackTrace runs: Isolate::formatting_stack_trace
+pub const ISO_FORMATTING_STACK_TRACE: u64 = 808
+
+/// FrameSkipMode
+@derive(Copy, Eq)
+pub enum FrameSkipMode { SkipNone, SkipFirst, SkipUntilSeen }
+
+struct CallSiteBuilder {
+    iso: Iso,
+    mode: FrameSkipMode,
+    limit: u64,
+    caller: Val,
+    elements: Val,
+    len: u64,
+    skip_next: bool,
+    /// Whether a strict function was seen: the functions and receivers of it and of what is below it must not be given out.
+    strict: bool,
+}
+fn CallSiteBuilder.full(b: CallSiteBuilder) -> bool { b.len >= b.limit }
+fn CallSiteBuilder.append(mut b: CallSiteBuilder, receiver0: Val, f: Val, code: Val, offset: u64, flags0: u64) needs { Rt } {
+    let iso = b.iso
+    let flags = if b.strict { flags0 | CALL_SITE_IS_STRICT } else { flags0 }
+    let receiver = if receiver0 == iso.the_hole() { iso.undefined() } else { receiver0 }
+    if (b.len + 1) * CALL_SITE_FIELDS > fa_len(b.elements) { b.elements = copy_fixed_array_and_grow(iso, b.elements, new_elements_capacity(fa_len(b.elements)) / CALL_SITE_FIELDS * CALL_SITE_FIELDS + CALL_SITE_FIELDS) }
+    set_raw_call_site(iso, b.elements, b.len, receiver, f, code, offset, flags)
+    b.len += 1
+}
+fn CallSiteBuilder.poison_strict(mut b: CallSiteBuilder, f: Val) needs { std.Unsafe } { if sfi_is_strict(function_shared(f)) { b.strict = true } }
+/// ShouldIncludeFrame
+fn CallSiteBuilder.should_include(mut b: CallSiteBuilder, f: Val) -> bool {
+    match b.mode {
+        .SkipNone => true,
+        .SkipFirst => {
+            if !b.skip_next { return true }
+            b.skip_next = false
+            false
+        }
+        .SkipUntilSeen => {
+            if b.skip_next && f == b.caller {
+                b.skip_next = false
+                return false
+            }
+            !b.skip_next
+        }
+    }
+}
+/// IsVisibleInStackTrace
+fn CallSiteBuilder.is_visible(mut b: CallSiteBuilder, f: Val) -> bool needs { Rt } {
+    let iso = b.iso
+    let shared = function_shared(f)
+    let script = shared.f(SHARED_FUNCTION_INFO_SCRIPT)
+    if has_type(script, SCRIPT_TYPE) && script_is_opaque(script) { b.strict = true }
+    if !b.should_include(f) { return false }
+    // Builtins show if they are directly exposed, which the native flag says.
+    if !flag(iso, FLAG_BUILTINS_IN_STACK_TRACES) && !sfi_is_user_javascript(iso, shared) && !sfi_is_native(shared) { return false }
+    ctx_get(function_native_context(f), NC_SECURITY_TOKEN) == nc(iso, NC_SECURITY_TOKEN)
+}
+/// AppendJavaScriptFrame, for the frame at `fp`
+fn CallSiteBuilder.append_frame(mut b: CallSiteBuilder, fp: u64) needs { Rt } {
+    let f = Val { bits: ld(fp - FRAME_FUNCTION) }
+    let context_token = ctx_get(function_native_context(f), NC_SECURITY_TOKEN)
+    if context_token != nc(b.iso, NC_SECURITY_TOKEN) || !b.is_visible(f) { return }
+    b.poison_strict(f)
+    let kind = Val { bits: ld(fp + FRAME_RETURN) }.usmi().to_u32()
+    let flags = if kind & FRAME_CONSTRUCT != 0 { CALL_SITE_IS_CONSTRUCTOR } else { 0 }
+    let receiver = Val { bits: ld(fp + FRAME_ARGUMENTS) }
+    if kind & FRAME_BUILTIN != 0 { return b.append(receiver, f, b.iso.undefined(), 0, flags) }
+    b.append(receiver, f, Val { bits: ld(fp - FRAME_BYTECODE_ARRAY) }, Val { bits: ld(fp - FRAME_BYTECODE_OFFSET) }.usmi(), flags)
+}
+
+// ---- async frames
+
+fn is_closure_of(iso: Iso, f: Val, id: u64) -> bool needs { Rt } { is_js_function(f) && function_shared(f) == root_list_at(iso.g(ISO_CLOSURE_INFOS)).get(id) }
+/// TryGetAsyncGenerator, IsBuiltinAsyncFulfillHandler and IsBuiltinAsyncRejectHandler: the generator that a handler resumes, or NO_VAL.
+fn generator_of_handler(iso: Iso, handler: Val, fulfill_only: bool) -> Val needs { Rt } {
+    if has_type(handler, JS_GENERATOR_OBJECT_TYPE) || has_type(handler, JS_ASYNC_FUNCTION_OBJECT_TYPE) || has_type(handler, JS_ASYNC_GENERATOR_OBJECT_TYPE) { return handler }
+    let is_fulfill = is_closure_of(iso, handler, CL_ASYNC_FUNCTION_AWAIT_RESOLVE) || is_closure_of(iso, handler, CL_ASYNC_GENERATOR_AWAIT_RESOLVE) || is_closure_of(iso, handler, CL_ASYNC_GENERATOR_YIELD_WITH_AWAIT_RESOLVE)
+    let is_reject = !fulfill_only && (is_closure_of(iso, handler, CL_ASYNC_FUNCTION_AWAIT_REJECT) || is_closure_of(iso, handler, CL_ASYNC_GENERATOR_AWAIT_REJECT))
+    if is_fulfill || is_reject { ctx_get(function_context(handler), EXTENSION_INDEX) } else { NO_VAL }
+}
+/// The promise that an async function or async generator settles next, or NO_VAL.
+fn promise_of_generator(iso: Iso, g: Val) -> Val needs { std.Unsafe } {
+    if has_type(g, JS_ASYNC_FUNCTION_OBJECT_TYPE) { return g.f(JS_ASYNC_FUNCTION_OBJECT_PROMISE) }
+    if !has_type(g, JS_ASYNC_GENERATOR_OBJECT_TYPE) || g.f(JS_ASYNC_GENERATOR_OBJECT_QUEUE) == iso.undefined() { return NO_VAL }
+    g.f(JS_ASYNC_GENERATOR_OBJECT_QUEUE).f(ASYNC_GENERATOR_REQUEST_PROMISE)
+}
+/// The native promise of a promise or a capability, or NO_VAL.
+fn native_promise_of(v: Val) -> Val needs { std.Unsafe } {
+    let p = if has_type(v, PROMISE_CAPABILITY_TYPE) { v.f(PROMISE_CAPABILITY_PROMISE) } else { v }
+    if has_type(p, JS_PROMISE_TYPE) { p } else { NO_VAL }
+}
+/// TryGetCurrentTaskPromise
+fn current_task_promise(iso: Iso) -> Val needs { Rt } {
+    let task = iso.root(R_CURRENT_MICROTASK)
+    if has_type(task, PROMISE_RESOLVE_THENABLE_JOB_TASK_TYPE) { return task.f(PROMISE_RESOLVE_THENABLE_JOB_TASK_PROMISE_TO_RESOLVE) }
+    if !has_type(task, PROMISE_FULFILL_REACTION_JOB_TASK_TYPE) && !has_type(task, PROMISE_REJECT_REACTION_JOB_TASK_TYPE) { return NO_VAL }
+    let g = generator_of_handler(iso, task.f(PROMISE_REACTION_JOB_TASK_HANDLER), false)
+    if g != NO_VAL { return if generator_continuation(g) == GENERATOR_EXECUTING { promise_of_generator(iso, g) } else { NO_VAL } }
+    let p = task.f(PROMISE_REACTION_JOB_TASK_PROMISE_OR_CAPABILITY)
+    if has_type(p, JS_PROMISE_TYPE) { p } else { NO_VAL }
+}
+/// AppendAsyncFrame
+fn CallSiteBuilder.append_async_frame(mut b: CallSiteBuilder, g: Val) needs { Rt } {
+    let f = g.f(JS_GENERATOR_OBJECT_FUNCTION)
+    if !b.is_visible(f) { return }
+    b.poison_strict(f)
+    let code = sfi_data(function_shared(f))
+    // While a generator waits, its slot for the sent value has the offset of the bytecode that suspended it.
+    let position = g.f(JS_GENERATOR_OBJECT_INPUT_OR_DEBUG_POS)
+    b.append(g.f(JS_GENERATOR_OBJECT_RECEIVER), f, code, if position.is_smi() { position.usmi() } else { 0 }, CALL_SITE_IS_ASYNC)
+}
+/// CaptureAsyncStackTrace
+fn CallSiteBuilder.append_async_frames(mut b: CallSiteBuilder) needs { Rt } {
+    let iso = b.iso
+    let promise = current_task_promise(iso)
+    while promise != NO_VAL && !b.full() {
+        // Only a pending promise with exactly one reaction says what goes on after it.
+        if promise_status(promise) != PROMISE_PENDING { return }
+        let reaction = promise.f(JS_PROMISE_REACTIONS_OR_RESULT)
+        if !has_type(reaction, PROMISE_REACTION_TYPE) || !reaction.f(PROMISE_REACTION_NEXT).is_smi() { return }
+        let fulfill = reaction.f(PROMISE_REACTION_FULFILL_HANDLER)
+        let g = generator_of_handler(iso, fulfill, true)
+        if g != NO_VAL {
+            b.append_async_frame(g)
+            promise = promise_of_generator(iso, g)
+            continue
+        }
+        let combinator = if is_closure_of(iso, fulfill, CL_PROMISE_ALL_RESOLVE_ELEMENT) { NC_PROMISE_ALL }
+            else if is_closure_of(iso, fulfill, CL_PROMISE_ALL_SETTLED_RESOLVE_ELEMENT) { NC_PROMISE_ALL_SETTLED }
+            else if is_closure_of(iso, reaction.f(PROMISE_REACTION_REJECT_HANDLER), CL_PROMISE_ANY_REJECT_ELEMENT) { NC_PROMISE_ANY }
+            else { 0 }
+        if combinator != 0 {
+            let element = if combinator == NC_PROMISE_ANY { reaction.f(PROMISE_REACTION_REJECT_HANDLER) } else { fulfill }
+            let c = function_context(element)
+            let f = ctx_get(context_native_context(c), combinator)
+            // AppendPromiseCombinatorFrame: the position is the index of the promise.
+            if b.is_visible(f) { b.append(ctx_get(function_native_context(f), NC_PROMISE_FUNCTION), f, iso.undefined(), identity_hash(element) - 1, CALL_SITE_IS_ASYNC | CALL_SITE_IS_POSITION_COMPUTED) }
+            promise = native_promise_of(ctx_get(c, MIN_CONTEXT_SLOTS + CAPABILITY_SLOT))
+        } else if is_closure_of(iso, fulfill, CL_PROMISE_DEFAULT_RESOLVE) {
+            promise = native_promise_of(ctx_get(function_context(fulfill), MIN_CONTEXT_SLOTS))
+        } else { promise = native_promise_of(reaction.f(PROMISE_REACTION_PROMISE_OR_CAPABILITY)) }
+    }
+}
+
+// ---- capturing
+
+/// Isolate::GetStackTraceLimit: Error.stackTraceLimit, or None if it is not a number.
+fn stack_trace_limit(iso: Iso) -> Option<u64> needs { Rt } {
+    let v = get_data_property(iso, nc(iso, NC_ERROR_FUNCTION), iso.root(R_STACKTRACELIMIT_STRING))
+    if !is_number(v) { return .None }
+    let x = number_value(v)
+    .Some(if x >= 1.0 { std.num.min(x, 2147483647.0).to_u64() } else { 0 })
+}
+/// CaptureSimpleStackTrace: the raw data of the frames. `caller` matters for SkipUntilSeen.
+pub fn capture_simple_stack_trace(iso: Iso, limit: u64, mode: FrameSkipMode, caller: Val) -> Val needs { Rt } {
+    let b = CallSiteBuilder { iso: iso, mode: mode, limit: limit, caller: caller, elements: new_fixed_array(iso, CALL_SITE_FIELDS * std.num.min(limit, 10)), len: 0, skip_next: mode != .SkipNone, strict: false }
+    let fp = iso.g(ISO_FRAME)
+    while fp != 0 && !b.full() {
+        b.append_frame(fp)
+        fp = ld(fp)
+    }
+    if flag(iso, FLAG_ASYNC_STACK_TRACES) { b.append_async_frames() }
+    fixed_array_up_to(iso, b.elements, b.len * CALL_SITE_FIELDS)
+}
+/// Isolate::CaptureAndSetErrorStack
+pub fn capture_error_stack(iso: Iso, error: Val, mode: FrameSkipMode, caller: Val) needs { Rt } fails { JsThrow } {
+    let trace = match stack_trace_limit(iso) {
+        .Some(limit) => capture_simple_stack_trace(iso, limit, mode, caller),
+        .None => iso.undefined(),
+    }
+    let _ = set_property(iso, error, key_of_name(iso, iso.root(R_ERROR_STACK_SYMBOL)), trace, .Throw)?
+}

@@ -1,0 +1,312 @@
+/// Bytecode for iterators, yield, yield* and await.
+/// Port of V8 src/interpreter/bytecode-generator.cc (iteration protocol and generators)
+namespace v8
+
+/// IteratorRegisters
+@derive(Copy)
+struct IteratorRegisters { object: Register, next: Register, is_async: bool }
+
+/// BuildGetIterator: replaces the object in the accumulator by its iterator.
+fn BytecodeGenerator.build_get_iterator(mut g: BytecodeGenerator, is_async: bool) {
+    let mark = g.register_mark()
+    let object = g.b.new_register()
+    if is_async {
+        let method = g.b.new_register()
+        // Set method to GetMethod(obj, @@asyncIterator)
+        g.b.store(object)
+        let slot = g.b.feedback.add(SLOT_LOAD_PROPERTY)
+        g.b.load_symbol_property(object, .AsyncIteratorSymbol, slot)
+        let undefined = g.b.new_label()
+        let done = g.b.new_label()
+        g.b.jump(BC_JUMP_IF_UNDEFINED_OR_NULL, undefined)
+        // Let iterator be Call(method, obj)
+        g.b.store(method)
+        let call_slot = g.b.feedback.add(SLOT_CALL)
+        g.b.call_property(method, RegisterList.of(object), call_slot)
+        // If Type(iterator) is not Object, throw a TypeError exception.
+        g.b.jump(BC_JUMP_IF_JS_RECEIVER, done)
+        g.b.call_runtime0(RT_THROW_SYMBOL_ASYNC_ITERATOR_INVALID)
+        g.b.bind(undefined)
+        // If method is undefined, let syncMethod be GetMethod(obj, @@iterator)
+        let sync_slot = g.b.feedback.add(SLOT_LOAD_PROPERTY)
+        g.b.load_symbol_property(object, .IteratorSymbol, sync_slot)
+        g.b.store(method)
+        // Let syncIterator be Call(syncMethod, obj)
+        let sync_call_slot = g.b.feedback.add(SLOT_CALL)
+        g.b.call_property(method, RegisterList.of(object), sync_call_slot)
+        // Return CreateAsyncFromSyncIterator(syncIterator). alias `method` register as it's no longer used
+        g.b.store(method)
+        g.b.call_runtime1(RT_INLINE_CREATE_ASYNC_FROM_SYNC_ITERATOR, method)
+        g.b.bind(done)
+    } else {
+        let load_slot = g.b.feedback.add(SLOT_LOAD_PROPERTY)
+        let call_slot = g.b.feedback.add(SLOT_CALL)
+        // Let method be GetMethod(obj, @@iterator).
+        g.b.store(object)
+        g.b.out(BC_GET_ITERATOR, [object.op(), load_slot.to_i64(), call_slot.to_i64()])
+    }
+    g.b.release_registers(mark)
+}
+/// BuildGetIteratorRecord with registers
+fn BytecodeGenerator.build_get_iterator_record_in(mut g: BytecodeGenerator, next: Register, object: Register, is_async: bool) -> IteratorRegisters {
+    g.build_get_iterator(is_async)
+    g.b.store(object)
+    let slot = g.b.feedback.add(SLOT_LOAD_PROPERTY)
+    g.b.load_named_property(object, v8.ast.kNextString, slot)
+    g.b.store(next)
+    IteratorRegisters { object: object, next: next, is_async: is_async }
+}
+/// BuildGetIteratorRecord
+fn BytecodeGenerator.build_get_iterator_record(mut g: BytecodeGenerator, is_async: bool) -> IteratorRegisters {
+    let next = g.b.new_register()
+    let object = g.b.new_register()
+    g.build_get_iterator_record_in(next, object, is_async)
+}
+/// BuildIteratorNext
+fn BytecodeGenerator.build_iterator_next(mut g: BytecodeGenerator, iterator: IteratorRegisters, next_result: Register) {
+    let slot = g.b.feedback.add(SLOT_CALL)
+    g.b.call_property(iterator.next, RegisterList.of(iterator.object), slot)
+    if iterator.is_async { g.build_await(v8.ast.kNoSourcePosition) }
+    let is_object = g.b.new_label()
+    g.b.store(next_result)
+    g.b.jump(BC_JUMP_IF_JS_RECEIVER, is_object)
+    g.b.call_runtime1(RT_THROW_ITERATOR_RESULT_NOT_AN_OBJECT, next_result)
+    g.b.bind(is_object)
+}
+/// BuildCallIteratorMethod
+fn BytecodeGenerator.build_call_iterator_method(mut g: BytecodeGenerator, iterator: Register, name: v8.ast.StringId, args: RegisterList, if_called: BytecodeLabel, if_not_called: BytecodeLabel) {
+    let mark = g.register_mark()
+    let method = g.b.new_register()
+    let slot = g.b.feedback.add(SLOT_LOAD_PROPERTY)
+    g.b.load_named_property(iterator, name, slot)
+    g.b.jump(BC_JUMP_IF_UNDEFINED_OR_NULL, if_not_called)
+    g.b.store(method)
+    let call_slot = g.b.feedback.add(SLOT_CALL)
+    g.b.call_property(method, args, call_slot)
+    g.b.jump(BC_JUMP, if_called)
+    g.b.release_registers(mark)
+}
+/// BuildIteratorClose
+fn BytecodeGenerator.build_iterator_close(mut g: BytecodeGenerator, iterator: IteratorRegisters, position: i32) {
+    let mark = g.register_mark()
+    let done = g.b.new_label()
+    let if_called = g.b.new_label()
+    g.build_call_iterator_method(iterator.object, v8.ast.kReturnString, RegisterList.of(iterator.object), if_called, done)
+    g.b.bind(if_called)
+    if iterator.is_async { g.build_await(position) }
+    g.b.jump(BC_JUMP_IF_JS_RECEIVER, done)
+    let inner = g.register_mark()
+    let return_result = g.b.new_register()
+    g.b.store(return_result)
+    g.b.call_runtime1(RT_THROW_ITERATOR_RESULT_NOT_AN_OBJECT, return_result)
+    g.b.release_registers(inner)
+    g.b.bind(done)
+    g.b.release_registers(mark)
+}
+
+/// BuildSuspendPoint
+fn BytecodeGenerator.build_suspend_point(mut g: BytecodeGenerator, position: i32) {
+    // Because we eliminate jump targets in dead code, we also eliminate resumes when the suspend is not emitted because otherwise the below call to Bind would start a new basic block and the code would be considered alive.
+    if g.b.is_dead() { return }
+    let id = g.suspend_count
+    g.suspend_count += 1
+    let registers = RegisterList { first: 0, count: g.register_mark().to_u64() }
+    let count = registers.count.to_i64()
+    // Save context, registers, and state. This bytecode then returns.
+    g.b.set_expression_position(position)
+    let generator = g.generator_object()
+    g.b.out(BC_SUSPEND_GENERATOR, [generator.op(), registers.op(), count, id.to_i64()])
+    // Upon resume, we continue here.
+    g.b.bind_case(g.generator_jump_table, id.to_i32())
+    // Clobbers all registers and sets the accumulator to the [[input_or_debug_pos]] slot of the generator object.
+    g.b.out(BC_RESUME_GENERATOR, [generator.op(), registers.op(), count])
+}
+/// ReturnAccumulator or AsyncReturnAccumulator
+fn BytecodeGenerator.perform_generator_return(mut g: BytecodeGenerator, is_async: bool) {
+    let command: Command = if is_async { .AsyncReturn } else { .Return }
+    g.perform(command, v8.ast.kNoNode, v8.ast.kNoSourcePosition)
+}
+fn BytecodeGenerator.visit_yield(mut g: BytecodeGenerator, n: v8.ast.NodeId, expression: v8.ast.NodeId, on_abrupt_resume: v8.ast.OnAbruptResume) {
+    let position = g.ast.pos(n)
+    g.b.set_expression_position(position)
+    g.visit_for_accumulator(expression)
+    if g.b.is_dead() { return }
+    let is_async = g.kind.is_async_generator_function()
+    // If this is not the first yield
+    if g.suspend_count > 0 {
+        let mark = g.register_mark()
+        let args = g.b.new_register_list(2)
+        if is_async {
+            // AsyncGenerator yields (with the exception of the initial yield) delegate work to the AsyncGeneratorYieldWithAwait stub, which Awaits the operand and on success, wraps the value in an IterResult.
+            g.b.move_register(g.generator_object(), args.at(0))
+            g.b.store(args.at(1))
+            g.b.call_runtime(RT_INLINE_ASYNC_GENERATOR_YIELD_WITH_AWAIT, args)
+        } else {
+            // Generator yields (with the exception of the initial yield) wrap the value into IteratorResult.
+            g.b.store(args.at(0))
+            g.b.move_register(g.generator_object(), args.at(1))
+            g.b.call_runtime(RT_INLINE_GENERATOR_YIELD_RESULT, args)
+        }
+        g.b.release_registers(mark)
+    }
+    g.build_suspend_point(position)
+    // At this point, the generator has been resumed, with the received value in the accumulator.
+    if on_abrupt_resume == .NoControl { return }
+    let input = g.b.new_register()
+    g.b.store(input)
+    g.b.call_runtime1(RT_INLINE_GENERATOR_GET_RESUME_MODE, g.generator_object())
+    // Now dispatch on resume mode.
+    let table = g.b.allocate_jump_table(if is_async { 4 } else { 3 }, RESUME_NEXT)
+    g.b.switch_on_smi(table)
+    if is_async {
+        // Resume with rethrow (switch fallthrough).
+        g.b.set_expression_position(position)
+        g.b.load(input)
+        g.b.out0(BC_RE_THROW)
+        // Add label for kThrow (next block).
+        g.b.bind_case(table, RESUME_THROW)
+    }
+    // Resume with throw (switch fallthrough in sync case).
+    g.b.set_expression_position(position)
+    g.b.load(input)
+    g.b.out0(BC_THROW)
+    // Resume with return.
+    g.b.bind_case(table, RESUME_RETURN)
+    g.b.load(input)
+    g.perform_generator_return(is_async)
+    // Resume with next.
+    g.b.bind_case(table, RESUME_NEXT)
+    g.b.bind_case(table, RESUME_NEXT_TRY_SKIP_ALLOC)
+    g.count_block_of(n, .Continuation)
+    g.b.load(input)
+}
+/// Desugaring of (yield* iterable)
+///
+/// do { const kNext = 0; const kReturn = 1; const kThrow = 2; let output; // uninitialized let iteratorRecord = GetIterator(iterable); let iterator = iteratorRecord.[[Iterator]]; let next = iteratorRecord.[[NextMethod]]; let input = undefined; let resumeMode = kNext; while (true) { // From the generator to the iterator: Forward input according to resumeMode and obtain output. … yield } if (resumeMode === kReturn) return output.value; output.value }
+fn BytecodeGenerator.visit_yield_star(mut g: BytecodeGenerator, n: v8.ast.NodeId, expression: v8.ast.NodeId) {
+    let position = g.ast.pos(n)
+    let output = g.b.new_register()
+    let resume_mode = g.b.new_register()
+    let is_async = g.kind.is_async_generator_function()
+    let mark = g.register_mark()
+    let iterator_and_input = g.b.new_register_list(2)
+    g.visit_for_accumulator(expression)
+    if g.b.is_dead() { return g.b.release_registers(mark) }
+    let next = g.b.new_register()
+    let iterator = g.build_get_iterator_record_in(next, iterator_and_input.at(0), is_async)
+    let input = iterator_and_input.at(1)
+    g.b.out0(BC_LDA_UNDEFINED)
+    g.b.store(input)
+    g.b.load_smi(RESUME_NEXT)
+    g.b.store(resume_mode)
+    // This loop builder does not construct counters as the loop is not visible to the user, and we therefore neither want to pay the price of the dynamic counter nor report such a loop in block coverage.
+    let l = g.new_loop(v8.ast.kNoNode)
+    g.enter_loop(l)
+    let after_switch = g.b.new_label()
+    let table = g.b.allocate_jump_table(2, RESUME_RETURN)
+    g.b.load(resume_mode)
+    g.b.switch_on_smi(table)
+    // Fallthrough to default case.
+    let slot = g.b.feedback.add(SLOT_CALL)
+    g.b.call_property(iterator.next, iterator_and_input, slot)
+    g.b.jump(BC_JUMP, after_switch)
+    g.b.bind_case(table, RESUME_RETURN)
+    let no_return_method = g.b.new_label()
+    g.build_call_iterator_method(iterator.object, v8.ast.kReturnString, iterator_and_input, after_switch, no_return_method)
+    g.b.bind(no_return_method)
+    g.b.load(input)
+    if is_async { g.build_await(position) }
+    g.perform_generator_return(is_async)
+    g.b.bind_case(table, RESUME_THROW)
+    let no_throw_method = g.b.new_label()
+    g.build_call_iterator_method(iterator.object, v8.ast.kThrowString, iterator_and_input, after_switch, no_throw_method)
+    // If there is no "throw" method, perform IteratorClose, and finally throw a TypeError.
+    g.b.bind(no_throw_method)
+    g.build_iterator_close(iterator, position)
+    g.b.call_runtime0(RT_THROW_THROW_METHOD_MISSING)
+    g.b.bind(after_switch)
+    if is_async {
+        // Await the result of the method invocation.
+        g.build_await(position)
+    }
+    // Check that output is an object.
+    let check_if_done = g.b.new_label()
+    g.b.store(output)
+    g.b.jump(BC_JUMP_IF_JS_RECEIVER, check_if_done)
+    g.b.call_runtime1(RT_THROW_ITERATOR_RESULT_NOT_AN_OBJECT, output)
+    g.b.bind(check_if_done)
+    // Break once output.done is true.
+    let done_slot = g.b.feedback.add(SLOT_LOAD_PROPERTY)
+    g.b.load_named_property(output, v8.ast.kDoneString, done_slot)
+    g.b.jump_if_true(.ConvertToBoolean, l.break_label)
+    // Suspend the current generator.
+    if !is_async { g.b.load(output) } else {
+        let inner = g.register_mark()
+        // If generatorKind is async, perform AsyncGeneratorYield(output.value), which will await `output.value` before resolving the current AsyncGeneratorRequest's promise.
+        let value_slot = g.b.feedback.add(SLOT_LOAD_PROPERTY)
+        g.b.load_named_property(output, v8.ast.kValueString, value_slot)
+        let args = g.b.new_register_list(3)
+        g.b.move_register(g.generator_object(), args.at(0))
+        g.b.store(args.at(1))
+        g.b.out0(BC_LDA_FALSE)
+        g.b.store(args.at(2))
+        g.b.call_runtime(RT_INLINE_ASYNC_GENERATOR_RESOLVE, args)
+        g.b.release_registers(inner)
+    }
+    g.build_suspend_point(position)
+    g.b.store(input)
+    g.b.call_runtime1(RT_INLINE_GENERATOR_GET_RESUME_MODE, g.generator_object())
+    g.b.store(resume_mode)
+    g.b.bind(l.continue_label)
+    g.leave_loop()
+    g.end_breakable(l.break_label, v8.ast.kNoNode)
+    g.b.release_registers(mark)
+    // Decide if we trigger a return or if the yield* expression should just produce a value.
+    let completion_is_output_value = g.b.new_label()
+    let output_value = g.b.new_register()
+    let value_slot = g.b.feedback.add(SLOT_LOAD_PROPERTY)
+    g.b.load_named_property(output, v8.ast.kValueString, value_slot)
+    g.b.store(output_value)
+    g.b.load_smi(RESUME_RETURN)
+    g.b.out(BC_TEST_REFERENCE_EQUAL, [resume_mode.op()])
+    g.b.jump_if_false(.AlreadyBoolean, completion_is_output_value)
+    g.b.load(output_value)
+    g.perform_generator_return(is_async)
+    g.b.bind(completion_is_output_value)
+    g.count_block_of(n, .Continuation)
+    g.b.load(output_value)
+}
+/// BuildAwait
+fn BytecodeGenerator.build_await(mut g: BytecodeGenerator, position: i32) {
+    // Rather than HandlerTable::UNCAUGHT, async functions use HandlerTable::ASYNC_AWAIT to communicate that top-level exceptions are transformed into promise rejections. This is necessary to prevent emitting multiple debug events for the same uncaught exception.
+    let mark = g.register_mark()
+    // Await(operand) and suspend.
+    let args = g.b.new_register_list(2)
+    g.b.move_register(g.generator_object(), args.at(0))
+    g.b.store(args.at(1))
+    g.b.call_runtime(if g.kind.is_async_generator_function() { RT_INLINE_ASYNC_GENERATOR_AWAIT } else { RT_INLINE_ASYNC_FUNCTION_AWAIT }, args)
+    g.b.release_registers(mark)
+    g.build_suspend_point(position)
+    let input = g.b.new_register()
+    let resume_mode = g.b.new_register()
+    // Now dispatch on resume mode.
+    let resume_next = g.b.new_label()
+    g.b.store(input)
+    g.b.call_runtime1(RT_INLINE_GENERATOR_GET_RESUME_MODE, g.generator_object())
+    g.b.store(resume_mode)
+    g.b.load_smi(RESUME_NEXT)
+    g.b.out(BC_TEST_REFERENCE_EQUAL, [resume_mode.op()])
+    g.b.jump_if_true(.AlreadyBoolean, resume_next)
+    // Resume with "throw" completion (rethrow the received value).
+    g.b.load(input)
+    g.b.out0(BC_RE_THROW)
+    // Resume with next.
+    g.b.bind(resume_next)
+    g.b.load(input)
+}
+fn BytecodeGenerator.visit_await(mut g: BytecodeGenerator, n: v8.ast.NodeId, expression: v8.ast.NodeId) {
+    g.b.set_expression_position(g.ast.pos(n))
+    g.visit_for_accumulator(expression)
+    g.build_await(g.ast.pos(n))
+    g.count_block_of(n, .Continuation)
+}
