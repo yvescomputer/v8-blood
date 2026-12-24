@@ -1,4 +1,85 @@
-/// The builtins of the functions of the global object. Nothing of them is ported yet; V8 has them in builtins-global.cc, global.tq of src/builtins.
+/// The functions of the global object. parseInt, parseFloat and the constants go in with Number.
+/// Port of V8 src/builtins/builtins-global.cc, src/builtins/global.tq, the parts of src/strings/uri.cc that make strings and throw,
+/// and the beginning of Genesis::InstallABunchOfRandomThings of src/init/bootstrapper.cc
 namespace v8
 
-pub fn install_global_builtins(iso: Iso, native: Val, global: Val) needs { Rt } {}
+pub fn install_global_builtins(iso: Iso, native: Val, global: Val) needs { Rt } {
+    let e = entry_id()
+    let _ = install_function(iso, global, "decodeURI", Sys.entry(e, |i, a| js(i, try decode_uri(i, a.arg(i, 0), true))), 1, false)
+    let _ = install_function(iso, global, "decodeURIComponent", Sys.entry(e, |i, a| js(i, try decode_uri(i, a.arg(i, 0), false))), 1, false)
+    let _ = install_function(iso, global, "encodeURI", Sys.entry(e, |i, a| js(i, try encode_uri(i, a.arg(i, 0), true))), 1, false)
+    let _ = install_function(iso, global, "encodeURIComponent", Sys.entry(e, |i, a| js(i, try encode_uri(i, a.arg(i, 0), false))), 1, false)
+    let _ = install_function(iso, global, "escape", Sys.entry(e, |i, a| js(i, try global_escape(i, a.arg(i, 0)))), 1, false)
+    let _ = install_function(iso, global, "unescape", Sys.entry(e, |i, a| js(i, try global_unescape(i, a.arg(i, 0)))), 1, false)
+    ctx_set(iso, native, NC_GLOBAL_EVAL_FUN, install_function(iso, global, "eval", Sys.entry(e, |i, a| js(i, try global_eval(i, a))), 1, false))
+    ctx_set(iso, native, NC_GLOBAL_EVAL_RETURN_FIRST_ARG_FUN, create_builtin_function(iso, intern(iso, "eval"), Sys.entry(e, |i, a| a.arg(i, 0)), 1, false))
+    let _ = install_function(iso, global, "isFinite", Sys.entry(e, |i, a| js(i, try global_is_finite(i, a.arg(i, 0)))), 1, true)
+    let _ = install_function(iso, global, "isNaN", Sys.entry(e, |i, a| js(i, try global_is_nan(i, a.arg(i, 0)))), 1, true)
+}
+
+fn global_is_finite(iso: Iso, v: Val) -> Val needs { Rt } fails { JsThrow } {
+    let x = number_value(to_number(iso, v)?)
+    iso.boolean(x - x == 0.0)
+}
+fn global_is_nan(iso: Iso, v: Val) -> Val needs { Rt } fails { JsThrow } {
+    let x = number_value(to_number(iso, v)?)
+    iso.boolean(x != x)
+}
+
+fn uri_string(iso: Iso, move s: v8.strings.UriString) -> Val needs { Rt } {
+    match s {
+        .OneByte(bytes) => new_string_latin1(iso, bytes),
+        .TwoByte(units) => new_string_utf16(iso, units),
+    }
+}
+/// Uri::Decode
+fn decode_uri(iso: Iso, v: Val, is_uri: bool) -> Val needs { Rt } fails { JsThrow } {
+    let s = flatten(iso, to_string(iso, v)?)
+    let r = flat_chars(s).with(|bytes| v8.strings.uri_decode(bytes, is_uri), |units| v8.strings.uri_decode(units, is_uri))
+    keep_alive(s)
+    let .Some(decoded) = r else { return throw_uri_error(iso)? }
+    uri_string(iso, decoded)
+}
+fn throw_uri_error(iso: Iso) -> Val needs { Rt } fails { JsThrow } {
+    throw(iso, new_error(iso, NC_URI_ERROR_FUNCTION, .URIMalformed, []))?
+    iso.undefined()
+}
+/// Uri::Encode
+fn encode_uri(iso: Iso, v: Val, is_uri: bool) -> Val needs { Rt } fails { JsThrow } {
+    let s = flatten(iso, to_string(iso, v)?)
+    let r = flat_chars(s).with(|bytes| v8.strings.uri_encode(bytes, is_uri, STRING_MAX_LENGTH), |units| v8.strings.uri_encode(units, is_uri, STRING_MAX_LENGTH))
+    keep_alive(s)
+    match r {
+        .Ok(bytes) => new_string_latin1(iso, bytes),
+        .Err(.MalformedUri) => throw_uri_error(iso)?,
+        .Err(.TooLong) => throw_string_too_long(iso)?,
+    }
+}
+/// Uri::Escape
+fn global_escape(iso: Iso, v: Val) -> Val needs { Rt } fails { JsThrow } {
+    let s = flatten(iso, to_string(iso, v)?)
+    let n = flat_chars(s).with(|bytes| v8.strings.uri_escaped_length(bytes), |units| v8.strings.uri_escaped_length(units))
+    if n > STRING_MAX_LENGTH { return throw_string_too_long(iso)? }
+    if n == str_len(s) { return s }
+    let r = flat_chars(s).with(|bytes| v8.strings.uri_escape(bytes), |units| v8.strings.uri_escape(units))
+    keep_alive(s)
+    new_string_latin1(iso, r)
+}
+/// Uri::Unescape
+fn global_unescape(iso: Iso, v: Val) -> Val needs { Rt } fails { JsThrow } {
+    let s = flatten(iso, to_string(iso, v)?)
+    let r = flat_chars(s).with(|bytes| v8.strings.uri_unescape(bytes), |units| v8.strings.uri_unescape(units))
+    keep_alive(s)
+    let .Some(unescaped) = r else { return s }
+    uri_string(iso, unescaped)
+}
+
+/// BUILTIN(GlobalEval): an indirect eval. The embedder's ModifyCodeGenerationFromStrings callback does not exist here.
+fn global_eval(iso: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    let x = a.arg(iso, 0)
+    if !is_string(x) { return x }
+    let native = function_native_context(a.target())
+    if ctx_get(native, NC_ALLOW_CODE_GEN_FROM_STRINGS) == iso.boolean(false) { return throw_code_generation_refused(iso, native)? }
+    let f = compile_validated_string(iso, native, x, false, -1)?
+    call(iso, f, ctx_get(native, NC_GLOBAL_PROXY), [])?
+}
