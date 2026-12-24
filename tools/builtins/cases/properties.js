@@ -75,3 +75,4 @@ let a = [1, , 3], f = () => { let [x, y, z] = a; return [x, y, z] }, r = [f(), f
 let f = (v) => { if (v) return 1; return v ? 2 : 3 }, g = (v) => !v, r = []; for (let v of [0, 1, -0, NaN, "", "a", null, undefined, {}, 0n, 1n, true, false, 1.5, Symbol()]) r.push(f(v), g(v)); r
 "use strict"; let f = (o, k, v) => { o[k] = v }, a = Object.freeze([1, 2]), p = new Proxy({}, { set() { return false } }), r = []; for (let o of [[1, 2], [1, 2], a, a, p, p]) for (let k of [0, "x"]) try { f(o, k, 1); r.push(1) } catch (e) { r.push(e.message) }; r
 let f = (o, k, v) => { o[k] = v; o.x = v }, a = Object.freeze([1, 2]), p = new Proxy({}, { set() { return false } }), r = []; for (let o of [[1, 2], [1, 2], a, a, p, p]) for (let k of [0, "x"]) try { f(o, k, 1); r.push(1) } catch (e) { r.push(e.message) }; r
+let it = [1, 2].values(); [it.toString(), it[Symbol.iterator]() === it, it.next(), it.toArray(), it.next()]
