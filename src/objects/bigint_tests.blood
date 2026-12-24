@@ -1,0 +1,110 @@
+/// Tests of BigInt arithmetic on the heap, against what Node's V8 gives (bigint_cases_tests.blood).
+/// Limits from V8 test/mjsunit/harmony/bigint/{exp,shift,too-big-literal,as-int-n}.js
+namespace v8
+
+fn big(iso: Iso, text: str) -> Val needs { Rt } {
+    match string_to_bigint(iso, new_string(iso, text)) {
+        .Some(b) => b,
+        .None => fatal("not a BigInt"),
+    }
+}
+/// A BigInt in decimal, or the text of an error.
+fn big_text(iso: Iso, r: Result<Val, JsThrow>) -> str needs { Rt } {
+    if r is .Ok(v) {
+        check(is_bigint(v), "a BigInt")
+        return text_of(iso, no_throw(iso, try bigint_to_string(iso, v, 10)))
+    }
+    thrown(iso, r)
+}
+fn check_bigint_cases(iso: Iso, step: u64) needs { Rt } {
+    let i: u64 = 0
+    while i < BIGINT_BINARY_CASES.len() {
+        let (op, x, y, expected) = BIGINT_BINARY_CASES[i]
+        let got = big_text(iso, try bigint_binary_operation(iso, op, big(iso, x), big(iso, y)))
+        if got != expected { fatal<()>("operator $op of $x and $y: $got, not $expected") }
+        i += step
+    }
+    i = 0
+    while i < BIGINT_UNARY_CASES.len() {
+        let (x, minus, not, more, less, hex, base7, number) = BIGINT_UNARY_CASES[i]
+        let b = big(iso, x)
+        let got = [big_text(iso, .Ok(bigint_unary_minus(iso, b))), big_text(iso, try bigint_bitwise_not(iso, b)), big_text(iso, try bigint_increment(iso, b)), big_text(iso, try bigint_decrement(iso, b)),
+            text_of(iso, no_throw(iso, try bigint_to_string(iso, b, 16))), text_of(iso, no_throw(iso, try bigint_to_string(iso, b, 7))), text_of(iso, bigint_to_number(iso, b))]
+        if got[0] != minus || got[1] != not || got[2] != more || got[3] != less || got[4] != hex || got[5] != base7 || got[6] != number { fatal<()>("$x gives ${got[0]} ${got[1]} ${got[2]} ${got[3]} ${got[4]} ${got[5]} ${got[6]}") }
+        i += step
+    }
+    i = 0
+    while i < BIGINT_WRAP_CASES.len() {
+        let (n, x, signed, unsigned) = BIGINT_WRAP_CASES[i]
+        let b = big(iso, x)
+        let (s, u) = (big_text(iso, try bigint_as_int_n(iso, n, b)), big_text(iso, try bigint_as_uint_n(iso, n, b)))
+        if s != signed || u != unsigned { fatal<()>("$n bits of $x: $s and $u, not $signed and $unsigned") }
+        i += step
+    }
+}
+
+test "bigint: operators give what V8 gives" { provide { std.Unsafe } { provide { Sys } {
+    assert with_realm(0) { iso => check_bigint_cases(iso, 1) }
+} } }
+test "bigint: operators under GC stress" { provide { std.Unsafe } { provide { Sys } {
+    assert with_realm(1) { iso => check_bigint_cases(iso, 13) }
+} } }
+test "bigint: limits and errors" { provide { std.Unsafe } { provide { Sys } {
+    assert with_realm(0) { iso =>
+        let one = big(iso, "1")
+        let too_big = "RangeError: Maximum BigInt size exceeded"
+        // kMaxBits is 2^30 - 64: that many bits fit, one more does not.
+        let most = big(iso, "1073741759")
+        let largest = no_throw(iso, try bigint_shift_left(iso, one, most))
+        assert bigint_len(largest) == v8.numbers.BIGINT_MAX_LENGTH
+        assert big_text(iso, try bigint_shift_left(iso, one, big(iso, "1073741760"))) == too_big
+        assert big_text(iso, try bigint_shift_left(iso, one, big(iso, "18446744073709551616"))) == too_big
+        assert big_text(iso, try bigint_shift_left(iso, largest, one)) == too_big
+        assert big_text(iso, try bigint_multiply(iso, largest, one)) == too_big
+        assert big_text(iso, try bigint_exponentiate(iso, big(iso, "3"), big(iso, "1073741760"))) == too_big
+        assert big_text(iso, try bigint_exponentiate(iso, big(iso, "2"), big(iso, "18446744073709551616"))) == too_big
+        assert no_throw(iso, try bigint_shift_right(iso, largest, most)).is_bigint_one()
+        assert big_text(iso, try bigint_binary_operation(iso, OP_SHIFT_RIGHT_LOGICAL, one, one)) == "TypeError: BigInts have no unsigned right shift, use >> instead"
+        assert big_text(iso, try bigint_as_uint_n(iso, 1 << 30, big(iso, "-1"))) == too_big
+        assert big_text(iso, try bigint_from_number(iso, new_number(iso, 1.5))) == "RangeError: The number 1.5 cannot be converted to a BigInt because it is not an integer"
+        assert big_text(iso, try bigint_from_number(iso, new_number(iso, std.f64.INFINITY))) == "RangeError: The number Infinity cannot be converted to a BigInt because it is not an integer"
+        assert big_text(iso, try bigint_from_number(iso, new_number(iso, -1e21))) == "-1000000000000000000000"
+        assert big_text(iso, try bigint_from_number(iso, new_heap_number(iso, -0.0))) == "0"
+        assert big_text(iso, try to_bigint(iso, new_string(iso, "12x"))) == "SyntaxError: Cannot convert 12x to a BigInt"
+        // Under a limit of 0x1fffffe8 characters, a binary text of 2^30 bits does not fit.
+        assert thrown(iso, try bigint_to_string(iso, largest, 2)) == "RangeError: Invalid string length"
+        assert text_of(iso, bigint_no_side_effects_to_string(iso, largest)) == "<a very large BigInt>"
+    }
+} } }
+/// Leading zeros of a result are cut off, and what stays behind them is a filler the verifier can walk over.
+test "bigint: results are trimmed" { provide { std.Unsafe } { provide { Sys } {
+    assert with_realm(1) { iso =>
+        let a = big(iso, "340282366920938463463374607431768211456")
+        let d = no_throw(iso, try bigint_subtract(iso, a, big(iso, "340282366920938463463374607431768211455")))
+        assert bigint_len(d) == 1 && d.is_bigint_one()
+        let z = no_throw(iso, try bigint_subtract(iso, a, big(iso, "340282366920938463463374607431768211456")))
+        assert bigint_len(z) == 0 && !bigint_sign(z)
+        verify_heap(iso, false)
+    }
+} } }
+fn Val.is_bigint_one(b: Val) -> bool needs { std.Unsafe } { bigint_is_digit(b, 1) && !bigint_sign(b) }
+
+fn units_of(s: Val) -> Vec<u16> needs { Rt } { flat_chars(s).with(|b| Vec.new(), |u| u.to_vec()) }
+test "views: memory as slices" { provide { std.Unsafe } { provide { Sys } {
+    assert with_realm(0) { iso =>
+        let s = new_string(iso, "abcdef")
+        let c = flat_chars(s)
+        assert with_bytes(c.addr, c.len, |b| b == std.bytes.of_str("abcdef"))
+        assert c.sub(2, 3).with(|b| b[0] == 99 && b.len() == 3, |u| false)
+        let w = new_string_utf16(iso, [0x3042, 97, 0x3044])
+        assert units_of(w) == [0x3042, 97, 0x3044]
+        assert with_bytes(0, 0, |b| b.len()) == 0
+        // Two views at once, and one to write to.
+        with_units_mut(flat_chars(w).addr, 3) { mut u => with_bytes(c.addr, c.len, |b| { u[1] = b[5].to_u16() }) }
+        assert units_of(w) == [0x3042, 102, 0x3044]
+        with_bytes_mut(c.addr, 2) { mut b => b[0] = 122 }
+        assert text_of(iso, s) == "zbcdef"
+        let r = with_bytes(c.addr, c.len, |b| try std.text.from_utf8_slice(b))
+        assert r is .Ok(_)
+    }
+} } }

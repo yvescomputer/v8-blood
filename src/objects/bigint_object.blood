@@ -1,23 +1,37 @@
 /// BigInt values as the object operations need them: conversion and comparison.
-/// Port of the parts of V8 src/objects/bigint.cc used by objects.cc; the arithmetic of bigint.cc is not here.
+/// Port of the parts of V8 src/objects/bigint.cc used by objects.cc; the arithmetic is in bigint.blood.
 namespace v8
 
 /// BigInt::ToString
-pub fn bigint_to_string(iso: Iso, b: Val, radix: u64) -> Val needs { Rt } {
-    let digits = bigint_digits(b)
-    if digits.len() == 0 { return number_to_string(iso, SMI_ZERO) }
+pub fn bigint_to_string(iso: Iso, b: Val, radix: u64) -> Val needs { Rt } fails { JsThrow } {
+    if bigint_len(b) == 0 { return iso.root(R_SINGLE_CHARACTER_STRINGS + 48) }
+    let negative = bigint_sign(b)
+    if with_digits(b, |d| v8.bigint.to_string_result_length(d, radix, negative)) > STRING_MAX_LENGTH { return throw_string_too_long(iso)? }
+    bigint_text(iso, b, radix)
+}
+fn bigint_text(iso: Iso, b: Val, radix: u64) -> Val needs { Rt } {
+    let negative = bigint_sign(b)
     let out = std.bytes.Bytes.new()
     let p = v8.bigint.Processor.new()
-    let _ = p.to_string(mut out, digits, radix, bigint_sign(b))
+    let _ = with_digits(b, |d| p.to_string(mut out, d, radix, negative))
     new_string_latin1(iso, out.view_of())
+}
+/// BigInt::NoSideEffectsToString
+pub fn bigint_no_side_effects_to_string(iso: Iso, b: Val) -> Val needs { Rt } {
+    if bigint_len(b) == 0 { return iso.root(R_SINGLE_CHARACTER_STRINGS + 48) }
+    if bigint_len(b) > 100 { return new_string(iso, "<a very large BigInt>") }
+    bigint_text(iso, b, 10)
+}
+fn read_bigint<C: v8.strings.Unit + Copy>(s: [C]) -> Option<v8.numbers.BigIntValue> {
+    let p = v8.bigint.Processor.new()
+    v8.numbers.string_to_big_int(mut p, s)
 }
 /// StringToBigInt; `None` when the string is not a BigInt literal.
 fn parse_bigint(iso: Iso, s0: Val) -> Option<v8.numbers.BigIntValue> needs { Rt } {
     let s = flatten(iso, s0)
-    let p = v8.bigint.Processor.new()
-    let units = flat_chars(s).to_units()
+    let r = flat_chars(s).with(|a| read_bigint(a), |b| read_bigint(b))
     keep_alive(s)
-    v8.numbers.string_to_big_int(mut p, units.view_of())
+    r
 }
 pub fn string_to_bigint(iso: Iso, s: Val) -> Option<Val> needs { Rt } {
     match parse_bigint(iso, s) {
@@ -32,7 +46,9 @@ pub fn to_bigint(iso: Iso, v0: Val) -> Val needs { Rt } fails { JsThrow } {
     if is_boolean(iso, v) { return new_bigint(iso, if v == iso.root(R_TRUE_VALUE) { [1u64] } else { [0u64] }, false) }
     if is_string(v) {
         if string_to_bigint(iso, v) is .Some(b) { return b }
-        throw(iso, new_error(iso, NC_SYNTAX_ERROR_FUNCTION, .BigIntFromObject, [v]))?
+        // More than kMaxRenderedLength characters are cut off.
+        let shown = if str_len(v) > 1000 { string_concat(iso, substring(iso, v, 0, 1000), new_string_utf16(iso, [0x2026]))? } else { v }
+        throw(iso, new_error(iso, NC_SYNTAX_ERROR_FUNCTION, .BigIntFromObject, [shown]))?
     }
     type_error<Val>(iso, .BigIntFromObject, [v])?
 }
@@ -42,18 +58,24 @@ priv fn compare_digits(a: [u64], a_negative: bool, b: [u64], b_negative: bool) -
     if a_negative { r.reverse() } else { r }
 }
 /// BigInt::CompareToBigInt
-pub fn bigint_compare(a: Val, b: Val) -> Order needs { std.Unsafe } { compare_digits(bigint_digits(a).view_of(), bigint_sign(a), bigint_digits(b).view_of(), bigint_sign(b)) }
+pub fn bigint_compare(a: Val, b: Val) -> Order needs { Rt } {
+    let an = bigint_sign(a)
+    let bn = bigint_sign(b)
+    with_digits(a, |x| with_digits(b, |y| compare_digits(x, an, y, bn)))
+}
 /// BigInt::CompareToNumber
-pub fn bigint_compare_to_number(a: Val, y: f64) -> Order needs { std.Unsafe } {
-    match v8.bigint.compare_to_double(bigint_digits(a).view_of(), bigint_sign(a), y) {
-        .Some(x) => order_of(x),
+pub fn bigint_compare_to_number(a: Val, y: f64) -> Order needs { Rt } {
+    let negative = bigint_sign(a)
+    match with_digits(a, |x| v8.bigint.compare_to_double(x, negative, y)) {
+        .Some(r) => order_of(r),
         .None => .Undefined,
     }
 }
 /// BigInt::CompareToString; also BigInt::EqualToString.
 pub fn bigint_compare_to_string(iso: Iso, a: Val, s: Val) -> Order needs { Rt } {
+    let negative = bigint_sign(a)
     match parse_bigint(iso, s) {
-        .Some(v) => compare_digits(bigint_digits(a).view_of(), bigint_sign(a), v.digits.view_of(), v.negative),
+        .Some(v) => with_digits(a, |x| compare_digits(x, negative, v.digits, v.negative)),
         .None => .Undefined,
     }
 }

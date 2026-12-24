@@ -1,0 +1,352 @@
+/// Arithmetic of heap BigInts.
+/// Port of V8 src/objects/bigint.cc (MutableBigInt, the operators, AsIntN, AsUintN, FromNumber, ToNumber, FromWords64) and of the operators
+/// that V8 has only in src/builtins/builtins-bigint.tq (bitwise and, or, xor, and the shifts). The digit algorithms are in src/bigint.
+///
+/// The operators take BigInts; the caller throws `BigIntMixedTypes` for anything else.
+namespace v8
+
+/// BigInt::kMaxBits
+pub const BIGINT_MAX_BITS: u64 = v8.numbers.BIGINT_MAX_LENGTH * 64
+
+/// BigInt::digits: the digits as a slice, while `body` runs. See src/base/views.blood for what the body may do.
+pub fn with_digits<T>(b: Val, body: |[u64]| -> T from {}) -> T needs { Rt } {
+    let r = with_words(b.addr() + BIG_INT_SIZE, bigint_len(b), |d| body(d))
+    keep_alive(b)
+    r
+}
+/// The digits of a new BigInt and of its two operands.
+fn with_operands<T>(z: Val, x: Val, y: Val, body: |mut [u64], [u64], [u64]| -> T from {}) -> T needs { Rt } {
+    let r = with_digits(x, |dx| with_digits(y, |dy| with_words_mut(z.addr() + BIG_INT_SIZE, bigint_len(z), |mut dz| body(mut dz, dx, dy))))
+    keep_alive(z)
+    r
+}
+fn with_operand<T>(z: Val, x: Val, body: |mut [u64], [u64]| -> T from {}) -> T needs { Rt } {
+    let r = with_digits(x, |dx| with_words_mut(z.addr() + BIG_INT_SIZE, bigint_len(z), |mut dz| body(mut dz, dx)))
+    keep_alive(z)
+    r
+}
+
+@cold
+fn throw_bigint_too_big(iso: Iso) needs { Rt } fails { JsThrow } { throw_range_error(iso, .BigIntTooBig, [])? }
+
+/// MutableBigInt::New: `len` digits for the caller to fill in, and then to give to `finish_bigint`.
+fn new_mutable_bigint(iso: Iso, len: u64) -> Val needs { Rt } fails { JsThrow } {
+    if len > v8.numbers.BIGINT_MAX_LENGTH { throw_bigint_too_big(iso)? }
+    let b = allocate_raw(iso, BIG_INT_SIZE + len * 8)
+    store_init(b, 0, iso.root(R_BIGINT_MAP))
+    b.set_u64(BIG_INT_BITFIELD, len << 1)
+    b
+}
+/// MutableBigInt::MakeImmutable: drops leading zeros and sets the sign; there is no -0n.
+fn finish_bigint(iso: Iso, b: Val, negative: bool) -> Val needs { Rt } {
+    let old = bigint_len(b)
+    let n = old
+    while n > 0 && bigint_digit(b, n - 1) == 0 { n -= 1 }
+    if n != old { trim_tail(iso, b, BIG_INT_SIZE + old * 8, BIG_INT_SIZE + n * 8) }
+    b.set_u32(BIG_INT_BITFIELD, ((n << 1) | if negative && n != 0 { 1 } else { 0 }).to_u32())
+    b
+}
+/// Whether the absolute value is `d`.
+fn bigint_is_digit(b: Val, d: u64) -> bool needs { std.Unsafe } { bigint_len(b) == 1 && bigint_digit(b, 0) == d }
+/// BigInt::Zero
+pub fn bigint_zero(iso: Iso) -> Val needs { Rt } { new_bigint(iso, [], false) }
+fn bigint_compare_absolute(x: Val, y: Val) -> i32 needs { Rt } { with_digits(x, |a| with_digits(y, |b| v8.bigint.compare(a, b))) }
+
+/// BigInt::UnaryMinus
+pub fn bigint_unary_minus(iso: Iso, x: Val) -> Val needs { Rt } {
+    let n = bigint_len(x)
+    if n == 0 { return x }
+    let z = allocate_raw(iso, BIG_INT_SIZE + n * 8)
+    store_init(z, 0, iso.root(R_BIGINT_MAP))
+    z.set_u64(BIG_INT_BITFIELD, (n << 1) | if bigint_sign(x) { 0 } else { 1 })
+    copy_bytes(z.addr() + BIG_INT_SIZE, x.addr() + BIG_INT_SIZE, n * 8)
+    keep_alive(x)
+    z
+}
+/// MutableBigInt::AbsoluteAddOne
+fn absolute_add_one(iso: Iso, x: Val, negative: bool) -> Val needs { Rt } fails { JsThrow } {
+    let n = bigint_len(x)
+    let overflows = for i in 0..n { if bigint_digit(x, i) != ~0u64 { break false } } else { true }
+    let z = new_mutable_bigint(iso, if overflows { n + 1 } else { n })?
+    if n == 0 { z.set_u64(BIG_INT_SIZE, 1) } else { with_operand(z, x, |mut a, b| v8.bigint.add_one(mut a, b)) }
+    finish_bigint(iso, z, negative)
+}
+/// MutableBigInt::AbsoluteSubOne, for an `x` that is not 0.
+fn absolute_subtract_one(iso: Iso, x: Val, negative: bool) -> Val needs { Rt } fails { JsThrow } {
+    let z = new_mutable_bigint(iso, bigint_len(x))?
+    with_operand(z, x, |mut a, b| v8.bigint.subtract_one(mut a, b))
+    finish_bigint(iso, z, negative)
+}
+/// BigInt::BitwiseNot
+pub fn bigint_bitwise_not(iso: Iso, x: Val) -> Val needs { Rt } fails { JsThrow } {
+    // ~(-x) == ~(~(x-1)) == x-1, and ~x == -x-1 == -(x+1)
+    if bigint_sign(x) { absolute_subtract_one(iso, x, false)? } else { absolute_add_one(iso, x, true)? }
+}
+/// BigInt::Increment
+pub fn bigint_increment(iso: Iso, x: Val) -> Val needs { Rt } fails { JsThrow } { if bigint_sign(x) { absolute_subtract_one(iso, x, true)? } else { absolute_add_one(iso, x, false)? } }
+/// BigInt::Decrement
+pub fn bigint_decrement(iso: Iso, x: Val) -> Val needs { Rt } fails { JsThrow } {
+    if bigint_sign(x) { return absolute_add_one(iso, x, true)? }
+    if bigint_len(x) == 0 { return new_bigint(iso, [1], true) }
+    absolute_subtract_one(iso, x, false)?
+}
+
+/// BigInt::Add
+pub fn bigint_add(iso: Iso, x: Val, y: Val) -> Val needs { Rt } fails { JsThrow } {
+    if bigint_len(x) == 0 { return y }
+    if bigint_len(y) == 0 { return x }
+    let xs = bigint_sign(x)
+    let ys = bigint_sign(y)
+    let z = new_mutable_bigint(iso, v8.bigint.add_signed_result_length(bigint_len(x), bigint_len(y), xs == ys))?
+    let negative = with_operands(z, x, y, |mut c, a, b| v8.bigint.add_signed(mut c, a, xs, b, ys))
+    finish_bigint(iso, z, negative)
+}
+/// BigInt::Subtract
+pub fn bigint_subtract(iso: Iso, x: Val, y: Val) -> Val needs { Rt } fails { JsThrow } {
+    if bigint_len(y) == 0 { return x }
+    if bigint_len(x) == 0 { return bigint_unary_minus(iso, y) }
+    let xs = bigint_sign(x)
+    let ys = bigint_sign(y)
+    let z = new_mutable_bigint(iso, v8.bigint.subtract_signed_result_length(bigint_len(x), bigint_len(y), xs == ys))?
+    let negative = with_operands(z, x, y, |mut c, a, b| v8.bigint.subtract_signed(mut c, a, xs, b, ys))
+    finish_bigint(iso, z, negative)
+}
+/// BigInt::Multiply
+pub fn bigint_multiply(iso: Iso, x: Val, y: Val) -> Val needs { Rt } fails { JsThrow } {
+    if bigint_len(x) == 0 { return x }
+    if bigint_len(y) == 0 { return y }
+    let z = new_mutable_bigint(iso, v8.bigint.multiply_result_length(bigint_len(x), bigint_len(y)))?
+    let p = v8.bigint.Processor.new()
+    let _ = with_operands(z, x, y, |mut c, a, b| p.multiply(mut c, a, b))
+    finish_bigint(iso, z, bigint_sign(x) != bigint_sign(y))
+}
+/// BigInt::Divide
+pub fn bigint_divide(iso: Iso, x: Val, y: Val) -> Val needs { Rt } fails { JsThrow } {
+    if bigint_len(y) == 0 { throw_range_error(iso, .BigIntDivZero, [])? }
+    if bigint_compare_absolute(x, y) < 0 { return bigint_zero(iso) }
+    let negative = bigint_sign(x) != bigint_sign(y)
+    if bigint_is_digit(y, 1) { return if negative == bigint_sign(x) { x } else { bigint_unary_minus(iso, x) } }
+    let z = new_mutable_bigint(iso, v8.bigint.divide_result_length(bigint_len(x), bigint_len(y)))?
+    let p = v8.bigint.Processor.new()
+    let _ = with_operands(z, x, y, |mut c, a, b| p.divide(mut c, a, b))
+    finish_bigint(iso, z, negative)
+}
+/// BigInt::Remainder
+pub fn bigint_remainder(iso: Iso, x: Val, y: Val) -> Val needs { Rt } fails { JsThrow } {
+    if bigint_len(y) == 0 { throw_range_error(iso, .BigIntDivZero, [])? }
+    if bigint_compare_absolute(x, y) < 0 { return x }
+    if bigint_is_digit(y, 1) { return bigint_zero(iso) }
+    let z = new_mutable_bigint(iso, v8.bigint.modulo_result_length(bigint_len(y)))?
+    let p = v8.bigint.Processor.new()
+    let _ = with_operands(z, x, y, |mut c, a, b| p.modulo(mut c, a, b))
+    finish_bigint(iso, z, bigint_sign(x))
+}
+/// BigInt::Exponentiate
+pub fn bigint_exponentiate(iso: Iso, base: Val, exponent: Val) -> Val needs { Rt } fails { JsThrow } {
+    if bigint_sign(exponent) { throw_range_error(iso, .MustBePositive, [new_string(iso, "Exponent")])? }
+    if bigint_len(exponent) == 0 { return new_bigint(iso, [1], false) }
+    if bigint_len(base) == 0 { return base }
+    if bigint_is_digit(base, 1) {
+        // (-1) ** even_number == 1, (-1) ** odd_number == -1, 1 ** anything == 1.
+        return if bigint_sign(base) && bigint_digit(exponent, 0) & 1 == 0 { bigint_unary_minus(iso, base) } else { base }
+    }
+    // The absolute value of the base is at least 2, so a very large exponent gives a number that is too big.
+    if bigint_len(exponent) > 1 { throw_bigint_too_big(iso)? }
+    let n = bigint_digit(exponent, 0)
+    if n == 1 { return base }
+    if n >= BIGINT_MAX_BITS { throw_bigint_too_big(iso)? }
+    if bigint_is_digit(base, 2) {
+        let len = 1 + n / 64
+        let z = new_mutable_bigint(iso, len)?
+        for i in 0..len - 1 { z.set_u64(BIG_INT_SIZE + i * 8, 0) }
+        z.set_u64(BIG_INT_SIZE + (len - 1) * 8, 1u64 << (n % 64))
+        return finish_bigint(iso, z, bigint_sign(base) && n & 1 != 0)
+    }
+    let result: Option<Val> = if n & 1 != 0 { .Some(base) } else { .None }
+    let square = base
+    n >>= 1
+    while n != 0 {
+        square = bigint_multiply(iso, square, square)?
+        if n & 1 != 0 {
+            result = .Some(match result {
+                .Some(r) => bigint_multiply(iso, r, square)?,
+                .None => square,
+            })
+        }
+        n >>= 1
+    }
+    result ?? base
+}
+
+// ---- bitwise operators, on two's complement with infinitely many sign bits
+
+/// BigIntBitwiseAndImpl
+pub fn bigint_bitwise_and(iso: Iso, x: Val, y: Val) -> Val needs { Rt } fails { JsThrow } {
+    if bigint_len(x) == 0 { return x }
+    if bigint_len(y) == 0 { return y }
+    let longer = std.num.max(bigint_len(x), bigint_len(y))
+    match (bigint_sign(x), bigint_sign(y)) {
+        (false, false) => {
+            let z = new_mutable_bigint(iso, std.num.min(bigint_len(x), bigint_len(y)))?
+            with_operands(z, x, y, |mut c, a, b| v8.bigint.bitwise_and_pos_pos(mut c, a, b))
+            finish_bigint(iso, z, false)
+        }
+        (true, true) => {
+            let z = new_mutable_bigint(iso, longer + 1)?
+            with_operands(z, x, y, |mut c, a, b| v8.bigint.bitwise_and_neg_neg(mut c, a, b))
+            finish_bigint(iso, z, true)
+        }
+        (x_negative, _) => {
+            let (p, n) = if x_negative { (y, x) } else { (x, y) }
+            let z = new_mutable_bigint(iso, bigint_len(p))?
+            with_operands(z, p, n, |mut c, a, b| v8.bigint.bitwise_and_pos_neg(mut c, a, b))
+            finish_bigint(iso, z, false)
+        }
+    }
+}
+/// BigIntBitwiseOrImpl
+pub fn bigint_bitwise_or(iso: Iso, x: Val, y: Val) -> Val needs { Rt } fails { JsThrow } {
+    if bigint_len(x) == 0 { return y }
+    if bigint_len(y) == 0 { return x }
+    let z = new_mutable_bigint(iso, std.num.max(bigint_len(x), bigint_len(y)))?
+    match (bigint_sign(x), bigint_sign(y)) {
+        (false, false) => {
+            with_operands(z, x, y, |mut c, a, b| v8.bigint.bitwise_or_pos_pos(mut c, a, b))
+            finish_bigint(iso, z, false)
+        }
+        (true, true) => {
+            with_operands(z, x, y, |mut c, a, b| v8.bigint.bitwise_or_neg_neg(mut c, a, b))
+            finish_bigint(iso, z, true)
+        }
+        (x_negative, _) => {
+            let (p, n) = if x_negative { (y, x) } else { (x, y) }
+            with_operands(z, p, n, |mut c, a, b| v8.bigint.bitwise_or_pos_neg(mut c, a, b))
+            finish_bigint(iso, z, true)
+        }
+    }
+}
+/// BigIntBitwiseXorImpl
+pub fn bigint_bitwise_xor(iso: Iso, x: Val, y: Val) -> Val needs { Rt } fails { JsThrow } {
+    if bigint_len(x) == 0 { return y }
+    if bigint_len(y) == 0 { return x }
+    let longer = std.num.max(bigint_len(x), bigint_len(y))
+    match (bigint_sign(x), bigint_sign(y)) {
+        (false, false) => {
+            let z = new_mutable_bigint(iso, longer)?
+            with_operands(z, x, y, |mut c, a, b| v8.bigint.bitwise_xor_pos_pos(mut c, a, b))
+            finish_bigint(iso, z, false)
+        }
+        (true, true) => {
+            let z = new_mutable_bigint(iso, longer)?
+            with_operands(z, x, y, |mut c, a, b| v8.bigint.bitwise_xor_neg_neg(mut c, a, b))
+            finish_bigint(iso, z, false)
+        }
+        (x_negative, _) => {
+            let (p, n) = if x_negative { (y, x) } else { (x, y) }
+            let z = new_mutable_bigint(iso, longer + 1)?
+            with_operands(z, p, n, |mut c, a, b| v8.bigint.bitwise_xor_pos_neg(mut c, a, b))
+            finish_bigint(iso, z, true)
+        }
+    }
+}
+/// MutableBigIntLeftShiftByAbsolute: `x << |y|`
+fn left_shift_by_absolute(iso: Iso, x: Val, y: Val) -> Val needs { Rt } fails { JsThrow } {
+    let n = bigint_len(x)
+    if n == 0 || bigint_len(y) == 0 { return x }
+    if bigint_len(y) > 1 || bigint_digit(y, 0) > BIGINT_MAX_BITS { throw_bigint_too_big(iso)? }
+    let shift = bigint_digit(y, 0)
+    let bits = shift % 64
+    let grows = bits != 0 && bigint_digit(x, n - 1) >> (64 - bits) != 0
+    let z = new_mutable_bigint(iso, n + shift / 64 + if grows { 1 } else { 0 })?
+    with_operand(z, x, |mut c, a| v8.bigint.left_shift(mut c, a, shift))
+    finish_bigint(iso, z, bigint_sign(x))
+}
+/// MutableBigIntRightShiftByAbsolute: `x >> |y|`, rounded down
+fn right_shift_by_absolute(iso: Iso, x: Val, y: Val) -> Val needs { Rt } fails { JsThrow } {
+    if bigint_len(x) == 0 || bigint_len(y) == 0 { return x }
+    let negative = bigint_sign(x)
+    if bigint_len(y) == 1 && bigint_digit(y, 0) <= BIGINT_MAX_BITS {
+        let shift = bigint_digit(y, 0)
+        let plan = with_digits(x, |a| v8.bigint.right_shift_result_length(a, negative, shift))
+        if plan.length > 0 {
+            let z = new_mutable_bigint(iso, plan.length)?
+            with_operand(z, x, |mut c, a| v8.bigint.right_shift(mut c, a, shift, plan))
+            return finish_bigint(iso, z, negative)
+        }
+    }
+    // RightShiftByMaximum
+    if negative { new_bigint(iso, [1], true) } else { bigint_zero(iso) }
+}
+/// BigIntShiftLeftImpl
+pub fn bigint_shift_left(iso: Iso, x: Val, y: Val) -> Val needs { Rt } fails { JsThrow } { if bigint_sign(y) { right_shift_by_absolute(iso, x, y)? } else { left_shift_by_absolute(iso, x, y)? } }
+/// BigIntShiftRightImpl
+pub fn bigint_shift_right(iso: Iso, x: Val, y: Val) -> Val needs { Rt } fails { JsThrow } { if bigint_sign(y) { left_shift_by_absolute(iso, x, y)? } else { right_shift_by_absolute(iso, x, y)? } }
+
+/// `x op y` for the operators of JavaScript on two BigInts.
+pub fn bigint_binary_operation(iso: Iso, op: u64, x: Val, y: Val) -> Val needs { Rt } fails { JsThrow } {
+    match op {
+        OP_ADD => bigint_add(iso, x, y)?,
+        OP_SUBTRACT => bigint_subtract(iso, x, y)?,
+        OP_MULTIPLY => bigint_multiply(iso, x, y)?,
+        OP_DIVIDE => bigint_divide(iso, x, y)?,
+        OP_MODULUS => bigint_remainder(iso, x, y)?,
+        OP_EXPONENTIATE => bigint_exponentiate(iso, x, y)?,
+        OP_BITWISE_AND => bigint_bitwise_and(iso, x, y)?,
+        OP_BITWISE_OR => bigint_bitwise_or(iso, x, y)?,
+        OP_BITWISE_XOR => bigint_bitwise_xor(iso, x, y)?,
+        OP_SHIFT_LEFT => bigint_shift_left(iso, x, y)?,
+        OP_SHIFT_RIGHT => bigint_shift_right(iso, x, y)?,
+        OP_SHIFT_RIGHT_LOGICAL => type_error<Val>(iso, .BigIntShr, [])?,
+        _ => fatal("not a binary operator"),
+    }
+}
+
+// ---- conversions
+
+/// BigInt::FromNumber
+pub fn bigint_from_number(iso: Iso, number: Val) -> Val needs { Rt } fails { JsThrow } {
+    let x = number_value(number)
+    // Also infinities and NaN, which have no difference to themselves.
+    if x - x.trunc() != 0.0 { throw_range_error(iso, .BigIntFromNumber, [number])? }
+    new_bigint(iso, v8.bigint.from_double(x), x < 0.0)
+}
+/// BigInt::ToNumber
+pub fn bigint_to_number(iso: Iso, x: Val) -> Val needs { Rt } {
+    if bigint_len(x) == 0 { return SMI_ZERO }
+    if bigint_len(x) == 1 && bigint_digit(x, 0) < SMI_MAX.to_u64() {
+        let v = bigint_digit(x, 0).to_i32()
+        return smi(if bigint_sign(x) { -v } else { v })
+    }
+    new_heap_number(iso, with_digits(x, |a| v8.bigint.to_double(a, bigint_sign(x))))
+}
+/// BigInt::AsIntN
+pub fn bigint_as_int_n(iso: Iso, n: u64, x: Val) -> Val needs { Rt } fails { JsThrow } {
+    if bigint_len(x) == 0 || n > BIGINT_MAX_BITS { return x }
+    if n == 0 { return bigint_zero(iso) }
+    let xs = bigint_sign(x)
+    let .Some(len) = with_digits(x, |a| v8.bigint.as_int_n_result_length(a, xs, n)) else { return x }
+    let z = new_mutable_bigint(iso, len)?
+    let negative = with_operand(z, x, |mut c, a| v8.bigint.as_int_n(mut c, a, xs, n))
+    finish_bigint(iso, z, negative)
+}
+/// BigInt::AsUintN
+pub fn bigint_as_uint_n(iso: Iso, n: u64, x: Val) -> Val needs { Rt } fails { JsThrow } {
+    if bigint_len(x) == 0 { return x }
+    if n == 0 { return bigint_zero(iso) }
+    if bigint_sign(x) {
+        if n > BIGINT_MAX_BITS { throw_bigint_too_big(iso)? }
+        let z = new_mutable_bigint(iso, v8.bigint.as_uint_n_neg_result_length(n))?
+        with_operand(z, x, |mut c, a| v8.bigint.as_uint_n_neg(mut c, a, n))
+        return finish_bigint(iso, z, false)
+    }
+    if n >= BIGINT_MAX_BITS { return x }
+    let .Some(len) = with_digits(x, |a| v8.bigint.as_uint_n_pos_result_length(a, n)) else { return x }
+    let z = new_mutable_bigint(iso, len)?
+    with_operand(z, x, |mut c, a| v8.bigint.as_uint_n_pos(mut c, a, n))
+    finish_bigint(iso, z, false)
+}
+/// BigInt::FromWords64: from the least significant word on.
+pub fn bigint_from_words(iso: Iso, negative: bool, words: [u64]) -> Val needs { Rt } fails { JsThrow } {
+    if words.len() > v8.numbers.BIGINT_MAX_LENGTH { throw_bigint_too_big(iso)? }
+    new_bigint(iso, words, negative)
+}
