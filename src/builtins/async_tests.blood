@@ -1,0 +1,195 @@
+/// Tests of generators and async functions. In place of the interpreter, `run_body` runs their bodies: natively, one step per suspend.
+/// The expected logs are those of Node 26 for the JavaScript in the comments.
+namespace v8
+
+/// A function of `kind` with bytecode for its register count, and the number of the body that runs in place of it.
+fn resumable_function(iso: Iso, kind: u32, body: i32) -> Val needs { Rt } {
+    let e = entry_id()
+    iso.s(ISO_RESUME_GENERATOR_HOOK, Sys.runtime_entry(e, |i, move a| js(i, try run_body(i, a.arg(0), a.arg(1)))))
+    let code = new_bytecode_array(iso, [1], 2, 2, 0, 0, iso.empty_fixed_array(), iso.root(R_EMPTY_BYTE_ARRAY))
+    let shared = new_shared_function_info(iso, str(iso, "f"), code, 1, true, kind)
+    let f = new_js_function(iso, shared, native_context(iso))
+    put(iso, f, "body", smi(body))
+    f
+}
+/// ResumeGeneratorTrampoline: `state` is the continuation, `sent` the value and `mode` what to do with it.
+fn run_body(iso: Iso, g: Val, sent: Val) -> Val needs { Rt } fails { JsThrow } {
+    let f = g.f(JS_GENERATOR_OBJECT_FUNCTION)
+    let state = generator_continuation(g)
+    let mode = g.f(JS_GENERATOR_OBJECT_RESUME_MODE).smi()
+    generator_set_continuation(g, GENERATOR_EXECUTING)
+    match look(iso, f, "body").smi() {
+        1 => async_body(iso, g, state, mode, sent)?,
+        2 => async_generator_body(iso, g, state, mode, sent)?,
+        _ => generator_body(iso, g, state, mode, sent)?,
+    }
+}
+fn body_log(iso: Iso, g: Val, s: str) needs { Rt } { write_log(iso, look(iso, g.f(JS_GENERATOR_OBJECT_FUNCTION), "log"), s) }
+
+/// async function f(x) { log("start"); try { log("v:" + await x); await Promise.reject("no") } catch (e) { log("caught:" + e) } return "done" }
+/// State 0 is the start; the interpreter would do that part without resuming.
+fn async_body(iso: Iso, g: Val, state: i32, mode: i32, sent: Val) -> Val needs { Rt } fails { JsThrow } {
+    if state == 0 {
+        body_log(iso, g, "start")
+        generator_set_continuation(g, 1)
+        return async_function_await(iso, g, sent)?
+    }
+    if mode == RESUME_NEXT {
+        body_log(iso, g, "v:${text_of(iso, sent)}")
+        generator_set_continuation(g, 2)
+        return async_function_await(iso, g, rejected(iso, str(iso, "no")))?
+    }
+    body_log(iso, g, "caught:${text_of(iso, sent)}")
+    async_function_resolve(iso, g, str(iso, "done"))?
+}
+fn call_async(iso: Iso, f: Val, x: Val) -> Val needs { Rt } {
+    let g = no_throw(iso, try async_function_enter(iso, f, iso.undefined()))
+    generator_set_continuation(g, 0)
+    no_throw(iso, try resume_generator(iso, g, x))
+}
+test "async functions: await takes one job for promises and two more for thenables" { provide { std.Unsafe } { provide { Sys } {
+    assert with_realm(7) { iso =>
+        let log = new_log(iso)
+        let f = resumable_function(iso, FK_ASYNC, 1)
+        put(iso, f, "log", log)
+        let t = new_object(iso)
+        put(iso, t, "then", create_builtin_function(iso, str(iso, "then"), Sys.entry(entry_id(), |i, a| js(i, try call(i, a.arg(i, 0), i.undefined(), [smi(1)]))), 2, true))
+        // Once more with a hook, which makes the closures do it.
+        for hooked in [false, true] {
+            if hooked { set_promise_hook(iso, Sys.runtime_entry(entry_id(), |i, move a| i.undefined())) }
+            for (x, want) in [
+                (smi(1), "start v:1 1:0 caught:no 2:undefined f:done 3:undefined 4:undefined 5:undefined"),
+                (resolved(iso, smi(1)), "start v:1 1:0 caught:no 2:undefined f:done 3:undefined 4:undefined 5:undefined"),
+                (t, "start 1:0 v:1 2:undefined caught:no 3:undefined f:done 4:undefined 5:undefined"),
+            ] {
+                let _ = then(iso, call_async(iso, f, x), [log_as(iso, log, "f")])
+                let p = resolved(iso, smi(0))
+                for tag in ["1", "2", "3", "4", "5"] { p = then(iso, p, [log_as(iso, log, tag)]) }
+                assert drained(iso, log) == want
+            }
+        }
+    }
+} } }
+
+/// async function* g() { log("g0:" + (yield 1)); try { log("g1:" + (yield Promise.resolve(2))) } finally { log("fin") } return 3 }
+fn async_generator_body(iso: Iso, g: Val, state: i32, mode: i32, sent: Val) -> Val needs { Rt } fails { JsThrow } {
+    let u = iso.undefined()
+    if state == 0 {
+        generator_set_continuation(g, 1)
+        async_generator_yield_with_await(iso, g, smi(1))?
+        return u
+    }
+    if state == 1 && mode == RESUME_NEXT {
+        body_log(iso, g, "g0:${text_of(iso, sent)}")
+        generator_set_continuation(g, 2)
+        async_generator_yield_with_await(iso, g, resolved(iso, smi(2)))?
+        return u
+    }
+    if state == 2 {
+        if mode == RESUME_NEXT { body_log(iso, g, "g1:${text_of(iso, sent)}") }
+        body_log(iso, g, "fin")
+        if mode == RESUME_NEXT {
+            generator_set_continuation(g, 3)
+            async_generator_await(iso, g, smi(3))?
+            return u
+        }
+    }
+    // The end: the function returned, or something was thrown.
+    generator_set_continuation(g, GENERATOR_CLOSED)
+    if mode == RESUME_THROW || mode == RESUME_RETHROW { async_generator_reject(iso, g, sent)? } else { let _ = async_generator_resolve(iso, g, sent, true)? }
+    u
+}
+fn log_result(iso: Iso, a: Args) -> Val needs { Rt } {
+    let r = a.arg(iso, 0)
+    let s = if is_js_receiver(r) && look(iso, r, "done") != iso.undefined() { "${text_of(iso, look(iso, r, "value"))},${text_of(iso, look(iso, r, "done"))}" } else { "!${text_of(iso, r)}" }
+    write_log(iso, look(iso, a.target(), "log"), "${text_of(iso, look(iso, a.target(), "tag"))}:$s")
+    iso.undefined()
+}
+/// Calls a method of an async iterator, and logs the result.
+fn request(iso: Iso, log: Val, it: Val, method: str, args: [Val], tag: str) needs { Rt } {
+    let f = create_builtin_function(iso, str(iso, tag), Sys.entry(entry_id(), |i, a| log_result(i, a)), 1, true)
+    put(iso, f, "log", log)
+    put(iso, f, "tag", str(iso, tag))
+    let _ = then(iso, no_throw(iso, try invoke(iso, it, method, args)), [f, f])
+}
+fn new_test_generator(iso: Iso, f: Val) -> Val needs { Rt } {
+    let g = no_throw(iso, try new_generator(iso, f, iso.undefined()))
+    generator_set_continuation(g, 0)
+    g
+}
+test "async generators: requests wait for each other" { provide { std.Unsafe } { provide { Sys } {
+    assert with_realm(7) { iso =>
+        let log = new_log(iso)
+        let f = resumable_function(iso, FK_ASYNC_GENERATOR, 2)
+        put(iso, f, "log", log)
+        let it = new_test_generator(iso, f)
+        for (method, x, tag) in [("next", str(iso, "a"), "A"), ("next", str(iso, "b"), "B"), ("return", str(iso, "c"), "C"), ("next", str(iso, "d"), "D"), ("throw", str(iso, "e"), "E"), ("return", rejected(iso, str(iso, "f")), "F")] { request(iso, log, it, method, [x], tag) }
+        assert drained(iso, log) == "g0:b A:1,false B:2,false fin C:c,true D:undefined,true E:!e F:!f"
+        it = new_test_generator(iso, f)
+        request(iso, log, it, "throw", [str(iso, "x")], "X")
+        request(iso, log, it, "next", [], "Y")
+        it = new_test_generator(iso, f)
+        request(iso, log, it, "return", [smi(9)], "Z")
+        let bad = no_throw(iso, try call(iso, look(iso, it, "next"), smi(1), []))
+        let _ = no_throw(iso, try invoke(iso, bad, "catch", [log_as(iso, log, "bad")]))
+        assert drained(iso, log) == "X:!x Y:undefined,true bad:TypeError: Method [AsyncGenerator].prototype.next called on incompatible receiver 1 Z:9,true"
+        it = new_test_generator(iso, f)
+        for tag in ["a", "b", "c", "d"] { request(iso, log, it, "next", [str(iso, tag)], tag) }
+        assert drained(iso, log) == "g0:b a:1,false g1:c fin b:2,false c:3,true d:undefined,true"
+    }
+} } }
+
+/// function* g() { const x = yield 1; yield x; throw "end" }
+fn generator_body(iso: Iso, g: Val, state: i32, mode: i32, sent: Val) -> Val needs { Rt } fails { JsThrow } {
+    if mode == RESUME_THROW { throw(iso, sent)? }
+    if mode == RESUME_RETURN { return sent }
+    if state == 2 {
+        // What the generator does to itself while it runs
+        assert thrown(iso, try invoke(iso, g, "next", [])) == "TypeError: Generator is already running"
+        throw(iso, str(iso, "end"))?
+    }
+    generator_set_continuation(g, state + 1)
+    call_runtime(iso, RT_GENERATOR_YIELD_RESULT, [if state == 0 { smi(1) } else { sent }, g])?
+}
+fn result_text(iso: Iso, r: Val) -> str needs { Rt } { "${text_of(iso, look(iso, r, "value"))},${text_of(iso, look(iso, r, "done"))}" }
+test "generators: next, return and throw" { provide { std.Unsafe } { provide { Sys } {
+    assert with_realm(7) { iso =>
+        let f = resumable_function(iso, FK_GENERATOR, 3)
+        let u = iso.undefined()
+        let g = new_test_generator(iso, f)
+        assert result_text(iso, no_throw(iso, try invoke(iso, g, "next", []))) == "1,false" && result_text(iso, no_throw(iso, try invoke(iso, g, "next", [smi(5)]))) == "5,false"
+        assert thrown(iso, try invoke(iso, g, "next", [])) == "end"
+        assert result_text(iso, no_throw(iso, try invoke(iso, g, "next", [smi(6)]))) == "undefined,true"
+        assert result_text(iso, no_throw(iso, try invoke(iso, g, "return", [smi(6)]))) == "6,true" && thrown(iso, try invoke(iso, g, "throw", [smi(6)])) == "6"
+        g = new_test_generator(iso, f)
+        assert result_text(iso, no_throw(iso, try invoke(iso, g, "return", [smi(8)]))) == "8,true" && generator_continuation(g) == GENERATOR_CLOSED
+        assert thrown(iso, try call(iso, look(iso, g, "next"), smi(1), [])) == "TypeError: Method [Generator].prototype.next called on incompatible receiver 1"
+        assert fa_len(g.f(JS_GENERATOR_OBJECT_PARAMETERS_AND_REGISTERS)) == 3
+    }
+} } }
+test "async-from-sync iterators" { provide { std.Unsafe } { provide { Sys } {
+    assert with_realm(7) { iso =>
+        let log = new_log(iso)
+        let sync = iterable_of(iso, log, [smi(1), resolved(iso, smi(2)), rejected(iso, smi(3))])
+        let it = no_throw(iso, try new_async_from_sync_iterator(iso, sync))
+        request(iso, log, it, "next", [], "a")
+        request(iso, log, it, "next", [], "b")
+        assert drained(iso, log) == "a:1,false b:2,false"
+        request(iso, log, it, "next", [], "c")
+        assert drained(iso, log) == "closed c:!3"
+        // The iterator has no "throw": it is closed, and the caller hears of it.
+        request(iso, log, it, "throw", [smi(4)], "t")
+        assert drained(iso, log) == "closed t:!TypeError: The iterator does not provide a 'throw' method."
+        request(iso, log, it, "return", [smi(4)], "r")
+        assert drained(iso, log) == "closed r:undefined,false"
+        put(iso, sync, "return", iso.undefined())
+        request(iso, log, it, "return", [smi(4)], "r")
+        request(iso, log, it, "next", [], "n")
+        assert drained(iso, log) == "r:4,true n:undefined,true"
+        put(iso, sync, "next", log_and_give(iso, log, "next", smi(5), false))
+        it = no_throw(iso, try new_async_from_sync_iterator(iso, sync))
+        request(iso, log, it, "next", [smi(6)], "n")
+        assert drained(iso, log) == "next:6 n:!TypeError: Iterator result 5 is not an object"
+        assert thrown(iso, try new_async_from_sync_iterator(iso, smi(1))) == "TypeError: Result of the Symbol.iterator method is not an object"
+    }
+} } }

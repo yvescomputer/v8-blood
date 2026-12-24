@@ -1,0 +1,244 @@
+/// Tests of the array builtins by native calls. The expected values are those of Node 26.
+namespace v8
+
+/// A value as source text: arrays with their holes as _, strings in quotes. `kinds` says the elements kind before each array.
+fn show(iso: Iso, v: Val) -> str needs { Rt } {
+    if is_string(v) { return "'${string_text(iso, v)}'" }
+    if !is_js_array(v) { return text_of(iso, v) }
+    let r = "["
+    for i in 0..js_array_len(v) {
+        if i > 0 { r = "$r," }
+        if no_throw(iso, try has_at(iso, v, i)) { r = "$r${show(iso, no_throw(iso, try get_at(iso, v, i)))}" } else { r = "${r}_" }
+    }
+    "$r]"
+}
+/// Array.prototype[name].call(o, ...args), shown.
+fn run_array(iso: Iso, o: Val, name: str, args: [Val]) -> str needs { Rt } {
+    let f = look(iso, nc(iso, NC_INITIAL_ARRAY_PROTOTYPE), name)
+    let r = try call(iso, f, o, args)
+    if r is .Ok(v) { return show(iso, v) }
+    thrown(iso, r)
+}
+fn values(iso: Iso, items: [Val]) -> Val needs { Rt } { js_array_from(iso, items) }
+/// [1,,3], [1.5,,2.5] or ["a",,"c"], or without the hole
+fn sample(iso: Iso, kind: u64, holes: bool) -> Val needs { Rt } {
+    let a = if kind == 0 { array(iso, [1, 2, 3]) } else if kind == 1 {
+        let d = new_js_array(iso, PACKED_DOUBLE_ELEMENTS, 0, 0)
+        for x in [1.5f64, 7.5, 2.5] { no_throw(iso, try create_at(iso, d, js_array_len(d), new_number(iso, x))) }
+        d
+    } else { values(iso, [str(iso, "a"), str(iso, "b"), str(iso, "c")]) }
+    if kind == 3 { let _ = normalize_elements(iso, a) }
+    if holes { no_throw(iso, try delete_at(iso, a, 1)) }
+    a
+}
+
+/// What the method gives, and the object afterwards.
+fn change(iso: Iso, o: Val, name: str, args: [Val]) -> str needs { Rt } { "${run_array(iso, o, name, args)} ${show(iso, o)}" }
+
+test "builtins: array methods for every elements kind" { provide { std.Unsafe } { provide { Sys } {
+    assert with_realm(3) { iso =>
+        for (kind, a, b, c) in [(0u64, "1", "2", "3"), (1, "1.5", "7.5", "2.5"), (2, "'a'", "'b'", "'c'"), (3, "'a'", "'b'", "'c'")] {
+            let two = smi(2)
+            let x = str(iso, "x")
+            assert run_array(iso, sample(iso, kind, false), "slice", [smi(1)]) == "[$b,$c]"
+            assert run_array(iso, sample(iso, kind, true), "slice", [smi(-2), smi(9)]) == "[_,$c]"
+            assert run_array(iso, sample(iso, kind, true), "concat", [sample(iso, kind, true), two, sample(iso, 0, false)]) == "[$a,_,$c,$a,_,$c,2,1,2,3]"
+            assert run_array(iso, sample(iso, kind, true), "concat", []) == "[$a,_,$c]"
+            assert run_array(iso, sample(iso, kind, true), "reverse", []) == "[$c,_,$a]"
+            assert run_array(iso, sample(iso, kind, true), "toReversed", []) == "[$c,undefined,$a]"
+            assert run_array(iso, sample(iso, kind, false), "toReversed", []) == "[$c,$b,$a]"
+            assert run_array(iso, sample(iso, kind, false), "with", [smi(-1), x]) == "[$a,$b,'x']"
+            assert run_array(iso, sample(iso, kind, true), "with", [smi(0), x]) == "['x',undefined,$c]"
+            assert run_array(iso, sample(iso, kind, false), "toSpliced", [smi(1), smi(1), x, two]) == "[$a,'x',2,$c]"
+            assert run_array(iso, sample(iso, kind, true), "toSpliced", [smi(0), smi(1)]) == "[undefined,$c]"
+            assert run_array(iso, sample(iso, kind, true), "at", [smi(-1)]) == c
+            assert run_array(iso, sample(iso, kind, true), "copyWithin", [smi(0), smi(1)]) == "[_,$c,$c]"
+            assert run_array(iso, sample(iso, kind, true), "fill", [two, smi(1), smi(2)]) == "[$a,2,$c]"
+            assert run_array(iso, sample(iso, kind, true), "fill", [x]) == "['x','x','x']"
+            assert run_array(iso, sample(iso, kind, true), "flat", []) == "[$a,$c]"
+            assert run_array(iso, sample(iso, kind, true), "includes", [iso.undefined()]) == "true" && run_array(iso, sample(iso, kind, false), "includes", [iso.undefined()]) == "false"
+            assert run_array(iso, sample(iso, kind, true), "indexOf", [iso.undefined()]) == "-1"
+            for m in ["indexOf", "lastIndexOf"] { assert run_array(iso, sample(iso, kind, true), m, [no_throw(iso, try get_at(iso, sample(iso, kind, false), 2))]) == "2" }
+            // Methods that change the array and give something else.
+            assert change(iso, sample(iso, kind, true), "push", [x]) == "4 [$a,_,$c,'x']"
+            assert change(iso, sample(iso, kind, true), "pop", []) == "$c [$a,_]"
+            assert change(iso, sample(iso, kind, true), "shift", []) == "$a [_,$c]"
+            assert change(iso, sample(iso, kind, true), "unshift", [x, two]) == "5 ['x',2,$a,_,$c]"
+            assert change(iso, sample(iso, kind, true), "splice", [smi(1), smi(1)]) == "[_] [$a,$c]"
+            assert change(iso, sample(iso, kind, true), "splice", [smi(0), smi(1), x, x, x]) == "[$a] ['x','x','x',_,$c]"
+            assert change(iso, sample(iso, kind, true), "splice", [smi(-1), smi(1), new_number(iso, 0.25)]) == "[$c] [$a,_,0.25]"
+            assert change(iso, sample(iso, kind, true), "splice", [smi(0)]) == "[$a,_,$c] []"
+            assert change(iso, sample(iso, kind, true), "splice", []) == "[] [$a,_,$c]"
+        }
+    }
+} } }
+
+/// (a, b) => a[0] - b[0], which also counts its calls in the property "count" of the function.
+fn by_first(iso: Iso) -> Val needs { Rt } {
+    let f = create_builtin_function(iso, str(iso, "by_first"), Sys.entry(entry_id(), |i, a| js(i, try compare_first(i, a))), 2, true)
+    put(iso, f, "count", smi(0))
+    f
+}
+fn compare_first(i: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    put(i, a.target(), "count", smi(look(i, a.target(), "count").smi() + 1))
+    smi(get_at(i, a.arg(i, 0), 0)?.smi() - get_at(i, a.arg(i, 1), 0)?.smi())
+}
+/// Sorts `n` pairs [key(i), i], and says whether the result is in order, stable and complete.
+fn sorts_pairs(iso: Iso, n: u64, method: str, key_of: (u64) -> u64) -> bool needs { Rt } {
+    let a = new_js_array(iso, PACKED_ELEMENTS, 0, 0)
+    for i in 0..n { no_throw(iso, try create_at(iso, a, i, values(iso, [smi_u(key_of(i)), smi_u(i)]))) }
+    let r = no_throw(iso, try invoke(iso, a, method, [by_first(iso)]))
+    if js_array_len(r) != n || (method == "sort") != (r == a) { return false }
+    let sum: u64 = 0
+    for i in 0..n {
+        let x = fa_get(js_elements(r), i)
+        sum += fa_get(js_elements(x), 1).usmi()
+        if i == 0 { continue }
+        let before = fa_get(js_elements(r), i - 1)
+        let k0 = fa_get(js_elements(before), 0).usmi()
+        let k1 = fa_get(js_elements(x), 0).usmi()
+        if k0 > k1 || (k0 == k1 && fa_get(js_elements(before), 1).usmi() > fa_get(js_elements(x), 1).usmi()) { return false }
+    }
+    sum == n * (std.num.max(n, 1) - 1) / 2
+}
+test "builtins: sort is a stable merge sort" { provide { std.Unsafe } { provide { Sys } {
+    assert with_realm(0) { iso =>
+        for n in [0u64, 1, 2, 3, 16, 17, 63, 64, 65, 200, 1000, 3000] {
+            for method in ["sort", "toSorted"] {
+                // Random with repeats, ascending, descending, equal, runs of different lengths, and two runs that interleave in blocks.
+                assert sorts_pairs(iso, n, method, |i| i * 7919 % 101)
+                assert sorts_pairs(iso, n, method, |i| i * 48271 % 65537)
+                assert sorts_pairs(iso, n, method, |i| i)
+                assert sorts_pairs(iso, n, method, |i| 100000 - i)
+                assert sorts_pairs(iso, n, method, |i| 5)
+                assert sorts_pairs(iso, n, method, |i| i % 97 + i / 97 * (i / 97 % 3) * 40)
+                assert sorts_pairs(iso, n, method, |i| i % 500 / 40 * 40 + i % 500 + i / 500 * 20)
+            }
+        }
+    }
+} } }
+test "builtins: sort under garbage collection" { provide { std.Unsafe } { provide { Sys } { assert with_realm(3) { iso => assert sorts_pairs(iso, 70, "sort", |i| i * 7919 % 31) && sorts_pairs(iso, 30, "toSorted", |i| 40 - i) } } } }
+test "builtins: sort compares as V8 does" { provide { std.Unsafe } { provide { Sys } {
+    assert with_realm(3) { iso =>
+        // By text, undefined and holes last
+        assert run_array(iso, array(iso, [10, 9, 1, 0, -1, -10, 100, 2, 11, 1000000]), "sort", []) == "[-1,-10,0,1,10,100,1000000,11,2,9]"
+        assert run_array(iso, array(iso, [2147483647, 214748364, 3, 21, -2147483648, -3]), "sort", []) == "[-2147483648,-3,21,214748364,2147483647,3]"
+        let u = iso.undefined()
+        let mixed = values(iso, [u, smi(3), str(iso, "b"), u, str(iso, "a"), smi(2), iso.null()])
+        no_throw(iso, try delete_at(iso, mixed, 5))
+        assert run_array(iso, mixed, "toSorted", []) == "[3,'a','b',null,undefined,undefined,undefined]"
+        assert run_array(iso, mixed, "sort", []) == "[3,'a','b',null,undefined,undefined,_]"
+        for (kind, sorted) in [(0u64, "[1,3,_]"), (1, "[1.5,2.5,_]"), (2, "['a','c',_]"), (3, "['a','c',_]")] { assert run_array(iso, sample(iso, kind, true), "sort", []) == sorted }
+        assert run_array(iso, array(iso, [1]), "sort", [smi(1)]) == "TypeError: The comparison function must be either a function or undefined: 1"
+        assert run_array(iso, array(iso, [1]), "toSorted", [iso.null()]) == "TypeError: The comparison function must be either a function or undefined: null"
+        // The comparison function can throw, give nonsense, or change the array.
+        let e = entry_id()
+        let stop = create_builtin_function(iso, str(iso, "stop"), Sys.entry(e, |i, a| js(i, try fail_with(i, smi(7)))), 2, true)
+        assert change(iso, array(iso, [3, 1, 2]), "sort", [stop]) == "7 [3,1,2]"
+        let nonsense = create_builtin_function(iso, str(iso, "nonsense"), Sys.entry(e, |i, a| str(i, "x")), 2, true)
+        assert run_array(iso, array(iso, [3, 1, 2]), "sort", [nonsense]) == "[3,1,2]"
+        let a = array(iso, [3, 1, 2])
+        let shrinks = create_builtin_function(iso, str(iso, "shrinks"), Sys.entry(e, |i, x| js(i, try shrink_and_compare(i, x))), 2, true)
+        put(iso, shrinks, "array", a)
+        assert run_array(iso, a, "sort", [shrinks]) == "[1,2,3]"
+    }
+} } }
+fn shrink_and_compare(i: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } {
+    set_length_property(i, look(i, a.target(), "array"), 0)?
+    smi(a.arg(i, 0).smi() - a.arg(i, 1).smi())
+}
+
+test "builtins: array methods with callbacks" { provide { std.Unsafe } { provide { Sys } {
+    assert with_realm(3) { iso =>
+        let e = entry_id()
+        let big = create_builtin_function(iso, str(iso, "big"), Sys.entry(e, |i, a| i.boolean(a.arg(i, 0) != i.undefined() && a.arg(i, 0).smi() > 1)), 1, true)
+        let half = create_builtin_function(iso, str(iso, "half"), Sys.entry(e, |i, a| new_number(i, a.arg(i, 0).smi().to_f64() / 2.0)), 1, true)
+        let sub = create_builtin_function(iso, str(iso, "sub"), Sys.entry(e, |i, a| js(i, try to_string_minus(i, a))), 2, true)
+        let twice = create_builtin_function(iso, str(iso, "twice"), Sys.entry(e, |i, a| js_array_from(i, [a.arg(i, 0), a.arg(i, 0)])), 1, true)
+        // An array-like object behaves as an array, except for what map and filter make.
+        let like = new_object(iso)
+        put(iso, like, "length", smi(3))
+        put(iso, like, "0", smi(1))
+        put(iso, like, "2", smi(3))
+        for o in [sample(iso, 0, true), like] {
+            for (m, expected) in [("every", "false"), ("some", "true"), ("find", "3"), ("findIndex", "2"), ("findLast", "3"), ("findLastIndex", "2"), ("filter", "[3]"), ("map", "[false,_,true]")] { assert run_array(iso, o, m, [big]) == expected }
+            assert run_array(iso, o, "map", [half]) == "[0.5,_,1.5]" && run_array(iso, o, "flatMap", [twice]) == "[1,1,3,3]"
+            assert run_array(iso, o, "reduce", [sub]) == "'1-3'" && run_array(iso, o, "reduceRight", [sub]) == "'3-1'" && run_array(iso, o, "reduce", [sub, smi(9)]) == "'9-1-3'"
+        }
+        assert js_elements_kind(no_throw(iso, try invoke(iso, sample(iso, 0, true), "map", [half]))) == HOLEY_DOUBLE_ELEMENTS && js_elements_kind(no_throw(iso, try invoke(iso, sample(iso, 0, false), "map", [big]))) == PACKED_ELEMENTS
+        for m in ["reduce", "reduceRight"] { assert run_array(iso, array(iso, []), m, [sub]) == "TypeError: Reduce of empty array with no initial value" }
+        assert run_array(iso, iso.undefined(), "findLast", []) == "TypeError: Array.prototype.findLast called on null or undefined"
+        assert run_array(iso, iso.null(), "at", []) == "TypeError: Cannot convert undefined or null to object" && run_array(iso, iso.null(), "concat", []) == "TypeError: Array.prototype.concat called on null or undefined"
+        // Flattening
+        let nested = values(iso, [smi(1), values(iso, [smi(2), values(iso, [smi(3), values(iso, [])]), new_number(iso, 0.5)]), sample(iso, 1, true), sample(iso, 2, false)])
+        assert run_array(iso, nested, "flat", []) == "[1,2,[3,[]],0.5,1.5,2.5,'a','b','c']"
+        assert run_array(iso, nested, "flat", [smi(9)]) == "[1,2,3,0.5,1.5,2.5,'a','b','c']" && run_array(iso, nested, "flat", [smi(-1)]) == show(iso, nested)
+        put(iso, nested, "4", no_throw(iso, try new_proxy(iso, array(iso, [7, 8]), new_object(iso), false)))
+        assert run_array(iso, nested, "flat", [smi(9)]) == "[1,2,3,0.5,1.5,2.5,'a','b','c',7,8]"
+        put(iso, nested, "4", nested)
+        assert run_array(iso, nested, "flat", [new_number(iso, 1e300)]) == "RangeError: Maximum call stack size exceeded"
+    }
+} } }
+fn to_string_minus(i: Iso, a: Args) -> Val needs { Rt } fails { JsThrow } { string_concat(i, string_concat(i, to_string(i, a.arg(i, 0))?, str(i, "-"))?, to_string(i, a.arg(i, 1))?)? }
+
+test "builtins: join" { provide { std.Unsafe } { provide { Sys } {
+    assert with_realm(3) { iso =>
+        for (kind, text) in [(0u64, "1--3"), (1, "1.5--2.5"), (2, "a--c"), (3, "a--c")] { assert run_array(iso, sample(iso, kind, true), "join", [str(iso, "-")]) == "'$text'" }
+        let u = iso.undefined()
+        assert run_array(iso, values(iso, [u, iso.null(), str(iso, ""), str(iso, "x"), str(iso, "x"), str(iso, "x"), u, u, str(iso, "y"), u]), "join", []) == "',,,x,x,x,,,y,'"
+        assert run_array(iso, values(iso, [u, u, u]), "join", [str(iso, "ab")]) == "'abab'" && run_array(iso, values(iso, [str(iso, "z"), str(iso, "z")]), "join", [str(iso, "")]) == "'zz'"
+        assert run_array(iso, values(iso, [str(iso, "z"), new_string_utf16(iso, [0x3b1, 0x3b2])]), "join", [str(iso, "-")]) == "'z-αβ'"
+        // Nested, and in itself
+        let a = values(iso, [smi(1), array(iso, [2, 3]), iso.boolean(false), new_object(iso)])
+        assert run_array(iso, a, "toString", []) == "'1,2,3,false,[object Object]'"
+        put(iso, a, "3", a)
+        assert run_array(iso, a, "toString", []) == "'1,2,3,false,'" && run_array(iso, a, "toString", []) == "'1,2,3,false,'"
+        let empty = new_js_array(iso, PACKED_SMI_ELEMENTS, 0, 0)
+        put(iso, empty, "length", new_number(iso, 4294967295.0))
+        assert run_array(iso, empty, "join", [str(iso, "")]) == "''" && run_array(iso, empty, "join", []) == "RangeError: Invalid string length"
+        // toString of something without join
+        assert run_array(iso, new_object(iso), "toString", []) == "'[object Object]'"
+        assert run_array(iso, array(iso, [1]), "join", [new_symbol(iso)]) == "TypeError: Cannot convert a Symbol value to a string"
+    }
+} } }
+
+/// All that an iterator gives.
+fn drain(iso: Iso, it: Val) -> str needs { Rt } {
+    let l = new_value_list(iso)
+    while l.len < 20 {
+        let v = no_throw(iso, try iterator_step_value(iso, IteratorRecord { object: it, next: look(iso, it, "next") }))
+        if v == NO_VAL { break }
+        l.add(iso, v)
+    }
+    show(iso, l.to_js_array(iso))
+}
+fn from_text(iso: Iso, x: Val) -> str needs { Rt } { show(iso, no_throw(iso, try invoke(iso, nc(iso, NC_ARRAY_FUNCTION), "from", [x]))) }
+test "builtins: array iterators, Array.from and Array.of" { provide { std.Unsafe } { provide { Sys } {
+    assert with_realm(3) { iso =>
+        for (kind, a, c) in [(0u64, "1", "3"), (1, "1.5", "2.5"), (2, "'a'", "'c'"), (3, "'a'", "'c'")] {
+            assert drain(iso, no_throw(iso, try invoke(iso, sample(iso, kind, true), "values", []))) == "[$a,undefined,$c]"
+            assert drain(iso, no_throw(iso, try invoke(iso, sample(iso, kind, true), "keys", []))) == "[0,1,2]"
+            assert drain(iso, no_throw(iso, try invoke(iso, sample(iso, kind, true), "entries", []))) == "[[0,$a],[1,undefined],[2,$c]]"
+        }
+        let a = array(iso, [1])
+        let it = no_throw(iso, try invoke(iso, a, "values", []))
+        assert drain(iso, it) == "[1]"
+        put(iso, a, "1", smi(5))
+        // An iterator that is done stays done.
+        assert drain(iso, it) == "[]"
+        assert thrown(iso, try call(iso, look(iso, it, "next"), a, [])) == "TypeError: Method Array Iterator.prototype.next called on incompatible receiver [object Array]"
+        let f = nc(iso, NC_ARRAY_FUNCTION)
+        assert from_text(iso, sample(iso, 0, true)) == "[1,undefined,3]" && from_text(iso, no_throw(iso, try invoke(iso, sample(iso, 2, false), "values", []))) == "['a','b','c']"
+        let like = new_object(iso)
+        put(iso, like, "length", smi(2))
+        put(iso, like, "1", smi(1))
+        assert from_text(iso, like) == "[undefined,1]" && from_text(iso, smi(3)) == "[]"
+        assert show(iso, no_throw(iso, try invoke(iso, f, "of", [smi(1), str(iso, "x")]))) == "[1,'x']"
+        assert thrown(iso, try invoke(iso, f, "from", [])) == "TypeError: undefined is not iterable (cannot read property Symbol(Symbol.iterator))"
+        assert thrown(iso, try invoke(iso, f, "from", [iso.null()])) == "TypeError: object null is not iterable (cannot read property Symbol(Symbol.iterator))"
+        assert thrown(iso, try invoke(iso, f, "from", [a, smi(3)])) == "TypeError: number 3 is not a function"
+        assert show(iso, no_throw(iso, try construct(iso, f, [smi(2)], f))) == "[_,_]" && show(iso, no_throw(iso, try call(iso, f, iso.undefined(), [str(iso, "2")]))) == "['2']"
+        assert thrown(iso, try construct(iso, f, [smi(-1)], f)) == "RangeError: Invalid array length"
+        assert look(iso, f, "length") == smi(1) && no_throw(iso, try get_named(iso, f, iso.root(R_SPECIES_SYMBOL))) == f
+    }
+} } }
