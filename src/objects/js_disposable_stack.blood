@@ -1,0 +1,160 @@
+/// The stacks of resources behind DisposableStack, AsyncDisposableStack, `using` and `await using`.
+/// Port of V8 src/objects/js-disposable-stack.h, src/objects/js-disposable-stack-inl.h and src/objects/js-disposable-stack.cc
+///
+/// Every resource takes three elements of the array: the value, the method, and a Smi with DISPOSE_VALUE_IS_ARGUMENT and DISPOSE_ASYNC.
+namespace v8
+
+// The status: a Smi with these bits, and the length of the array above them
+const STACK_DISPOSED: u64 = 1
+const STACK_NEEDS_AWAIT: u64 = 2
+const STACK_HAS_AWAITED: u64 = 4
+const STACK_SUPPRESSED_ERROR_CREATED: u64 = 8
+const STACK_LENGTH_SHIFT: u64 = 4
+
+/// DisposeMethodCallType::kValueIsArgument
+pub const DISPOSE_VALUE_IS_ARGUMENT: u64 = 1
+/// DisposeMethodHint::kAsyncDispose
+pub const DISPOSE_ASYNC: u64 = 2
+
+fn stack_flag(s: Val, flag: u64) -> bool needs { std.Unsafe } { s.f(JS_DISPOSABLE_STACK_STATUS).usmi() & flag != 0 }
+fn set_stack_flag(s: Val, flag: u64, on: bool) needs { std.Unsafe } {
+    let x = s.f(JS_DISPOSABLE_STACK_STATUS).usmi()
+    store_init(s, JS_DISPOSABLE_STACK_STATUS, smi_u(if on { x | flag } else { x & ~flag }))
+}
+fn stack_length(s: Val) -> u64 needs { std.Unsafe } { s.f(JS_DISPOSABLE_STACK_STATUS).usmi() >> STACK_LENGTH_SHIFT }
+fn set_stack_length(s: Val, n: u64) needs { std.Unsafe } { store_init(s, JS_DISPOSABLE_STACK_STATUS, smi_u((n << STACK_LENGTH_SHIFT) | (s.f(JS_DISPOSABLE_STACK_STATUS).usmi() & 15))) }
+pub fn disposable_stack_is_disposed(s: Val) -> bool needs { std.Unsafe } { stack_flag(s, STACK_DISPOSED) }
+pub fn mark_stack_disposed(s: Val) needs { std.Unsafe } { set_stack_flag(s, STACK_DISPOSED, true) }
+
+/// InitializeJSDisposableStackBase
+pub fn init_disposable_stack(iso: Iso, s: Val) needs { Rt } {
+    store_init(s, JS_DISPOSABLE_STACK_STATUS, SMI_ZERO)
+    store_init(s, JS_DISPOSABLE_STACK_STACK, iso.empty_fixed_array())
+    store_init(s, JS_DISPOSABLE_STACK_ERROR, iso.root(R_UNINITIALIZED_VALUE))
+    store_init(s, JS_DISPOSABLE_STACK_ERROR_MESSAGE, iso.root(R_UNINITIALIZED_VALUE))
+}
+/// The `move` of both kinds of stacks: `to` is new and takes the resources over.
+pub fn move_disposable_stack(iso: Iso, from: Val, to: Val) needs { Rt } {
+    init_disposable_stack(iso, to)
+    store_field(iso, to, JS_DISPOSABLE_STACK_STACK, from.f(JS_DISPOSABLE_STACK_STACK))
+    set_stack_length(to, stack_length(from))
+    store_init(from, JS_DISPOSABLE_STACK_STACK, iso.empty_fixed_array())
+    set_stack_length(from, 0)
+    store_init(from, JS_DISPOSABLE_STACK_ERROR, iso.root(R_UNINITIALIZED_VALUE))
+    mark_stack_disposed(from)
+}
+/// JSDisposableStackBase::Add
+pub fn add_disposable(iso: Iso, s: Val, value: Val, method: Val, bits: u64) needs { Rt } {
+    let n = stack_length(s)
+    let a = fa_set_and_grow(iso, s.f(JS_DISPOSABLE_STACK_STACK), n, value)
+    a = fa_set_and_grow(iso, a, n + 1, method)
+    a = fa_set_and_grow(iso, a, n + 2, smi_u(bits))
+    set_stack_length(s, n + 3)
+    store_field(iso, s, JS_DISPOSABLE_STACK_STACK, a)
+}
+/// CheckValueAndGetDisposeMethod. An asynchronous one of null and undefined is undefined.
+pub fn dispose_method(iso: Iso, value: Val, is_async: bool) -> Val needs { Rt } fails { JsThrow } {
+    if is_async && is_null_or_undefined(iso, value) { return iso.undefined() }
+    if !is_js_receiver(value) { return type_error<Val>(iso, .ExpectAnObjectWithUsing, [])? }
+    if is_async {
+        let method = get_named(iso, value, iso.root(R_ASYNC_DISPOSE_SYMBOL))?
+        if !is_null_or_undefined(iso, method) { return if is_callable(method) { method } else { type_error<Val>(iso, .NotCallable, [iso.root(R_ASYNC_DISPOSE_SYMBOL)])? } }
+    }
+    let method = get_named(iso, value, iso.root(R_DISPOSE_SYMBOL))?
+    if !is_callable(method) { return type_error<Val>(iso, .NotCallable, [iso.root(R_DISPOSE_SYMBOL)])? }
+    if is_async { new_internal_closure(iso, CL_ASYNC_DISPOSE_FROM_SYNC_DISPOSE, new_closure_context(iso, [method])) } else { method }
+}
+/// Factory::NewSuppressedErrorAtDisposal
+pub fn new_suppressed_error_at_disposal(iso: Iso, error: Val, suppressed: Val) -> Val needs { Rt } fails { JsThrow } {
+    let e = new_error(iso, NC_SUPPRESSED_ERROR_FUNCTION, .SuppressedErrorDuringDisposal, [])
+    let _ = set_own_property(iso, e, key_of_name(iso, iso.root(R_ERROR_STRING)), error, DONT_ENUM)?
+    let _ = set_own_property(iso, e, key_of_name(iso, iso.root(R_SUPPRESSED_STRING)), suppressed, DONT_ENUM)?
+    e
+}
+/// HandleErrorInDisposal
+pub fn add_disposal_error(iso: Iso, s: Val, error: Val, message: Val) needs { Rt } fails { JsThrow } {
+    let e = s.f(JS_DISPOSABLE_STACK_ERROR)
+    if e != iso.root(R_UNINITIALIZED_VALUE) {
+        e = new_suppressed_error_at_disposal(iso, error, e)?
+        set_stack_flag(s, STACK_SUPPRESSED_ERROR_CREATED, true)
+    } else {
+        e = error
+    }
+    store_field(iso, s, JS_DISPOSABLE_STACK_ERROR, e)
+    store_field(iso, s, JS_DISPOSABLE_STACK_ERROR_MESSAGE, message)
+}
+/// CHECK_EXCEPTION_ON_DISPOSAL: what was thrown becomes the stack's error. Termination is thrown on.
+fn keep_disposal_error(iso: Iso, s: Val) needs { Rt } fails { JsThrow } {
+    let (e, message) = take_exception_with_message(iso)?
+    add_disposal_error(iso, s, e, message)?
+}
+/// ResolveAPromiseWithValueAndReturnIt
+fn promise_resolved_with(iso: Iso, v: Val) -> Val needs { Rt } fails { JsThrow } { promise_resolve(iso, nc(iso, NC_PROMISE_FUNCTION), v)? }
+
+/// JSDisposableStackBase::DisposeResources: true at the end, or a promise to wait for before calling this again.
+pub fn dispose_resources(iso: Iso, s: Val) -> Val needs { Rt } fails { JsThrow } {
+    let a = s.f(JS_DISPOSABLE_STACK_STACK)
+    let n = stack_length(s)
+    while n > 0 {
+        let (value, method, bits) = (fa_get(a, n - 3), fa_get(a, n - 2), fa_get(a, n - 1).usmi())
+        n = n - 3
+        if bits & DISPOSE_ASYNC == 0 && stack_flag(s, STACK_NEEDS_AWAIT) && !stack_flag(s, STACK_HAS_AWAITED) {
+            // V8 leaves the length alone here, so the resource is still on the stack.
+            set_stack_flag(s, STACK_NEEDS_AWAIT, false)
+            return promise_resolved_with(iso, iso.undefined())?
+        }
+        if method == iso.undefined() {
+            set_stack_length(s, n)
+            set_stack_flag(s, STACK_NEEDS_AWAIT, true)
+            continue
+        }
+        let r = if bits & DISPOSE_VALUE_IS_ARGUMENT == 0 { try call(iso, method, value, []) } else { try call(iso, method, iso.undefined(), [value]) }
+        match r {
+            .Ok(result) => {
+                if bits & DISPOSE_ASYNC != 0 {
+                    set_stack_length(s, n)
+                    set_stack_flag(s, STACK_HAS_AWAITED, true)
+                    match try promise_resolved_with(iso, result) {
+                        .Ok(p) => return p,
+                        .Err(_) => keep_disposal_error(iso, s)?,
+                    }
+                }
+            }
+            .Err(_) => keep_disposal_error(iso, s)?,
+        }
+    }
+    if stack_flag(s, STACK_NEEDS_AWAIT) && !stack_flag(s, STACK_HAS_AWAITED) {
+        set_stack_length(s, n)
+        set_stack_flag(s, STACK_HAS_AWAITED, true)
+        return promise_resolved_with(iso, iso.undefined())?
+    }
+    store_init(s, JS_DISPOSABLE_STACK_STACK, iso.empty_fixed_array())
+    set_stack_length(s, 0)
+    let (e, message) = (s.f(JS_DISPOSABLE_STACK_ERROR), s.f(JS_DISPOSABLE_STACK_ERROR_MESSAGE))
+    store_init(s, JS_DISPOSABLE_STACK_ERROR, iso.root(R_UNINITIALIZED_VALUE))
+    store_init(s, JS_DISPOSABLE_STACK_ERROR_MESSAGE, iso.root(R_UNINITIALIZED_VALUE))
+    if e == iso.root(R_UNINITIALIZED_VALUE) { return iso.boolean(true) }
+    if stack_flag(s, STACK_SUPPRESSED_ERROR_CREATED) { throw(iso, e)? }
+    rethrow<Val>(iso, e, message)?
+}
+/// JSAsyncDisposableStack::NextDisposeAsyncIteration
+pub fn next_dispose_async_iteration(iso: Iso, s: Val, outer: Val) needs { Rt } fails { JsThrow } {
+    loop {
+        match try dispose_resources(iso, s) {
+            .Err(_) => {
+                let e = take_exception(iso)?
+                return reject_promise(iso, outer, e)?
+            }
+            .Ok(p) => {
+                let r = if p == iso.boolean(true) { try resolve_promise(iso, outer, iso.undefined()) } else { try go_on_after(iso, s, outer, p) }
+                if !failed(r) { return }
+                keep_disposal_error(iso, s)?
+            }
+        }
+    }
+}
+fn go_on_after(iso: Iso, s: Val, outer: Val, p: Val) needs { Rt } fails { JsThrow } {
+    let c = new_closure_context(iso, [s, outer])
+    let on_fulfilled = new_internal_closure(iso, CL_ASYNC_DISPOSABLE_STACK_ON_FULFILLED, c)
+    perform_promise_then(iso, p, on_fulfilled, new_internal_closure(iso, CL_ASYNC_DISPOSABLE_STACK_ON_REJECTED, c), iso.undefined())?
+}
