@@ -1,0 +1,808 @@
+/// The interpreter: one loop that runs bytecode, with V8's handler for every bytecode as an arm of a match.
+/// Port of V8 src/interpreter/interpreter-generator.cc and src/interpreter/interpreter-assembler.cc
+///
+/// How it works:
+/// - `interpret` runs the frame at ISO_FRAME until the frame that it started with returns. Calls from one function with bytecode to
+///   another only push a frame (interpreter_calls.blood); no native stack is used.
+/// - `fp`, the bytecode array, `pc` (the address of the current bytecode, behind a prefix) and the accumulator are locals. Before
+///   anything that can call, throw or look at the stack, `save` puts the offset of the bytecode in the frame, as V8 does.
+/// - After a call that pushed a frame, and after a throw, the locals come from the frame at ISO_FRAME again.
+/// - Bytecodes with a Wide or ExtraWide prefix run in an instance of the same function that does one bytecode and returns.
+/// - An arm leaves the inner loop only for a throw. The outer loop finds the handler and goes on there.
+/// - R_CURRENT_CONTEXT is always the context of the running frame.
+/// Bytecodes that are rare or do all of their work in a function are in interpreter_handlers.blood.
+namespace v8
+
+/// OperandScale, as the size of scalable operands in bytes. Everything that depends on it is decided at compile time.
+trait OperandWidth { fn size() -> u64 }
+struct SingleWidth {}
+struct DoubleWidth {}
+struct QuadrupleWidth {}
+impl OperandWidth for SingleWidth {
+    @inline(always)
+    fn size() -> u64 { 1 }
+}
+impl OperandWidth for DoubleWidth {
+    @inline(always)
+    fn size() -> u64 { 2 }
+}
+impl OperandWidth for QuadrupleWidth {
+    @inline(always)
+    fn size() -> u64 { 4 }
+}
+/// An unsigned operand
+@inline(always)
+fn uop<W: OperandWidth>(at: u64) -> u64 needs { std.Unsafe } { if W.size() == 1 { ld8(at).to_u64() } else if W.size() == 2 { ld16(at).to_u64() } else { ld32(at).to_u64() } }
+/// A signed operand
+@inline(always)
+fn sop<W: OperandWidth>(at: u64) -> i64 needs { std.Unsafe } { if W.size() == 1 { ld8(at).to_i8().to_i64() } else if W.size() == 2 { ld16(at).to_i16().to_i64() } else { ld32(at).to_i32().to_i64() } }
+/// The address of the register that an operand names
+@inline(always)
+@overflow(wrap)
+fn reg_at<W: OperandWidth>(fp: u64, at: u64) -> u64 needs { std.Unsafe } { fp + sop<W>(at).to_u64() * 8 }
+@inline(always)
+fn reg<W: OperandWidth>(fp: u64, at: u64) -> Val needs { std.Unsafe } { Val { bits: ld(reg_at<W>(fp, at)) } }
+@inline(always)
+fn set_reg<W: OperandWidth>(fp: u64, at: u64, v: Val) needs { std.Unsafe } { st(reg_at<W>(fp, at), v.bits) }
+
+/// Where the first bytecode of the array `ba` is
+@inline(always)
+@overflow(wrap)
+fn first_bytecode(ba: u64) -> u64 { ba - 1 + BYTECODE_ARRAY_SIZE }
+/// SaveBytecodeOffset: the offset of the bytecode, or of its prefix if it has one.
+@inline(always)
+@overflow(wrap)
+fn save<W: OperandWidth>(fp: u64, ba: u64, pc: u64) needs { std.Unsafe } { st(fp - FRAME_BYTECODE_OFFSET, (pc - (if W.size() == 1 { 0 } else { 1 }) - first_bytecode(ba)) << 32) }
+@inline(always)
+@overflow(wrap)
+fn frame_bytecode_array(fp: u64) -> u64 needs { std.Unsafe } { ld(fp - FRAME_BYTECODE_ARRAY) }
+@inline(always)
+@overflow(wrap)
+fn frame_pc(fp: u64, ba: u64) -> u64 needs { std.Unsafe } { first_bytecode(ba) + (ld(fp - FRAME_BYTECODE_OFFSET) >> 32) }
+/// LoadConstantPoolEntry
+@inline(always)
+@overflow(wrap)
+fn constant(ba: u64, i: u64) -> Val needs { std.Unsafe } { fa_get(Val { bits: ba }.f(BYTECODE_ARRAY_CONSTANT_POOL), i) }
+/// LoadFeedbackVector: undefined if the function has none yet.
+@inline(always)
+@overflow(wrap)
+fn frame_vector(fp: u64) -> Val needs { std.Unsafe } { Val { bits: ld(fp - FRAME_FEEDBACK_VECTOR) } }
+@inline(always)
+@overflow(wrap)
+fn frame_function(fp: u64) -> Val needs { std.Unsafe } { Val { bits: ld(fp - FRAME_FUNCTION) } }
+@inline(always)
+@overflow(wrap)
+fn set_frame_context(iso: Iso, fp: u64, c: Val) needs { std.Unsafe } {
+    st(fp - FRAME_CONTEXT, c.bits)
+    iso.set_root(R_CURRENT_CONTEXT, c)
+}
+/// GetContextAtDepth
+@inline(always)
+@overflow(wrap)
+fn context_at_depth(c0: Val, depth0: u64) -> Val needs { std.Unsafe } {
+    let c = c0
+    let depth = depth0
+    while depth != 0 {
+        c = ctx_previous(c)
+        depth -= 1
+    }
+    c
+}
+/// UpdateInterruptBudget: whether the budget is used up.
+@inline(always)
+@overflow(wrap)
+fn budget_is_gone(fp: u64, weight: u64) -> bool needs { std.Unsafe } {
+    let cell = frame_function(fp).f(JS_FUNCTION_FEEDBACK_CELL)
+    let left = cell.u32_at(FEEDBACK_CELL_INTERRUPT_BUDGET) - weight.to_u32()
+    cell.set_u32(FEEDBACK_CELL_INTERRUPT_BUDGET, left)
+    left.to_i32() < 0
+}
+
+/// The call hook of `call` and `construct` (src/execution/call.blood): runs a function that has bytecode.
+fn interpreter_entry(iso: Iso, args: u64, argc: u64) -> Val needs { Rt } {
+    let f = Val { bits: iso.g(ISO_CALL_TARGET) }
+    let new_target = Val { bits: iso.g(ISO_NEW_TARGET) }
+    match try function_bytecode(iso, f, function_shared(f)) {
+        .Err(_) => iso.root(R_EXCEPTION),
+        .Ok(bytecode) => {
+            if args - INTERPRETER_FRAME_BYTES - bytecode.u32_at(BYTECODE_ARRAY_FRAME_SIZE).to_u64() < iso.g(ISO_REGISTERS_LIMIT) { return js(iso, try stack_overflow_value(iso)) }
+            let flags = if new_target == iso.undefined() { 0 } else { FRAME_CONSTRUCT }
+            push_interpreted_frame(iso, args, iso.g(ISO_FRAME), flags.to_u64(), f, bytecode, argc, new_target)
+            interpret<SingleWidth>(iso, iso.undefined())
+        }
+    }
+}
+/// Interpreter::Initialize
+pub fn install_interpreter(iso: Iso) needs { Rt } {
+    let e = entry_id()
+    set_call_hook(iso, Sys.runtime_entry(e, |i, move a| interpreter_entry(i, a.at, a.n)))
+}
+
+@inline(never)
+@overflow(wrap)
+fn interpret<W: OperandWidth>(iso: Iso, acc0: Val) -> Val needs { Rt } {
+    let n = W.size()
+    let acc = acc0
+    // Whether a wide SuspendGenerator has done its work but not returned yet
+    let suspended = false
+    while true {
+        let fp = iso.g(ISO_FRAME)
+        let ba = frame_bytecode_array(fp)
+        let pc = frame_pc(fp, ba)
+        // The size of a call bytecode with its prefix, for Return to go on behind it.
+        let prefix: u64 = if n == 1 { 0 } else { 1 }
+        while true {
+            match ld8(pc) {
+                BC_LDAR => {
+                    acc = reg<W>(fp, pc + 1)
+                    pc += 1 + n
+                }
+                BC_LDA_ZERO => {
+                    acc = SMI_ZERO
+                    pc += 1
+                }
+                BC_LDA_SMI => {
+                    acc = Val { bits: sop<W>(pc + 1).to_u64() << 32 }
+                    pc += 1 + n
+                }
+                BC_LDA_UNDEFINED => {
+                    acc = iso.undefined()
+                    pc += 1
+                }
+                BC_LDA_NULL => {
+                    acc = iso.null()
+                    pc += 1
+                }
+                BC_LDA_THE_HOLE => {
+                    acc = iso.the_hole()
+                    pc += 1
+                }
+                BC_LDA_TDZ_HOLE => {
+                    acc = iso.root(R_TDZ_HOLE_VALUE)
+                    pc += 1
+                }
+                BC_LDA_TRUE => {
+                    acc = iso.root(R_TRUE_VALUE)
+                    pc += 1
+                }
+                BC_LDA_FALSE => {
+                    acc = iso.root(R_FALSE_VALUE)
+                    pc += 1
+                }
+                BC_LDA_CONSTANT => {
+                    acc = constant(ba, uop<W>(pc + 1))
+                    pc += 1 + n
+                }
+                BC_LDA_CONTEXT_SLOT_NO_CELL | BC_LDA_IMMUTABLE_CONTEXT_SLOT => {
+                    acc = ctx_get(context_at_depth(reg<W>(fp, pc + 1), uop<W>(pc + 1 + 2 * n)), uop<W>(pc + 1 + n))
+                    pc += 1 + 3 * n
+                }
+                BC_LDA_CONTEXT_SLOT => {
+                    let c = context_at_depth(reg<W>(fp, pc + 1), uop<W>(pc + 1 + 2 * n))
+                    acc = ctx_get(c, uop<W>(pc + 1 + n))
+                    if acc.is_heap() && acc.map() == iso.root(R_CONTEXT_CELL_MAP) { acc = context_load(iso, c, uop<W>(pc + 1 + n)) }
+                    pc += 1 + 3 * n
+                }
+                BC_LDA_CURRENT_CONTEXT_SLOT_NO_CELL | BC_LDA_IMMUTABLE_CURRENT_CONTEXT_SLOT => {
+                    acc = ctx_get(iso.root(R_CURRENT_CONTEXT), uop<W>(pc + 1))
+                    pc += 1 + n
+                }
+                BC_LDA_CURRENT_CONTEXT_SLOT => {
+                    let c = iso.root(R_CURRENT_CONTEXT)
+                    acc = ctx_get(c, uop<W>(pc + 1))
+                    if acc.is_heap() && acc.map() == iso.root(R_CONTEXT_CELL_MAP) { acc = context_load(iso, c, uop<W>(pc + 1)) }
+                    pc += 1 + n
+                }
+                BC_STA_CONTEXT_SLOT_NO_CELL => {
+                    ctx_set(iso, context_at_depth(reg<W>(fp, pc + 1), uop<W>(pc + 1 + 2 * n)), uop<W>(pc + 1 + n), acc)
+                    pc += 1 + 3 * n
+                }
+                BC_STA_CONTEXT_SLOT => {
+                    context_store(iso, context_at_depth(reg<W>(fp, pc + 1), uop<W>(pc + 1 + 2 * n)), uop<W>(pc + 1 + n), acc)
+                    pc += 1 + 3 * n
+                }
+                BC_STA_CURRENT_CONTEXT_SLOT_NO_CELL => {
+                    ctx_set(iso, iso.root(R_CURRENT_CONTEXT), uop<W>(pc + 1), acc)
+                    pc += 1 + n
+                }
+                BC_STA_CURRENT_CONTEXT_SLOT => {
+                    context_store(iso, iso.root(R_CURRENT_CONTEXT), uop<W>(pc + 1), acc)
+                    pc += 1 + n
+                }
+                BC_STAR => {
+                    set_reg<W>(fp, pc + 1, acc)
+                    pc += 1 + n
+                }
+                BC_MOV => {
+                    let v = reg<W>(fp, pc + 1)
+                    set_reg<W>(fp, pc + 1 + n, v)
+                    pc += 1 + 2 * n
+                }
+                BC_PUSH_CONTEXT => {
+                    set_reg<W>(fp, pc + 1, iso.root(R_CURRENT_CONTEXT))
+                    set_frame_context(iso, fp, acc)
+                    pc += 1 + n
+                }
+                BC_POP_CONTEXT => {
+                    set_frame_context(iso, fp, reg<W>(fp, pc + 1))
+                    pc += 1 + n
+                }
+                BC_TEST_REFERENCE_EQUAL => {
+                    acc = iso.boolean(reg<W>(fp, pc + 1) == acc)
+                    pc += 1 + n
+                }
+                BC_TEST_UNDETECTABLE => {
+                    acc = iso.boolean(acc.is_heap() && map_bits1(acc.map(), MAP_IS_UNDETECTABLE))
+                    pc += 1
+                }
+                BC_TEST_NULL => {
+                    acc = iso.boolean(acc == iso.null())
+                    pc += 1
+                }
+                BC_TEST_UNDEFINED => {
+                    acc = iso.boolean(acc == iso.undefined())
+                    pc += 1
+                }
+                BC_LDA_GLOBAL => {
+                    let v = cached_global(iso, fp, uop<W>(pc + 1 + n))
+                    if v == NO_VAL {
+                        save<W>(fp, ba, pc)
+                        v = load_global_ic(iso, frame_vector(fp), uop<W>(pc + 1 + n), constant(ba, uop<W>(pc + 1)), false) catch { JsThrow => { break } }
+                    }
+                    acc = v
+                    pc += 1 + 2 * n
+                }
+                BC_STA_GLOBAL => {
+                    save<W>(fp, ba, pc)
+                    store_global_ic(iso, frame_vector(fp), uop<W>(pc + 1 + n), constant(ba, uop<W>(pc + 1)), acc) catch { JsThrow => { break } }
+                    pc += 1 + 2 * n
+                }
+                BC_GET_NAMED_PROPERTY => {
+                    let o = reg<W>(fp, pc + 1)
+                    let v = cached_field(iso, frame_vector(fp), uop<W>(pc + 1 + 2 * n), o)
+                    if v == NO_VAL {
+                        save<W>(fp, ba, pc)
+                        v = load_ic(iso, frame_vector(fp), uop<W>(pc + 1 + 2 * n), o, constant(ba, uop<W>(pc + 1 + n))) catch { JsThrow => { break } }
+                    }
+                    acc = v
+                    pc += 1 + 3 * n
+                }
+                BC_GET_KEYED_PROPERTY => {
+                    let o = reg<W>(fp, pc + 1)
+                    let v = cached_element(iso, frame_vector(fp), uop<W>(pc + 1 + n), o, acc)
+                    if v == NO_VAL {
+                        save<W>(fp, ba, pc)
+                        v = keyed_load_ic(iso, frame_vector(fp), uop<W>(pc + 1 + n), o, acc) catch { JsThrow => { break } }
+                    }
+                    acc = v
+                    pc += 1 + 2 * n
+                }
+                BC_SET_NAMED_PROPERTY => {
+                    let o = reg<W>(fp, pc + 1)
+                    if !store_cached_field(iso, frame_vector(fp), uop<W>(pc + 1 + 2 * n), o, acc) {
+                        save<W>(fp, ba, pc)
+                        store_ic(iso, frame_vector(fp), uop<W>(pc + 1 + 2 * n), o, constant(ba, uop<W>(pc + 1 + n)), acc) catch { JsThrow => { break } }
+                    }
+                    pc += 1 + 3 * n
+                }
+                BC_SET_KEYED_PROPERTY => {
+                    let o = reg<W>(fp, pc + 1)
+                    let key = reg<W>(fp, pc + 1 + n)
+                    if !store_cached_element(iso, frame_vector(fp), uop<W>(pc + 1 + 2 * n), o, key, acc) {
+                        save<W>(fp, ba, pc)
+                        keyed_store_ic(iso, frame_vector(fp), uop<W>(pc + 1 + 2 * n), o, key, acc) catch { JsThrow => { break } }
+                    }
+                    pc += 1 + 3 * n
+                }
+                BC_ADD => {
+                    let a = reg<W>(fp, pc + 1)
+                    let r = a.bits + acc.bits
+                    if (a.bits | acc.bits) & 1 == 0 && ((r ^ a.bits) & (r ^ acc.bits)) >> 63 == 0 {
+                        acc = Val { bits: r }
+                        record_binary_small(pc + 1 + n)
+                    } else {
+                        save<W>(fp, ba, pc)
+                        acc = add_with_feedback(iso, a, acc, pc + 1 + n) catch { JsThrow => { break } }
+                    }
+                    pc += 2 + n
+                }
+                BC_ADD_SMI => {
+                    let b = sop<W>(pc + 1).to_u64() << 32
+                    let r = acc.bits + b
+                    if acc.bits & 1 == 0 && ((r ^ acc.bits) & (r ^ b)) >> 63 == 0 {
+                        acc = Val { bits: r }
+                        record_binary_small(pc + 1 + n)
+                    } else {
+                        save<W>(fp, ba, pc)
+                        acc = add_with_feedback(iso, acc, Val { bits: b }, pc + 1 + n) catch { JsThrow => { break } }
+                    }
+                    pc += 2 + n
+                }
+                BC_SUB => {
+                    let a = reg<W>(fp, pc + 1)
+                    let r = a.bits - acc.bits
+                    if (a.bits | acc.bits) & 1 == 0 && ((a.bits ^ acc.bits) & (r ^ a.bits)) >> 63 == 0 {
+                        acc = Val { bits: r }
+                        record_binary_small(pc + 1 + n)
+                    } else {
+                        save<W>(fp, ba, pc)
+                        acc = subtract_with_feedback(iso, a, acc, pc + 1 + n) catch { JsThrow => { break } }
+                    }
+                    pc += 2 + n
+                }
+                BC_SUB_SMI => {
+                    let b = sop<W>(pc + 1).to_u64() << 32
+                    let r = acc.bits - b
+                    if acc.bits & 1 == 0 && ((acc.bits ^ b) & (r ^ acc.bits)) >> 63 == 0 {
+                        acc = Val { bits: r }
+                        record_binary_small(pc + 1 + n)
+                    } else {
+                        save<W>(fp, ba, pc)
+                        acc = subtract_with_feedback(iso, acc, Val { bits: b }, pc + 1 + n) catch { JsThrow => { break } }
+                    }
+                    pc += 2 + n
+                }
+                BC_MUL => {
+                    save<W>(fp, ba, pc)
+                    acc = multiply_with_feedback(iso, reg<W>(fp, pc + 1), acc, pc + 1 + n) catch { JsThrow => { break } }
+                    pc += 2 + n
+                }
+                BC_MUL_SMI => {
+                    save<W>(fp, ba, pc)
+                    acc = multiply_with_feedback(iso, acc, Val { bits: sop<W>(pc + 1).to_u64() << 32 }, pc + 1 + n) catch { JsThrow => { break } }
+                    pc += 2 + n
+                }
+                BC_DIV => {
+                    save<W>(fp, ba, pc)
+                    acc = divide_with_feedback(iso, reg<W>(fp, pc + 1), acc, pc + 1 + n) catch { JsThrow => { break } }
+                    pc += 2 + n
+                }
+                BC_DIV_SMI => {
+                    save<W>(fp, ba, pc)
+                    acc = divide_with_feedback(iso, acc, Val { bits: sop<W>(pc + 1).to_u64() << 32 }, pc + 1 + n) catch { JsThrow => { break } }
+                    pc += 2 + n
+                }
+                BC_MOD => {
+                    save<W>(fp, ba, pc)
+                    acc = modulus_with_feedback(iso, reg<W>(fp, pc + 1), acc, pc + 1 + n) catch { JsThrow => { break } }
+                    pc += 2 + n
+                }
+                BC_MOD_SMI => {
+                    save<W>(fp, ba, pc)
+                    acc = modulus_with_feedback(iso, acc, Val { bits: sop<W>(pc + 1).to_u64() << 32 }, pc + 1 + n) catch { JsThrow => { break } }
+                    pc += 2 + n
+                }
+                BC_BITWISE_OR => {
+                    let a = reg<W>(fp, pc + 1)
+                    if (a.bits | acc.bits) & 1 == 0 {
+                        acc = Val { bits: a.bits | acc.bits }
+                        record_binary_small(pc + 1 + n)
+                    } else {
+                        save<W>(fp, ba, pc)
+                        acc = bitwise_with_feedback(iso, OP_BITWISE_OR, a, acc, pc + 1 + n) catch { JsThrow => { break } }
+                    }
+                    pc += 2 + n
+                }
+                BC_BITWISE_OR_SMI => {
+                    let b = Val { bits: sop<W>(pc + 1).to_u64() << 32 }
+                    if acc.is_smi() {
+                        acc = Val { bits: b.bits | acc.bits }
+                        record_binary_small(pc + 1 + n)
+                    } else {
+                        save<W>(fp, ba, pc)
+                        acc = bitwise_with_feedback(iso, OP_BITWISE_OR, acc, b, pc + 1 + n) catch { JsThrow => { break } }
+                    }
+                    pc += 2 + n
+                }
+                BC_BITWISE_AND => {
+                    let a = reg<W>(fp, pc + 1)
+                    if (a.bits | acc.bits) & 1 == 0 {
+                        acc = Val { bits: a.bits & acc.bits }
+                        record_binary_small(pc + 1 + n)
+                    } else {
+                        save<W>(fp, ba, pc)
+                        acc = bitwise_with_feedback(iso, OP_BITWISE_AND, a, acc, pc + 1 + n) catch { JsThrow => { break } }
+                    }
+                    pc += 2 + n
+                }
+                BC_BITWISE_AND_SMI => {
+                    let b = Val { bits: sop<W>(pc + 1).to_u64() << 32 }
+                    if acc.is_smi() {
+                        acc = Val { bits: b.bits & acc.bits }
+                        record_binary_small(pc + 1 + n)
+                    } else {
+                        save<W>(fp, ba, pc)
+                        acc = bitwise_with_feedback(iso, OP_BITWISE_AND, acc, b, pc + 1 + n) catch { JsThrow => { break } }
+                    }
+                    pc += 2 + n
+                }
+                BC_BITWISE_XOR => {
+                    let a = reg<W>(fp, pc + 1)
+                    if (a.bits | acc.bits) & 1 == 0 {
+                        acc = Val { bits: a.bits ^ acc.bits }
+                        record_binary_small(pc + 1 + n)
+                    } else {
+                        save<W>(fp, ba, pc)
+                        acc = bitwise_with_feedback(iso, OP_BITWISE_XOR, a, acc, pc + 1 + n) catch { JsThrow => { break } }
+                    }
+                    pc += 2 + n
+                }
+                BC_SHIFT_LEFT_SMI => {
+                    let count = sop<W>(pc + 1).to_u64() & 31
+                    if acc.is_smi() {
+                        // The bits that are lost are above those of an int32.
+                        acc = Val { bits: acc.bits << count }
+                        record_binary_small(pc + 1 + n)
+                    } else {
+                        save<W>(fp, ba, pc)
+                        acc = bitwise_with_feedback(iso, OP_SHIFT_LEFT, acc, smi_u(count), pc + 1 + n) catch { JsThrow => { break } }
+                    }
+                    pc += 2 + n
+                }
+                BC_SHIFT_RIGHT_SMI => {
+                    let count = sop<W>(pc + 1).to_u64() & 31
+                    if acc.is_smi() {
+                        acc = Val { bits: ((acc.bits.to_i64() >> (32 + count)) << 32).to_u64() }
+                        record_binary_small(pc + 1 + n)
+                    } else {
+                        save<W>(fp, ba, pc)
+                        acc = bitwise_with_feedback(iso, OP_SHIFT_RIGHT, acc, smi_u(count), pc + 1 + n) catch { JsThrow => { break } }
+                    }
+                    pc += 2 + n
+                }
+                BC_INC => {
+                    let r = acc.bits + (1 << 32)
+                    if acc.is_smi() && r.to_i64() > acc.bits.to_i64() {
+                        acc = Val { bits: r }
+                        record_binary_small(pc + 1)
+                    } else {
+                        save<W>(fp, ba, pc)
+                        acc = unary_with_feedback(iso, OP_INCREMENT, acc, pc + 1) catch { JsThrow => { break } }
+                    }
+                    pc += 2
+                }
+                BC_DEC => {
+                    let r = acc.bits - (1 << 32)
+                    if acc.is_smi() && r.to_i64() < acc.bits.to_i64() {
+                        acc = Val { bits: r }
+                        record_binary_small(pc + 1)
+                    } else {
+                        save<W>(fp, ba, pc)
+                        acc = unary_with_feedback(iso, OP_DECREMENT, acc, pc + 1) catch { JsThrow => { break } }
+                    }
+                    pc += 2
+                }
+                BC_TO_BOOLEAN => {
+                    acc = iso.boolean(boolean_value(iso, acc))
+                    pc += 1
+                }
+                BC_TO_BOOLEAN_LOGICAL_NOT => {
+                    acc = iso.boolean(!boolean_value(iso, acc))
+                    pc += 1
+                }
+                BC_LOGICAL_NOT => {
+                    acc = iso.boolean(acc != iso.root(R_TRUE_VALUE))
+                    pc += 1
+                }
+                BC_TEST_EQUAL => {
+                    let a = reg<W>(fp, pc + 1)
+                    if (a.bits | acc.bits) & 1 == 0 {
+                        acc = iso.boolean(a == acc)
+                        record_compare_small(pc + 1 + n)
+                    } else {
+                        save<W>(fp, ba, pc)
+                        let r = equal_with_feedback(iso, a, acc, pc + 1 + n) catch { JsThrow => { break } }
+                        acc = iso.boolean(r)
+                    }
+                    pc += 2 + n
+                }
+                BC_TEST_EQUAL_STRICT => {
+                    let a = reg<W>(fp, pc + 1)
+                    if (a.bits | acc.bits) & 1 == 0 {
+                        acc = iso.boolean(a == acc)
+                        record_compare_small(pc + 1 + n)
+                    } else {
+                        acc = iso.boolean(strict_equal_with_feedback(iso, a, acc, pc + 1 + n))
+                    }
+                    pc += 2 + n
+                }
+                BC_TEST_LESS_THAN => {
+                    let a = reg<W>(fp, pc + 1)
+                    if (a.bits | acc.bits) & 1 == 0 {
+                        acc = iso.boolean(a.bits.to_i64() < acc.bits.to_i64())
+                        record_compare_small(pc + 1 + n)
+                    } else {
+                        save<W>(fp, ba, pc)
+                        acc = relational_comparison(iso, OP_LESS_THAN, a, acc, pc + 1 + n) catch { JsThrow => { break } }
+                    }
+                    pc += 2 + n
+                }
+                BC_TEST_GREATER_THAN => {
+                    let a = reg<W>(fp, pc + 1)
+                    if (a.bits | acc.bits) & 1 == 0 {
+                        acc = iso.boolean(a.bits.to_i64() > acc.bits.to_i64())
+                        record_compare_small(pc + 1 + n)
+                    } else {
+                        save<W>(fp, ba, pc)
+                        acc = relational_comparison(iso, OP_GREATER_THAN, a, acc, pc + 1 + n) catch { JsThrow => { break } }
+                    }
+                    pc += 2 + n
+                }
+                BC_TEST_LESS_THAN_OR_EQUAL => {
+                    let a = reg<W>(fp, pc + 1)
+                    if (a.bits | acc.bits) & 1 == 0 {
+                        acc = iso.boolean(a.bits.to_i64() <= acc.bits.to_i64())
+                        record_compare_small(pc + 1 + n)
+                    } else {
+                        save<W>(fp, ba, pc)
+                        acc = relational_comparison(iso, OP_LESS_THAN_OR_EQUAL, a, acc, pc + 1 + n) catch { JsThrow => { break } }
+                    }
+                    pc += 2 + n
+                }
+                BC_TEST_GREATER_THAN_OR_EQUAL => {
+                    let a = reg<W>(fp, pc + 1)
+                    if (a.bits | acc.bits) & 1 == 0 {
+                        acc = iso.boolean(a.bits.to_i64() >= acc.bits.to_i64())
+                        record_compare_small(pc + 1 + n)
+                    } else {
+                        save<W>(fp, ba, pc)
+                        acc = relational_comparison(iso, OP_GREATER_THAN_OR_EQUAL, a, acc, pc + 1 + n) catch { JsThrow => { break } }
+                    }
+                    pc += 2 + n
+                }
+                BC_CALL_ANY_RECEIVER | BC_CALL_PROPERTY => {
+                    let f = reg<W>(fp, pc + 1)
+                    let first = reg_at<W>(fp, pc + 1 + n)
+                    record_call(iso, fp, f, uop<W>(pc + 1 + 3 * n), first)
+                    save<W>(fp, ba, pc)
+                    acc = call_with_registers(iso, fp, f, first, uop<W>(pc + 1 + 2 * n), prefix + 1 + 4 * n) catch { JsThrow => { break } }
+                    pc += 1 + 4 * n
+                    let now = iso.g(ISO_FRAME)
+                    if now != fp {
+                        if n != 1 { return acc }
+                        fp = now
+                        ba = frame_bytecode_array(fp)
+                        pc = first_bytecode(ba)
+                    }
+                }
+                BC_CALL_PROPERTY0 => {
+                    let f = reg<W>(fp, pc + 1)
+                    let receiver = reg_at<W>(fp, pc + 1 + n)
+                    record_call(iso, fp, f, uop<W>(pc + 1 + 2 * n), receiver)
+                    save<W>(fp, ba, pc)
+                    acc = call_with_values(iso, fp, f, 0, prefix + 1 + 3 * n, Val { bits: ld(receiver) }, SMI_ZERO, SMI_ZERO) catch { JsThrow => { break } }
+                    pc += 1 + 3 * n
+                    let now = iso.g(ISO_FRAME)
+                    if now != fp {
+                        if n != 1 { return acc }
+                        fp = now
+                        ba = frame_bytecode_array(fp)
+                        pc = first_bytecode(ba)
+                    }
+                }
+                BC_CALL_PROPERTY1 => {
+                    let f = reg<W>(fp, pc + 1)
+                    let receiver = reg_at<W>(fp, pc + 1 + n)
+                    record_call(iso, fp, f, uop<W>(pc + 1 + 3 * n), receiver)
+                    save<W>(fp, ba, pc)
+                    acc = call_with_values(iso, fp, f, 1, prefix + 1 + 4 * n, Val { bits: ld(receiver) }, reg<W>(fp, pc + 1 + 2 * n), SMI_ZERO) catch { JsThrow => { break } }
+                    pc += 1 + 4 * n
+                    let now = iso.g(ISO_FRAME)
+                    if now != fp {
+                        if n != 1 { return acc }
+                        fp = now
+                        ba = frame_bytecode_array(fp)
+                        pc = first_bytecode(ba)
+                    }
+                }
+                BC_CALL_PROPERTY2 => {
+                    let f = reg<W>(fp, pc + 1)
+                    let receiver = reg_at<W>(fp, pc + 1 + n)
+                    record_call(iso, fp, f, uop<W>(pc + 1 + 4 * n), receiver)
+                    save<W>(fp, ba, pc)
+                    acc = call_with_values(iso, fp, f, 2, prefix + 1 + 5 * n, Val { bits: ld(receiver) }, reg<W>(fp, pc + 1 + 2 * n), reg<W>(fp, pc + 1 + 3 * n)) catch { JsThrow => { break } }
+                    pc += 1 + 5 * n
+                    let now = iso.g(ISO_FRAME)
+                    if now != fp {
+                        if n != 1 { return acc }
+                        fp = now
+                        ba = frame_bytecode_array(fp)
+                        pc = first_bytecode(ba)
+                    }
+                }
+                BC_CALL_UNDEFINED_RECEIVER => {
+                    let f = reg<W>(fp, pc + 1)
+                    record_call(iso, fp, f, uop<W>(pc + 1 + 3 * n), 0)
+                    save<W>(fp, ba, pc)
+                    acc = call_with_undefined_receiver(iso, fp, f, reg_at<W>(fp, pc + 1 + n), uop<W>(pc + 1 + 2 * n), prefix + 1 + 4 * n) catch { JsThrow => { break } }
+                    pc += 1 + 4 * n
+                    let now = iso.g(ISO_FRAME)
+                    if now != fp {
+                        if n != 1 { return acc }
+                        fp = now
+                        ba = frame_bytecode_array(fp)
+                        pc = first_bytecode(ba)
+                    }
+                }
+                BC_CALL_UNDEFINED_RECEIVER0 => {
+                    let f = reg<W>(fp, pc + 1)
+                    record_call(iso, fp, f, uop<W>(pc + 1 + n), 0)
+                    save<W>(fp, ba, pc)
+                    acc = call_with_values(iso, fp, f, 0, prefix + 1 + 2 * n, iso.undefined(), SMI_ZERO, SMI_ZERO) catch { JsThrow => { break } }
+                    pc += 1 + 2 * n
+                    let now = iso.g(ISO_FRAME)
+                    if now != fp {
+                        if n != 1 { return acc }
+                        fp = now
+                        ba = frame_bytecode_array(fp)
+                        pc = first_bytecode(ba)
+                    }
+                }
+                BC_CALL_UNDEFINED_RECEIVER1 => {
+                    let f = reg<W>(fp, pc + 1)
+                    record_call(iso, fp, f, uop<W>(pc + 1 + 2 * n), 0)
+                    save<W>(fp, ba, pc)
+                    acc = call_with_values(iso, fp, f, 1, prefix + 1 + 3 * n, iso.undefined(), reg<W>(fp, pc + 1 + n), SMI_ZERO) catch { JsThrow => { break } }
+                    pc += 1 + 3 * n
+                    let now = iso.g(ISO_FRAME)
+                    if now != fp {
+                        if n != 1 { return acc }
+                        fp = now
+                        ba = frame_bytecode_array(fp)
+                        pc = first_bytecode(ba)
+                    }
+                }
+                BC_CALL_UNDEFINED_RECEIVER2 => {
+                    let f = reg<W>(fp, pc + 1)
+                    record_call(iso, fp, f, uop<W>(pc + 1 + 3 * n), 0)
+                    save<W>(fp, ba, pc)
+                    acc = call_with_values(iso, fp, f, 2, prefix + 1 + 4 * n, iso.undefined(), reg<W>(fp, pc + 1 + n), reg<W>(fp, pc + 1 + 2 * n)) catch { JsThrow => { break } }
+                    pc += 1 + 4 * n
+                    let now = iso.g(ISO_FRAME)
+                    if now != fp {
+                        if n != 1 { return acc }
+                        fp = now
+                        ba = frame_bytecode_array(fp)
+                        pc = first_bytecode(ba)
+                    }
+                }
+                BC_CALL_WITH_SPREAD | BC_CALL_JS_RUNTIME | BC_CONSTRUCT | BC_CONSTRUCT_WITH_SPREAD | BC_CONSTRUCT_FORWARD_ALL_ARGS => {
+                    save<W>(fp, ba, pc)
+                    acc = call_bytecode<W>(iso, fp, pc, acc, prefix) catch { JsThrow => { break } }
+                    pc += bytecode_size<W>(ld8(pc))
+                    let now = iso.g(ISO_FRAME)
+                    if now != fp {
+                        if n != 1 { return acc }
+                        fp = now
+                        ba = frame_bytecode_array(fp)
+                        pc = first_bytecode(ba)
+                    }
+                }
+                BC_CREATE_CLOSURE => {
+                    acc = create_closure(iso, fp, constant(ba, uop<W>(pc + 1)), uop<W>(pc + 1 + n))
+                    pc += 2 + 2 * n
+                }
+                BC_JUMP_LOOP => {
+                    let distance = uop<W>(pc + 1)
+                    if budget_is_gone(fp, distance) {
+                        save<W>(fp, ba, pc)
+                        interrupt_budget_used(iso, fp, true) catch { JsThrow => { break } }
+                    }
+                    pc -= distance
+                }
+                BC_JUMP => { pc += uop<W>(pc + 1) }
+                BC_JUMP_CONSTANT => { pc += constant(ba, uop<W>(pc + 1)).usmi() }
+                BC_JUMP_IF_TRUE => { pc += if acc == iso.root(R_TRUE_VALUE) { uop<W>(pc + 1) } else { 1 + n } }
+                BC_JUMP_IF_FALSE => { pc += if acc == iso.root(R_FALSE_VALUE) { uop<W>(pc + 1) } else { 1 + n } }
+                BC_JUMP_IF_TO_BOOLEAN_TRUE => { pc += if boolean_value(iso, acc) { uop<W>(pc + 1) } else { 1 + n } }
+                BC_JUMP_IF_TO_BOOLEAN_FALSE => { pc += if boolean_value(iso, acc) { 1 + n } else { uop<W>(pc + 1) } }
+                BC_JUMP_IF_NULL => { pc += if acc == iso.null() { uop<W>(pc + 1) } else { 1 + n } }
+                BC_JUMP_IF_NOT_NULL => { pc += if acc != iso.null() { uop<W>(pc + 1) } else { 1 + n } }
+                BC_JUMP_IF_UNDEFINED => { pc += if acc == iso.undefined() { uop<W>(pc + 1) } else { 1 + n } }
+                BC_JUMP_IF_NOT_UNDEFINED => { pc += if acc != iso.undefined() { uop<W>(pc + 1) } else { 1 + n } }
+                BC_JUMP_IF_UNDEFINED_OR_NULL => { pc += if is_null_or_undefined(iso, acc) { uop<W>(pc + 1) } else { 1 + n } }
+                BC_JUMP_IF_JS_RECEIVER => { pc += if is_js_receiver(acc) { uop<W>(pc + 1) } else { 1 + n } }
+                BC_JUMP_IF_NULL_CONSTANT | BC_JUMP_IF_NOT_NULL_CONSTANT | BC_JUMP_IF_UNDEFINED_CONSTANT | BC_JUMP_IF_NOT_UNDEFINED_CONSTANT |
+                BC_JUMP_IF_UNDEFINED_OR_NULL_CONSTANT | BC_JUMP_IF_TRUE_CONSTANT | BC_JUMP_IF_FALSE_CONSTANT | BC_JUMP_IF_JS_RECEIVER_CONSTANT |
+                BC_JUMP_IF_TO_BOOLEAN_TRUE_CONSTANT | BC_JUMP_IF_TO_BOOLEAN_FALSE_CONSTANT => { pc += if jump_is_taken(iso, ld8(pc), acc) { constant(ba, uop<W>(pc + 1)).usmi() } else { 1 + n } }
+                BC_JUMP_IF_FOR_IN_DONE => { pc += if reg<W>(fp, pc + 1 + n) == reg<W>(fp, pc + 1 + 2 * n) { uop<W>(pc + 1) } else { 1 + 3 * n } }
+                BC_JUMP_IF_FOR_IN_DONE_CONSTANT => { pc += if reg<W>(fp, pc + 1 + n) == reg<W>(fp, pc + 1 + 2 * n) { constant(ba, uop<W>(pc + 1)).usmi() } else { 1 + 3 * n } }
+                BC_SWITCH_ON_SMI_NO_FEEDBACK => {
+                    let i = acc.usmi().to_u32().to_i32().to_i64() - sop<W>(pc + 1 + 2 * n)
+                    pc += if i >= 0 && i < uop<W>(pc + 1 + n).to_i64() { constant(ba, uop<W>(pc + 1) + i.to_u64()).usmi() } else { 1 + 3 * n }
+                }
+                BC_FOR_IN_NEXT => {
+                    let o = reg<W>(fp, pc + 1)
+                    let index = reg<W>(fp, pc + 1 + n)
+                    let cache = reg_at<W>(fp, pc + 1 + 2 * n)
+                    if o.map().bits == ld(cache) {
+                        acc = fa_get(Val { bits: ld(cache - 8) }, index.usmi())
+                    } else {
+                        save<W>(fp, ba, pc)
+                        acc = for_in_next(iso, o, index, Val { bits: ld(cache) }, Val { bits: ld(cache - 8) }, frame_vector(fp), uop<W>(pc + 1 + 3 * n)) catch { JsThrow => { break } }
+                    }
+                    pc += 1 + 4 * n
+                }
+                BC_FOR_IN_STEP => {
+                    set_reg<W>(fp, pc + 1, Val { bits: reg<W>(fp, pc + 1).bits + (1 << 32) })
+                    pc += 1 + n
+                }
+                BC_THROW_REFERENCE_ERROR_IF_TDZ_HOLE => {
+                    if acc == iso.root(R_TDZ_HOLE_VALUE) {
+                        save<W>(fp, ba, pc)
+                        let _ = call_runtime(iso, RT_THROW_ACCESSED_UNINITIALIZED_VARIABLE, [constant(ba, uop<W>(pc + 1))]) catch { JsThrow => { break } }
+                    }
+                    pc += 1 + n
+                }
+                BC_THROW => {
+                    save<W>(fp, ba, pc)
+                    let _ = call_runtime(iso, RT_THROW, [acc]) catch { JsThrow => { break } }
+                    pc += 1
+                }
+                BC_RETURN | BC_SUSPEND_GENERATOR => {
+                    if suspended { suspended = false } else if ld8(pc) == BC_SUSPEND_GENERATOR { suspend_generator<W>(iso, fp, pc) }
+                    if budget_is_gone(fp, pc - first_bytecode(ba)) {
+                        save<W>(fp, ba, pc)
+                        interrupt_budget_used(iso, fp, false) catch { JsThrow => { break } }
+                    }
+                    let flags = ld(fp + FRAME_RETURN) >> 32
+                    if flags & FRAME_FROM_JS.to_u64() == 0 { return acc }
+                    let callee = fp
+                    fp = ld(fp)
+                    ba = frame_bytecode_array(fp)
+                    pc = frame_pc(fp, ba) + (flags >> FRAME_RETURN_SIZE_SHIFT)
+                    iso.set_root(R_CURRENT_CONTEXT, Val { bits: ld(fp - FRAME_CONTEXT) })
+                    iso.s(ISO_FRAME, fp)
+                    iso.s(ISO_REGISTERS_TOP, fp - FRAME_FEEDBACK_VECTOR - Val { bits: ba }.u32_at(BYTECODE_ARRAY_FRAME_SIZE).to_u64())
+                    if flags & FRAME_CONSTRUCT.to_u64() != 0 { acc = constructed_value(iso, callee, acc) catch { JsThrow => { break } } }
+                }
+                BC_SWITCH_ON_GENERATOR_STATE => {
+                    let g = reg<W>(fp, pc + 1)
+                    if g == iso.undefined() {
+                        pc += 1 + 3 * n
+                    } else {
+                        let state = g.f(JS_GENERATOR_OBJECT_CONTINUATION).usmi()
+                        check(state < uop<W>(pc + 1 + 2 * n), "the state of a suspended generator")
+                        store_init(g, JS_GENERATOR_OBJECT_CONTINUATION, smi(GENERATOR_EXECUTING))
+                        set_frame_context(iso, fp, g.f(JS_GENERATOR_OBJECT_CONTEXT))
+                        pc += constant(ba, uop<W>(pc + 1 + n) + state).usmi()
+                    }
+                }
+                BC_WIDE | BC_EXTRA_WIDE => {
+                    // The other instance goes on from the offset in the frame, which is behind the prefix, and leaves the next one there.
+                    save<W>(fp, ba, pc + 1)
+                    if ld8(pc + 1) == BC_SUSPEND_GENERATOR {
+                        // It returns from here: the frame can be the last one.
+                        if ld8(pc) == BC_WIDE { suspend_generator<DoubleWidth>(iso, fp, pc + 1) } else { suspend_generator<QuadrupleWidth>(iso, fp, pc + 1) }
+                        suspended = true
+                        pc += 1
+                    } else {
+                        acc = if ld8(pc) == BC_WIDE { interpret<DoubleWidth>(iso, acc) } else { interpret<QuadrupleWidth>(iso, acc) }
+                        if acc == iso.root(R_EXCEPTION) { break }
+                        fp = iso.g(ISO_FRAME)
+                        ba = frame_bytecode_array(fp)
+                        pc = frame_pc(fp, ba)
+                    }
+                }
+                BC_STAR0 | BC_STAR1 | BC_STAR2 | BC_STAR3 | BC_STAR4 | BC_STAR5 | BC_STAR6 | BC_STAR7 | BC_STAR8 | BC_STAR9 | BC_STAR10 | BC_STAR11 |
+                BC_STAR12 | BC_STAR13 | BC_STAR14 | BC_STAR15 => {
+                    st(fp - FRAME_REGISTERS - (BC_STAR0 - ld8(pc)).to_u64() * 8, acc.bits)
+                    pc += 1
+                }
+                _ => {
+                    save<W>(fp, ba, pc)
+                    acc = run_bytecode<W>(iso, fp, ba, pc, acc) catch { JsThrow => { break } }
+                    pc += bytecode_size<W>(ld8(pc))
+                }
+            }
+            if n != 1 {
+                st(fp - FRAME_BYTECODE_OFFSET, (pc - first_bytecode(ba)) << 32)
+                return acc
+            }
+        }
+        if n != 1 || !unwind(iso) { return iso.root(R_EXCEPTION) }
+        acc = iso.root(R_PENDING_EXCEPTION)
+        iso.set_root(R_PENDING_EXCEPTION, iso.the_hole())
+    }
+    acc
+}

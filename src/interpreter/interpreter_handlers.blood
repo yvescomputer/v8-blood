@@ -1,0 +1,523 @@
+/// The handlers of bytecodes that are rare, or that do all of their work in one call; generators; what happens at a throw and when the
+/// interrupt budget is used up.
+/// Port of V8 src/interpreter/interpreter-generator.cc, src/interpreter/interpreter-intrinsics-generator.cc,
+/// ExportParametersAndRegisterFile and ImportRegisterFile of src/interpreter/interpreter-assembler.cc,
+/// Generate_ResumeGeneratorTrampoline of src/builtins/x64/builtins-x64.cc, and the part of Isolate::UnwindAndFindHandler
+/// (src/execution/isolate.cc) that is about interpreted frames
+namespace v8
+
+/// Bytecodes::Size
+@inline(always)
+fn bytecode_size<W: OperandWidth>(b: u8) -> u64 { BC_SIZES[(W.size() >> 1) * BYTECODE_COUNT + b.to_u64()].to_u64() }
+
+/// Every bytecode that `interpret` has no arm for. The result is the accumulator.
+@inline(never)
+fn run_bytecode<W: OperandWidth>(iso: Iso, fp: u64, ba: u64, pc: u64, acc: Val) -> Val needs { Rt } fails { JsThrow } {
+    let n = W.size()
+    let vector = frame_vector(fp)
+    match ld8(pc) {
+        BC_TEST_TYPE_OF => iso.boolean(is_type_of(iso, acc, ld8(pc + 1))),
+        BC_LDA_GLOBAL_INSIDE_TYPEOF => load_global_ic(iso, vector, uop<W>(pc + 1 + n), constant(ba, uop<W>(pc + 1)), true)?,
+        BC_LDA_LOOKUP_SLOT => call_runtime(iso, RT_LOAD_LOOKUP_SLOT, [constant(ba, uop<W>(pc + 1))])?,
+        BC_LDA_LOOKUP_SLOT_INSIDE_TYPEOF => call_runtime(iso, RT_LOAD_LOOKUP_SLOT_INSIDE_TYPEOF, [constant(ba, uop<W>(pc + 1))])?,
+        BC_LDA_LOOKUP_CONTEXT_SLOT_NO_CELL | BC_LDA_LOOKUP_CONTEXT_SLOT | BC_LDA_LOOKUP_CONTEXT_SLOT_NO_CELL_INSIDE_TYPEOF | BC_LDA_LOOKUP_CONTEXT_SLOT_INSIDE_TYPEOF => {
+            let c = context_without_extensions(iso, uop<W>(pc + 1 + 2 * n))
+            if c != NO_VAL { return context_load(iso, c, uop<W>(pc + 1 + n)) }
+            let inside_typeof = ld8(pc) == BC_LDA_LOOKUP_CONTEXT_SLOT_NO_CELL_INSIDE_TYPEOF || ld8(pc) == BC_LDA_LOOKUP_CONTEXT_SLOT_INSIDE_TYPEOF
+            call_runtime(iso, if inside_typeof { RT_LOAD_LOOKUP_SLOT_INSIDE_TYPEOF } else { RT_LOAD_LOOKUP_SLOT }, [constant(ba, uop<W>(pc + 1))])?
+        }
+        BC_LDA_LOOKUP_GLOBAL_SLOT | BC_LDA_LOOKUP_GLOBAL_SLOT_INSIDE_TYPEOF => {
+            let inside_typeof = ld8(pc) == BC_LDA_LOOKUP_GLOBAL_SLOT_INSIDE_TYPEOF
+            let name = constant(ba, uop<W>(pc + 1))
+            if context_without_extensions(iso, uop<W>(pc + 1 + 2 * n)) != NO_VAL { return load_global_ic(iso, vector, uop<W>(pc + 1 + n), name, inside_typeof)? }
+            call_runtime(iso, if inside_typeof { RT_LOAD_LOOKUP_SLOT_INSIDE_TYPEOF } else { RT_LOAD_LOOKUP_SLOT }, [name])?
+        }
+        BC_STA_LOOKUP_SLOT => {
+            let flags = ld8(pc + 1 + n)
+            let id = if flags & STORE_LOOKUP_SLOT_STRICT != 0 { RT_STORE_LOOKUP_SLOT_STRICT } else if flags & STORE_LOOKUP_SLOT_HOISTING != 0 { RT_STORE_LOOKUP_SLOT_SLOPPY_HOISTING } else { RT_STORE_LOOKUP_SLOT_SLOPPY }
+            call_runtime(iso, id, [constant(ba, uop<W>(pc + 1)), acc])?
+        }
+        BC_GET_NAMED_PROPERTY_FROM_SUPER => load_super_ic(iso, vector, uop<W>(pc + 1 + 2 * n), reg<W>(fp, pc + 1), map_prototype(acc.map()), constant(ba, uop<W>(pc + 1 + n)))?,
+        BC_GET_ENUMERATED_KEYED_PROPERTY => {
+            let o = reg<W>(fp, pc + 1)
+            let cache_type = reg<W>(fp, pc + 1 + 2 * n)
+            if o.is_heap() && o.map() == cache_type {
+                // EnumeratedKeyedLoadIC: the enum cache knows where the property is.
+                let v = enumerated_field(iso, o, reg<W>(fp, pc + 1 + n).usmi())
+                if v != NO_VAL { return v }
+            }
+            keyed_load_ic(iso, vector, uop<W>(pc + 1 + 3 * n), o, acc)?
+        }
+        BC_GET_PRIVATE_FIELD => {
+            let name = ctx_get(context_at_depth(reg<W>(fp, pc + 1), uop<W>(pc + 1 + 2 * n)), uop<W>(pc + 1 + n))
+            keyed_load_ic(iso, vector, uop<W>(pc + 1 + 4 * n), reg<W>(fp, pc + 1 + 3 * n), name)?
+        }
+        BC_SET_PRIVATE_FIELD => {
+            let name = ctx_get(context_at_depth(reg<W>(fp, pc + 1), uop<W>(pc + 1 + 2 * n)), uop<W>(pc + 1 + n))
+            keyed_store_ic(iso, vector, uop<W>(pc + 1 + 4 * n), reg<W>(fp, pc + 1 + 3 * n), name, acc)?
+            acc
+        }
+        BC_LDA_MODULE_VARIABLE => module_variable_cell(iso, sop<W>(pc + 1), uop<W>(pc + 1 + n)).f(CELL_MAYBE_VALUE),
+        BC_STA_MODULE_VARIABLE => {
+            check(sop<W>(pc + 1) > 0, "a store to an import")
+            store_field(iso, module_variable_cell(iso, sop<W>(pc + 1), uop<W>(pc + 1 + n)), CELL_MAYBE_VALUE, acc)
+            acc
+        }
+        BC_DEFINE_NAMED_OWN_PROPERTY | BC_DEFINE_NAMED_OWN_PROPERTY_IN_LITERAL => {
+            define_named_own_ic(iso, vector, uop<W>(pc + 1 + 2 * n), reg<W>(fp, pc + 1), constant(ba, uop<W>(pc + 1 + n)), acc)?
+            acc
+        }
+        BC_DEFINE_KEYED_OWN_PROPERTY => {
+            define_keyed_own_ic(iso, vector, uop<W>(pc + 2 + 2 * n), reg<W>(fp, pc + 1), reg<W>(fp, pc + 1 + n), acc, ld8(pc + 1 + 2 * n))?
+            acc
+        }
+        BC_STA_IN_ARRAY_LITERAL => {
+            store_in_array_literal_ic(iso, vector, uop<W>(pc + 1 + 2 * n), reg<W>(fp, pc + 1), reg<W>(fp, pc + 1 + n), acc)?
+            acc
+        }
+        BC_DEFINE_KEYED_OWN_PROPERTY_IN_LITERAL => {
+            let _ = call_runtime(iso, RT_DEFINE_KEYED_OWN_PROPERTY_IN_LITERAL, [reg<W>(fp, pc + 1), reg<W>(fp, pc + 1 + n), acc, smi_u(ld8(pc + 1 + 2 * n).to_u64()), vector, smi_u(uop<W>(pc + 2 + 2 * n))])?
+            acc
+        }
+        BC_SET_PROTOTYPE_PROPERTIES => call_runtime(iso, RT_SET_PROTOTYPE_PROPERTIES, [acc, constant(ba, uop<W>(pc + 1)), function_closure_cells(iso, frame_function(fp)), smi_u(uop<W>(pc + 1 + n))])?,
+        BC_ADD_STRING_CONSTANT_INTERNALIZE => add_string_constant_internalize(iso, vector, uop<W>(pc + 1 + n), reg<W>(fp, pc + 1), acc, ld8(pc + 1 + 2 * n))?,
+        BC_EXP => exponentiate_with_feedback(iso, reg<W>(fp, pc + 1), acc, pc + 1 + n)?,
+        BC_EXP_SMI => exponentiate_with_feedback(iso, acc, smi(sop<W>(pc + 1).to_i32()), pc + 1 + n)?,
+        BC_SHIFT_LEFT => bitwise_with_feedback(iso, OP_SHIFT_LEFT, reg<W>(fp, pc + 1), acc, pc + 1 + n)?,
+        BC_SHIFT_RIGHT => bitwise_with_feedback(iso, OP_SHIFT_RIGHT, reg<W>(fp, pc + 1), acc, pc + 1 + n)?,
+        BC_SHIFT_RIGHT_LOGICAL => bitwise_with_feedback(iso, OP_SHIFT_RIGHT_LOGICAL, reg<W>(fp, pc + 1), acc, pc + 1 + n)?,
+        BC_BITWISE_XOR_SMI => bitwise_with_feedback(iso, OP_BITWISE_XOR, acc, smi(sop<W>(pc + 1).to_i32()), pc + 1 + n)?,
+        BC_SHIFT_RIGHT_LOGICAL_SMI => bitwise_with_feedback(iso, OP_SHIFT_RIGHT_LOGICAL, acc, smi(sop<W>(pc + 1).to_i32()), pc + 1 + n)?,
+        BC_NEGATE => unary_with_feedback(iso, OP_NEGATE, acc, pc + 1)?,
+        BC_BITWISE_NOT => unary_with_feedback(iso, OP_BITWISE_NOT, acc, pc + 1)?,
+        BC_TO_NUMBER => to_number_with_feedback(iso, acc, false, pc + 1)?,
+        BC_TO_NUMERIC => to_number_with_feedback(iso, acc, true, pc + 1)?,
+        BC_TYPE_OF => {
+            if vector != iso.undefined() { or_feedback(iso, vector, uop<W>(pc + 1), type_of_feedback(iso, acc)) }
+            type_of(iso, acc)
+        }
+        BC_DELETE_PROPERTY_STRICT => iso.boolean(delete_property_of(iso, reg<W>(fp, pc + 1), acc, true)?),
+        BC_DELETE_PROPERTY_SLOPPY => iso.boolean(delete_property_of(iso, reg<W>(fp, pc + 1), acc, false)?),
+        BC_GET_SUPER_CONSTRUCTOR => {
+            set_reg<W>(fp, pc + 1, map_prototype(acc.map()))
+            acc
+        }
+        BC_FIND_NON_DEFAULT_CONSTRUCTOR_OR_CONSTRUCT => {
+            let out = reg_at<W>(fp, pc + 1 + 2 * n)
+            let new_target = reg<W>(fp, pc + 1 + n)
+            let (found, constructor) = find_non_default_constructor(iso, reg<W>(fp, pc + 1))
+            // Reading new_target.prototype can run user code unless it is a function with a prototype slot.
+            let v = if found && is_js_function(new_target) && has_prototype_slot(new_target) { new_js_object_from_map(iso, derived_map(iso, constructor, new_target)?) } else { constructor }
+            st(out, iso.boolean(v != constructor).bits)
+            st(out - 8, v.bits)
+            acc
+        }
+        BC_CALL_RUNTIME => {
+            let r = run_runtime_function(iso, ld16(pc + 1).to_u64(), reg_at<W>(fp, pc + 3), uop<W>(pc + 3 + n))
+            if r == iso.root(R_EXCEPTION) { fail JsThrow {} }
+            r
+        }
+        BC_CALL_RUNTIME_FOR_PAIR => {
+            let r = run_runtime_function(iso, ld16(pc + 1).to_u64(), reg_at<W>(fp, pc + 3), uop<W>(pc + 3 + n))
+            if r == iso.root(R_EXCEPTION) { fail JsThrow {} }
+            let out = reg_at<W>(fp, pc + 3 + 2 * n)
+            st(out, r.bits)
+            st(out - 8, iso.g(ISO_SECOND_RESULT))
+            r
+        }
+        BC_INVOKE_INTRINSIC => invoke_intrinsic(iso, ld8(pc + 1), reg_at<W>(fp, pc + 2), uop<W>(pc + 2 + n))?,
+        BC_TEST_INSTANCE_OF => {
+            let o = reg<W>(fp, pc + 1)
+            if vector != iso.undefined() { collect_instance_of_feedback(iso, vector, uop<W>(pc + 1 + n), acc) }
+            iso.boolean(instance_of(iso, o, acc)?)
+        }
+        BC_TEST_IN => keyed_has_ic(iso, vector, uop<W>(pc + 1 + n), acc, reg<W>(fp, pc + 1))?,
+        BC_TO_NAME => to_name(iso, acc)?,
+        BC_TO_OBJECT => {
+            set_reg<W>(fp, pc + 1, to_object(iso, acc, NO_VAL)?)
+            acc
+        }
+        BC_TO_STRING => to_string(iso, acc)?,
+        BC_CREATE_REG_EXP_LITERAL => create_regexp_literal(iso, vector, uop<W>(pc + 1 + n), constant(ba, uop<W>(pc + 1)), ld16(pc + 1 + 2 * n).to_u32())?,
+        BC_CREATE_ARRAY_LITERAL => create_array_literal(iso, vector, uop<W>(pc + 1 + n), constant(ba, uop<W>(pc + 1)), ld8(pc + 1 + 2 * n))?,
+        BC_CREATE_ARRAY_FROM_ITERABLE => iterable_to_list_with_symbol_lookup(iso, acc)?.to_js_array(iso),
+        BC_CREATE_EMPTY_ARRAY_LITERAL => create_empty_array_literal(iso, vector, uop<W>(pc + 1)),
+        BC_CREATE_OBJECT_LITERAL => create_object_literal(iso, vector, uop<W>(pc + 1 + n), constant(ba, uop<W>(pc + 1)), ld8(pc + 1 + 2 * n))?,
+        BC_CREATE_EMPTY_OBJECT_LITERAL => new_js_object_from_map(iso, object_function_initial_map(iso)),
+        BC_CLONE_OBJECT => clone_object_ic(iso, vector, uop<W>(pc + 2 + n), reg<W>(fp, pc + 1), literal_runtime_flags(ld8(pc + 1 + n)))?,
+        BC_GET_TEMPLATE_OBJECT => {
+            let slot = uop<W>(pc + 1 + n)
+            if vector != iso.undefined() {
+                let cached = feedback_get(vector, slot)
+                if cached.is_strong() && is_js_array(cached.val()) { return cached.val() }
+            }
+            let r = call_runtime(iso, RT_GET_TEMPLATE_OBJECT, [constant(ba, uop<W>(pc + 1)), function_shared(frame_function(fp)), smi_u(slot)])?
+            if vector != iso.undefined() { feedback_set(iso, vector, slot, r.strong()) }
+            r
+        }
+        BC_CREATE_BLOCK_CONTEXT => new_block_context(iso, iso.root(R_CURRENT_CONTEXT), constant(ba, uop<W>(pc + 1))),
+        BC_CREATE_CATCH_CONTEXT => new_catch_context(iso, iso.root(R_CURRENT_CONTEXT), constant(ba, uop<W>(pc + 1 + n)), reg<W>(fp, pc + 1)),
+        BC_CREATE_WITH_CONTEXT => new_with_context(iso, iso.root(R_CURRENT_CONTEXT), constant(ba, uop<W>(pc + 1 + n)), reg<W>(fp, pc + 1)),
+        BC_CREATE_FUNCTION_CONTEXT => new_context(iso, NC_FUNCTION_CONTEXT_MAP, constant(ba, uop<W>(pc + 1)), iso.root(R_CURRENT_CONTEXT), uop<W>(pc + 1 + n) + MIN_CONTEXT_SLOTS),
+        BC_CREATE_EVAL_CONTEXT => new_context(iso, NC_EVAL_CONTEXT_MAP, constant(ba, uop<W>(pc + 1)), iso.root(R_CURRENT_CONTEXT), uop<W>(pc + 1 + n) + MIN_CONTEXT_SLOTS),
+        BC_CREATE_FUNCTION_CONTEXT_WITH_CELLS => new_function_context_with_cells(iso, constant(ba, uop<W>(pc + 1)), uop<W>(pc + 1 + n) + MIN_CONTEXT_SLOTS),
+        BC_CREATE_MAPPED_ARGUMENTS => create_mapped_arguments(iso, fp),
+        BC_CREATE_UNMAPPED_ARGUMENTS => new_strict_arguments(iso, frame_arguments(fp)),
+        BC_CREATE_REST_PARAMETER => new_rest_parameter(iso, frame_function(fp), frame_arguments(fp)),
+        BC_FOR_IN_ENUMERATE => for_in_enumerate(iso, reg<W>(fp, pc + 1))?,
+        BC_FOR_IN_PREPARE => {
+            let out = reg_at<W>(fp, pc + 1)
+            let (array, len, feedback) = for_in_prepare(acc)
+            if vector != iso.undefined() { or_feedback(iso, vector, uop<W>(pc + 1 + n), feedback) }
+            st(out, acc.bits)
+            st(out - 8, array.bits)
+            st(out - 16, smi_u(len).bits)
+            SMI_ZERO
+        }
+        BC_FOR_OF_NEXT => for_of_next(iso, reg<W>(fp, pc + 1), reg<W>(fp, pc + 1 + n), vector, uop<W>(pc + 1 + 2 * n))?,
+        BC_SET_PENDING_MESSAGE => {
+            let was = iso.root(R_PENDING_MESSAGE)
+            iso.set_root(R_PENDING_MESSAGE, acc)
+            was
+        }
+        BC_RE_THROW => call_runtime(iso, RT_RE_THROW, [acc])?,
+        BC_THROW_SUPER_NOT_CALLED_IF_TDZ_HOLE => if acc == iso.root(R_TDZ_HOLE_VALUE) { call_runtime(iso, RT_THROW_SUPER_NOT_CALLED, [])? } else { acc },
+        BC_THROW_SUPER_ALREADY_CALLED_IF_NOT_TDZ_HOLE => if acc != iso.root(R_TDZ_HOLE_VALUE) { call_runtime(iso, RT_THROW_SUPER_ALREADY_CALLED_ERROR, [])? } else { acc },
+        BC_THROW_IF_NOT_SUPER_CONSTRUCTOR => {
+            let c = reg<W>(fp, pc + 1)
+            if !is_constructor(c) { let _ = call_runtime(iso, RT_THROW_NOT_SUPER_CONSTRUCTOR, [c, frame_function(fp)])? }
+            acc
+        }
+        BC_RESUME_GENERATOR => {
+            let g = reg<W>(fp, pc + 1)
+            import_registers(iso, fp, g.f(JS_GENERATOR_OBJECT_PARAMETERS_AND_REGISTERS), reg_at<W>(fp, pc + 1 + n), uop<W>(pc + 1 + 2 * n))
+            let input = g.f(JS_GENERATOR_OBJECT_INPUT_OR_DEBUG_POS)
+            store_init(g, JS_GENERATOR_OBJECT_INPUT_OR_DEBUG_POS, iso.undefined())
+            input
+        }
+        BC_GET_ITERATOR => get_iterator_with_feedback(iso, reg<W>(fp, pc + 1), vector, uop<W>(pc + 1 + n), uop<W>(pc + 1 + 2 * n))?,
+        BC_ARRAY_DESTRUCTURE => {
+            array_destructure(iso, acc, reg_at<W>(fp, pc + 1), uop<W>(pc + 1 + n))?
+            iso.undefined()
+        }
+        // Without a debugger a debugger statement does nothing.
+        BC_DEBUGGER | BC_INC_BLOCK_COUNTER => acc,
+        BC_ABORT => fatal<Val>("abort from bytecode: reason ${ld8(pc + 1)}"),
+        _ => fatal<Val>("illegal bytecode ${bc_name(ld8(pc))} at offset ${pc - first_bytecode(ba)}"),
+    }
+}
+
+/// The calls that `interpret` does not make itself.
+@inline(never)
+@overflow(wrap)
+fn call_bytecode<W: OperandWidth>(iso: Iso, fp: u64, pc: u64, acc: Val, prefix: u64) -> Val needs { Rt } fails { JsThrow } {
+    let n = W.size()
+    let vector = frame_vector(fp)
+    let size = prefix + bytecode_size<W>(ld8(pc))
+    if ld8(pc) == BC_CALL_JS_RUNTIME { return call_with_undefined_receiver(iso, fp, nc(iso, ld8(pc + 1).to_u64()), reg_at<W>(fp, pc + 2), uop<W>(pc + 2 + n), size)? }
+    let f = reg<W>(fp, pc + 1)
+    let first = reg_at<W>(fp, pc + 1 + n)
+    let count = uop<W>(pc + 1 + 2 * n)
+    match ld8(pc) {
+        BC_CONSTRUCT => {
+            if vector != iso.undefined() { collect_construct_feedback(iso, vector, uop<W>(pc + 1 + 3 * n), acc) }
+            construct_with_registers(iso, fp, f, acc, first, count, size)?
+        }
+        BC_CONSTRUCT_FORWARD_ALL_ARGS => {
+            if vector != iso.undefined() { collect_construct_feedback(iso, vector, uop<W>(pc + 1 + n), acc) }
+            construct_forward_all(iso, fp, f, acc, size)?
+        }
+        BC_CALL_WITH_SPREAD => {
+            record_call(iso, fp, f, uop<W>(pc + 1 + 3 * n), first)
+            let l = spread_to_list(iso, Val { bits: ld(first - (count - 1) * 8) })?
+            call_with_list(iso, fp, f, first, count - 1, l.array, l.len, size)?
+        }
+        BC_CONSTRUCT_WITH_SPREAD => {
+            if vector != iso.undefined() { collect_construct_feedback(iso, vector, uop<W>(pc + 1 + 3 * n), acc) }
+            let l = spread_to_list(iso, Val { bits: ld(first - (count - 1) * 8) })?
+            construct_with_list(iso, fp, f, acc, first, count - 1, l.array, l.len, size)?
+        }
+        _ => fatal<Val>("not a call"),
+    }
+}
+/// CallOrConstructWithSpread: the elements of the spread. The iteration is not visible for ordinary arrays.
+fn spread_to_list(iso: Iso, spread: Val) -> ValueList needs { Rt } fails { JsThrow } {
+    if is_null_or_undefined(iso, spread) || !is_callable(get_named(iso, spread, iso.root(R_ITERATOR_SYMBOL))?) { let _ = call_runtime(iso, RT_THROW_SPREAD_ARG_ERROR, [smi(v8.common.MessageTemplate.NotIterableNoSymbolLoad.to_i32()), spread])? }
+    iterable_to_list_with_symbol_lookup(iso, spread)?
+}
+
+/// JumpIf...Constant: whether to jump.
+fn jump_is_taken(iso: Iso, b: u8, v: Val) -> bool needs { Rt } {
+    match b {
+        BC_JUMP_IF_NULL_CONSTANT => v == iso.null(),
+        BC_JUMP_IF_NOT_NULL_CONSTANT => v != iso.null(),
+        BC_JUMP_IF_UNDEFINED_CONSTANT => v == iso.undefined(),
+        BC_JUMP_IF_NOT_UNDEFINED_CONSTANT => v != iso.undefined(),
+        BC_JUMP_IF_UNDEFINED_OR_NULL_CONSTANT => is_null_or_undefined(iso, v),
+        BC_JUMP_IF_TRUE_CONSTANT => v == iso.root(R_TRUE_VALUE),
+        BC_JUMP_IF_FALSE_CONSTANT => v == iso.root(R_FALSE_VALUE),
+        BC_JUMP_IF_JS_RECEIVER_CONSTANT => is_js_receiver(v),
+        BC_JUMP_IF_TO_BOOLEAN_TRUE_CONSTANT => boolean_value(iso, v),
+        BC_JUMP_IF_TO_BOOLEAN_FALSE_CONSTANT => !boolean_value(iso, v),
+        _ => fatal<bool>("not a jump with a constant"),
+    }
+}
+/// TestTypeOf
+fn is_type_of(iso: Iso, v: Val, flag: u8) -> bool needs { Rt } {
+    if flag == TYPEOF_NUMBER { return is_number(v) }
+    if v.is_smi() { return false }
+    let bits = v.map().u8_at(MAP_BIT_FIELD) & (MAP_IS_UNDETECTABLE | MAP_IS_CALLABLE)
+    match flag {
+        TYPEOF_STRING => is_string(v),
+        TYPEOF_SYMBOL => is_symbol(v),
+        TYPEOF_BOOLEAN => is_boolean(iso, v),
+        TYPEOF_BIGINT => is_bigint(v),
+        TYPEOF_UNDEFINED => v != iso.null() && bits & MAP_IS_UNDETECTABLE != 0,
+        TYPEOF_FUNCTION => bits == MAP_IS_CALLABLE,
+        TYPEOF_OBJECT => v == iso.null() || (is_js_receiver(v) && bits == 0),
+        _ => false,
+    }
+}
+/// GotoIfHasContextExtensionUpToDepth: the context at `depth`, or NO_VAL if `eval` or `with` put variables on the way.
+fn context_without_extensions(iso: Iso, depth: u64) -> Val needs { std.Unsafe } {
+    let c = iso.root(R_CURRENT_CONTEXT)
+    for _ in 0..depth {
+        if si_flags(ctx_scope_info(c)) & SI_HAS_CONTEXT_EXTENSION_SLOT != 0 && ctx_get(c, EXTENSION_INDEX) != iso.undefined() { return NO_VAL }
+        c = ctx_previous(c)
+    }
+    c
+}
+/// LoadModuleVariable and StoreModuleVariable: the cell of the variable with this index
+fn module_variable_cell(iso: Iso, index: i64, depth: u64) -> Val needs { Rt } {
+    let module = ctx_get(context_at_depth(iso.root(R_CURRENT_CONTEXT), depth), EXTENSION_INDEX)
+    if index > 0 { fa_get(module.f(SOURCE_TEXT_MODULE_REGULAR_EXPORTS), (index - 1).to_u64()) } else { fa_get(module.f(SOURCE_TEXT_MODULE_REGULAR_IMPORTS), (-1 - index).to_u64()) }
+}
+/// DeleteProperty
+fn delete_property_of(iso: Iso, o: Val, key: Val, strict: bool) -> bool needs { Rt } fails { JsThrow } {
+    // Runtime::DeleteObjectProperty: the object is converted first.
+    let receiver = to_object(iso, o, NO_VAL)?
+    let k = key_from(iso, key)?
+    delete_property(iso, receiver, k, if strict { .Throw } else { .ReturnFalse })?
+}
+/// CodeStubAssembler::FindNonDefaultConstructor: the constructor where the search ends, and whether it is a default base constructor.
+fn find_non_default_constructor(iso: Iso, start: Val) -> (bool, Val) needs { std.Unsafe } {
+    let c = start
+    if !is_protector_intact(iso, R_ARRAY_ITERATOR_PROTECTOR) { return (false, c) }
+    while true {
+        if !is_js_function(c) { return (false, c) }
+        let s = function_shared(c)
+        if sfi_flags(s) & SFI_REQUIRES_MEMBERS_INITIALIZER != 0 { return (false, c) }
+        if si_flags(ctx_scope_info(function_context(c))) & SI_CLASS_SCOPE_HAS_PRIVATE_BRAND != 0 { return (false, c) }
+        let kind = sfi_kind(s)
+        if kind == DEFAULT_BASE_CONSTRUCTOR { return (true, c) }
+        if kind != DEFAULT_DERIVED_CONSTRUCTOR { return (false, c) }
+        c = map_prototype(c.map())
+    }
+    (false, c)
+}
+/// FastNewClosure and Runtime_NewClosure
+@inline(never)
+fn create_closure(iso: Iso, fp: u64, shared: Val, slot: u64) -> Val needs { Rt } {
+    let cell = fa_get(function_closure_cells(iso, frame_function(fp)), slot)
+    let context = iso.root(R_CURRENT_CONTEXT)
+    new_js_function_with_map(iso, shared, context, ctx_get(native_context(iso), sfi_function_map_slot(shared)), cell)
+}
+/// FastNewFunctionContext with ContextMode::kHasContextCells
+fn new_function_context_with_cells(iso: Iso, scope_info: Val, len: u64) -> Val needs { Rt } {
+    let c = new_context(iso, NC_FUNCTION_CONTEXT_MAP, scope_info, iso.root(R_CURRENT_CONTEXT), len)
+    let header = si_context_header_length(scope_info)
+    for i in header..len { if si_slot_may_have_cell(scope_info, i) { store_init(c, CONTEXT_SIZE + i * 8, iso.root(R_UNDEFINED_CONTEXT_CELL)) } }
+    c
+}
+/// The arguments the frame's function was called with, which stay in the frame.
+@overflow(wrap)
+fn frame_arguments(fp: u64) -> Vec<Val> needs { std.Unsafe } { values_at(fp + FRAME_ARGUMENTS + 8, Val { bits: ld(fp - FRAME_ARGC) }.usmi()) }
+fn create_mapped_arguments(iso: Iso, fp: u64) -> Val needs { Rt } { new_sloppy_arguments(iso, frame_function(fp), iso.root(R_CURRENT_CONTEXT), frame_arguments(fp)) }
+
+/// ArrayDestructure: `count` values of the iterable go in the registers from `first` down.
+@overflow(wrap)
+fn array_destructure(iso: Iso, iterable: Val, first: u64, count: u64) needs { Rt } fails { JsThrow } {
+    if is_fast_array_without_custom_iteration(iso, iterable) {
+        let len = js_array_len(iterable)
+        for i in 0..count {
+            let v = iso.undefined()
+            if i < len {
+                let e = element_entry(iso, iterable, i)
+                if e != NOT_FOUND { v = element_get(iso, iterable, e) }
+            }
+            st(first - i * 8, v.bits)
+        }
+        return
+    }
+    let it = get_iterator(iso, iterable)?
+    let i: u64 = 0
+    while i < count {
+        let v = iterator_step_value(iso, it)?
+        if v == NO_VAL { break }
+        st(first - i * 8, v.bits)
+        i += 1
+    }
+    if i == count { return iterator_close(iso, it.object)? }
+    while i < count {
+        st(first - i * 8, iso.undefined().bits)
+        i += 1
+    }
+}
+
+// ---- intrinsics
+
+/// IntrinsicsGenerator::InvokeIntrinsic. The first argument is in the register at `first`.
+@overflow(wrap)
+fn invoke_intrinsic(iso: Iso, id: u8, first: u64, count: u64) -> Val needs { Rt } fails { JsThrow } {
+    let a = Val { bits: ld(first) }
+    match id {
+        INTRINSIC_CREATE_JS_GENERATOR_OBJECT => new_generator_object(iso, a, Val { bits: ld(first - 8) })?,
+        INTRINSIC_GENERATOR_GET_RESUME_MODE => a.f(JS_GENERATOR_OBJECT_RESUME_MODE),
+        INTRINSIC_GENERATOR_CLOSE => {
+            store_init(a, JS_GENERATOR_OBJECT_CONTINUATION, smi(GENERATOR_CLOSED))
+            iso.undefined()
+        }
+        INTRINSIC_CREATE_ITER_RESULT_OBJECT => new_iterator_result(iso, a, boolean_value(iso, Val { bits: ld(first - 8) })),
+        INTRINSIC_GENERATOR_YIELD_RESULT => {
+            let g = Val { bits: ld(first - 8) }
+            // The caller asked to skip the allocation of the result: acknowledge that and return the bare value.
+            if g.f(JS_GENERATOR_OBJECT_RESUME_MODE) == smi(GENERATOR_NEXT_TRY_SKIP_ALLOC) {
+                store_init(g, JS_GENERATOR_OBJECT_RESUME_MODE, smi(GENERATOR_NEXT_ALLOC_SKIPPED))
+                return a
+            }
+            new_iterator_result(iso, a, false)
+        }
+        INTRINSIC_COPY_DATA_PROPERTIES => {
+            copy_data_properties(iso, a, Val { bits: ld(first - 8) }, [], false)?
+            iso.undefined()
+        }
+        INTRINSIC_COPY_DATA_PROPERTIES_WITH_EXCLUDED_PROPERTIES_ON_STACK => {
+            if is_null_or_undefined(iso, a) { return call_runtime(iso, RT_THROW_PATTERN_VALUE_NOT_COERCIBLE, [a])? }
+            let target = new_js_object_from_map(iso, object_function_initial_map(iso))
+            copy_data_properties(iso, target, a, register_values(first - 8, count - 1), false)?
+            target
+        }
+        // What the builtins for async functions, async generators and modules do is behind runtime functions.
+        _ => {
+            let r = run_runtime_function(iso, intrinsic_to_runtime_id(id), first, count)
+            if r == iso.root(R_EXCEPTION) { fail JsThrow {} }
+            r
+        }
+    }
+}
+
+// ---- generators
+
+// JSGeneratorObject::ResumeMode
+pub const GENERATOR_NEXT: i32 = 0
+pub const GENERATOR_NEXT_TRY_SKIP_ALLOC: i32 = 1
+pub const GENERATOR_RETURN: i32 = 2
+pub const GENERATOR_THROW: i32 = 3
+pub const GENERATOR_RETHROW: i32 = 4
+pub const GENERATOR_NEXT_ALLOC_SKIPPED: i32 = 5
+// Values of JSGeneratorObject::continuation that are not a suspended state
+pub const GENERATOR_EXECUTING: i32 = -2
+pub const GENERATOR_CLOSED: i32 = -1
+
+/// CreateGeneratorObject: Runtime_CreateJSGeneratorObject
+fn new_generator_object(iso: Iso, f: Val, receiver: Val) -> Val needs { Rt } fails { JsThrow } {
+    let bytecode = sfi_data(function_shared(f))
+    let g = new_js_object_from_map(iso, ensure_initial_map(iso, f))
+    let parameters = std.num.max(bytecode_parameters(bytecode).to_u64(), 1) - 1
+    // Factory::NewFixedArray fills with undefined.
+    store_field(iso, g, JS_GENERATOR_OBJECT_PARAMETERS_AND_REGISTERS, new_fixed_array(iso, parameters + bytecode_registers(bytecode)))
+    store_field(iso, g, JS_GENERATOR_OBJECT_FUNCTION, f)
+    store_field(iso, g, JS_GENERATOR_OBJECT_CONTEXT, iso.root(R_CURRENT_CONTEXT))
+    store_field(iso, g, JS_GENERATOR_OBJECT_RECEIVER, receiver)
+    store_init(g, JS_GENERATOR_OBJECT_RESUME_MODE, smi(GENERATOR_NEXT))
+    store_init(g, JS_GENERATOR_OBJECT_CONTINUATION, smi(GENERATOR_EXECUTING))
+    if is_async_generator_function(sfi_kind(function_shared(f))) { store_init(g, JS_ASYNC_GENERATOR_OBJECT_IS_AWAITING, SMI_ZERO) }
+    g
+}
+/// SuspendGenerator: the parameters without the receiver, then the registers, go in the generator object.
+@inline(never)
+@overflow(wrap)
+fn suspend_generator<W: OperandWidth>(iso: Iso, fp: u64, pc: u64) needs { Rt } {
+    let n = W.size()
+    let g = reg<W>(fp, pc + 1)
+    let array = g.f(JS_GENERATOR_OBJECT_PARAMETERS_AND_REGISTERS)
+    let first = reg_at<W>(fp, pc + 1 + n)
+    let count = uop<W>(pc + 1 + 2 * n)
+    let parameters = generator_parameters(Val { bits: frame_bytecode_array(fp) })
+    for i in 0..parameters { fa_set(iso, array, i, Val { bits: ld(fp + FRAME_ARGUMENTS + 8 + i * 8) }) }
+    for i in 0..count { fa_set(iso, array, parameters + i, Val { bits: ld(first - i * 8) }) }
+    store_field(iso, g, JS_GENERATOR_OBJECT_CONTEXT, iso.root(R_CURRENT_CONTEXT))
+    store_init(g, JS_GENERATOR_OBJECT_CONTINUATION, smi_u(uop<W>(pc + 1 + 3 * n)))
+}
+/// BytecodeArray::parameter_count_without_receiver
+fn generator_parameters(bytecode: Val) -> u64 needs { std.Unsafe } { std.num.max(bytecode_parameters(bytecode).to_u64(), 1) - 1 }
+/// ImportRegisterFile
+@overflow(wrap)
+fn import_registers(iso: Iso, fp: u64, array: Val, first: u64, count: u64) needs { Rt } {
+    let parameters = generator_parameters(Val { bits: frame_bytecode_array(fp) })
+    for i in 0..count {
+        st(first - i * 8, fa_get(array, parameters + i).bits)
+        fa_init(array, parameters + i, iso.root(R_STALE_REGISTER))
+    }
+}
+/// ResumeGeneratorTrampoline: runs a suspended generator until it yields, awaits, returns or throws.
+pub fn resume_generator(iso: Iso, g: Val, input: Val, mode: i32) -> Val needs { Rt } fails { JsThrow } {
+    stack_check(iso)?
+    store_field(iso, g, JS_GENERATOR_OBJECT_INPUT_OR_DEBUG_POS, input)
+    store_init(g, JS_GENERATOR_OBJECT_RESUME_MODE, smi(mode))
+    let f = g.f(JS_GENERATOR_OBJECT_FUNCTION)
+    let array = g.f(JS_GENERATOR_OBJECT_PARAMETERS_AND_REGISTERS)
+    // The generator object is where new.target would be: the function finds it in its generator register.
+    let parameters = generator_parameters(function_bytecode(iso, f, function_shared(f))?)
+    let arguments: Vec<Val> = Vec.with_capacity(parameters)
+    for i in 0..parameters { arguments.push(fa_get(array, i)) }
+    enter_function(iso, f, function_shared(f), g, g.f(JS_GENERATOR_OBJECT_RECEIVER), arguments)?
+}
+
+// ---- throws and interrupts
+
+/// Isolate::UnwindAndFindHandler: drops frames until one has a handler for its current bytecode, and makes that the place where the
+/// interpreter goes on. False if the frame that `interpret` was entered with has none: then the exception goes on to its caller.
+@overflow(wrap)
+fn unwind(iso: Iso) -> bool needs { Rt } {
+    let fp = iso.g(ISO_FRAME)
+    // Termination cannot be caught by scripts.
+    let catchable = iso.root(R_PENDING_EXCEPTION) != iso.root(R_TERMINATION_EXCEPTION)
+    while true {
+        let bytecode = Val { bits: frame_bytecode_array(fp) }
+        let offset = ld(fp - FRAME_BYTECODE_OFFSET) >> 32
+        if catchable {
+            match find_handler(bytecode_handlers(bytecode), offset.to_u32()) {
+                .Some(h) => {
+                    iso.s(ISO_FRAME, fp)
+                    iso.s(ISO_REGISTERS_TOP, fp - FRAME_FEEDBACK_VECTOR - bytecode.u32_at(BYTECODE_ARRAY_FRAME_SIZE).to_u64())
+                    st(fp - FRAME_BYTECODE_OFFSET, h.offset.to_u64() << 32)
+                    // The register that the handler's data names holds the context of the try statement.
+                    set_frame_context(iso, fp, Val { bits: ld(register(h.data.to_i32()).address(fp)) })
+                    return true
+                }
+                .None => (),
+            }
+        }
+        if (ld(fp + FRAME_RETURN) >> 32) & FRAME_FROM_JS.to_u64() == 0 { return false }
+        fp = ld(fp)
+        iso.s(ISO_FRAME, fp)
+        iso.set_root(R_CURRENT_CONTEXT, Val { bits: ld(fp - FRAME_CONTEXT) })
+    }
+    false
+}
+
+/// Runtime_BytecodeBudgetInterrupt_Ignition and TieringManager::OnInterruptTick: the function gets a feedback vector the first time.
+@cold
+fn interrupt_budget_used(iso: Iso, fp: u64, check_stack: bool) needs { Rt } fails { JsThrow } {
+    if check_stack { handle_interrupts(iso)? }
+    let f = frame_function(fp)
+    if !has_feedback_vector(f) {
+        let v = ensure_feedback_vector(iso, f)
+        v.set_u32(FEEDBACK_VECTOR_INVOCATION_COUNT, 1)
+    }
+    st(fp - FRAME_FEEDBACK_VECTOR, function_feedback_vector(iso, f).bits)
+    set_interrupt_budget(iso, f)
+}
+/// StackGuard::HandleInterrupts. Nothing asks for interrupts yet but native overflow, which every native call checks for itself.
+fn handle_interrupts(iso: Iso) needs { Rt } fails { JsThrow } { if iso.g(ISO_INTERRUPT_REQUESTS) != 0 { run_interrupts(iso)? } }
