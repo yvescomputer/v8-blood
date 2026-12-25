@@ -149,7 +149,8 @@ fn Builder.visit_one(mut b: Builder, x: Insn) needs { Rt } {
             b.set_acc(v)
         }
         BC_LDA_CURRENT_CONTEXT_SLOT | BC_LDA_CURRENT_CONTEXT_SLOT_NO_CELL | BC_LDA_IMMUTABLE_CURRENT_CONTEXT_SLOT => {
-            let ctx = b.units[b.cur].env.context
+            let from = b.units[b.cur].env.context
+            let ctx = b.context_up(from, 0)
             let v = b.load_context_slot(ctx, x.a.to_u32().to_u64(), x.op == BC_LDA_IMMUTABLE_CURRENT_CONTEXT_SLOT, x.op == BC_LDA_CURRENT_CONTEXT_SLOT)
             b.set_acc(v)
         }
@@ -434,10 +435,24 @@ fn Builder.switch_on_smi(mut b: Builder, x: Insn) needs { Rt } {
 
 fn Builder.context_up(mut b: Builder, from: u32, depth: u64) -> u32 needs { Rt } {
     let c = from
+    // Without a step up, the closure's own context can be the script's.
+    if depth == 0 { for (node, k) in b.known_contexts { if node == c && has_type(k, SCRIPT_CONTEXT_TYPE) { return b.const_tagged(k) } } }
     for _ in 0..depth {
         let n = b.g.n(c)
         // The enclosing context never changes.
-        c = if n.op == J_CONST { b.const_tagged(ctx_previous(Val { bits: n.imm })) } else { b.emit(Nd { op: J_LOAD, rep: JR_TAG, ty: TY_OTHER, a: c, x: context_offset(PREVIOUS_INDEX) }) }
+        if n.op == J_CONST {
+            c = b.const_tagged(ctx_previous(Val { bits: n.imm }))
+            continue
+        }
+        let like = NO_VAL
+        for (node, k) in b.known_contexts { if node == c { like = ctx_previous(k) } }
+        if like != NO_VAL && (has_type(like, SCRIPT_CONTEXT_TYPE) || is_native_context(like)) {
+            // A script has one context, whichever closure runs.
+            c = b.const_tagged(like)
+            continue
+        }
+        c = b.emit(Nd { op: J_LOAD, rep: JR_TAG, ty: TY_OTHER, a: c, x: context_offset(PREVIOUS_INDEX) })
+        if like != NO_VAL { b.known_contexts.push((c, like)) }
     }
     c
 }
@@ -501,5 +516,7 @@ fn Builder.store_context_slot(mut b: Builder, ctx: u32, slot: u64, v: u32, cells
     let t = b.tagged(v)
     let s = b.word(slot)
     // It can throw away this very code.
-    let _ = b.call_helper(JH_CONTEXT_STORE, [ctx, s, t])
+    let fs = b.call_state()
+    let list = b.g.add_list([ctx, s, t])
+    b.pending = b.emit(Nd { op: J_CALL_RUNTIME, rep: JR_TAG, x: JH_CONTEXT_STORE.to_i32(), list, count: 3, fs, reads: FX_CONTEXT | FX_CELL, writes: FX_CONTEXT | FX_CELL })
 }

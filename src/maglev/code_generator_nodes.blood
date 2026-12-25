@@ -583,12 +583,15 @@ fn Gen.node(mut c: Gen, g: Graph, b: u32, v: u32, n: Nd) needs { Rt } {
     if n.op < J_CALL_RUNTIME { return c.memory_node(g, v, n) }
     match n.op {
         J_CALL_RUNTIME => {
+            let done = c.a.label()
+            if n.x == JH_CONTEXT_STORE.to_i32() { c.store_in_context_cell(g, n, done) }
             let _ = c.publish(g, n.fs)
             let args: Vec<u32> = []
             for k in n.list..n.list + n.count { args.push(g.lists[k.to_u64()]) }
             c.load_arguments(g, args, 1)
             c.call_helper(n.x.to_u16())
             c.after_call(g, v, n)
+            c.a.bind(done)
             c.take_result(g, v)
         }
         J_CALL => c.call_node(g, v, n)
@@ -1335,6 +1338,18 @@ fn Gen.memory_node(mut c: Gen, g: Graph, v: u32, n: Nd) {
             c.a.bind(end)
             c.a.switch_section()
             c.a.bind(slow)
+            let integer = c.a.label()
+            let call = c.a.label()
+            c.a.alu_mem_imm(0, ALU_CMP, mem(RAX, (CONTEXT_CELL_STATE - 1).to_i32()), CONTEXT_CELL_INT32.to_i32())
+            c.a.jcc(CC_E, integer)
+            c.a.jcc(CC_A, call)
+            c.a.load(RAX, mem(RAX, (CONTEXT_CELL_TAGGED_VALUE - 1).to_i32()))
+            c.a.jmp(end)
+            c.a.bind(integer)
+            c.a.load32(RAX, mem(RAX, (CONTEXT_CELL_DOUBLE_VALUE - 1).to_i32()))
+            c.a.shift_imm(1, SH_SHL, RAX, 32)
+            c.a.jmp(end)
+            c.a.bind(call)
             c.a.mov(RAX, r)
             let bytes = c.save_live()
             c.a.mov(RSI, RAX)
@@ -1346,6 +1361,55 @@ fn Gen.memory_node(mut c: Gen, g: Graph, v: u32, n: Nd) {
         }
         _ => v8.base.fatal<()>("no machine code for the memory operation ${n.op}")
     }
+}
+/// Numbers for cells that have such numbers already go in without a call.
+fn Gen.store_in_context_cell(mut c: Gen, g: Graph, n: Nd, done: u32) {
+    let ctx = c.gp(g, g.lists[n.list.to_u64()], R10)
+    let slot = g.n(g.lists[n.list.to_u64() + 1]).imm
+    let slow = c.a.label()
+    let smi_cell = c.a.label()
+    let double_cell = c.a.label()
+    let boxed = c.a.label()
+    c.a.load(RAX, mem(ctx, context_offset(slot)))
+    c.a.test8_imm(RAX, 1)
+    c.a.jcc(CC_E, slow)
+    c.a.load(R10, mem(RAX, -1))
+    c.a.alu_mem(1, ALU_CMP, R10, root_slot(R_CONTEXT_CELL_MAP))
+    c.a.jcc(CC_NE, slow)
+    let x = c.gp(g, g.lists[n.list.to_u64() + 2], R11)
+    let value = mem(RAX, (CONTEXT_CELL_DOUBLE_VALUE - 1).to_i32())
+    c.a.load32(R10, mem(RAX, (CONTEXT_CELL_STATE - 1).to_i32()))
+    c.a.alu_imm(0, ALU_CMP, R10, CONTEXT_CELL_FLOAT64.to_i32())
+    c.a.jcc(CC_E, double_cell)
+    c.a.jcc(CC_A, slow)
+    c.a.test8_imm(x, 1)
+    c.a.jcc(CC_NE, slow)
+    c.a.alu_imm(0, ALU_CMP, R10, CONTEXT_CELL_SMI.to_i32())
+    c.a.jcc(CC_B, slow)
+    c.a.jcc(CC_E, smi_cell)
+    c.a.mov(R10, x)
+    c.a.shift_imm(1, SH_SHR, R10, 32)
+    c.a.store(value, R10)
+    c.a.jmp(done)
+    c.a.bind(smi_cell)
+    c.a.store(mem(RAX, (CONTEXT_CELL_TAGGED_VALUE - 1).to_i32()), x)
+    c.a.jmp(done)
+    c.a.bind(double_cell)
+    c.a.test8_imm(x, 1)
+    c.a.jcc(CC_NE, boxed)
+    c.a.mov(R10, x)
+    c.a.shift_imm(1, SH_SAR, R10, 32)
+    c.a.int_to_f(0, 14, R10)
+    c.a.fstore(value, 14)
+    c.a.jmp(done)
+    c.a.bind(boxed)
+    c.a.load(R10, mem(x, -1))
+    c.a.alu_mem(1, ALU_CMP, R10, root_slot(R_HEAP_NUMBER_MAP))
+    c.a.jcc(CC_NE, slow)
+    c.a.load(R10, mem(x, (HEAP_NUMBER_VALUE - 1).to_i32()))
+    c.a.store(value, R10)
+    c.a.jmp(done)
+    c.a.bind(slow)
 }
 fn Gen.store_element(mut c: Gen, g: Graph, n: Nd) {
     let kind = n.imm & 15
@@ -1430,6 +1494,34 @@ fn Gen.push_arguments(mut c: Gen, g: Graph, end: u64, args: [u32], slots: u64) -
     }
     at
 }
+/// `run_builtin` for a builtin that is known: its frame goes under the arguments, which are at `at`.
+fn Gen.call_builtin(mut c: Gen, f: Val, entry: u64, caller: u64, at: u64, argc: u64) needs { Rt } {
+    c.a.lea(RSI, mem(RBX, 0 - at.to_i32()))
+    let fp = 0 - FRAME_ARGUMENTS.to_i32()
+    c.a.mov_imm(RAX, smi_u(FRAME_BUILTIN.to_u64()).bits)
+    c.a.store(mem(RSI, fp + FRAME_RETURN.to_i32()), RAX)
+    if caller == 0 { c.a.store(mem(RSI, fp), RBX) } else {
+        c.a.lea(RAX, mem(RBX, 0 - caller.to_i32()))
+        c.a.store(mem(RSI, fp), RAX)
+    }
+    c.load_object(RAX, function_context(f).bits)
+    c.a.store(mem(RSI, fp - FRAME_CONTEXT.to_i32()), RAX)
+    c.a.store(root_slot(R_CURRENT_CONTEXT), RAX)
+    c.load_object(RAX, f.bits)
+    c.a.store(mem(RSI, fp - FRAME_FUNCTION.to_i32()), RAX)
+    c.a.mov_imm(RAX, smi_u(argc).bits)
+    c.a.store(mem(RSI, fp - FRAME_ARGC.to_i32()), RAX)
+    c.a.load(RAX, root_slot(R_UNDEFINED_VALUE))
+    c.a.store(mem(RSI, fp - FRAME_NEW_TARGET.to_i32()), RAX)
+    c.a.lea(RAX, mem(RSI, 0 - BUILTIN_FRAME_BYTES.to_i32()))
+    c.a.store(iso_slot(ISO_REGISTERS_TOP), RAX)
+    c.a.lea(RAX, mem(RSI, fp))
+    c.a.store(iso_slot(ISO_FRAME), RAX)
+    c.a.mov(RDI, R13)
+    c.a.mov_imm(RDX, argc)
+    c.a.mov_imm(RAX, entry)
+    c.a.call_reg(RAX)
+}
 fn Gen.call_node(mut c: Gen, g: Graph, v: u32, n: Nd) needs { Rt } {
     let known = Val { bits: n.imm }
     let argc = (n.count - 2).to_u64()
@@ -1445,6 +1537,15 @@ fn Gen.call_node(mut c: Gen, g: Graph, v: u32, n: Nd) needs { Rt } {
     let slow = c.a.label()
     let back = c.a.label()
     c.store_context(g, n.fs)
+    if n.imm != 0 && n.x != 1 && is_callable_js_function(known) && sfi_has_builtin_id(function_shared(known)) && sfi_flags(function_shared(known)) & (SFI_NATIVE | SFI_STRICT) != 0 {
+        let entry = builtin_entry(c.iso, sfi_data(function_shared(known)).usmi())
+        if entry != 0 {
+            c.call_builtin(known, entry, frame, at, argc)
+            c.after_call(g, v, n)
+            c.take_result(g, v)
+            return
+        }
+    }
     let f = c.gp(g, g.lists[n.list.to_u64()], RCX)
     c.a.mov(RCX, f)
     c.a.lea(RDX, mem(RBX, 0 - at.to_i32()))

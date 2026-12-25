@@ -13,6 +13,39 @@ pub fn set_call_hook(iso: Iso, address: u64) needs { std.Unsafe } { iso.s(ISO_CA
 
 /// Execution::Call
 pub fn call(iso: Iso, f: Val, receiver: Val, args: [Val]) -> Val needs { Rt } fails { JsThrow } {
+    if f.is_heap() {
+        let t = instance_type(f)
+        if is_js_function_type(t) {
+            let cell = f.f(JS_FUNCTION_FEEDBACK_CELL)
+            let entry = cell.u64_at(FEEDBACK_CELL_ENTRY)
+            if entry != 0 {
+                let code = cell.f(FEEDBACK_CELL_CODE)
+                if code_flags(code) & CODE_TAKES_ANY_RECEIVER != 0 { return call_code(iso, entry, code.u32_at(CODE_PARAMETER_COUNT), f, receiver, args)? }
+            }
+        }
+    }
+    call_any(iso, f, receiver, args)?
+}
+/// Calls a function whose code takes the receiver as it is. The code checks the stacks and for interrupts.
+fn call_code(iso: Iso, entry: u64, parameters: u32, f: Val, receiver: Val, args: [Val]) -> Val needs { Rt } fails { JsThrow } {
+    let n = args.len()
+    let slots = std.num.max(n + 1, parameters.to_u64())
+    let top = iso.g(ISO_REGISTERS_TOP)
+    if top - slots * 8 - INTERPRETER_FRAME_BYTES < iso.g(ISO_REGISTERS_LIMIT) { entry_stack_guard(iso, top - slots * 8 - INTERPRETER_FRAME_BYTES)? }
+    let base = top - slots * 8
+    st(base, receiver.bits)
+    for i in 0..n { st(base + 8 + i * 8, args[i].bits) }
+    for i in n + 1..slots { st(base + i * 8, iso.undefined().bits) }
+    let context = iso.root(R_CURRENT_CONTEXT)
+    let caller = iso.g(ISO_FRAME)
+    let r = enter_code(iso, entry, base, n, f, iso.undefined())
+    iso.s(ISO_FRAME, caller)
+    iso.set_root(R_CURRENT_CONTEXT, context)
+    iso.s(ISO_REGISTERS_TOP, top)
+    if r == iso.root(R_EXCEPTION) { fail JsThrow {} }
+    r
+}
+fn call_any(iso: Iso, f: Val, receiver: Val, args: [Val]) -> Val needs { Rt } fails { JsThrow } {
     stack_check(iso)?
     if !is_callable(f) { return throw_called_non_callable<Val>(iso, f)? }
     let t = instance_type(f)

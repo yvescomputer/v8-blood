@@ -88,15 +88,75 @@ fn drain_worklist(iso: Iso) needs { Rt } {
     while rv_len(w) != 0 { visit_object(iso, Val { bits: rv_pop(w) }) }
 }
 
-/// MarkTransitiveClosureFixpoint. V8 falls back to a linear algorithm after ten rounds; each round here handles every pending
-/// pair, and `MarkTransitiveClosureLinear` is not ported, so a chain of n tables costs n rounds.
+/// Pairs whose keys are not marked, found by their keys
+struct PendingPairs { keys: Vec<u64> = [], values: Vec<u64> = [], next: Vec<u32> = [], heads: Vec<u32> = [] }
+@overflow(wrap)
+fn PendingPairs.place(p: PendingPairs, key: u64) -> u64 { ((key >> 3) * 0x9e37_79b9_7f4a_7c15 >> 20) & (p.heads.len() - 1) }
+fn PendingPairs.link(mut p: PendingPairs, i: u64) {
+    let at = p.place(p.keys[i])
+    p.next[i] = p.heads[at]
+    p.heads[at] = i.to_u32() + 1
+}
+fn PendingPairs.add(mut p: PendingPairs, key: u64, value: u64) {
+    p.keys.push(key)
+    p.values.push(value)
+    p.next.push(0)
+    if p.keys.len() * 2 <= p.heads.len() {
+        p.link(p.keys.len() - 1)
+        return
+    }
+    p.heads = Vec.filled<u32>(std.num.max(1024, p.heads.len() * 2), 0)
+    for i in 0..p.keys.len() { p.link(i) }
+}
+/// Takes over the pairs that `list` has.
+fn PendingPairs.absorb(mut p: PendingPairs, list: u64) needs { Rt } {
+    while rv_len(list) != 0 {
+        let value = rv_pop(list)
+        p.add(rv_pop(list), value)
+    }
+}
+/// MarkTransitiveClosureLinear: an object that is marked brings the values with it that wait for it as a key.
+fn mark_transitive_closure_linear(iso: Iso) needs { Rt } {
+    let w = iso.addr + ISO_WORKLIST
+    let next = iso.addr + ISO_NEXT_EPHEMERONS
+    let pending = PendingPairs {}
+    pending.absorb(next)
+    // Pairs can wait although their key was marked in the last round.
+    for i in 0..pending.keys.len() { if is_marked(iso, Val { bits: pending.keys[i] }) { mark_value(iso, pending.values[i]) } }
+    while rv_len(w) != 0 {
+        let bits = rv_pop(w)
+        if iso.g(ISO_COUNTS_AGES) != 0 { rv_push(iso.addr + ISO_SURVIVORS, bits) }
+        visit_object(iso, Val { bits: bits })
+        if rv_len(next) != 0 { pending.absorb(next) }
+        if pending.keys.len() == 0 { continue }
+        let i = pending.heads[pending.place(bits)]
+        while i != 0 {
+            let k = (i - 1).to_u64()
+            if pending.keys[k] == bits { mark_value(iso, pending.values[k]) }
+            i = pending.next[k]
+        }
+    }
+    for i in 0..pending.keys.len() {
+        if is_marked(iso, Val { bits: pending.keys[i] }) { continue }
+        rv_push(next, pending.keys[i])
+        rv_push(next, pending.values[i])
+    }
+}
+const MAX_EPHEMERON_ROUNDS: u32 = 10
+/// MarkTransitiveClosureFixpoint: each round handles every pending pair. After ten rounds the linear algorithm does the rest.
 fn mark_transitive_closure(iso: Iso) needs { Rt } {
     let current = iso.addr + ISO_EPHEMERONS
     let next = iso.addr + ISO_NEXT_EPHEMERONS
     drain_worklist(iso)
     let again = true
+    let rounds: u32 = 0
     while again {
         again = false
+        rounds += 1
+        if rounds > MAX_EPHEMERON_ROUNDS {
+            mark_transitive_closure_linear(iso)
+            break
+        }
         // Swap the two vectors.
         for i in 0..3u64 {
             let t = ld(current + i * 8)
@@ -121,7 +181,7 @@ fn mark_transitive_closure(iso: Iso) needs { Rt } {
             again = true
         }
     }
-    rv_clear(next)
+    // The pairs left in `next` stay: the native stack can still bring their keys.
 }
 
 /// Heap::IterateRoots. Everything but the native stack.

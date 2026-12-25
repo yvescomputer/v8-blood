@@ -11,6 +11,18 @@ pub fn new_array_storage(iso: Iso, kind: u8, capacity: u64) -> Val needs { Rt } 
     if is_double_kind(kind) { return new_fixed_double_array_with_holes(iso, capacity) }
     new_fixed_array_with_holes(iso, capacity)
 }
+/// A new store of `n` elements from the index `start` of a store with fast elements, of the same kind
+pub fn part_of_store(iso: Iso, from: Val, start: u64, n: u64) -> Val needs { Rt } {
+    if n == 0 { return iso.empty_fixed_array() }
+    let double = instance_type(from) == FIXED_DOUBLE_ARRAY_TYPE
+    let a = allocate_raw(iso, FIXED_ARRAY_BASE_SIZE + n * 8)
+    store_init(a, 0, iso.root(if double { R_FIXED_DOUBLE_ARRAY_MAP } else { R_FIXED_ARRAY_MAP }))
+    a.set_u64(FIXED_ARRAY_BASE_LENGTH, n)
+    move_words(a.addr() + FIXED_ARRAY_BASE_SIZE, from.addr() + FIXED_ARRAY_BASE_SIZE + start * 8, n)
+    if !double { barrier_range(iso, a) }
+    keep_alive(from)
+    a
+}
 /// Factory::NewJSArrayWithElements
 pub fn new_js_array_with_elements(iso: Iso, elements: Val, kind: u8, length: u64) -> Val needs { Rt } {
     let a = new_js_object_from_map(iso, nc(iso, js_array_map_slot(kind)))
@@ -337,11 +349,33 @@ fn search_fast(iso: Iso, o: Val, v: Val, start: u64, len: u64, s: Search) -> Opt
         return past
     }
     if !is_number(v) && is_smi_kind(kind) && !holes { return .None }
+    if (v.is_smi() && is_smi_kind(kind)) || (v.is_heap() && is_js_receiver(v)) {
+        // Only the very same value is equal.
+        let i = find_word(e.addr() + FIXED_ARRAY_BASE_SIZE, start, n, v.bits)
+        return if i < n { .Some(i) } else { .None }
+    }
     for i in start..n {
         let y = fa_get(e, i)
         if y == iso.the_hole() { if holes { return .Some(i) } } else if s.matches(iso, v, y) { return .Some(i) }
     }
     past
+}
+@inline(always)
+fn same_bit(a: u64, b: u64) -> u32 { if a == b { 1 } else { 0 } }
+/// The index of the first of the words `from` to `n` that is `x`, or `n`
+@overflow(wrap)
+fn find_word(at: u64, from: u64, n: u64, x: u64) -> u64 needs { std.Unsafe } {
+    let i = from
+    while i + 8 <= n {
+        let p = at + i * 8
+        if same_bit(ld(p), x) | same_bit(ld(p + 8), x) | same_bit(ld(p + 16), x) | same_bit(ld(p + 24), x) | same_bit(ld(p + 32), x) | same_bit(ld(p + 40), x) | same_bit(ld(p + 48), x) | same_bit(ld(p + 56), x) != 0 { break }
+        i += 8
+    }
+    while i < n {
+        if ld(at + i * 8) == x { return i }
+        i += 1
+    }
+    n
 }
 /// TypedElementsAccessor::IncludesValueImpl, IndexOfValueImpl
 fn search_typed(iso: Iso, o: Val, v: Val, start: u64, len: u64, s: Search) -> Option<u64> needs { Rt } {
