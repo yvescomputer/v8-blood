@@ -217,7 +217,11 @@ fn Builder.string_length(mut b: Builder, s: u32) -> u32 needs { Rt } {
     b.emit(Nd { op: J_STRING_LENGTH, rep: JR_I32, ty: TY_SMI, a: s })
 }
 /// The length of an array with fast elements: the upper half of the Smi
-fn Builder.array_length(mut b: Builder, o: u32) -> u32 { b.emit(Nd { op: J_LOAD_I32, rep: JR_I32, ty: TY_SMI, a: o, x: (JS_ARRAY_LENGTH + 3).to_i32(), reads: FX_ARRAY_LENGTH }) }
+fn Builder.array_length(mut b: Builder, o: u32) -> u32 {
+    let known = b.known_field(o, JS_ARRAY_LENGTH)
+    if known != NO_NODE { return known }
+    b.emit(Nd { op: J_LOAD_I32, rep: JR_I32, ty: TY_SMI, a: o, x: (JS_ARRAY_LENGTH + 3).to_i32(), reads: FX_ARRAY_LENGTH })
+}
 
 /// One way for each kind of receiver. `todo` gets the index of the access.
 struct Ways { edges: Vec<Edge>, saved: Env }
@@ -459,12 +463,23 @@ fn Builder.hole_is_undefined(mut b: Builder, maps: Vec<Val>) -> bool needs { std
     for m in maps { if map_prototype(m) != nc(b.iso, NC_INITIAL_ARRAY_PROTOTYPE) && map_prototype(m) != nc(b.iso, NC_INITIAL_OBJECT_PROTOTYPE) { return false } }
     b.depend_on_protector(R_NO_ELEMENTS_PROTECTOR)
 }
-fn Builder.elements_of(mut b: Builder, o: u32) -> u32 { b.emit(Nd { op: J_LOAD, rep: JR_TAG, ty: TY_OTHER, a: o, x: (JS_OBJECT_ELEMENTS - 1).to_i32(), reads: FX_ELEMENTS_POINTER }) }
+fn Builder.elements_of(mut b: Builder, o: u32) -> u32 {
+    let known = b.known_field(o, JS_OBJECT_ELEMENTS)
+    if known != NO_NODE { return known }
+    b.emit(Nd { op: J_LOAD, rep: JR_TAG, ty: TY_OTHER, a: o, x: (JS_OBJECT_ELEMENTS - 1).to_i32(), reads: FX_ELEMENTS_POINTER })
+}
 /// The number of elements that `o` can have. An array's is its length, that of others the size of their elements.
 fn Builder.elements_length(mut b: Builder, o: u32, elements: u32, arrays: bool) -> u32 {
     if arrays { b.array_length(o) } else { b.emit(Nd { op: J_LOAD_I32, rep: JR_I32, ty: TY_SMI, a: elements, x: (FIXED_ARRAY_BASE_LENGTH - 1).to_i32() }) }
 }
+/// Whether both are known, and the index is inside
+fn Builder.compare_words_known(b: Builder, i: u32, n: u32) -> bool {
+    let x = b.int_constant(i) ?? -1
+    x >= 0 && x < (b.int_constant(n) ?? -1)
+}
 fn Builder.check_bounds(mut b: Builder, i: u32, n: u32) {
+    let inside = b.compare_words_known(i, n)
+    if inside { return }
     let fs = b.state()
     let _ = b.emit(Nd { op: J_CHECK_BOUNDS, a: i, b: n, fs })
 }
@@ -531,7 +546,7 @@ fn Builder.load_in_bounds(mut b: Builder, i: u32, n: u32, outside: bool, l: Elem
         return true
     }
     let w = b.begin_ways()
-    let c = b.emit(Nd { op: J_CMP_U32, rep: JR_BOOL, ty: TY_BOOLEAN, a: i, b: n, x: CC_B.to_i32() })
+    let c = b.compare_words(J_CMP_U32, CC_B, i, n)
     let (yes, no) = b.branch(c)
     b.block = yes
     let r = b.element(i, l)
@@ -668,7 +683,7 @@ fn Builder.try_store_element(mut b: Builder, o: u32, key: u32, v: u32, slot: u64
     }
     let w = b.begin_ways()
     let n = b.elements_length(o, elements, arrays)
-    let c = b.emit(Nd { op: J_CMP_U32, rep: JR_BOOL, ty: TY_BOOLEAN, a: i, b: n, x: CC_B.to_i32() })
+    let c = b.compare_words(J_CMP_U32, CC_B, i, n)
     let (yes, no) = b.branch(c)
     b.block = yes
     let e = b.writable_elements(o, elements, kind, mode)
@@ -676,7 +691,7 @@ fn Builder.try_store_element(mut b: Builder, o: u32, key: u32, v: u32, slot: u64
     b.end_way(mut w)
     b.next_way(w, no)
     // Right behind the end, where there is room: the array gets longer.
-    let end = b.emit(Nd { op: J_CMP_I32, rep: JR_BOOL, ty: TY_BOOLEAN, a: i, b: n, x: CC_E.to_i32() })
+    let end = b.compare_words(J_CMP_I32, CC_E, i, n)
     let (append, elsewhere) = b.branch(end)
     b.block = append
     let e2 = b.room_for_one(o, elements, n, kind)
@@ -684,9 +699,10 @@ fn Builder.try_store_element(mut b: Builder, o: u32, key: u32, v: u32, slot: u64
     let one = b.g.const_i32(1)
     let longer = b.op2(J_ADD_WRAP, JR_I32, i, one)
     let _ = b.emit(Nd { op: J_STORE_I32, a: o, b: longer, x: (JS_ARRAY_LENGTH + 3).to_i32(), writes: FX_ARRAY_LENGTH })
+    b.learn_field(o, JS_ARRAY_LENGTH, longer)
     b.end_way(mut w)
     b.next_way(w, elsewhere)
-    b.g.blocks[elsewhere.to_u64()].cold = true
+    b.mark_cold(elsewhere)
     b.slow_store_element(o, key, v, slot, literal)
     b.end_way(mut w)
     b.join_ways(w)
@@ -699,17 +715,23 @@ fn Builder.put_element(mut b: Builder, elements: u32, i: u32, x: u32, kind: u64)
 /// The elements of an array of length `n`, after there is room for one more
 fn Builder.room_for_one(mut b: Builder, o: u32, elements: u32, n: u32, kind: u64) -> u32 needs { Rt } {
     let fs = b.state()
-    b.emit(Nd { op: J_WRITABLE_ELEMENTS, rep: JR_TAG, ty: TY_OTHER, a: o, b: elements, c: n, imm: kind, fs, reads: FX_ELEMENTS_POINTER | FX_ARRAY_LENGTH, writes: FX_ELEMENTS_POINTER })
+    let e = b.emit(Nd { op: J_WRITABLE_ELEMENTS, rep: JR_TAG, ty: TY_OTHER, a: o, b: elements, c: n, imm: kind, fs, reads: FX_ELEMENTS_POINTER | FX_ARRAY_LENGTH, writes: FX_ELEMENTS_POINTER })
+    b.learn_field(o, JS_OBJECT_ELEMENTS, NO_NODE)
+    e
 }
 /// Elements of literals are shared until somebody writes to them.
 fn Builder.writable_elements(mut b: Builder, o: u32, elements: u32, kind: u64, mode: u32) -> u32 needs { Rt } {
     if kind == MEM_F64 { return elements }
+    // Elements that were made here belong to one object.
+    if b.g.n(elements).op == J_NEW && b.known_field(o, JS_OBJECT_ELEMENTS) == elements { return elements }
     if mode == STORE_IN_BOUNDS {
         let fs = b.state()
         let _ = b.emit(Nd { op: J_CHECK_MAP, a: elements, imm: b.iso.root(R_FIXED_ARRAY_MAP).bits, fs, reads: FX_ELEMENTS_POINTER })
         return elements
     }
-    b.emit(Nd { op: J_WRITABLE_ELEMENTS, rep: JR_TAG, ty: TY_OTHER, a: o, b: elements, reads: FX_ELEMENTS_POINTER, writes: FX_ELEMENTS_POINTER })
+    let e = b.emit(Nd { op: J_WRITABLE_ELEMENTS, rep: JR_TAG, ty: TY_OTHER, a: o, b: elements, reads: FX_ELEMENTS_POINTER, writes: FX_ELEMENTS_POINTER })
+    b.learn_field(o, JS_OBJECT_ELEMENTS, NO_NODE)
+    e
 }
 fn Builder.clamped(mut b: Builder, v: u32) -> u32 needs { Rt } {
     if b.kind_of(v) & TY_ANY == TY_SMI {

@@ -23,6 +23,8 @@ const FACT_TAG: u8 = 4
 const FACT_TRUNCATED: u8 = 5
 /// The J_CHECK_MAPS that the object passed
 const FACT_MAPS: u8 = 6
+/// Above it, the number of a word of an object is added: the node that is in there
+const FACT_FIELD: u8 = 64
 @derive(Copy, Eq)
 struct Fact { node: u32, kind: u8, stable: bool, x: u64 }
 
@@ -157,8 +159,15 @@ fn Builder.branch(mut b: Builder, condition: u32) -> (u32, u32) {
         let (x, y) = b.branch(b.g.n(condition).a)
         return (y, x)
     }
-    let _ = b.emit(Nd { op: J_BRANCH, a: condition })
     let from = b.block
+    if from == NO_NODE { return (NO_NODE, NO_NODE) }
+    let n = b.g.n(condition)
+    if n.op == J_CONST_I32 {
+        // Only one way is there. The other gets no block, and nothing that is built for it is in the graph.
+        b.block = NO_NODE
+        return if n.imm != 0 { (from, NO_NODE) } else { (NO_NODE, from) }
+    }
+    let _ = b.emit(Nd { op: J_BRANCH, a: condition })
     let yes = b.g.new_block()
     let no = b.g.new_block()
     b.link(from, yes)
@@ -260,7 +269,32 @@ fn Builder.known_map(b: Builder, node: u32) -> Val needs { std.Unsafe } {
 fn Builder.forget(mut b: Builder) {
     b.fresh = []
     let c = b.cur
-    b.units[c].env.facts.retain(|f| f.kind != FACT_MAP && f.kind != FACT_MAPS || f.stable)
+    b.units[c].env.facts.retain(|f| f.kind != FACT_MAP && f.kind != FACT_MAPS && f.kind < FACT_FIELD || f.stable)
+}
+/// What is in a field of an object, if this code has put it there, or NO_NODE. Only the length and the elements of arrays and the index of array
+/// iterators are remembered.
+fn Builder.known_field(b: Builder, o: u32, offset: u64) -> u32 { match b.fact(o, FACT_FIELD + (offset / 8).to_u8()) { .Some(f) => f.x.to_u32(), .None => NO_NODE } }
+/// Other nodes can be the same object, so nothing is known about their fields then.
+fn Builder.learn_field(mut b: Builder, o: u32, offset: u64, v: u32) {
+    let kind = FACT_FIELD + (offset / 8).to_u8()
+    let c = b.cur
+    b.units[c].env.facts.retain(|f| f.kind != kind)
+    if v != NO_NODE { b.learn(o, kind, v.to_u64(), false) }
+}
+fn Builder.mark_cold(mut b: Builder, block: u32) { if block != NO_NODE { b.g.blocks[block.to_u64()].cold = true } }
+/// A comparison of int32, or whether it holds if both are known
+fn Builder.compare_words(mut b: Builder, op: u16, cc: u8, l: u32, r: u32) -> u32 {
+    match b.int_constant(l) {
+        .Some(x) => match b.int_constant(r) {
+            .Some(y) => {
+                if op == J_CMP_I32 { return b.const_bool(holds(cc, x.to_f64(), y.to_f64())) }
+                if cc == CC_B { return b.const_bool(if x < 0 { y < 0 && x < y } else { y < 0 || x < y }) }
+            }
+            .None => ()
+        }
+        .None => ()
+    }
+    b.emit(Nd { op, rep: JR_BOOL, ty: TY_BOOLEAN, a: l, b: r, x: cc.to_i32() })
 }
 /// The facts of the callers of an inlined function are kept with the unit; they lose the same.
 fn merge_facts(x: Vec<Fact>, y: Vec<Fact>) -> Vec<Fact> {
@@ -382,6 +416,7 @@ fn Builder.closure(b: Builder) -> u32 { if b.units[b.cur].closure != NO_NODE { b
 
 /// Control goes from the current block to instruction `target`, which is further down.
 fn Builder.go_to(mut b: Builder, target: u32) {
+    if b.block == NO_NODE { return }
     let c = b.cur
     let env = b.units[c].env.clone()
     b.units[c].waiting[target.to_u64()].push(Edge { block: b.block, env })
