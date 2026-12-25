@@ -179,7 +179,6 @@ gives the same results, so they stay:
 | 20 | decorators |
 | 50 | single tests: names of globals that eval and scripts may not declare, `with` and proxies, `Function.prototype.caller` and `arguments`, immutable buffers in typed arrays and DataView, source phase imports, `staging/sm` |
 
-(The timeout is `staging/sm/regress/regress-1507322-deep-weakmap.js`, which V8 skips: ephemerons are iterated to a fixpoint.)
 
 ### The runner was checked
 
@@ -505,6 +504,5 @@ they did not flag has not been read line by line.
 - staging/sm/TypedArray/test-integrity-level.js
 - staging/sm/class/superPropOrdering.js
 - staging/sm/expressions/short-circuit-compound-assignment-property-key-evaluation.js
-- staging/sm/regress/regress-1507322-deep-weakmap.js (timeout)
 - staging/sm/statements/property-reference-self-assignment.js
 - staging/source-phase-imports/module-source-prototype-chain.js
