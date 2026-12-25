@@ -1,0 +1,11 @@
+var print0=globalThis.print||console.log;var print=(...a)=>print0(...a.map(String));
+const V=[0n,1n,-1n,2n,-3n,63n,64n,-64n,65n,1000003n,2n**31n,2n**32n-1n,2n**53n+1n,2n**63n-1n,2n**63n,-(2n**63n),2n**64n-1n,-(2n**64n-1n),2n**64n,-(2n**64n),2n**65n+7n,-(2n**127n)+3n,3n**90n];
+const F=[(a,b)=>a+b,(a,b)=>a-b,(a,b)=>a*b,(a,b)=>a/b,(a,b)=>a%b,(a,b)=>a&b,(a,b)=>a|b,(a,b)=>a^b,(a,b)=>a<<(b%200n),(a,b)=>a>>(b%200n),(a,b)=>a<b,(a,b)=>a<=b,(a,b)=>a>b,(a,b)=>a>=b,(a,b)=>a===b,(a,b)=>a==b,(a,b)=>BigInt.asUintN(Number(b&127n),a),(a,b)=>BigInt.asIntN(Number(b&127n),a),(a,b)=>a>Number(b),(a,b)=>-a+b,(a,b)=>~a^b,(a,b)=>{a++;b--;return a*b}];
+let H=7;const h=s=>{for(let i=0;i<s.length;i++)H=(H*31+s.charCodeAt(i))|0};
+for(let r=0;r<20;r++)for(const f of F)for(const a of V)for(const b of V){let x;try{x=String(f(a,b))}catch(e){x=e.name+e.message}h(x)}print(H);
+function sum(n){let s=0n;for(let i=0n;i<n;i++)s+=i*i;return s}print(sum(30000n));
+function lcg(n){let s=1n;for(let i=0;i<n;i++)s=BigInt.asUintN(64,s*6364136223846793005n+1442695040888963407n);return s}print(lcg(20000));
+function fnv(t){let h=0xcbf29ce484222325n;for(let i=0;i<t.length;i++){h^=BigInt(t.charCodeAt(i));h=BigInt.asUintN(64,h*0x100000001b3n)}return h.toString(16)}print(fnv('hello world'.repeat(500)));
+function gcd(a,b){while(b)[a,b]=[b,a%b];return a}let g=0n;for(let i=1n;i<3000n;i++)g+=gcd(i*12n,360n);print(g);
+function fact(n){let r=1n;for(let i=2n;i<=n;i++)r*=i;return r}print(fact(60n),fact(25n));
+function mix(n){let a=2n**62n,c=0;for(let i=0;i<n;i++){a+=a>>3n;if(a>2n**70n)a=5n;if(a&1n)c++}return a+BigInt(c)}print(mix(5000));
