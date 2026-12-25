@@ -67,3 +67,20 @@ which += later(dictionaries[0]) + later(dictionaries[1]) + later(dictionaries[3]
 String.prototype.valueOf = 'replaced';
 which += valueOf('s') + (valueOf(1) === Number.prototype.valueOf);
 console.log(which);
+// Private names on proxies, which have a dictionary, or a hash once they were in a collection
+class Returns { constructor(x) { return x; } }
+class Private extends Returns { #t = 42; static get(o) { return o.#t; } static has(o) { return #t in o; } }
+{
+  const known = new Map(), kept = [];
+  let hits = 0, misses = 0;
+  for (let i = 0; i < 2000; i++) {
+    const p = new Proxy({}, {});
+    if (i & 1) known.set(p, i);
+    if (i % 3) new Private(p);
+    if (i & 2) known.set(p, i);
+    kept.push(p);
+    try { hits += Private.get(p); } catch (e) { misses += e instanceof TypeError; }
+    if (Private.has(p) !== i % 3 > 0 || known.get(p) !== (i & 3 ? i : undefined)) console.log('wrong at', i);
+  }
+  console.log(hits, misses, kept.filter(p => Private.has(p)).length);
+}
