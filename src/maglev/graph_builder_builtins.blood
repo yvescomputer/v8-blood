@@ -26,6 +26,11 @@ const KB_CALL: u32 = 45
 const KB_TYPED_ARRAY_LENGTH: u32 = 46
 const KB_ARRAY_NEXT: u32 = 47
 /// Above the number in the field of the literal ID
+const KB_MAP_GET: u32 = 48
+const KB_MAP_SET: u32 = 49
+const KB_MAP_HAS: u32 = 50
+const KB_SET_ADD: u32 = 51
+const KB_SET_HAS: u32 = 52
 const KNOWN_BUILTIN: u32 = 0x4b42_0000
 
 /// Runs once for each native context, when its builtins are in place.
@@ -45,6 +50,13 @@ pub fn mark_known_builtins(iso: Iso, native: Val, global: Val) needs { Rt } {
     mark_builtin(iso, a, "push", KB_PUSH)
     mark_builtin(iso, a, "pop", KB_POP)
     mark_builtin(iso, ctx_get(native, NC_FUNCTION_PROTOTYPE), "call", KB_CALL)
+    let m = map_prototype(ctx_get(native, NC_JS_MAP_MAP))
+    mark_builtin(iso, m, "get", KB_MAP_GET)
+    mark_builtin(iso, m, "set", KB_MAP_SET)
+    mark_builtin(iso, m, "has", KB_MAP_HAS)
+    let s = ctx_get(native, NC_INITIAL_SET_PROTOTYPE)
+    mark_builtin(iso, s, "add", KB_SET_ADD)
+    mark_builtin(iso, s, "has", KB_SET_HAS)
     mark_builtin(iso, ctx_get(native, NC_INITIAL_ARRAY_ITERATOR_PROTOTYPE), "next", KB_ARRAY_NEXT)
 }
 fn mark_builtin(iso: Iso, o: Val, name: str, id: u32) needs { Rt } {
@@ -148,6 +160,23 @@ fn Builder.reduce_builtin(mut b: Builder, f: Val, args: Vec<u32>) -> bool needs 
         }
         KB_PUSH => return n == 1 && b.reduce_push(f, args)
         KB_POP => return n == 0 && b.reduce_pop(args[0])
+        KB_MAP_GET | KB_MAP_HAS | KB_SET_HAS => {
+            if !b.are_all(args[0], if id == KB_SET_HAS { JS_SET_TYPE } else { JS_MAP_TYPE }) { return false }
+            let o = b.tagged(args[0])
+            let key = b.argument(args, 1)
+            let r = b.call_runtime_quiet(if id == KB_MAP_GET { JH_MAP_GET } else { JH_COLLECTION_HAS }, [o, key], if id == KB_MAP_GET { TY_ANY } else { TY_BOOLEAN })
+            b.set_acc(r)
+        }
+        KB_MAP_SET | KB_SET_ADD => {
+            if !b.are_all(args[0], if id == KB_SET_ADD { JS_SET_TYPE } else { JS_MAP_TYPE }) { return false }
+            let o = b.tagged(args[0])
+            let key = b.argument(args, 1)
+            let r = if id == KB_MAP_SET {
+                let x = b.argument(args, 2)
+                b.call_helper_typed(JH_MAP_SET, [o, key, x], TY_RECEIVER)
+            } else { b.call_helper_typed(JH_SET_ADD, [o, key], TY_RECEIVER) }
+            b.set_acc(r)
+        }
         KB_ARRAY_NEXT => return b.reduce_array_next(args[0])
         KB_TYPED_ARRAY_LENGTH => return b.reduce_typed_array_length(args[0])
         _ => return false
@@ -210,6 +239,14 @@ fn Builder.known_maps(b: Builder, o: u32) -> Vec<Val> needs { std.Unsafe } {
     }
     r
 }
+/// Whether all maps of the object are of this type
+fn Builder.are_all(b: Builder, o: u32, t: u16) -> bool needs { Rt } {
+    let maps = b.known_maps(o)
+    for m in maps { if map_type(m) != t { return false } }
+    maps.len() != 0
+}
+/// Argument i as a tagged value, undefined if there is none
+fn Builder.argument(mut b: Builder, args: Vec<u32>, i: u64) -> u32 needs { Rt } { if i < args.len() { b.tagged(args[i]) } else { b.undefined() } }
 /// Whether push and pop can change the elements of arrays with these maps in place
 fn Builder.are_plain_arrays(mut b: Builder, maps: Vec<Val>) -> bool needs { Rt } {
     if maps.len() == 0 { return false }
@@ -219,25 +256,96 @@ fn Builder.are_plain_arrays(mut b: Builder, maps: Vec<Val>) -> bool needs { Rt }
     }
     b.hole_is_undefined(maps)
 }
-/// TryReduceArrayPrototypePush: in place if there is room, and the builtin otherwise.
+/// TryReduceArrayPrototypePush: in place if there is room, and the builtin otherwise. Arrays of doubles get a way of their own.
 fn Builder.reduce_push(mut b: Builder, f: Val, args: Vec<u32>) -> bool needs { Rt } {
     let o = args[0]
     let maps = b.known_maps(o)
+    let doubles: Vec<Val> = []
+    let others: Vec<Val> = []
+    for m in maps { if is_double_kind(map_elements_kind(m)) { doubles.push(m) } else { others.push(m) } }
+    if doubles.len() == 0 || others.len() == 0 { return b.push_to(f, args, maps) }
+    if doubles.len() != 1 || !b.are_plain_arrays(doubles) || !b.are_plain_arrays(others) || b.kind_of(args[1]) & TY_NUMBER == 0 { return false }
+    let w = b.begin_ways()
+    let c = b.has_one_of(o, doubles[0])
+    let (yes, no) = b.branch(c)
+    b.block = yes
+    let done = b.push_to(f, args, doubles)
+    if !done { b.push_slowly(f, args) }
+    b.end_way(mut w)
+    b.next_way(w, no)
+    done = b.push_to(f, args, others)
+    if !done { b.push_slowly(f, args) }
+    b.end_way(mut w)
+    b.join_ways(w)
+    true
+}
+fn Builder.push_slowly(mut b: Builder, f: Val, args: Vec<u32>) needs { Rt } {
+    let r = b.call_function(b.const_tagged(f), f, args)
+    if r != NO_NODE { b.set_acc(r) }
+}
+/// Arrays of Smis become arrays of any values when they get an object. Returns the block where the builtin has to do it, or NO_NODE
+fn Builder.widen_arrays(mut b: Builder, o: u32, x: u32, maps: Vec<Val>) -> u32 needs { Rt } {
+    let rest = NO_NODE
+    if b.type_of_node(x) & TY_HEAP_NUMBER != 0 {
+        let c = b.emit(Nd { op: J_HAS_MAP, rep: JR_BOOL, ty: TY_BOOLEAN, a: x, imm: b.iso.root(R_HEAP_NUMBER_MAP).bits, reads: FX_MAP })
+        let (yes, no) = b.branch(c)
+        rest = yes
+        b.block = no
+    }
+    let w = b.begin_ways()
+    for m in maps {
+        let kind = map_elements_kind(m)
+        if kind > HOLEY_SMI_ELEMENTS { continue }
+        let c = b.emit(Nd { op: J_HAS_MAP, rep: JR_BOOL, ty: TY_BOOLEAN, a: o, imm: m.bits, reads: FX_MAP })
+        let (yes, no) = b.branch(c)
+        b.block = yes
+        let to = nc(b.iso, js_array_map_slot(if kind == PACKED_SMI_ELEMENTS { PACKED_ELEMENTS } else { HOLEY_ELEMENTS }))
+        b.g.keep(to.bits)
+        let _ = b.emit(Nd { op: J_STORE_MAP, a: o, imm: to.bits, writes: FX_MAP })
+        b.end_way(mut w)
+        b.next_way(w, no)
+    }
+    b.end_way(mut w)
+    b.join_ways(w)
+    rest
+}
+fn Builder.push_to(mut b: Builder, f: Val, args: Vec<u32>, maps: Vec<Val>) -> bool needs { Rt } {
+    let o = args[0]
     if !b.are_plain_arrays(maps) { return false }
     let kind = common_kind(maps) ?? 255
     let smis = false
-    for m in maps { if map_elements_kind(m) <= HOLEY_SMI_ELEMENTS { smis = true } }
+    // Whether the arrays of Smis have the maps that they are made with, so that the ones for other values are known
+    let initial = true
+    for m in maps {
+        if map_elements_kind(m) <= HOLEY_SMI_ELEMENTS {
+            smis = true
+            if m != nc(b.iso, js_array_map_slot(map_elements_kind(m))) { initial = false }
+        }
+    }
     if kind == MEM_F64 && b.kind_of(args[1]) & TY_ANY & ~TY_NUMBER != 0 { return false }
-    if smis && b.kind_of(args[1]) & TY_SMI == 0 { return false }
+    if smis && !initial && b.kind_of(args[1]) & TY_SMI == 0 { return false }
     let w = b.begin_ways()
     let others: Vec<u32> = []
     let x = if kind == MEM_F64 { b.float64(args[1]) } else { b.tagged(args[1]) }
     if smis && !b.is_int(args[1]) {
         let c = b.op1(J_IS_SMI, JR_BOOL, x)
         let (yes, no) = b.branch(c)
-        b.block = yes
-        b.learn_type(x, TY_SMI)
-        others.push(no)
+        if initial {
+            let v = b.begin_ways()
+            b.block = no
+            let numbers = b.widen_arrays(o, x, maps)
+            if numbers != NO_NODE { others.push(numbers) }
+            b.end_way(mut v)
+            b.next_way(v, yes)
+            b.end_way(mut v)
+            b.join_ways(v)
+            // Another name of the array may be known to have the old map.
+            b.forget()
+        } else {
+            b.block = yes
+            b.learn_type(x, TY_SMI)
+            others.push(no)
+        }
     }
     let elements = b.elements_of(o)
     let n = b.array_length(o)
