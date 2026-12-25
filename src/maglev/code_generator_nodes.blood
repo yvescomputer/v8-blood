@@ -694,6 +694,129 @@ fn Gen.call_string_equal(mut c: Gen) {
     if c.string_equal == 0 { c.string_equal = c.a.label() + 1 }
     c.a.call_label(c.string_equal - 1)
 }
+/// Goes to `kinds` with a string that isn't a sequential one of one byte per character. RCX and RDX have the instance types of RAX and R10.
+fn Gen.check_operands(mut c: Gen, kinds: [u32; 2]) {
+    for k in 0..2u64 {
+        let r = [RCX, RDX][k]
+        c.a.alu_imm(0, ALU_AND, r, (STRING_REPRESENTATION_MASK | ONE_BYTE_STRING_TAG).to_i32())
+        c.a.alu_imm(0, ALU_CMP, r, (SEQ_STRING_TAG | ONE_BYTE_STRING_TAG).to_i32())
+        c.a.jcc(CC_NE, kinds[k])
+    }
+}
+/// What `check_operands` goes to: starts again with the strings that the two point at. RCX and RDX are on the stack.
+fn Gen.unwrap_operands(mut c: Gen, kinds: [u32; 2], again: u32, slow: u32) {
+    // Strings that only point at the one that has the characters
+    for k in 0..2u64 {
+        let s = [RAX, R10][k]
+        let r = [RCX, RDX][k]
+        let unwrapped = c.a.label()
+        let cons = c.a.label()
+        c.a.bind(kinds[k])
+        c.a.alu_imm(0, ALU_AND, r, STRING_REPRESENTATION_MASK.to_i32())
+        c.a.alu_imm(0, ALU_CMP, r, THIN_STRING_TAG.to_i32())
+        c.a.jcc(CC_NE, cons)
+        c.a.load(s, mem(s, (THIN_STRING_ACTUAL - 1).to_i32()))
+        c.a.jmp(unwrapped)
+        c.a.bind(cons)
+        c.a.alu_imm(0, ALU_CMP, r, CONS_STRING_TAG.to_i32())
+        c.a.jcc(CC_NE, slow)
+        c.a.load(r, mem(s, (CONS_STRING_SECOND - 1).to_i32()))
+        c.a.alu_mem(1, ALU_CMP, r, root_slot(R_EMPTY_STRING))
+        c.a.jcc(CC_NE, slow)
+        c.a.load(s, mem(s, (CONS_STRING_FIRST - 1).to_i32()))
+        c.a.bind(unwrapped)
+        c.a.pop(RDX)
+        c.a.pop(RCX)
+        c.a.jmp(again)
+    }
+}
+/// RAX: how it was ordered to the string in R10, -1, 0 or 1. The zero flag is set if that takes a call.
+fn Gen.string_compare_code(mut c: Gen) {
+    let equal = c.a.label()
+    let slow = c.a.label()
+    let next = c.a.label()
+    let last = c.a.label()
+    let differ = c.a.label()
+    let lengths = c.a.label()
+    let decide = c.a.label()
+    let again = c.a.label()
+    let kinds = [c.a.label(), c.a.label()]
+    let chars = (SEQ_STRING_SIZE - 1).to_i32()
+    let len = (STRING_LENGTH - 1).to_i32()
+    c.a.align(16)
+    c.a.bind(c.string_compare - 1)
+    c.a.bind(again)
+    c.a.alu(1, ALU_CMP, RAX, R10)
+    c.a.jcc(CC_E, equal)
+    c.a.push(RCX)
+    c.a.push(RDX)
+    c.a.load(RCX, mem(RAX, -1))
+    c.a.load_u16(RCX, mem(RCX, (MAP_INSTANCE_TYPE - 1).to_i32()))
+    c.a.load(RDX, mem(R10, -1))
+    c.a.load_u16(RDX, mem(RDX, (MAP_INSTANCE_TYPE - 1).to_i32()))
+    c.check_operands(kinds)
+    c.a.load32(R11, mem(RAX, len))
+    c.a.load32(RDX, mem(R10, len))
+    c.a.alu(0, ALU_CMP, RDX, R11)
+    c.a.cmov(0, CC_B, R11, RDX)
+    c.a.mov_imm(RCX, 0)
+    // R11: how many characters are left to compare
+    c.a.bind(next)
+    c.a.alu_imm(0, ALU_CMP, R11, 8)
+    c.a.jcc(CC_B, last)
+    c.a.load(RDX, mem_index(RAX, RCX, 0, chars))
+    c.a.alu_mem(1, ALU_CMP, RDX, mem_index(R10, RCX, 0, chars))
+    c.a.jcc(CC_NE, differ)
+    c.a.alu_imm(0, ALU_ADD, RCX, 8)
+    c.a.alu_imm(0, ALU_SUB, R11, 8)
+    c.a.jmp(next)
+    c.a.bind(differ)
+    c.a.load(R10, mem_index(R10, RCX, 0, chars))
+    c.a.bswap(RDX)
+    c.a.bswap(R10)
+    c.a.alu(1, ALU_CMP, RDX, R10)
+    c.a.bind(decide)
+    c.a.setcc(CC_A, RAX)
+    c.a.setcc(CC_B, R11)
+    c.a.movzx8(RAX, RAX)
+    c.a.movzx8(R11, R11)
+    c.a.alu(0, ALU_SUB, RAX, R11)
+    c.a.pop(RDX)
+    c.a.pop(RCX)
+    c.a.test(1, RSP, RSP)
+    c.a.ret()
+    // Up to 7: what is behind them in the word is shifted out. It can be read, because strings end with whole words.
+    c.a.bind(last)
+    c.a.test(0, R11, R11)
+    c.a.jcc(CC_E, lengths)
+    c.a.shift_imm(0, SH_SHL, R11, 3)
+    c.a.neg(0, R11)
+    c.a.load(RDX, mem_index(RAX, RCX, 0, chars))
+    c.a.shift(SH_SHL, RDX, RDX, R11, 1)
+    c.a.push(R10)
+    c.a.load(R10, mem_index(R10, RCX, 0, chars))
+    c.a.shift(SH_SHL, R10, R10, R11, 1)
+    c.a.bswap(RDX)
+    c.a.bswap(R10)
+    c.a.mov(RCX, R10)
+    c.a.pop(R10)
+    c.a.alu(1, ALU_CMP, RDX, RCX)
+    c.a.jcc(CC_NE, decide)
+    c.a.bind(lengths)
+    c.a.load32(RDX, mem(RAX, len))
+    c.a.alu_mem(0, ALU_CMP, RDX, mem(R10, len))
+    c.a.jmp(decide)
+    c.a.bind(equal)
+    c.a.mov_imm(RAX, 0)
+    c.a.test(1, RSP, RSP)
+    c.a.ret()
+    c.unwrap_operands(kinds, again, slow)
+    c.a.bind(slow)
+    c.a.pop(RDX)
+    c.a.pop(RCX)
+    c.a.alu(1, ALU_CMP, RAX, RAX)
+    c.a.ret()
+}
 /// RAX: 1 if it was the same string as R10, or 0. The zero flag is set if that takes a call.
 fn Gen.string_equal_code(mut c: Gen) {
     let equal = c.a.label()
@@ -728,12 +851,7 @@ fn Gen.string_equal_code(mut c: Gen) {
     c.a.pop(RCX)
     c.a.jcc(CC_E, other_popped)
     let kinds = [c.a.label(), c.a.label()]
-    for k in 0..2u64 {
-        let r = [RCX, RDX][k]
-        c.a.alu_imm(0, ALU_AND, r, (STRING_REPRESENTATION_MASK | ONE_BYTE_STRING_TAG).to_i32())
-        c.a.alu_imm(0, ALU_CMP, r, (SEQ_STRING_TAG | ONE_BYTE_STRING_TAG).to_i32())
-        c.a.jcc(CC_NE, kinds[k])
-    }
+    c.check_operands(kinds)
     // Hashes that are there can be compared.
     c.a.load32(RCX, mem(RAX, (NAME_RAW_HASH_FIELD - 1).to_i32()))
     c.a.load32(RDX, mem(R10, (NAME_RAW_HASH_FIELD - 1).to_i32()))
@@ -793,30 +911,7 @@ fn Gen.string_equal_code(mut c: Gen) {
     c.a.mov_imm(RAX, 0)
     c.a.test(1, RSP, RSP)
     c.a.ret()
-    // Strings that only point at the one that has the characters
-    for k in 0..2u64 {
-        let s = [RAX, R10][k]
-        let r = [RCX, RDX][k]
-        let unwrapped = c.a.label()
-        let cons = c.a.label()
-        c.a.bind(kinds[k])
-        c.a.alu_imm(0, ALU_AND, r, STRING_REPRESENTATION_MASK.to_i32())
-        c.a.alu_imm(0, ALU_CMP, r, THIN_STRING_TAG.to_i32())
-        c.a.jcc(CC_NE, cons)
-        c.a.load(s, mem(s, (THIN_STRING_ACTUAL - 1).to_i32()))
-        c.a.jmp(unwrapped)
-        c.a.bind(cons)
-        c.a.alu_imm(0, ALU_CMP, r, CONS_STRING_TAG.to_i32())
-        c.a.jcc(CC_NE, slow)
-        c.a.load(r, mem(s, (CONS_STRING_SECOND - 1).to_i32()))
-        c.a.alu_mem(1, ALU_CMP, r, root_slot(R_EMPTY_STRING))
-        c.a.jcc(CC_NE, slow)
-        c.a.load(s, mem(s, (CONS_STRING_FIRST - 1).to_i32()))
-        c.a.bind(unwrapped)
-        c.a.pop(RDX)
-        c.a.pop(RCX)
-        c.a.jmp(again)
-    }
+    c.unwrap_operands(kinds, again, slow)
     c.a.bind(slow)
     c.a.pop(RDX)
     c.a.pop(RCX)
@@ -1306,7 +1401,7 @@ fn Gen.node(mut c: Gen, g: Graph, b: u32, v: u32, n: Nd) needs { Rt } {
     if n.op < J_TAG_TO_I32 { return c.check_node(g, v, n) }
     if n.op < J_ADD_I32 { return c.conversion_node(g, v, n) }
     if n.op < J_CMP_I32 { return c.arithmetic_node(g, v, n) }
-    if n.op < J_CALL_RUNTIME || n.op == J_STRING_PART || n.op == J_STRING_FIND { return c.memory_node(g, v, n) }
+    if n.op < J_CALL_RUNTIME || n.op == J_STRING_PART || n.op == J_STRING_FIND || n.op == J_STRING_COMPARE { return c.memory_node(g, v, n) }
     match n.op {
         J_CALL_RUNTIME => {
             let done = c.a.label()
@@ -1906,6 +2001,24 @@ fn Gen.memory_node(mut c: Gen, g: Graph, v: u32, n: Nd) needs { std.Unsafe } {
             c.a.bind(yes)
             c.a.mov_imm(RAX, 1)
             c.a.bind(end)
+            c.done(g, v, RAX)
+        }
+        J_STRING_COMPARE => {
+            let x = c.gp(g, n.a, RAX)
+            c.a.mov(RAX, x)
+            let y = c.gp(g, n.b, R10)
+            c.a.mov(R10, y)
+            let slow = c.a.label()
+            let end = c.a.label()
+            if c.string_compare == 0 { c.string_compare = c.a.label() + 1 }
+            c.a.call_label(c.string_compare - 1)
+            c.a.jcc(CC_E, slow)
+            c.a.bind(end)
+            c.a.switch_section()
+            c.a.bind(slow)
+            c.slow_call(g, JH_STRING_COMPARE, [n.a, n.b])
+            c.a.jmp(end)
+            c.a.switch_section()
             c.done(g, v, RAX)
         }
         J_STRING_EQUAL => {
