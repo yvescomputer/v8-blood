@@ -1,0 +1,50 @@
+// Loads by name from objects with many shapes, dictionaries, primitives and prototypes
+function get(o) { return o.x; }
+function len(o) { return o.length; }
+function proto(f) { return f.prototype; }
+function method(o) { return o.m; }
+class A { constructor(i) { this['a' + i % 23] = i; this.x = i; } m() {} }
+class B extends A { get y() { return this.x; } }
+const log = [];
+const objects = [];
+for (let i = 0; i < 60; i++) objects.push(new (i % 2 ? A : B)(i));
+for (let i = 0; i < 12; i++) { const d = { x: 'd' + i, ['k' + i]: 1 }; delete d['k' + i]; d.z = 1; objects.push(d); }
+for (let i = 0; i < 6; i++) objects.push({ ['q' + i]: 1 });               // no x
+for (let i = 0; i < 6; i++) objects.push({ ['w' + i]: 1, x: i + 0.5 });    // doubles
+for (let i = 0; i < 6; i++) objects.push({ ['v' + i]: 1, get x() { return 'getter' + i; } });
+for (let i = 0; i < 6; i++) { const d = { ['u' + i]: 1, get x() { return 'slow getter' + i; } }; delete d['u' + i]; objects.push(d); }
+const parent = { x: 'inherited' };
+for (let i = 0; i < 6; i++) objects.push(Object.create(parent, { ['p' + i]: { value: 1 } }));
+const slowParent = { x: 'from a dictionary', gone: 1 }; delete slowParent.gone;
+for (let i = 0; i < 6; i++) objects.push(Object.create(slowParent, { ['p' + i]: { value: 1 } }));
+objects.push(5, 1.5, 'text', true, Symbol.iterator, 10n, [], function () {}, new Proxy({}, { get: (_, k) => 'proxy ' + String(k) }));
+function round() { let s = ''; for (const o of objects) { const v = get(o), m = method(o); s += String(v) + (typeof m)[0] + ' '; } return s; }
+let last = '';
+for (let i = 0; i < 400; i++) { const s = round(); if (s !== last) { log.push(i + ': ' + s); last = s; } }
+parent.x = 'changed'; slowParent.x = 'changed too';
+log.push(round());
+Number.prototype.x = 'number'; Object.prototype.x = 'everything';
+log.push(round());
+parent.x = 3; delete parent.x;
+log.push(round());
+delete Object.prototype.x; delete Number.prototype.x;
+log.push(round());
+A.prototype.m = 7;
+log.push(round());
+for (let i = 0; i < 60; i++) objects[i].x = i % 3 ? i / 4 : { toString: () => 'object' + i };
+log.push(round());
+const lengths = ['a', 'ab\u1234', [1, 2], { length: 9 }, new String('wrapped'), (a, b) => 0, new Uint8Array(5), { a: 1, length: 'l' }, { b: 1, length: 2 }, { c: 1, length: 3 }, 'abc'.repeat(9)];
+let sum = 0;
+for (let i = 0; i < 20000; i++) sum += +len(lengths[i % 7]) || 0;
+for (let i = 0; i < 20000; i++) sum += +len(lengths[i % lengths.length]) || 0;
+log.push(sum);
+function F() {} function G() {} const arrow = () => 0; class C {} function* gen() {}
+const fs = [F, G, C, arrow, gen, Array, F.bind(null), { prototype: 1 }];
+new F();
+let seen = '';
+for (let i = 0; i < 4000; i++) { const p = proto(fs[i % fs.length]); if (i > 3990) seen += typeof p + (p && p.constructor && p.constructor.name) + ' '; }
+F.prototype = { constructor: { name: 'other' } }; G.prototype = 5; new G();
+for (let i = 0; i < 16; i++) { const p = proto(fs[i % fs.length]); seen += typeof p + (p && p.constructor && p.constructor.name) + ' '; }
+log.push(seen);
+for (const bad of [null, undefined]) try { get(bad); } catch (e) { log.push(e.constructor.name + ': ' + e.message); }
+console.log(log.join('\n'));
