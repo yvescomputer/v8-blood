@@ -1,0 +1,503 @@
+/// Objects that never leave the code are not made: their fields are values of the graph.
+/// Stands in for V8 src/compiler/escape-analysis.cc, src/compiler/escape-analysis-reducer.cc and the VirtualObjects of src/maglev/maglev-ir.h
+///
+/// The blocks are walked in order with the current value of every field of every object. An object that something else than a load, a store or a check
+/// of its own uses is given up, and so is what it holds; then the walk starts again. Where ways meet with different values, and where a loop changes a
+/// field, a phi is made. Frame states keep the fields instead of the object (J_SNAPSHOT), and the deoptimizer makes it.
+namespace v8
+
+/// An object: its node, and where its fields start in the list of all of them
+struct Virtual { node: u32, at: u64, words: u64, raw: bool, escaped: bool }
+/// A field that a loop changes. `tagged`: its phi holds tagged values.
+struct Varying { header: u32, field: u64, tagged: bool, phi: u32 }
+
+struct Escape {
+    objects: Vec<Virtual>
+    /// By node: the object it makes, or NO_NODE
+    of: Vec<u32>
+    /// By node: the value that takes its place, or NO_NODE
+    same: Vec<u32>
+    now: Vec<u32>
+    ends: Vec<Vec<u32>>
+    varying: Vec<Varying>
+    /// Something was given up or found to vary, so the walk has to be done again
+    changed: bool
+    /// Whether this is the last walk, which changes the graph
+    commit: bool
+    /// Which snapshot an object has right now, and the states that were made of the current one
+    snapshots: Vec<u32>
+    copies: Vec<(u32, u32)>
+    /// The nodes of the current block, when the graph is changed
+    kept: Vec<u32>
+    /// Objects whose fields are being written down, for those that contain themselves
+    open: Vec<u32>
+}
+const MAX_VIRTUAL_FIELDS: u64 = 300_000
+const MAX_ESCAPE_ROUNDS: u32 = 60
+
+/// Whether something changed
+pub fn Graph.remove_objects(mut g: Graph, iso: Iso) -> bool needs { Rt } {
+    let e = Escape { objects: [], of: Vec.filled<u32>(g.nodes.len(), NO_NODE), same: [], now: [], ends: [], varying: [], changed: false, commit: false, snapshots: [], copies: [], kept: [], open: [] }
+    let fields = 0u64
+    for b in g.blocks {
+        for x in b.nodes {
+            let n = g.nodes[x.to_u64()]
+            if n.op != J_NEW && n.op != J_NEW_BOX { continue }
+            let words = if n.op == J_NEW { n.count.to_u64() } else { 2 }
+            e.of[x.to_u64()] = e.objects.len().to_u32()
+            e.objects.push(Virtual { node: x, at: fields, words, raw: n.op == J_NEW_BOX || n.x == NEW_RAW, escaped: false })
+            fields += words
+        }
+    }
+    if fields == 0 || fields * g.blocks.len() > MAX_VIRTUAL_FIELDS { return false }
+    g.find_obvious_escapes(mut e)
+    for _ in 0..MAX_ESCAPE_ROUNDS {
+        let left = false
+        for o in e.objects { if !o.escaped { left = true } }
+        if !left { return false }
+        e.changed = false
+        g.walk_objects(iso, mut e, fields)
+        if e.changed { continue }
+        e.commit = true
+        g.walk_objects(iso, mut e, fields)
+        v8.base.check(!e.changed, "the last walk finds nothing new")
+        g.replace_values(e)
+        return true
+    }
+    false
+}
+/// Uses that are clear without a walk. This only saves walks.
+fn Graph.find_obvious_escapes(mut g: Graph, mut e: Escape) {
+    for b in g.blocks {
+        for x in b.nodes {
+            let n = g.nodes[x.to_u64()]
+            if n.op == J_CALL || n.op == J_CALL_RUNTIME || n.op == J_CONSTRUCT { for k in n.list..n.list + n.count { e.give_up_node(g.lists[k.to_u64()]) } }
+            if n.op == J_RETURN || n.op == J_STORE_FRAME { e.give_up_node(n.a) }
+        }
+        for p in b.phis { for k in g.nodes[p.to_u64()].list..g.nodes[p.to_u64()].list + g.nodes[p.to_u64()].count { e.give_up_node(g.lists[k.to_u64()]) } }
+    }
+    for u in g.units {
+        e.give_up_node(u.closure)
+        e.give_up_node(u.new_target)
+    }
+}
+fn Escape.give_up_node(mut e: Escape, x: u32) {
+    if x == NO_NODE || x.to_u64() >= e.of.len() { return }
+    let o = e.of[x.to_u64()]
+    if o != NO_NODE { e.give_up(o) }
+}
+fn Escape.give_up(mut e: Escape, o: u32) {
+    if e.objects[o.to_u64()].escaped { return }
+    e.objects[o.to_u64()].escaped = true
+    e.changed = true
+}
+@inline fn Escape.value(e: Escape, x: u32) -> u32 { if x == NO_NODE || x.to_u64() >= e.same.len() || e.same[x.to_u64()] == NO_NODE { x } else { e.same[x.to_u64()] } }
+/// The object that a value is, if it is one that is not given up; NO_NODE otherwise
+@inline fn Escape.object(e: Escape, x: u32) -> u32 {
+    if x == NO_NODE || x.to_u64() >= e.of.len() { return NO_NODE }
+    let o = e.of[x.to_u64()]
+    if o == NO_NODE || e.objects[o.to_u64()].escaped { NO_NODE } else { o }
+}
+/// A value that something needs which is not known here
+fn Escape.use_value(mut e: Escape, x: u32) {
+    let o = e.object(e.value(x))
+    if o != NO_NODE { e.give_up(o) }
+}
+fn Escape.set_field(mut e: Escape, f: u64, v: u32) {
+    e.now[f] = v
+    e.new_epoch()
+}
+fn Escape.new_epoch(mut e: Escape) {
+    e.copies = []
+    for i in 0..e.snapshots.len() { e.snapshots[i] = NO_NODE }
+}
+/// The number itself, if the value is one with a tag around it
+fn Graph.without_tag(mut g: Graph, x: u32) -> u32 {
+    let n = g.nodes[x.to_u64()]
+    if n.op == J_I32_TO_TAG { return n.a }
+    if n.op == J_CONST && n.imm & 1 == 0 { return g.const_i32((n.imm >> 32).to_u32().to_i32()) }
+    x
+}
+/// A new node in the current block
+fn Graph.insert(mut g: Graph, mut e: Escape, n: Nd, block: u32) -> u32 {
+    let y = n
+    y.block = block
+    let x = g.add_node(y)
+    if e.commit { e.kept.push(x) }
+    x
+}
+
+fn Graph.walk_objects(mut g: Graph, iso: Iso, mut e: Escape, fields: u64) needs { Rt } {
+    e.same = Vec.filled<u32>(g.nodes.len(), NO_NODE)
+    e.ends = Vec.with_capacity(g.blocks.len())
+    e.now = Vec.filled<u32>(fields, NO_NODE)
+    e.snapshots = Vec.filled<u32>(e.objects.len(), NO_NODE)
+    e.copies = []
+    for b in 0..g.blocks.len() {
+        g.enter_with_fields(mut e, b, fields)
+        e.new_epoch()
+        e.kept = []
+        for i in 0..g.blocks[b].nodes.len() {
+            let x = g.blocks[b].nodes[i]
+            let stay = g.walk_node(iso, mut e, x, b.to_u32())
+            if stay {
+                g.walk_states(mut e, x)
+                if e.commit { e.kept.push(x) }
+            }
+        }
+        if e.commit { std.mem.swap(mut g.blocks[b].nodes, mut e.kept) }
+        g.close_loop_fields(mut e, b)
+        e.ends.push(e.now.clone())
+    }
+    for b in 0..g.blocks.len() {
+        for p in g.blocks[b].phis {
+            let n = g.nodes[p.to_u64()]
+            for k in n.list..n.list + n.count { e.use_value(g.lists[k.to_u64()]) }
+        }
+    }
+}
+fn Graph.enter_with_fields(mut g: Graph, mut e: Escape, b: u64, fields: u64) {
+    let forward: Vec<u64> = []
+    for p in g.blocks[b].preds { if p.to_u64() < b { forward.push(p.to_u64()) } }
+    if forward.len() == 0 { return }
+    e.now = e.ends[forward[0]].clone()
+    if forward.len() > 1 {
+        for f in 0..fields {
+            let v = e.now[f]
+            let same = true
+            let there = v != NO_NODE
+            for p in forward {
+                if e.ends[p][f] != v { same = false }
+                if e.ends[p][f] == NO_NODE { there = false }
+            }
+            if same { continue }
+            if !there {
+                e.now[f] = NO_NODE
+                continue
+            }
+            let inputs: Vec<u32> = []
+            for p in forward { inputs.push(e.ends[p][f]) }
+            // A loop with several ways in would need its own input too.
+            e.now[f] = if forward.len() == g.blocks[b].preds.len() { g.field_phi(mut e, b, forward, inputs) } else { g.give_up_field(mut e, f, v) }
+        }
+    }
+    if g.blocks[b].loop_end == NO_NODE { return }
+    for i in 0..e.varying.len() {
+        let x = e.varying[i]
+        if x.header.to_u64() != b || e.now[x.field] == NO_NODE { continue }
+        let entry = e.now[x.field]
+        if e.object(entry) != NO_NODE {
+            e.give_up(e.object(entry))
+            continue
+        }
+        if x.tagged { entry = g.tag_at_end(mut e, forward[0].to_u32(), entry) }
+        let rep = g.nodes[entry.to_u64()].rep
+        let list = g.add_list([entry, NO_NODE])
+        let phi = g.add_node(Nd { op: J_PHI, rep, ty: type_of_rep(rep), list, count: 2, block: b.to_u32() })
+        if e.commit { g.blocks[b].phis.push(phi) }
+        e.varying[i].phi = phi
+        e.now[x.field] = phi
+    }
+}
+fn type_of_rep(rep: u8) -> u16 { if rep == JR_I32 { TY_SMI } else if rep == JR_F64 { TY_NUMBER } else { TY_ANY } }
+fn Graph.give_up_field(mut g: Graph, mut e: Escape, f: u64, v: u32) -> u32 {
+    for i in 0..e.objects.len() { if f >= e.objects[i].at && f < e.objects[i].at + e.objects[i].words { e.give_up(i.to_u32()) } }
+    v
+}
+fn Graph.field_phi(mut g: Graph, mut e: Escape, b: u64, preds: Vec<u64>, inputs0: Vec<u32>) -> u32 {
+    let inputs = inputs0.clone()
+    let rep = g.nodes[inputs[0].to_u64()].rep
+    for x in inputs {
+        let o = e.object(x)
+        if o != NO_NODE {
+            e.give_up(o)
+            return inputs[0]
+        }
+        if g.nodes[x.to_u64()].rep != rep { rep = JR_TAG }
+    }
+    if rep == JR_TAG { for i in 0..inputs.len() { inputs[i] = g.tag_at_end(mut e, preds[i].to_u32(), inputs[i]) } }
+    let list = g.add_list(inputs)
+    let phi = g.add_node(Nd { op: J_PHI, rep, ty: type_of_rep(rep), list, count: inputs.len().to_u32(), block: b.to_u32() })
+    if e.commit { g.blocks[b].phis.push(phi) }
+    phi
+}
+/// The value with its tag, made at the end of a block that is done already
+fn Graph.tag_at_end(mut g: Graph, mut e: Escape, block: u32, x: u32) -> u32 {
+    let n = g.nodes[x.to_u64()]
+    if n.rep == JR_TAG { return x }
+    if n.op == J_CONST_I32 && n.rep == JR_I32 {
+        let bits = n.imm << 32
+        return g.constant_node(bits, Nd { op: J_CONST, rep: JR_TAG, ty: TY_SMI, imm: bits })
+    }
+    let y = g.add_node(Nd { op: if n.rep == JR_I32 { J_I32_TO_TAG } else if n.rep == JR_F64 { J_F64_TO_TAG } else if n.rep == JR_I64 { J_I64_TO_TAG } else { J_BOOL_TO_TAG }, rep: JR_TAG, ty: n.ty, a: x, block })
+    if e.commit {
+        let at = g.blocks[block.to_u64()].nodes.len() - 1
+        let last = g.blocks[block.to_u64()].nodes[at]
+        g.blocks[block.to_u64()].nodes[at] = y
+        g.blocks[block.to_u64()].nodes.push(last)
+    }
+    y
+}
+/// At the end of a loop: what the fields are when it starts again
+fn Graph.close_loop_fields(mut g: Graph, mut e: Escape, b: u64) {
+    let to = NO_NODE
+    for s in g.blocks[b].succs { if s.to_u64() <= b { to = s } }
+    if to == NO_NODE { return }
+    let h = to.to_u64()
+    // What the fields were at the start is what they were at the end of the way in, or a phi.
+    let entry = NO_NODE
+    for p in g.blocks[h].preds { if p.to_u64() < h { entry = p } }
+    if entry == NO_NODE { return }
+    for f in 0..e.now.len() {
+        let before = e.ends[entry.to_u64()][f]
+        if before == NO_NODE { continue }
+        let which = e.varying.len()
+        for i in 0..e.varying.len() { if e.varying[i].header == to && e.varying[i].field == f { which = i } }
+        let v = e.now[f]
+        if which == e.varying.len() {
+            if v != before {
+                e.varying.push(Varying { header: to, field: f, tagged: false, phi: NO_NODE })
+                e.changed = true
+            }
+            continue
+        }
+        if e.varying[which].phi == NO_NODE || v == NO_NODE { continue }
+        let o = e.object(v)
+        if o != NO_NODE {
+            e.give_up(o)
+            continue
+        }
+        let phi = g.nodes[e.varying[which].phi.to_u64()]
+        if g.nodes[v.to_u64()].rep != phi.rep {
+            if e.varying[which].tagged {
+                if e.commit {
+                    // The block's nodes are in place already.
+                    v = g.tag_at_end(mut e, b.to_u32(), v)
+                }
+            } else {
+                e.varying[which].tagged = true
+                e.changed = true
+            }
+        }
+        g.lists[phi.list.to_u64() + 1] = v
+    }
+}
+
+/// What a node does with objects. Whether it stays
+fn Graph.walk_node(mut g: Graph, iso: Iso, mut e: Escape, x: u32, block: u32) -> bool needs { Rt } {
+    let n = g.nodes[x.to_u64()]
+    if n.op == J_NEW || n.op == J_NEW_BOX {
+        let o = e.object(x)
+        if o != NO_NODE {
+            let at = e.objects[o.to_u64()].at
+            if n.op == J_NEW_BOX {
+                e.now[at] = g.constant_node(iso.root(R_HEAP_NUMBER_MAP).bits, Nd { op: J_CONST, rep: JR_TAG, ty: TY_OTHER, imm: iso.root(R_HEAP_NUMBER_MAP).bits })
+                e.now[at + 1] = e.value(n.a)
+            } else { for k in 0..n.count.to_u64() { e.now[at + k] = g.without_tag(e.value(g.lists[n.list.to_u64() + k])) } }
+            e.new_epoch()
+            return false
+        }
+    }
+    let base = e.value(n.a)
+    let o = e.object(base)
+    if o != NO_NODE {
+        let v = e.objects[o.to_u64()]
+        let r = g.walk_use(iso, mut e, x, n, v, block)
+        if r == USE_GONE { return false }
+        if r == USE_ESCAPES { e.give_up(o) }
+    }
+    e.use_value(n.b)
+    e.use_value(n.c)
+    for k in n.list..n.list + n.count { e.use_value(g.lists[k.to_u64()]) }
+    true
+}
+const USE_ESCAPES: u8 = 0
+/// The node is not needed any more
+const USE_GONE: u8 = 1
+
+/// Something is done with object `v`, which is input a of the node.
+fn Graph.walk_use(mut g: Graph, iso: Iso, mut e: Escape, x: u32, n: Nd, v: Virtual, block: u32) -> u8 needs { Rt } {
+    let map = g.nodes[e.now[v.at].to_u64()].imm
+    let element = 0u64
+    if n.op == J_LOAD_ELEMENT || n.op == J_STORE_ELEMENT {
+        let i = g.nodes[e.value(n.b).to_u64()]
+        if i.op != J_CONST_I32 || n.imm & 15 != MEM_TAG && n.imm & 15 != MEM_F64 { return USE_ESCAPES }
+        element = i.imm * 8
+    }
+    let offset = (n.x + 1).to_i64().to_u64() + element
+    let f = v.at + offset / 8
+    match n.op {
+        J_LOAD | J_LOAD_F64 | J_LOAD_ELEMENT => {
+            if offset % 8 != 0 || offset / 8 >= v.words { return USE_ESCAPES }
+            let y = e.now[f]
+            let m = g.nodes[y.to_u64()]
+            if n.rep == JR_F64 {
+                if m.rep != JR_F64 { return USE_ESCAPES }
+                e.same[x.to_u64()] = y
+                return USE_GONE
+            }
+            if m.rep != JR_TAG {
+                if m.rep != JR_I32 { return USE_ESCAPES }
+                y = if m.op == J_CONST_I32 { g.constant_node(m.imm << 32, Nd { op: J_CONST, rep: JR_TAG, ty: TY_SMI, imm: m.imm << 32 }) } else { g.insert(mut e, Nd { op: J_I32_TO_TAG, rep: JR_TAG, ty: TY_SMI, a: y }, block) }
+            }
+            e.same[x.to_u64()] = y
+            USE_GONE
+        }
+        J_LOAD_I32 => {
+            if offset / 8 >= v.words { return USE_ESCAPES }
+            let y = e.now[f]
+            let m = g.nodes[y.to_u64()]
+            if m.op == J_CONST_WORD && offset % 8 == 0 { y = g.const_i32(m.imm.to_u32().to_i32()) } else if offset % 8 != 4 { return USE_ESCAPES } else if m.rep == JR_TAG { y = g.insert(mut e, Nd { op: J_UNTAG, rep: JR_I32, ty: TY_SMI, a: y }, block) } else if m.rep != JR_I32 { return USE_ESCAPES }
+            e.same[x.to_u64()] = y
+            USE_GONE
+        }
+        J_STORE | J_STORE_F64 | J_STORE_I32 => {
+            let half = if n.op == J_STORE_I32 { 4 } else { 0 }
+            if offset % 8 != half || offset / 8 >= v.words { return USE_ESCAPES }
+            e.set_field(f, g.without_tag(e.value(n.b)))
+            USE_GONE
+        }
+        J_STORE_ELEMENT => {
+            if offset % 8 != 0 || offset / 8 >= v.words { return USE_ESCAPES }
+            e.set_field(f, g.without_tag(e.value(n.c)))
+            USE_GONE
+        }
+        J_STORE_MAP => {
+            g.keep(n.imm)
+            let m = g.constant_node(n.imm, Nd { op: J_CONST, rep: JR_TAG, ty: TY_OTHER, imm: n.imm })
+            e.set_field(v.at, m)
+            USE_GONE
+        }
+        J_CHECK_HEAP | J_CHECK_NOT_VALUE => USE_GONE
+        J_CHECK_MAP => if g.nodes[e.now[v.at].to_u64()].op == J_CONST && map == n.imm { USE_GONE } else { USE_ESCAPES }
+        J_CHECK_MAPS => {
+            for k in n.list..n.list + n.count { if g.nodes[g.lists[k.to_u64()].to_u64()].imm == map { return USE_GONE } }
+            USE_ESCAPES
+        }
+        J_CHECK_TYPE | J_HAS_TYPE => {
+            if g.nodes[e.now[v.at].to_u64()].op != J_CONST { return USE_ESCAPES }
+            let t = map_type(Val { bits: map }).to_u64()
+            let yes = t >= n.x.to_u32().to_u64() && t <= n.imm
+            if n.op == J_CHECK_TYPE { return if yes { USE_GONE } else { USE_ESCAPES } }
+            e.same[x.to_u64()] = g.bool_constant(yes)
+            USE_GONE
+        }
+        J_HAS_MAP => {
+            if g.nodes[e.now[v.at].to_u64()].op != J_CONST { return USE_ESCAPES }
+            e.same[x.to_u64()] = g.bool_constant(map == n.imm)
+            USE_GONE
+        }
+        J_IS_SMI | J_CMP_IMM => {
+            if n.op == J_CMP_IMM && n.x != 0 { return USE_ESCAPES }
+            e.same[x.to_u64()] = g.bool_constant(false)
+            USE_GONE
+        }
+        _ => USE_ESCAPES
+    }
+}
+fn Graph.bool_constant(mut g: Graph, yes: bool) -> u32 {
+    let k = if yes { 1u64 } else { 0 }
+    g.constant_node(k << 4 | 4, Nd { op: J_CONST_I32, rep: JR_BOOL, ty: TY_BOOLEAN, imm: k })
+}
+
+// ---- frame states
+
+/// Whether the node writes frames, for which the arguments and the contexts of its state have to exist
+fn makes_frames(op: u16) -> bool { op == J_CALL || op == J_CALL_RUNTIME || op == J_CONSTRUCT || op == J_LOOP_CHECK || op == J_CALL_F64 }
+
+fn Graph.walk_states(mut g: Graph, mut e: Escape, x: u32) {
+    let n = g.nodes[x.to_u64()]
+    if n.fs == NO_NODE && n.after == NO_NODE { return }
+    if makes_frames(n.op) && n.fs != NO_NODE {
+        let s = n.fs
+        let innermost = true
+        while s != NO_NODE {
+            let state = g.states[s.to_u64()]
+            let parameters = g.units[state.unit.to_u64()].parameters
+            for i in 0..parameters + 1 { if state.parent != NO_NODE || innermost && i == parameters { e.use_value(g.lists[(state.list + i).to_u64()]) } }
+            innermost = false
+            s = state.parent
+        }
+    }
+    let fs = g.copy_state(mut e, n.fs)
+    let after = g.copy_state(mut e, n.after)
+    if e.commit {
+        g.nodes[x.to_u64()].fs = fs
+        g.nodes[x.to_u64()].after = after
+    }
+}
+/// The state with the fields of the objects in it, or the same one if it has none
+fn Graph.copy_state(mut g: Graph, mut e: Escape, fs: u32) -> u32 {
+    if fs == NO_NODE { return fs }
+    for (from, to) in e.copies { if from == fs { return to } }
+    let s = g.states[fs.to_u64()]
+    let parent = g.copy_state(mut e, s.parent)
+    let changed = parent != s.parent
+    let values: Vec<u32> = Vec.with_capacity(s.count.to_u64())
+    for k in s.list..s.list + s.count {
+        let v = g.lists[k.to_u64()]
+        let o = e.object(e.value(v))
+        if o != NO_NODE {
+            changed = true
+            v = g.snapshot(mut e, o)
+        }
+        values.push(v)
+    }
+    let receiver = s.receiver
+    let r = e.object(e.value(receiver))
+    if r != NO_NODE {
+        changed = true
+        receiver = g.snapshot(mut e, r)
+    }
+    let to = fs
+    if changed {
+        let copy = s
+        copy.parent = parent
+        copy.receiver = receiver
+        copy.list = g.add_list(values)
+        g.states.push(copy)
+        to = (g.states.len() - 1).to_u32()
+    }
+    e.copies.push((fs, to))
+    to
+}
+fn Graph.snapshot(mut g: Graph, mut e: Escape, o: u32) -> u32 {
+    let old = e.snapshots[o.to_u64()]
+    if old != NO_NODE { return old }
+    let v = e.objects[o.to_u64()]
+    // An object that contains itself, or one that is not there on every way
+    if e.open.contains(o) || e.now[v.at] == NO_NODE {
+        e.give_up(o)
+        return v.node
+    }
+    e.open.push(o)
+    let fields: Vec<u32> = []
+    for k in 0..v.words {
+        let x = e.now[v.at + k]
+        if x == NO_NODE {
+            e.give_up(o)
+            x = v.node
+        }
+        let inner = e.object(x)
+        fields.push(if inner != NO_NODE { g.snapshot(mut e, inner) } else { x })
+    }
+    let _ = e.open.pop() ?? 0
+    let list = g.add_list(fields)
+    let s = g.add_node(Nd { op: J_SNAPSHOT, rep: JR_TAG, ty: TY_ANY, list, count: fields.len().to_u32(), x: if v.raw { NEW_RAW } else { NEW_TAGGED } })
+    e.snapshots[o.to_u64()] = s
+    s
+}
+/// Everything that used a load uses the value now.
+fn Graph.replace_values(mut g: Graph, e: Escape) {
+    for i in 0..g.lists.len() { g.lists[i] = e.value(g.lists[i]) }
+    for i in 0..g.nodes.len() {
+        g.nodes[i].a = e.value(g.nodes[i].a)
+        g.nodes[i].b = e.value(g.nodes[i].b)
+        g.nodes[i].c = e.value(g.nodes[i].c)
+    }
+    for i in 0..g.units.len() {
+        g.units[i].closure = e.value(g.units[i].closure)
+        g.units[i].new_target = e.value(g.units[i].new_target)
+    }
+    for i in 0..g.states.len() { g.states[i].receiver = e.value(g.states[i].receiver) }
+}

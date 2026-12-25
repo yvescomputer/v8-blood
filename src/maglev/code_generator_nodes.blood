@@ -1134,6 +1134,24 @@ fn Gen.memory_node(mut c: Gen, g: Graph, v: u32, n: Nd) {
             c.a.switch_section()
             c.done(g, v, RAX)
         }
+        J_NEW => {
+            c.allocate(n.imm)
+            for k in 0..n.count.to_u64() {
+                let x = g.lists[n.list.to_u64() + k]
+                let to = mem(RAX, (k * 8).to_i32() - 1)
+                if g.n(x).op == J_CONST_WORD {
+                    c.a.mov_imm(R10, g.n(x).imm)
+                    c.a.store(to, R10)
+                } else if g.n(x).rep == JR_F64 {
+                    let d = c.xm(g, x, 14)
+                    c.a.fstore(to, d)
+                } else if small_constant(g, x) is .Some(s) { c.a.store_imm(to, s) } else {
+                    let r = c.gp(g, x, R10)
+                    c.a.store(to, r)
+                }
+            }
+            c.done(g, v, RAX)
+        }
         J_FLAT_STRING => {
             let r = c.gp(g, n.a, RAX)
             let slow = c.a.label()
@@ -1393,7 +1411,21 @@ fn Gen.call_node(mut c: Gen, g: Graph, v: u32, n: Nd) needs { Rt } {
         c.a.load(R10, mem(R10, (FEEDBACK_CELL_ENTRY - 1).to_i32()))
         c.a.test(1, R10, R10)
         c.a.jcc(CC_E, slow)
-        c.enter_compiled(argc, frame)
+        c.enter_compiled(argc, frame, n.x == 1)
+        if n.x == 1 {
+            // The result of new is the object unless the constructor returned another.
+            let other = c.a.label()
+            c.a.alu_mem(1, ALU_CMP, RAX, root_slot(R_EXCEPTION))
+            c.a.jcc(CC_E, back)
+            c.a.test8_imm(RAX, 1)
+            c.a.jcc(CC_E, other)
+            c.a.load(R10, mem(RAX, -1))
+            c.a.load_u16(R10, mem(R10, (MAP_INSTANCE_TYPE - 1).to_i32()))
+            c.a.alu_imm(0, ALU_CMP, R10, FIRST_JS_RECEIVER_TYPE.to_i32())
+            c.a.jcc(CC_AE, back)
+            c.a.bind(other)
+            c.a.load(RAX, mem(RBX, 0 - at.to_i32()))
+        }
     } else if n.imm == 0 {
         c.a.test8_imm(RCX, 1)
         c.a.jcc(CC_E, slow)
@@ -1410,7 +1442,7 @@ fn Gen.call_node(mut c: Gen, g: Graph, v: u32, n: Nd) needs { Rt } {
         c.a.load(R11, mem(R11, (FEEDBACK_CELL_CODE - 1).to_i32()))
         c.a.alu_mem_imm(0, ALU_CMP, mem(R11, (CODE_PARAMETER_COUNT - 1).to_i32()), slots.to_i32())
         c.a.jcc(CC_A, slow)
-        c.enter_compiled(argc, frame)
+        c.enter_compiled(argc, frame, false)
     } else { c.a.jmp(slow) }
     c.a.bind(back)
     c.a.switch_section()
@@ -1418,7 +1450,8 @@ fn Gen.call_node(mut c: Gen, g: Graph, v: u32, n: Nd) needs { Rt } {
     c.set_frame_at(frame, at)
     c.a.mov(RSI, RDX)
     c.a.mov_imm(RDX, argc)
-    c.call_helper(JH_CALL)
+    if n.x == 1 { c.a.mov(R8, RCX) }
+    c.call_helper(if n.x == 1 { JH_CONSTRUCT } else { JH_CALL })
     c.a.jmp(back)
     c.a.switch_section()
     c.after_call(g, v, n)
@@ -1439,11 +1472,17 @@ fn Gen.store_context(mut c: Gen, g: Graph, fs: u32) {
     c.a.store(root_slot(R_CURRENT_CONTEXT), context)
 }
 /// Calls the code at R10, with the function in RCX and the address of the receiver in RDX. `frame`: where the calling frame is, if it is inlined
-fn Gen.enter_compiled(mut c: Gen, argc: u64, frame: u64) {
+fn Gen.enter_compiled(mut c: Gen, argc: u64, frame: u64, construct: bool) {
     // The flags of the frame, for the interpreter if the function goes on there
-    c.a.store_imm(mem(RDX, -8), 0)
+    if construct {
+        c.a.mov_imm(R8, FRAME_CONSTRUCT.to_u64() << 32)
+        c.a.store(mem(RDX, -8), R8)
+        c.a.mov(R8, RCX)
+    } else {
+        c.a.store_imm(mem(RDX, -8), 0)
+        c.a.load(R8, root_slot(R_UNDEFINED_VALUE))
+    }
     c.a.mov_imm(RAX, argc)
-    c.a.load(R8, root_slot(R_UNDEFINED_VALUE))
     if frame != 0 { c.a.lea(RBX, mem(RBX, 0 - frame.to_i32())) }
     c.a.call_reg(R10)
     if frame != 0 { c.a.lea(RBX, mem(RBX, frame.to_i32())) }

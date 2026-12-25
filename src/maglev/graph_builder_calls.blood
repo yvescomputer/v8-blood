@@ -56,7 +56,7 @@ fn Builder.visit_call(mut b: Builder, x: Insn) needs { Rt } {
 fn Builder.call_known(mut b: Builder, f: u32, target: Val, args: Vec<u32>) needs { Rt } {
     if target != NO_VAL {
         if b.reduce_builtin(target, args) { return }
-        if b.can_inline(target, args) { return b.inline_call(target, args) }
+        if b.can_inline(target, args, false) { return b.inline_call(target, args, NO_NODE) }
     }
     let r = b.call_function(f, target, args)
     if r != NO_NODE { b.set_acc(r) }
@@ -69,10 +69,10 @@ const MAX_INLINED_BYTES_OF_SMALL: u64 = 3000
 const MAX_INLINE_DEPTH: u32 = 6
 
 /// CanInlineCall
-fn Builder.can_inline(b: Builder, f: Val, args: Vec<u32>) -> bool needs { Rt } {
+fn Builder.can_inline(mut b: Builder, f: Val, args: Vec<u32>, construct: bool) -> bool needs { Rt } {
     let c = b.cur
     let shared = function_shared(f)
-    if !can_optimize(b.iso, f) || !is_best_effort_code_coverage(b.iso) || is_class_constructor(sfi_kind(shared)) || b.units[c].depth >= MAX_INLINE_DEPTH { return false }
+    if !can_optimize(b.iso, f) || !is_best_effort_code_coverage(b.iso) || !construct && is_class_constructor(sfi_kind(shared)) || function_native_context(f) != native_context(b.iso) || b.units[c].depth >= MAX_INLINE_DEPTH { return false }
     let bytecode = sfi_data(shared)
     let bytes = bytecode_len(bytecode)
     if bytes > MAX_INLINED_FUNCTION || b.inlined + bytes > (if bytes <= SMALL_FUNCTION { MAX_INLINED_BYTES_OF_SMALL } else { MAX_INLINED_BYTES }) { return false }
@@ -86,11 +86,14 @@ fn Builder.can_inline(b: Builder, f: Val, args: Vec<u32>) -> bool needs { Rt } {
     for u in b.units { if u.shared == shared { same += 1 } }
     if same > 1 { return false }
     let a = analyze_bytecode(bytecode)
-    for i in a.code { if !can_be_inlined(i.op) { return false } }
+    for i in a.code {
+        if i.op == BC_GET_ITERATOR { if b.iterated_maps(function_feedback_vector(f), i.b.to_u32().to_u64()).len() == 0 { return false } } else if !can_be_inlined(i.op) { return false }
+    }
     true
 }
 /// BuildInlineFunction: the body of `f` in place of the call. The accumulator gets what it returns.
-fn Builder.inline_call(mut b: Builder, f: Val, args0: Vec<u32>) needs { Rt } {
+/// `new_target`: NO_NODE for a call without new. The caller of a constructor looks at the result.
+fn Builder.inline_call(mut b: Builder, f: Val, args0: Vec<u32>, new_target: u32) needs { Rt } {
     let iso = b.iso
     let shared = function_shared(f)
     let bytecode = sfi_data(shared)
@@ -105,8 +108,8 @@ fn Builder.inline_call(mut b: Builder, f: Val, args0: Vec<u32>) needs { Rt } {
     let caller = b.cur
     let at = b.units[caller].a.code[b.units[caller].insn]
     // The interpreter returns behind this bytecode, if it has to finish the function.
-    let flags = FRAME_FROM_JS.to_u64() | (at.next - at.offset).to_u64() << FRAME_RETURN_SIZE_SHIFT
-    b.g.units.push(UnitInfo { shared: shared.bits, closure, bytecode: bytecode.bits, vector: vector.bits, parameters: a.parameters.to_u32(), registers: a.registers.to_u32(), argc: (args.len() - 1).to_u32(), flags, new_target: NO_NODE })
+    let flags = (if new_target == NO_NODE { FRAME_FROM_JS } else { FRAME_FROM_JS | FRAME_CONSTRUCT }).to_u64() | (at.next - at.offset).to_u64() << FRAME_RETURN_SIZE_SHIFT
+    b.g.units.push(UnitInfo { shared: shared.bits, closure, bytecode: bytecode.bits, vector: vector.bits, parameters: a.parameters.to_u32(), registers: a.registers.to_u32(), argc: (args.len() - 1).to_u32(), flags, new_target })
     b.g.keep(bytecode.bits)
     b.g.keep(vector.bits)
     b.g.keep(shared.bits)
@@ -114,6 +117,8 @@ fn Builder.inline_call(mut b: Builder, f: Val, args0: Vec<u32>) needs { Rt } {
     let undefined = b.undefined()
     let env = Env { slots: Vec.filled<u32>(1 + a.parameters + a.registers, undefined), context, facts: b.units[caller].env.facts.clone() }
     for i in 0..a.parameters { if i < args.len() { env.slots[1 + i] = args[i] } }
+    let register = bytecode.u32_at(BYTECODE_ARRAY_INCOMING_NEW_TARGET_OR_GENERATOR_REGISTER)
+    if register != 0 && new_target != NO_NODE { env.slots[a.slot_of(REGISTER_FILE_START - register.to_i32())] = new_target }
     let depth = b.units[caller].depth + 1
     let n = a.code.len()
     let id = (b.g.units.len() - 1).to_u32()
@@ -162,6 +167,23 @@ fn Builder.visit_construct(mut b: Builder, x: Insn) needs { Rt } {
     let f = b.tagged(f0)
     let t0 = b.acc()
     let t = b.tagged(t0)
+    let seen = feedback_get(b.units[b.cur].vector, x.d.to_u32().to_u64())
+    if seen == b.iso.root(R_UNINITIALIZED_SYMBOL).strong() { return b.deopt(1) }
+    if f == t {
+        let target = b.constant_of(f)
+        if target == NO_VAL && seen.is_weak() && is_js_function(seen.val()) && is_constructor(seen.val()) {
+            let fs = b.state()
+            let _ = b.emit(Nd { op: J_CHECK_VALUE, a: f, imm: seen.val().bits, fs })
+            target = seen.val()
+            f = b.const_tagged(target)
+            t = f
+        }
+        if target != NO_VAL && is_js_function(target) {
+            let args: Vec<u32> = []
+            for i in 0..x.c { args.push(b.reg(x.b + i)) }
+            if b.reduce_construct(target, args) { return }
+        }
+    }
     let list: Vec<u32> = [f, t]
     for i in 0..x.c {
         let v = b.reg(x.b + i)
@@ -186,6 +208,7 @@ fn Builder.create_closure_here(mut b: Builder, x: Insn) needs { Rt } {
     b.set_acc(r)
 }
 fn Builder.create_function_context(mut b: Builder, x: Insn) needs { Rt } {
+    if b.fast_function_context(x) { return }
     let s = b.const_tagged(b.constant_at(x.a))
     let c = b.units[b.cur].env.context
     let n = b.word(x.b.to_u32().to_u64() + MIN_CONTEXT_SLOTS)
@@ -193,6 +216,7 @@ fn Builder.create_function_context(mut b: Builder, x: Insn) needs { Rt } {
     b.set_acc(r)
 }
 fn Builder.create_literal(mut b: Builder, x: Insn) needs { Rt } {
+    if b.fast_literal(x) { return }
     if x.op == BC_CREATE_EMPTY_OBJECT_LITERAL {
         let m = b.const_tagged(object_function_initial_map(b.iso))
         let r = b.call_runtime_quiet(JH_NEW_OBJECT, [m], TY_RECEIVER)

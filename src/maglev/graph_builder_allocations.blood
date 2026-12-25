@@ -1,0 +1,298 @@
+/// Objects that compiled code makes itself, and what is done with the ones that array iteration makes.
+/// Port of the parts of V8 src/maglev/maglev-graph-builder.cc about VirtualObject, BuildInlinedAllocation, TryReduceConstruct, TryBuildFastCreateObjectOrArrayLiteral
+/// and TryReduceArrayIteratorPrototypeNext
+///
+/// J_NEW has a node for each word of the object. The memory is there already as far as the marker is concerned, like that of all new objects, so
+/// the words are written without a barrier. Escape analysis removes objects that never leave the code.
+namespace v8
+
+/// The arrays that the iterators of the current graph go over
+struct Iteration { iterator: u32, array: u32, maps: Vec<Val> }
+
+/// What J_NEW makes, for the parts of the compiler that ask for the kinds of its words
+pub const NEW_TAGGED: i32 = 0
+/// The words behind the map are doubles, except for the length of an array of doubles.
+pub const NEW_RAW: i32 = 1
+
+/// Copies of literals can have this many objects in each other, and so many elements.
+const MAX_LITERAL_DEPTH: u32 = 3
+const MAX_LITERAL_ELEMENTS: u64 = 32
+
+fn Builder.new_object(mut b: Builder, words: Vec<u32>, kind: i32, ty: u16) -> u32 {
+    let list = b.g.add_list(words)
+    b.emit(Nd { op: J_NEW, rep: JR_TAG, ty, list, count: words.len().to_u32(), x: kind, imm: words.len() * 8 })
+}
+/// The words of an object without elements and with nothing in its fields. NewJSObjectFromMap
+fn Builder.plain_object_words(mut b: Builder, m: Val) -> Vec<u32> needs { Rt } {
+    let r: Vec<u32> = [b.const_tagged(m), b.const_tagged(b.iso.empty_fixed_array()), b.const_tagged(map_initial_elements(b.iso, m))]
+    let undefined = b.undefined()
+    while r.len() < map_instance_size(m) / 8 { r.push(undefined) }
+    r
+}
+/// An object with these words. What is stored in it later is found by the usual ways.
+fn Builder.new_js_object(mut b: Builder, m: Val, words: Vec<u32>) -> u32 needs { Rt } {
+    let o = b.new_object(words, NEW_TAGGED, TY_RECEIVER)
+    b.learn(o, FACT_MAP, m.bits, false)
+    b.fresh.push(o)
+    o
+}
+/// The value of a field of an object that was made here and not changed since, or NO_NODE
+fn Builder.fresh_field(b: Builder, o: u32, offset: u64) -> u32 {
+    if !b.fresh.contains(o) { return NO_NODE }
+    b.g.lists[b.g.n(o).list.to_u64() + offset / 8]
+}
+
+// ---- literals
+
+/// A copy of an object of a literal, or NO_NODE if the runtime has to make it. TryReadBoilerplateForFastLiteral
+fn Builder.copy_of(mut b: Builder, o: Val, depth: u32) -> u32 needs { Rt } {
+    if !b.can_copy(o, depth) { return NO_NODE }
+    let iso = b.iso
+    let m = o.map()
+    let words: Vec<u32> = [b.const_tagged(m), b.const_tagged(iso.empty_fixed_array()), b.copy_of_elements(o, depth)]
+    for i in 3..map_instance_size(m) / 8 {
+        let x = o.f(i * 8)
+        let w = if is_js_object(x) { b.copy_of(x, depth + 1) } else if x.is_heap() && (x.map() == iso.root(R_HEAP_NUMBER_MAP) || is_uninitialized_double(iso, x)) {
+            // Boxes are mutable, so every object needs its own.
+            let map = b.const_tagged(x.map())
+            let value = b.g.const_f64(x.f64_at(HEAP_NUMBER_VALUE))
+            b.new_object([map, value], NEW_RAW, TY_OTHER)
+        } else { b.const_tagged(x) }
+        words.push(w)
+    }
+    b.new_js_object(m, words)
+}
+fn Builder.can_copy(b: Builder, o: Val, depth: u32) -> bool needs { Rt } {
+    let iso = b.iso
+    let m = o.map()
+    let t = map_type(m)
+    if depth > MAX_LITERAL_DEPTH || t != JS_ARRAY_TYPE && t != JS_OBJECT_TYPE || map_is_dictionary(m) || map_is_deprecated(m) || map_construction_counter(m) != NO_SLACK_TRACKING || o.f(JS_RECEIVER_PROPERTIES_OR_HASH) != iso.empty_fixed_array() { return false }
+    if map_instance_size(m) > 256 { return false }
+    for i in 3..map_instance_size(m) / 8 { if is_js_object(o.f(i * 8)) && !b.can_copy(o.f(i * 8), depth + 1) { return false } }
+    let kind = map_elements_kind(m)
+    let e = js_elements(o)
+    if fa_len(e) == 0 { return kind <= HOLEY_FROZEN_ELEMENTS }
+    if !is_fast_kind(kind) { return false }
+    if is_cow_array(iso, e) { return true }
+    if fa_len(e) > MAX_LITERAL_ELEMENTS { return false }
+    if is_smi_or_object_kind(kind) { for i in 0..fa_len(e) { if is_js_object(fa_get(e, i)) && !b.can_copy(fa_get(e, i), depth + 1) { return false } } }
+    true
+}
+fn Builder.copy_of_elements(mut b: Builder, o: Val, depth: u32) -> u32 needs { Rt } {
+    let e = js_elements(o)
+    let n = fa_len(e)
+    if n == 0 || is_cow_array(b.iso, e) { return b.const_tagged(e) }
+    let words: Vec<u32> = [b.const_tagged(e.map()), b.word(n)]
+    let doubles = is_double_kind(js_elements_kind(o))
+    for i in 0..n {
+        let w = if doubles { b.g.const_f64(e.f64_at(FIXED_ARRAY_BASE_SIZE + i * 8)) } else if is_js_object(fa_get(e, i)) { b.copy_of(fa_get(e, i), depth + 1) } else { b.const_tagged(fa_get(e, i)) }
+        words.push(w)
+    }
+    b.new_object(words, if doubles { NEW_RAW } else { NEW_TAGGED }, TY_OTHER)
+}
+/// Whether the literal of the bytecode is in the graph. The object is in the accumulator then.
+fn Builder.fast_literal(mut b: Builder, x: Insn) -> bool needs { Rt } {
+    let iso = b.iso
+    if x.op == BC_CREATE_EMPTY_OBJECT_LITERAL {
+        let m = object_function_initial_map(iso)
+        if map_construction_counter(m) != NO_SLACK_TRACKING { return false }
+        let words = b.plain_object_words(m)
+        let o = b.new_js_object(m, words)
+        b.set_acc(o)
+        return true
+    }
+    if x.op == BC_CREATE_EMPTY_ARRAY_LITERAL {
+        let m = nc(iso, js_array_map_slot(PACKED_SMI_ELEMENTS))
+        if map_instance_size(m) != JS_ARRAY_SIZE { return false }
+        let empty = b.const_tagged(iso.empty_fixed_array())
+        let words: Vec<u32> = [b.const_tagged(m), empty, empty, b.const_tagged(SMI_ZERO)]
+        let o = b.new_js_object(m, words)
+        b.set_acc(o)
+        return true
+    }
+    if x.op != BC_CREATE_OBJECT_LITERAL && x.op != BC_CREATE_ARRAY_LITERAL { return false }
+    let site = slot_boilerplate(b.units[b.cur].vector, x.b.to_u32().to_u64())
+    if site == NO_VAL || !is_js_object(site) { return false }
+    let o = b.copy_of(site, 0)
+    if o == NO_NODE { return false }
+    b.set_acc(o)
+    true
+}
+/// A context whose slots hold undefined. Whether it is in the graph
+fn Builder.fast_function_context(mut b: Builder, x: Insn) -> bool needs { Rt } {
+    let n = x.b.to_u32().to_u64() + MIN_CONTEXT_SLOTS
+    if x.op != BC_CREATE_FUNCTION_CONTEXT || n > 32 { return false }
+    let map = b.const_tagged(ctx_get(function_context_native(b), NC_FUNCTION_CONTEXT_MAP))
+    let undefined = b.undefined()
+    let words: Vec<u32> = [map, b.const_tagged(smi_u(n))]
+    for _ in 0..n { words.push(undefined) }
+    words[(CONTEXT_SIZE / 8) + SCOPE_INFO_INDEX] = b.const_tagged(b.constant_at(x.a))
+    words[(CONTEXT_SIZE / 8) + PREVIOUS_INDEX] = b.units[b.cur].env.context
+    let c = b.new_object(words, NEW_TAGGED, TY_OTHER)
+    b.set_acc(c)
+    true
+}
+fn function_context_native(b: Builder) -> Val needs { std.Unsafe } { native_context(b.iso) }
+
+// ---- new
+
+/// Whether `new` is in the graph with the object made here. ReduceConstruct
+fn Builder.reduce_construct(mut b: Builder, f: Val, args: Vec<u32>) -> bool needs { Rt } {
+    let iso = b.iso
+    let shared = function_shared(f)
+    if sfi_has_builtin_id(shared) || !is_constructor(f) || is_derived_constructor(sfi_kind(shared)) || is_resumable_function(sfi_kind(shared)) || function_native_context(f) != native_context(iso) { return false }
+    let m = function_initial_map(f)
+    if m == NO_VAL || map_type(m) != JS_OBJECT_TYPE || map_is_dictionary(m) || map_instance_size(m) > 256 { return false }
+    if map_construction_counter(m) != NO_SLACK_TRACKING { complete_slack_tracking(iso, m) }
+    b.depend(m, MAP_DEPENDENT_CODE, DEP_INITIAL_MAP_CHANGED)
+    let words = b.plain_object_words(m)
+    let o = b.new_js_object(m, words)
+    let all: Vec<u32> = [o]
+    for a in args { all.push(a) }
+    let target = b.const_tagged(f)
+    if b.can_inline(f, all, true) {
+        b.inline_call(f, all, target)
+        if b.block == NO_NODE { return true }
+        let r = b.acc()
+        let ty = b.kind_of(r) & TY_ANY
+        if ty & TY_RECEIVER == 0 {
+            b.set_acc(o)
+            return true
+        }
+        if ty == TY_RECEIVER { return true }
+        // An object that the constructor returned is the result, and nothing else is.
+        let w = b.begin_ways()
+        let t = b.tagged(r)
+        let c = b.emit(Nd { op: J_HAS_TYPE, rep: JR_BOOL, ty: TY_BOOLEAN, a: t, x: FIRST_JS_RECEIVER_TYPE.to_i32(), imm: 0xffff, reads: FX_MAP })
+        let (yes, no) = b.branch(c)
+        b.block = yes
+        b.end_way(mut w)
+        b.next_way(w, no)
+        b.set_acc(o)
+        b.end_way(mut w)
+        b.join_ways(w)
+        return true
+    }
+    let list: Vec<u32> = [target]
+    for a in all { list.push(b.tagged(a)) }
+    let fs = b.call_state()
+    let at = b.g.add_list(list)
+    let n = b.emit(Nd { op: J_CALL, rep: JR_TAG, ty: TY_RECEIVER, list: at, count: list.len().to_u32(), x: 1, imm: f.bits, fs, reads: FX_ANY, writes: FX_ANY })
+    b.forget()
+    b.pending = n
+    b.set_acc(n)
+    true
+}
+
+// ---- array iteration
+
+/// The maps of arrays that a GetIterator bytecode has seen, if their values are all it is about
+fn Builder.iterated_maps(mut b: Builder, vector: Val, slot: u64) -> Vec<Val> needs { Rt } {
+    let maps: Vec<Val> = []
+    if b.avoid & JIT_NO_BUILTINS != 0 { return maps }
+    for x in feedback_maps(b.iso, vector, slot) {
+        let m = map_try_update(b.iso, x.map)
+        if m == NO_MAP || map_type(m) != JS_ARRAY_TYPE || !is_fast_kind(map_elements_kind(m)) || map_is_dictionary(m) { return [] }
+        if map_find_descriptor(b.iso, m, b.iso.root(R_ITERATOR_SYMBOL)) != NOT_FOUND || map_prototype(m) != nc(b.iso, NC_INITIAL_ARRAY_PROTOTYPE) { return [] }
+        if !maps.contains(m) { maps.push(m) }
+    }
+    if maps.len() == 0 || common_kind(maps) is .None { return [] }
+    maps
+}
+fn Builder.visit_get_iterator(mut b: Builder, x: Insn) needs { Rt } {
+    let maps = b.iterated_maps(b.units[b.cur].vector, x.b.to_u32().to_u64())
+    let values = nc(b.iso, NC_ARRAY_VALUES_ITERATOR)
+    if maps.len() != 0 && b.hole_is_undefined(maps) {
+        let a = b.find_load(maps[0], b.iso.root(R_ITERATOR_SYMBOL), NO_VAL)
+        if a.kind == AC_CONSTANT && a.value == values {
+            b.speculate_on_builtin()
+            let o0 = b.reg(x.a)
+            let o = b.tagged(o0)
+            b.check_maps(o, maps)
+            return b.new_array_iterator(o, maps)
+        }
+    }
+    b.interpret_here(x)
+}
+fn Builder.new_array_iterator(mut b: Builder, array: u32, maps: Vec<Val>) needs { Rt } {
+    let m = nc(b.iso, NC_INITIAL_ARRAY_ITERATOR_MAP)
+    let words = b.plain_object_words(m)
+    words[JS_ARRAY_ITERATOR_ITERATED_OBJECT / 8] = array
+    words[JS_ARRAY_ITERATOR_NEXT_INDEX / 8] = b.const_tagged(SMI_ZERO)
+    words[JS_ARRAY_ITERATOR_KIND / 8] = b.const_tagged(smi(ITERATE_VALUES))
+    let it = b.new_js_object(m, words)
+    b.iterations.push(Iteration { iterator: it, array, maps: maps.clone() })
+    b.set_acc(it)
+}
+fn Builder.iterator_result(mut b: Builder, value: u32, done: bool) -> u32 needs { Rt } {
+    let m = nc(b.iso, NC_ITERATOR_RESULT_MAP)
+    let empty = b.const_tagged(b.iso.empty_fixed_array())
+    let v = b.tagged(value)
+    let words: Vec<u32> = [b.const_tagged(m), empty, empty, v, b.const_tagged(b.iso.boolean(done))]
+    b.new_js_object(m, words)
+}
+/// %ArrayIteratorPrototype%.next for an iterator that was made here
+fn Builder.reduce_array_next(mut b: Builder, it: u32) -> bool needs { Rt } {
+    let which = b.iterations.len()
+    for i in 0..b.iterations.len() { if b.iterations[i].iterator == it { which = i } }
+    if which == b.iterations.len() { return false }
+    let array = b.iterations[which].array
+    let maps = b.iterations[which].maps.clone()
+    if !b.hole_is_undefined(maps) { return false }
+    let kind = common_kind(maps) ?? 255
+    let holey = false
+    for m in maps { if is_holey_kind(map_elements_kind(m)) { holey = true } }
+    b.speculate_on_builtin()
+    b.check_maps(array, maps)
+    let field = fx_field(JS_ARRAY_ITERATOR_NEXT_INDEX)
+    let at = (JS_ARRAY_ITERATOR_NEXT_INDEX - 1).to_i32()
+    // The index of an exhausted iterator is no Smi.
+    let index = b.emit(Nd { op: J_LOAD, rep: JR_TAG, ty: TY_NUMBER, a: it, x: at, reads: field })
+    let i = b.int32(index)
+    let n = b.array_length(array)
+    let w = b.begin_ways()
+    let more = b.emit(Nd { op: J_CMP_U32, rep: JR_BOOL, ty: TY_BOOLEAN, a: i, b: n, x: CC_B.to_i32() })
+    let (yes, no) = b.branch(more)
+    b.block = no
+    let end = b.const_tagged(number_from_u64(b.iso, 0xffff_ffff))
+    let _ = b.emit(Nd { op: J_STORE, a: it, b: end, x: at, imm: 1, writes: field })
+    let u = b.undefined()
+    let last = b.iterator_result(u, true)
+    b.set_acc(last)
+    let direct = b.leave_iteration(last)
+    if !direct { b.end_way(mut w) }
+    b.next_way(w, yes)
+    let elements = b.elements_of(array)
+    let v = b.fast_load(elements, i, kind, holey, true)
+    let one = b.g.const_i32(1)
+    let next = b.op2(J_ADD_WRAP, JR_I32, i, one)
+    let t = b.tagged(next)
+    let _ = b.emit(Nd { op: J_STORE, a: it, b: t, x: at, imm: 0, writes: field })
+    let r = b.iterator_result(v, false)
+    b.set_acc(r)
+    if direct { return true }
+    b.end_way(mut w)
+    b.join_ways(w)
+    true
+}
+/// The bytecodes of a loop over an iterator ask right away whether the result says that it is done. If they are the ones that follow, control goes where
+/// they lead without looking, and the two results never meet.
+fn Builder.leave_iteration(mut b: Builder, result: u32) -> bool needs { Rt } {
+    let c = b.cur
+    let i = b.units[c].insn
+    if i + 5 >= b.units[c].a.code.len() { return false }
+    let store = b.units[c].a.code[i + 1]
+    let r = if bc_is_short_star(store.op) { (BC_STAR0 - store.op).to_i32() } else if store.op == BC_STAR { store.a } else { return false }
+    let check = b.units[c].a.code[i + 2]
+    if check.op != BC_JUMP_IF_JS_RECEIVER { return false }
+    let k = b.units[c].a.at[check.target.to_u64()].to_u64()
+    let load = b.units[c].a.code[k]
+    if load.op != BC_GET_NAMED_PROPERTY || load.a != r || b.constant_at(load.b) != b.iso.root(R_DONE_STRING) { return false }
+    let exit = b.units[c].a.code[k + 1]
+    if exit.op != BC_JUMP_IF_TO_BOOLEAN_TRUE { return false }
+    b.set_register(r, result)
+    let done = b.const_tagged(b.iso.boolean(true))
+    b.set_acc(done)
+    b.go_to(b.units[c].a.at[exit.target.to_u64()])
+    true
+}

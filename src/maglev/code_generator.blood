@@ -33,6 +33,10 @@ pub const AT_DOUBLE: u32 = 7
 pub const AT_HOME: u32 = 8
 /// The result of the call
 pub const AT_RESULT: u32 = 9
+/// An object that has to be made: the number of its words, which follow
+pub const AT_NEW: u32 = 10
+/// One that this exit has made already: its number
+pub const AT_MADE: u32 = 11
 
 
 struct Exit { label: u32, id: u32 }
@@ -45,6 +49,8 @@ struct Gen {
     blocks: Vec<u32>
     /// Blocks without any code: their label is that of the block behind them
     empty: Vec<bool>
+    /// The objects that the current exit makes
+    made: Vec<u32>
     exits: Vec<Exit>
     /// What the deoptimizer reads: see `describe`
     meta: Vec<u32>
@@ -84,7 +90,7 @@ fn used_callee_saved(l: Allocation) -> u32 {
 fn generate_code(iso: Iso, g: Graph, move l: Allocation, code: Val, needs_registers: bool, osr: bool) -> Gen needs { Rt } {
     let registers = g.units[0].registers.to_u64()
     let c = Gen {
-        iso, a: Asm.new(), l, blocks: [], empty: [], exits: [], meta: [], exit_at: [], objects: [], doubles: [], code, helpers: [], low: if needs_registers || osr { FRAME_FEEDBACK_VECTOR + registers * 8 } else { FRAME_NEW_TARGET_SAVED },
+        iso, a: Asm.new(), l, blocks: [], empty: [], made: [], exits: [], meta: [], exit_at: [], objects: [], doubles: [], code, helpers: [], low: if needs_registers || osr { FRAME_FEEDBACK_VECTOR + registers * 8 } else { FRAME_NEW_TARGET_SAVED },
         frame_bytes: 0, epilogue: 0, leave: 0, at: 0, next_move: 0, osr, shift: 0,
     }
     let addresses = helper_addresses()
@@ -484,6 +490,7 @@ fn Gen.exit(mut c: Gen, g: Graph, n: Nd) -> u32 {
 /// new.target, the object that a constructor made, and the values as FrameState has them.
 fn Gen.describe(mut c: Gen, g: Graph, fs: u32, kind: u32, at: u32, call: u32) {
     let first = c.meta.len()
+    c.made = []
     c.meta.push(kind)
     c.meta.push(0)
     let frames: u32 = 0
@@ -503,10 +510,21 @@ fn Gen.describe(mut c: Gen, g: Graph, fs: u32, kind: u32, at: u32, call: u32) {
     }
     c.meta[first + 1] = frames
 }
-fn Gen.describe_value(mut c: Gen, g: Graph, v: u32, at: u32, call: u32) {
+/// `raw`: the value is a word of an object, not a tagged value
+fn Gen.describe_value(mut c: Gen, g: Graph, v: u32, at: u32, call: u32, raw: bool = false) {
     if v == NO_NODE { return c.meta.push(AT_NOTHING) }
     let n = g.n(v)
-    let rep = n.rep.to_u32() << 24
+    let rep = (if raw { JR_WORD } else { n.rep }).to_u32() << 24
+    if n.op == J_SNAPSHOT {
+        for i in 0..c.made.len() { if c.made[i] == v { return c.meta.push((AT_MADE << 28) | i.to_u32()) } }
+        c.made.push(v)
+        c.meta.push((AT_NEW << 28) | n.count)
+        for k in n.list..n.list + n.count {
+            let x = g.lists[k.to_u64()]
+            c.describe_value(g, x, at, call, g.n(x).rep == JR_WORD || n.x == NEW_RAW && g.n(x).rep == JR_F64)
+        }
+        return
+    }
     if v == call { return c.meta.push((AT_RESULT << 28) | rep) }
     if n.op == J_LOAD_FRAME && call != NO_NODE && v > call { return c.meta.push(AT_HOME << 28) }
     match n.op {
@@ -522,7 +540,7 @@ fn Gen.describe_value(mut c: Gen, g: Graph, v: u32, at: u32, call: u32) {
             c.meta.push(n.imm.to_u32())
             return
         }
-        J_CONST_F64 => {
+        J_CONST_F64 | J_CONST_WORD => {
             c.meta.push((AT_DOUBLE << 28) | rep)
             c.meta.push(n.imm.to_u32())
             c.meta.push((n.imm >> 32).to_u32())
