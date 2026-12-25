@@ -6,22 +6,111 @@
 /// V8 first runs that without a stack of holders and starts again when it needs one, which nobody can tell; here there always is one.
 namespace v8
 
-/// The text so far, in one-byte characters until there is one that doesn't fit.
-struct JsonOutput { one: Vec<u8>, two: Vec<u16>, wide: bool }
+/// The text so far, in one-byte characters until there is one that doesn't fit. `start`, `at` and `limit` are addresses in memory outside the heap.
+struct JsonOutput { iso: Iso, start: u64, at: u64, limit: u64, wide: bool }
 
-fn JsonOutput.new() -> JsonOutput { JsonOutput { one: [], two: [], wide: false } }
-fn JsonOutput.len(o: JsonOutput) -> u64 { if o.wide { o.two.len() } else { o.one.len() } }
+/// The memory of the last output, which the next one takes, and its size. 0 while an output has it, or when it was too large to keep.
+const ISO_JSON_BUFFER: u64 = ISO_BUILTINS_MORE + 24
+const ISO_JSON_BUFFER_SIZE: u64 = ISO_BUILTINS_MORE + 32
+const FIRST_JSON_BUFFER: u64 = 0x1_0000
+const KEPT_JSON_BUFFER: u64 = 0x40_0000
+
+fn JsonOutput.new(iso: Iso) -> JsonOutput needs { Rt } {
+    let p = iso.g(ISO_JSON_BUFFER)
+    let size = iso.g(ISO_JSON_BUFFER_SIZE)
+    if p == 0 {
+        size = FIRST_JSON_BUFFER
+        p = page_map(size)
+    }
+    iso.s(ISO_JSON_BUFFER, 0)
+    JsonOutput { iso, start: p, at: p, limit: p + size, wide: false }
+}
+/// Has to be called when the output isn't needed any more.
+fn JsonOutput.free(o: JsonOutput) needs { Rt } {
+    let size = o.limit - o.start
+    if size > KEPT_JSON_BUFFER || o.iso.g(ISO_JSON_BUFFER) != 0 {
+        let _ = Sys.munmap(o.start, size)
+        return
+    }
+    o.iso.s(ISO_JSON_BUFFER, o.start)
+    o.iso.s(ISO_JSON_BUFFER_SIZE, size)
+}
+fn free_json_buffer(iso: Iso) needs { Rt } { if iso.g(ISO_JSON_BUFFER) != 0 { let _ = Sys.munmap(iso.g(ISO_JSON_BUFFER), iso.g(ISO_JSON_BUFFER_SIZE)) } }
+fn JsonOutput.len(o: JsonOutput) -> u64 { if o.wide { (o.at - o.start) / 2 } else { o.at - o.start } }
+/// Makes sure that `n` more bytes fit.
+@inline(always)
+fn JsonOutput.room(mut o: JsonOutput, n: u64) needs { Rt } { if o.limit - o.at < n { o.grow(n) } }
+@cold
+fn JsonOutput.grow(mut o: JsonOutput, n: u64) needs { Rt } {
+    let used = o.at - o.start
+    let old = o.limit - o.start
+    let size = old * 2
+    while size - used < n { size = size * 2 }
+    let p = page_map(size)
+    copy_bytes(p, o.start, used)
+    let _ = Sys.munmap(o.start, old)
+    o.start = p
+    o.at = p + used
+    o.limit = p + size
+}
+/// Writes a character that there is room for.
+@inline(always)
+fn JsonOutput.put(mut o: JsonOutput, c: u16) needs { std.Unsafe } {
+    if o.wide {
+        st16(o.at, c)
+        o.at += 2
+    } else {
+        st8(o.at, (c & 0xff).to_u8())
+        o.at += 1
+    }
+}
 @inline
-fn JsonOutput.byte(mut o: JsonOutput, c: u8) { if o.wide { o.two.push(c.to_u16()) } else { o.one.push(c) } }
-fn JsonOutput.text(mut o: JsonOutput, s: [u8]) { if o.wide { for i in 0..s.len() { o.two.push(s[i].to_u16()) } } else { for i in 0..s.len() { o.one.push(s[i]) } } }
+fn JsonOutput.byte(mut o: JsonOutput, c: u8) needs { Rt } {
+    o.room(2)
+    o.put(c.to_u16())
+}
+fn JsonOutput.text(mut o: JsonOutput, s: [u8]) needs { Rt } {
+    o.room(s.len() * 2)
+    for i in 0..s.len() { o.put(s[i].to_u16()) }
+}
 /// ChangeEncoding
-fn JsonOutput.widen(mut o: JsonOutput) {
+fn JsonOutput.widen(mut o: JsonOutput) needs { Rt } {
     if o.wide { return }
-    for i in 0..o.one.len() { o.two.push(o.one[i].to_u16()) }
-    o.one = []
+    let n = o.at - o.start
+    o.room(n)
+    let i = n
+    while i > 0 {
+        i -= 1
+        st16(o.start + i * 2, ld8(o.start + i).to_u16())
+    }
+    o.at = o.start + n * 2
     o.wide = true
 }
-fn JsonOutput.number(mut o: JsonOutput, x: f64) {
+fn JsonOutput.integer(mut o: JsonOutput, x: i32) needs { Rt } {
+    o.room(24)
+    let n = x.to_i64()
+    if n < 0 {
+        o.put('-')
+        n = -n
+    }
+    let rest = n.to_u64()
+    let digits: u64 = 1
+    let power: u64 = 10
+    while power <= rest {
+        power = power * 10
+        digits += 1
+    }
+    let unit: u64 = if o.wide { 2 } else { 1 }
+    let i = digits
+    while i > 0 {
+        i -= 1
+        let c = (rest % 10).to_u8() + 48
+        rest = rest / 10
+        if o.wide { st16(o.at + i * 2, c.to_u16()) } else { st8(o.at + i, c) }
+    }
+    o.at += digits * unit
+}
+fn JsonOutput.number(mut o: JsonOutput, x: f64) needs { Rt } {
     let b = std.bytes.Bytes.new()
     v8.json.serialize_double(x, mut b)
     o.text(b)
@@ -29,44 +118,102 @@ fn JsonOutput.number(mut o: JsonOutput, x: f64) {
 /// SerializeString of a flat string
 fn JsonOutput.string(mut o: JsonOutput, s: Val) needs { Rt } {
     let c = flat_chars(s)
+    if c.one_byte && !o.wide { return o.plain_string(c) }
     if !c.one_byte && !o.wide && !c.only_8_bit() { o.widen() }
-    if c.one_byte {
-        with_bytes(c.addr, c.len, |b| o.quoted(b))
+    if o.wide {
+        let out: Vec<u16> = []
+        if c.one_byte { with_bytes(c.addr, c.len, |b| quote_json(b, mut out)) } else { with_units(c.addr, c.len, |u| quote_json(u, mut out)) }
+        o.room(out.len() * 2)
+        for i in 0..out.len() { o.put(out[i]) }
     } else {
-        with_units(c.addr, c.len, |u| o.quoted(u))
+        let out: Vec<u8> = []
+        with_units(c.addr, c.len, |u| quote_json(u, mut out))
+        o.text(out)
     }
     keep_alive(s)
 }
-fn JsonOutput.quoted<C: v8.strings.Unit + v8.json.JsonUnit + Copy>(mut o: JsonOutput, s: [C]) {
-    let _ = if o.wide { v8.json.serialize_string(s, mut o.two) } else { v8.json.serialize_string(s, mut o.one) }
+fn quote_json<C: v8.strings.Unit + v8.json.JsonUnit + Copy, D: v8.strings.Unit + Copy>(s: [C], mut out: Vec<D>) { let _ = v8.json.serialize_string(s, mut out) }
+/// The same for one-byte characters, eight at a time as long as none of them needs an escape
+@overflow(wrap)
+fn JsonOutput.plain_string(mut o: JsonOutput, c: Chars) needs { Rt } {
+    o.room(c.len + 32)
+    st8(o.at, '"')
+    o.at += 1
+    let i: u64 = 0
+    while i < c.len {
+        while i + 8 <= c.len {
+            let x = ld(c.addr + i)
+            // Below 0x20, a quote or a backslash
+            if (bytes_that_are(x, 0x22) | bytes_that_are(x, 0x5c) | (x - 0x2020_2020_2020_2020) & ~x & 0x8080_8080_8080_8080) != 0 { break }
+            st(o.at, x)
+            o.at += 8
+            i += 8
+        }
+        // The rest, or what is around a character with an escape
+        let end = std.num.min(i + 8, c.len)
+        while i < end {
+            let x = ld8(c.addr + i)
+            if x < 0x20 || x == 0x22 || x == 0x5c {
+                o.escape(x)
+                o.room(c.len - i + 32)
+            } else {
+                st8(o.at, x)
+                o.at += 1
+            }
+            i += 1
+        }
+    }
+    st8(o.at, '"')
+    o.at += 1
+}
+fn JsonOutput.escape(mut o: JsonOutput, x: u8) needs { Rt } {
+    let short: u16 = match x { 0x08 => 'b', 0x09 => 't', 0x0a => 'n', 0x0c => 'f', 0x0d => 'r', 0x22 => 0x22, 0x5c => 0x5c, _ => 0 }
+    o.put(0x5c)
+    if short != 0 { return o.put(short) }
+    o.put('u')
+    o.put('0')
+    o.put('0')
+    o.put((x >> 4).to_u16() + 48)
+    let low = (x & 15).to_u16()
+    o.put(if low < 10 { low + 48 } else { low + 87 })
 }
 /// Characters as they are
 fn JsonOutput.raw(mut o: JsonOutput, s: Val) needs { Rt } {
     let c = flat_chars(s)
     if !c.one_byte && !c.only_8_bit() { o.widen() }
-    for i in 0..c.len { if o.wide { o.two.push(c.at(i)) } else { o.one.push(c.at(i).to_u8()) } }
+    o.room(c.len * 2)
+    for i in 0..c.len { o.put(c.at(i)) }
     keep_alive(s)
 }
 fn JsonOutput.finish(o: JsonOutput, iso: Iso) -> Val needs { Rt } fails { JsThrow } {
-    if o.len() > STRING_MAX_LENGTH { return throw_string_too_long(iso)? }
-    if o.wide { new_string_utf16(iso, o.two) } else { new_string_latin1(iso, o.one) }
+    let n = o.len()
+    if n > STRING_MAX_LENGTH { return throw_string_too_long(iso)? }
+    if o.wide { return with_units(o.start, n, |u| new_string_utf16(iso, u)) }
+    if n == 1 { return single_character_string(iso, ld8(o.start).to_u16()) }
+    let r = new_raw_one_byte_string(iso, n)
+    copy_bytes(seq_string_data(r), o.start, n)
+    r
 }
 
 /// JsonStringify
 pub fn json_stringify(iso: Iso, v: Val, replacer: Val, gap: Val) -> Val needs { Rt } fails { JsThrow } {
     if replacer == iso.undefined() && gap == iso.undefined() && flag(iso, FLAG_JSON_STRINGIFY_FAST_PATH) {
-        let f = FastJsonStringifier { iso: iso, out: JsonOutput.new(), stack: [] }
-        match f.run(v) {
-            FAST_JSON_SUCCESS => return f.out.finish(iso)?,
-            FAST_JSON_UNDEFINED => return iso.undefined(),
-            _ => {}
-        }
+        let f = FastJsonStringifier { iso: iso, out: JsonOutput.new(iso), stack: [] }
+        let r = f.run(v)
+        let text = if r == FAST_JSON_SUCCESS { try f.out.finish(iso) } else { Result<Val, JsThrow>.Ok(iso.undefined()) }
+        f.out.free()
+        if r != FAST_JSON_SLOW { return text? }
     }
-    let w = JsonStringifier { iso: iso, out: JsonOutput.new(), replacer: NO_VAL, properties: NO_VAL, has_gap: false, gap: [], indent: 0, stack: new_value_list(iso) }
+    let w = JsonStringifier { iso: iso, out: JsonOutput.new(iso), replacer: NO_VAL, properties: NO_VAL, has_gap: false, gap: [], indent: 0, stack: new_value_list(iso) }
+    let r = try w.run(v, replacer, gap)
+    w.out.free()
+    r?
+}
+priv fn JsonStringifier.run(mut w: JsonStringifier, v: Val, replacer: Val, gap: Val) -> Val needs { Rt } fails { JsThrow } {
     w.initialize_replacer(replacer)?
     w.initialize_gap(gap)?
-    if !w.serialize(v, iso.root(R_EMPTY_STRING), false, false)? { return iso.undefined() }
-    w.out.finish(iso)?
+    if !w.serialize(v, w.iso.root(R_EMPTY_STRING), false, false)? { return w.iso.undefined() }
+    w.out.finish(w.iso)?
 }
 
 // ---- FastJsonStringifier
@@ -146,7 +293,7 @@ fn is_undefined_in_json(iso: Iso, v: Val) -> bool needs { std.Unsafe } { v == is
 priv fn FastJsonStringifier.begin(mut f: FastJsonStringifier, v: Val) -> u64 needs { Rt } {
     let iso = f.iso
     if v.is_smi() {
-        f.out.number(v.smi().to_f64())
+        f.out.integer(v.smi())
         return FAST_JSON_SUCCESS
     }
     if is_string(v) {
@@ -231,23 +378,20 @@ priv fn JsonStringifier.initialize_gap(mut w: JsonStringifier, gap0: Val) needs 
         w.has_gap = number_value(gap) > 0.0
     }
 }
-priv fn JsonStringifier.new_line(mut w: JsonStringifier) {
+priv fn JsonStringifier.new_line(mut w: JsonStringifier) needs { Rt } {
     if !w.has_gap { return }
     w.out.byte('\n')
-    for _ in 0..w.indent {
-        for i in 0..w.gap.len() {
-            let c = w.gap[i]
-            if c > 0xff { w.out.widen() }
-            if w.out.wide { w.out.two.push(c) } else { w.out.one.push(c.to_u8()) }
-        }
-    }
+    if w.indent == 0 { return }
+    for c in w.gap { if c > 0xff { w.out.widen() } }
+    w.out.room(w.indent * w.gap.len() * 2)
+    for _ in 0..w.indent { for i in 0..w.gap.len() { w.out.put(w.gap[i]) } }
 }
-priv fn JsonStringifier.separator(mut w: JsonStringifier, first: bool) {
+priv fn JsonStringifier.separator(mut w: JsonStringifier, first: bool) needs { Rt } {
     if !first { w.out.byte(',') }
     w.new_line()
 }
 /// The end of an object or array that had something in it, or nothing.
-priv fn JsonStringifier.close(mut w: JsonStringifier, bracket: u8, any: bool) {
+priv fn JsonStringifier.close(mut w: JsonStringifier, bracket: u8, any: bool) needs { Rt } {
     w.indent -= 1
     if any { w.new_line() }
     w.out.byte(bracket)
@@ -286,7 +430,7 @@ priv fn JsonStringifier.serialize(mut w: JsonStringifier, v0: Val, key: Val, def
     }
     if is_number(v) {
         w.key(key, deferred, comma)
-        w.out.number(number_value(v))
+        if v.is_smi() { w.out.integer(v.smi()) } else { w.out.number(number_value(v)) }
         return true
     }
     if is_string(v) {

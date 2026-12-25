@@ -2,24 +2,60 @@
 /// Port of V8 src/json/json-parser.cc, src/json/json-parser.h
 ///
 /// V8 parses recursively, guided by the map of the previous object in an array, and falls back to a loop with a stack of its own when the
-/// native stack runs out. Here it is always the loop. The transitions of the maps do what the feedback does: an object starts with the map
-/// for its number of properties, and adding a property follows the transition.
+/// native stack runs out. Here it is always the loop. Two caches of the isolate do what the feedback does: one finds a key by its characters,
+/// the other the map of an object with the same keys.
 namespace v8
 
 /// An object or an array that isn't complete
 @derive(Copy)
 priv struct JsonFrame { is_object: bool, start: u64, named: u64 }
 
-struct JsonParser { iso: Iso, scanner: v8.json.JsonScanner, source: Val, track: bool, stack: ValueList, nodes: ValueList, frames: Vec<JsonFrame>, node: Val }
+struct JsonParser { iso: Iso, scanner: v8.json.JsonScanner, source: Val, track: bool, stack: ValueList, nodes: ValueList, frames: Vec<JsonFrame>, node: Val, chars: Chars }
+
+// ---- the caches
+
+/// The memory of the caches, 0 until the first use, and whether there is anything in them
+const ISO_JSON_CACHES: u64 = ISO_BUILTINS_MORE + 8
+const ISO_JSON_CACHES_USED: u64 = ISO_BUILTINS_MORE + 16
+/// An entry of the keys: 16 characters with zeros behind the end, the length and the internalized string
+const JSON_KEYS: u64 = 256
+const JSON_KEY_BYTES: u64 = 32
+/// An entry of the shapes: a native context and the map of an object with all its properties
+const JSON_SHAPES: u64 = 128
+const JSON_CACHES_BYTES: u64 = JSON_KEYS * JSON_KEY_BYTES + JSON_SHAPES * 16
+
+/// The collector calls this: the caches keep nothing alive.
+fn clear_json_caches(iso: Iso) needs { std.Unsafe } {
+    if iso.g(ISO_JSON_CACHES_USED) == 0 { return }
+    iso.s(ISO_JSON_CACHES_USED, 0)
+    fill_words(iso.g(ISO_JSON_CACHES), 0, JSON_CACHES_BYTES / 8)
+}
+fn free_json_caches(iso: Iso) needs { Rt } { if iso.g(ISO_JSON_CACHES) != 0 { let _ = Sys.munmap(iso.g(ISO_JSON_CACHES), align_page(JSON_CACHES_BYTES)) } }
+fn json_caches(iso: Iso) -> u64 needs { Rt } {
+    if iso.g(ISO_JSON_CACHES) == 0 { iso.s(ISO_JSON_CACHES, page_map(align_page(JSON_CACHES_BYTES))) }
+    iso.g(ISO_JSON_CACHES)
+}
+@inline(always)
+@overflow(wrap)
+fn json_key_slot(caches: u64, a: u64, b: u64) -> u64 { caches + (((a ^ b.rotate_left(29)) * 0x9e37_79b9_7f4a_7c15) >> 56) * JSON_KEY_BYTES }
+@inline(always)
+fn json_shape_slot(caches: u64, first: Val, count: u64) -> u64 { caches + JSON_KEYS * JSON_KEY_BYTES + (((first.bits >> 4) ^ (first.bits >> 11) ^ count) & (JSON_SHAPES - 1)) * 16 }
+/// The bytes of `x` that are `c` have their highest bit set in the result, at least the first one.
+@inline(always)
+@overflow(wrap)
+fn bytes_that_are(x: u64, c: u64) -> u64 {
+    let d = x ^ (c * 0x0101_0101_0101_0101)
+    (d - 0x0101_0101_0101_0101) & ~d & 0x8080_8080_8080_8080
+}
 
 /// JsonParser::ParseJson of a flat string. With `track` the second result is a tree that has the source text of every primitive value, along
 /// with the value: for an array [node, value, ...], for an object a dictionary from the key to [node, value].
 pub fn json_parse(iso: Iso, source: Val, track: bool) -> (Val, Val) needs { Rt } fails { JsThrow } {
     let p = JsonParser {
         iso: iso, scanner: v8.json.JsonScanner.new(), source: source, track: track, stack: new_value_list(iso), nodes: new_value_list(iso), frames: [],
-        node: iso.undefined(),
+        node: iso.undefined(), chars: flat_chars(source),
     }
-    let c = flat_chars(source)
+    let c = p.chars
     let v = if c.one_byte {
         let s: Vec<u8> = with_bytes(c.addr, c.len, |b| b.to_vec())
         p.parse(s)?
@@ -181,17 +217,68 @@ priv fn JsonParser.parse<C: v8.strings.Unit + v8.json.JsonUnit + Copy>(mut p: Js
 }
 /// A property's key, whose quote was read, and the colon. Keys and values alternate on the stack.
 priv fn JsonParser.key<C: v8.strings.Unit + v8.json.JsonUnit + Copy>(mut p: JsonParser, s: [C]) needs { Rt } {
+    if p.known_key() {
+        if p.track { p.nodes.add(p.iso, p.iso.undefined()) }
+        let _ = p.scanner.expect_next(s, .Colon, .Some(.ExpectedColonAfterPropertyName))
+        return
+    }
     let .Some(key) = p.scanner.scan_property_key(s) else { return }
     match key {
         .Index(i) => p.stack.add(p.iso, number_from_u64(p.iso, i.to_u64())),
         .Name(string) => {
             let name = p.make_string(s, string, true)
+            if !string.has_escape { p.remember_key(string.start, string.length, name) }
             p.stack.add(p.iso, name)
             p.frames[p.frames.len() - 1].named += 1
         }
     }
     if p.track { p.nodes.add(p.iso, p.iso.undefined()) }
     let _ = p.scanner.expect_next(s, .Colon, .Some(.ExpectedColonAfterPropertyName))
+}
+/// Reads a key that was there before. False if it isn't known; then nothing has changed.
+@overflow(wrap)
+priv fn JsonParser.known_key(mut p: JsonParser) -> bool needs { Rt } {
+    let at = p.scanner.cursor
+    let caches = p.iso.g(ISO_JSON_CACHES)
+    if !p.chars.one_byte || at + 17 > p.chars.len || caches == 0 { return false }
+    let a = ld(p.chars.addr + at)
+    let b: u64 = 0
+    let n: u64 = 0
+    let quote = bytes_that_are(a, 0x22)
+    if quote != 0 {
+        n = quote.trailing_zeros() / 8
+        a = if n == 0 { 0 } else { a & (std.u64.MAX >> (64 - n * 8)) }
+    } else {
+        b = ld(p.chars.addr + at + 8)
+        quote = bytes_that_are(b, 0x22)
+        if quote != 0 {
+            let rest = quote.trailing_zeros() / 8
+            b = if rest == 0 { 0 } else { b & (std.u64.MAX >> (64 - rest * 8)) }
+            n = 8 + rest
+        } else if ld8(p.chars.addr + at + 16) == 0x22 { n = 16 } else { return false }
+    }
+    // A known key has no backslash and no control characters, so that the same characters are the same key.
+    let e = json_key_slot(caches, a, b)
+    if ld(e) != a || ld(e + 8) != b || ld(e + 16) != n || ld(e + 24) == 0 { return false }
+    p.stack.add(p.iso, Val { bits: ld(e + 24) })
+    p.frames[p.frames.len() - 1].named += 1
+    p.scanner.cursor = at + n + 1
+    true
+}
+@overflow(wrap)
+priv fn JsonParser.remember_key(p: JsonParser, start: u64, n: u64, name: Val) needs { Rt } {
+    if !p.chars.one_byte || n == 0 || n > 16 || start + 16 > p.chars.len { return }
+    let caches = json_caches(p.iso)
+    let a = ld(p.chars.addr + start)
+    let b: u64 = 0
+    if n < 8 { a = a & (std.u64.MAX >> (64 - n * 8)) }
+    if n > 8 { b = ld(p.chars.addr + start + 8) & (std.u64.MAX >> (128 - n * 8)) }
+    let e = json_key_slot(caches, a, b)
+    st(e, a)
+    st(e + 8, b)
+    st(e + 16, n)
+    st(e + 24, name.bits)
+    p.iso.s(ISO_JSON_CACHES_USED, 1)
 }
 priv fn JsonParser.track_source(mut p: JsonParser, start: u64) needs { Rt } {
     if p.track && !p.scanner.has_error() { p.node = substring(p.iso, p.source, start, p.scanner.cursor) }
@@ -200,6 +287,11 @@ priv fn JsonParser.track_source(mut p: JsonParser, start: u64) needs { Rt } {
 priv fn JsonParser.make_string<C: v8.strings.Unit + v8.json.JsonUnit + Copy>(p: JsonParser, s: [C], string: v8.json.JsonString, name: bool) -> Val needs { Rt } {
     let iso = p.iso
     if string.length == 0 { return iso.root(R_EMPTY_STRING) }
+    if p.chars.one_byte && !string.has_escape && !name && string.length > 1 {
+        let r = new_raw_one_byte_string(iso, string.length)
+        copy_bytes(seq_string_data(r), p.chars.addr + string.start, string.length)
+        return r
+    }
     if string.is_one_byte {
         let out: Vec<u8> = std.Vec.with_capacity(string.length)
         v8.json.decode_string(s, string, mut out)
@@ -213,6 +305,9 @@ priv fn JsonParser.make_string<C: v8.strings.Unit + v8.json.JsonUnit + Copy>(p: 
 priv fn JsonParser.build_object(mut p: JsonParser, f: JsonFrame) -> Val needs { Rt } fails { JsThrow } {
     let iso = p.iso
     let native = native_context(iso)
+    let count = (p.stack.len - f.start) / 2
+    let like = p.build_like_another(f.start, count, native)
+    if like != NO_VAL { return like }
     let o = if f.named < OBJECT_MAP_CACHE_SIZE { new_js_object_from_map(iso, object_literal_map(iso, native, f.named)) } else { new_slow_js_object_from_map(iso, object_literal_map(iso, native, f.named), f.named) }
     let list = p.stack.array
     let i = f.start
@@ -235,7 +330,33 @@ priv fn JsonParser.build_object(mut p: JsonParser, f: JsonFrame) -> Val needs { 
         }
         p.node = d
         p.nodes.len = f.start
+    } else if f.named == count && has_fast_properties(o) && map_own_descriptors(o.map()) == count {
+        let e = json_shape_slot(json_caches(iso), fa_get(list, f.start), count)
+        st(e, native.bits)
+        st(e + 8, o.map().bits)
+        iso.s(ISO_JSON_CACHES_USED, 1)
     }
+    o
+}
+/// An object with the map of an earlier one that has the same keys, if the values fit its fields. Otherwise NO_VAL.
+priv fn JsonParser.build_like_another(p: JsonParser, start: u64, count: u64, native: Val) -> Val needs { Rt } {
+    let iso = p.iso
+    if p.track || iso.g(ISO_JSON_CACHES_USED) == 0 { return NO_VAL }
+    let list = p.stack.array
+    let e = json_shape_slot(iso.g(ISO_JSON_CACHES), fa_get(list, start), count)
+    let m = Val { bits: ld(e + 8) }
+    if ld(e) != native.bits || map_own_descriptors(m) != count || map_is_deprecated(m) { return NO_VAL }
+    let d = map_descriptors(m)
+    for i in 0..count {
+        if fa_get(list, start + i * 2) != da_key(d, i) || !da_details(d, i).is_in_object() || !can_hold_value(iso, d, i, CONST, fa_get(list, start + i * 2 + 1)) { return NO_VAL }
+    }
+    // The boxes of fields with doubles are there before the object. A number that was read becomes one itself: nothing else refers to it.
+    for i in 0..count {
+        let v = fa_get(list, start + i * 2 + 1)
+        if v.is_smi() && da_details(d, i).representation() == REP_DOUBLE { fa_set(iso, list, start + i * 2 + 1, new_heap_number(iso, v.smi().to_f64())) }
+    }
+    let o = new_js_object_from_map(iso, m)
+    for i in 0..count { set_raw_field(iso, o, da_details(d, i), fa_get(list, start + i * 2 + 1)) }
     o
 }
 /// BuildJsonArray
