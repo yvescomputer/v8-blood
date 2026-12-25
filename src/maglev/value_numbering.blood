@@ -147,8 +147,13 @@ fn Graph.enter_block(mut g: Graph, mut v: Numbering, b: u64) {
     let end = g.blocks[b].loop_end
     if end != NO_NODE {
         let writes: u32 = 0
-        for k in b..end.to_u64() + 1 { for x in g.blocks[k].nodes { writes = writes | g.nodes[x.to_u64()].writes } }
+        let copies: Vec<u32> = []
+        for k in b..end.to_u64() + 1 { for x in g.blocks[k].nodes { if g.nodes[x.to_u64()].op == J_WRITABLE_ELEMENTS && g.nodes[x.to_u64()].c == NO_NODE { copies.push(x) } else { writes = writes | g.nodes[x.to_u64()].writes } } }
         v.write(writes)
+        // Elements that are writable in front of the loop stay so: there will be no copies.
+        let needed = false
+        for x in copies { if !g.has_writable_elements(v, g.known_outside(v, g.nodes[x.to_u64()].a, b.to_u32(), 0), b.to_u32()) { needed = true } }
+        if needed { v.write(FX_ELEMENTS_POINTER) }
     }
     // The way here from a branch tells what its condition was.
     if g.blocks[b].preds.len() == 1 {
@@ -184,6 +189,26 @@ fn Graph.single_input(g: Graph, v: Numbering, p: u32) -> u32 {
     if r != NO_NODE && g.nodes[r.to_u64()].rep != n.rep { return NO_NODE }
     r
 }
+/// The node in front of the loop that starts with `block` that gives the same value as `x` in every round, or NO_NODE. What the loop writes has to
+/// be counted already.
+fn Graph.known_outside(g: Graph, v: Numbering, x0: u32, block: u32, depth: u32) -> u32 {
+    let x = v.now_is(x0)
+    if x == NO_NODE || depth > 6 { return NO_NODE }
+    let n = g.nodes[x.to_u64()]
+    if g.is_constant(x) || n.block < block { return x }
+    if n.count != 0 || !can_be_shared(n) { return NO_NODE }
+    if n.a != NO_NODE { n.a = g.known_outside(v, n.a, block, depth + 1) }
+    if n.b != NO_NODE { n.b = g.known_outside(v, n.b, block, depth + 1) }
+    if n.c != NO_NODE || n.a == NO_NODE { return NO_NODE }
+    v.find(known_of(n, v.stamp(n.reads), x, block))
+}
+fn elements_load(o: u32, stamp: u64, node: u32, block: u32) -> Known { Known { op: J_LOAD, a: o, b: NO_NODE, c: NO_NODE, x: (JS_OBJECT_ELEMENTS - 1).to_i32(), imm: 0, stamp, node, block, next: NO_NODE } }
+/// Whether `o` has elements here that were made writable, and no others since
+fn Graph.has_writable_elements(g: Graph, v: Numbering, o: u32, block: u32) -> bool {
+    if o == NO_NODE { return false }
+    let e = v.find(elements_load(o, v.stamp(FX_ELEMENTS_POINTER), NO_NODE, block))
+    e != NO_NODE && g.nodes[e.to_u64()].op == J_WRITABLE_ELEMENTS && g.nodes[e.to_u64()].a == o
+}
 /// Whether the node stays where it is
 fn Graph.number_node(mut g: Graph, mut v: Numbering, x: u32, block: u32) -> bool {
     let i = x.to_u64()
@@ -195,6 +220,24 @@ fn Graph.number_node(mut g: Graph, mut v: Numbering, x: u32, block: u32) -> bool
     if n.op == J_BRANCH {
         g.known_condition(v, i, block)
         return true
+    }
+    // What a load gives can turn out to be a number that was tagged here.
+    if (n.op >= J_TAG_TO_I32 && n.op <= J_TAG_TRUNCATE || n.op == J_UNTAG || n.op == J_NUMBER_TO_F64 || n.op == J_CHECK_SMI) && n.a != NO_NODE {
+        let tagged = g.nodes[n.a.to_u64()]
+        if tagged.op == J_I32_TO_TAG {
+            if n.op == J_CHECK_SMI { return false }
+            if n.rep == JR_I32 {
+                v.same[i] = tagged.a
+                return false
+            }
+            g.nodes[i].op = J_I32_TO_F64
+            g.nodes[i].a = tagged.a
+            g.nodes[i].fs = NO_NODE
+        } else if tagged.op == J_F64_TO_TAG && n.rep == JR_F64 {
+            v.same[i] = tagged.a
+            return false
+        }
+        n = g.nodes[i]
     }
     if n.op == J_CHECK_BOUNDS && g.is_below(v, n.a, n.b, block) && g.is_natural(v, n.a, block, 0) { return false }
     if n.op == J_ADD_I32 && g.sum_fits(v, n, block) {
@@ -215,8 +258,13 @@ fn Graph.number_node(mut g: Graph, mut v: Numbering, x: u32, block: u32) -> bool
         v.add(k)
         return true
     }
+    if n.op == J_WRITABLE_ELEMENTS && n.c == NO_NODE && g.nodes[n.b.to_u64()].op == J_WRITABLE_ELEMENTS && g.nodes[n.b.to_u64()].a == n.a {
+        v.same[i] = n.b
+        return false
+    }
     if n.writes != 0 {
         v.write(n.writes)
+        if n.op == J_WRITABLE_ELEMENTS { v.add(elements_load(n.a, v.stamp(FX_ELEMENTS_POINTER), x, block)) }
         // What was stored is what a load gives now.
         let load = match n.op { J_STORE => J_LOAD, J_STORE_F64 => J_LOAD_F64, J_STORE_I32 => J_LOAD_I32, _ => 0u16 }
         if load != 0 { v.add(Known { op: load, a: n.a, b: NO_NODE, c: NO_NODE, x: n.x, imm: 0, stamp: v.stamp(n.writes), node: n.b, block, next: NO_NODE }) }

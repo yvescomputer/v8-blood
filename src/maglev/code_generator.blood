@@ -422,11 +422,7 @@ fn Gen.block(mut c: Gen, g: Graph, b: u32) needs { Rt } {
         let p = g.blocks[b.to_u64()].preds[0]
         if g.blocks[p.to_u64()].succs.len() > 1 { c.parallel_moves(g, c.l.edge_moves(g, p, b)) }
     }
-    for phi in g.blocks[b.to_u64()].phis {
-        let p = c.l.place_at(phi, c.l.block_from[b.to_u64()])
-        let home = c.l.home[phi.to_u64()]
-        if home != NO_PLACE && home != p { c.one_move(p, home) }
-    }
+    c.homes_of_phis(g, b)
     let count = g.blocks[b.to_u64()].nodes.len()
     let i: u64 = 0
     while i < count {
@@ -439,13 +435,9 @@ fn Gen.block(mut c: Gen, g: Graph, b: u32) needs { Rt } {
         }
         c.moves_here(g)
         let n = g.n(v)
-        // A condition that only the branch behind it reads becomes jumps at once.
-        if n.rep == JR_BOOL && n.uses == 1 && i + 2 == count && n.op >= J_CMP_I32 && n.op <= J_CMP_U32 {
-            let last = g.n(g.blocks[b.to_u64()].nodes[i + 1])
-            if last.op == J_BRANCH && last.a == v && !c.has_moves_at(c.at + 1) {
-                c.branch(g, b, v, true)
-                break
-            }
+        if is_fused(g, b, i, n) && !c.has_moves_at(c.at + 1) {
+            c.branch(g, b, v, true)
+            break
         }
         c.node(g, b, v, n)
         i += 1
@@ -474,15 +466,59 @@ fn Gen.follows(c: Gen, g: Graph, from: u32, to: u32) -> bool {
     while c.empty[end.to_u64()] { end = g.blocks[end.to_u64()].succs[0] }
     next == end
 }
+/// Whether the start of a loop does nothing but look at its condition: then the end of the loop does that itself, which saves a jump in every round.
+fn Gen.is_short_header(c: Gen, g: Graph, h: u32) -> bool {
+    let nodes = g.blocks[h.to_u64()].nodes.len()
+    if nodes > 6 || g.blocks[h.to_u64()].succs.len() != 2 || c.empty[h.to_u64()] { return false }
+    for v in g.blocks[h.to_u64()].nodes { if g.n(v).writes != 0 { return false } }
+    // The first move of the register allocator at the header or behind it
+    let first = c.l.block_from[h.to_u64()]
+    let low: u64 = 0
+    let high = c.next_move
+    while low < high {
+        let mid = (low + high) / 2
+        if c.l.moves[mid].at < first { low = mid + 1 } else { high = mid }
+    }
+    low >= c.l.moves.len() || c.l.moves[low].at > c.l.block_to[h.to_u64()]
+}
+/// The header `h` once more, behind `b`, which has done the moves for the way there
+fn Gen.header_again(mut c: Gen, g: Graph, b: u32, h: u32) needs { Rt } {
+    c.at = c.l.block_from[h.to_u64()] / 2
+    c.homes_of_phis(g, h)
+    let last = g.blocks[h.to_u64()].nodes.len() - 1
+    for i in 0..last + 1 {
+        let v = g.blocks[h.to_u64()].nodes[i]
+        c.at = c.l.position[v.to_u64()] / 2
+        let n = g.n(v)
+        if i == last { return c.branch_from(g, h, b, n.a, false) }
+        if i + 1 == last && is_fused(g, h, i, n) { return c.branch_from(g, h, b, v, true) }
+        c.node(g, h, v, n)
+    }
+}
+fn Gen.homes_of_phis(mut c: Gen, g: Graph, b: u32) {
+    for phi in g.blocks[b.to_u64()].phis {
+        let p = c.l.place_at(phi, c.l.block_from[b.to_u64()])
+        let home = c.l.home[phi.to_u64()]
+        if home != NO_PLACE && home != p { c.one_move(p, home) }
+    }
+}
+/// Whether node `i` of a block is a condition that only the branch behind it reads: it becomes jumps at once.
+fn is_fused(g: Graph, b: u32, i: u64, n: Nd) -> bool {
+    if n.rep != JR_BOOL || n.uses != 1 || i + 2 != g.blocks[b.to_u64()].nodes.len() || n.op < J_CMP_I32 || n.op > J_CMP_U32 { return false }
+    let last = g.n(g.blocks[b.to_u64()].nodes[i + 1])
+    last.op == J_BRANCH && last.a == g.blocks[b.to_u64()].nodes[i]
+}
 /// The end of a block with two ends, on the condition `v`. `fused`: a comparison that has not been made yet
-fn Gen.branch(mut c: Gen, g: Graph, b: u32, v: u32, fused: bool) {
+fn Gen.branch(mut c: Gen, g: Graph, b: u32, v: u32, fused: bool) { c.branch_from(g, b, b, v, fused) }
+/// The same in code that stands behind block `here`
+fn Gen.branch_from(mut c: Gen, g: Graph, b: u32, here: u32, v: u32, fused: bool) {
     let yes = g.blocks[b.to_u64()].succs[0]
     let no = g.blocks[b.to_u64()].succs[1]
-    let fall = c.follows(g, b, yes)
+    let fall = c.follows(g, here, yes)
     let to_yes = c.blocks[yes.to_u64()]
     let to_no = c.blocks[no.to_u64()]
     c.condition(g, v, fused, to_yes, to_no, fall)
-    if !fall { c.go(g, b, no) }
+    if !fall { c.go(g, here, no) }
 }
 
 // ---- exits
