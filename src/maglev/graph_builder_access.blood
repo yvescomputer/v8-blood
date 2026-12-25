@@ -618,11 +618,45 @@ fn Builder.character(mut b: Builder, s: u32, i: u32, as_string: bool) -> u32 nee
     b.emit(Nd { op: J_CHAR_TO_STRING, rep: JR_TAG, ty: TY_STRING, a: c })
 }
 
+/// The map of arrays that the store leaves as they are, if there is one, and the others that it has seen change their kind. NO_MAP if it is not like that.
+fn Builder.settled_map(b: Builder, slot: u64) -> Val needs { Rt } {
+    let settled = NO_MAP
+    let changing = false
+    for x in feedback_maps(b.iso, b.units[b.cur].vector, slot) {
+        let h = if x.handler.is_strong() { x.handler.val().f(LOAD_HANDLER_SMI_HANDLER) } else if x.handler.is_smi() { x.handler.val() } else { return NO_MAP }
+        let kind = h.usmi().to_u32() & H_KIND_MASK
+        if kind == SH_ELEMENTS_TRANSITION { changing = true } else if kind == SH_ELEMENT && settled == NO_MAP { settled = x.map } else { return NO_MAP }
+    }
+    if changing && settled != NO_MAP && !map_is_deprecated(settled) { settled } else { NO_MAP }
+}
+/// Literals learn what their arrays become, so arrays of the older kinds are rare: they take the slow way.
+fn Builder.store_to_settled(mut b: Builder, o: u32, key: u32, v: u32, slot: u64, literal: bool, m: Val) -> bool needs { Rt } {
+    if b.kind_of(key) & TY_NUMBER == 0 { return false }
+    b.check_heap(o)
+    b.g.keep(m.bits)
+    let w = b.begin_ways()
+    let c = b.emit(Nd { op: J_HAS_MAP, rep: JR_BOOL, ty: TY_BOOLEAN, a: o, imm: m.bits, reads: FX_MAP })
+    let (yes, no) = b.branch(c)
+    b.block = yes
+    b.learn(o, FACT_MAP, m.bits, false)
+    if !b.try_store_element(o, key, v, slot, literal) { b.slow_store_element(o, key, v, slot, literal) }
+    b.end_way(mut w)
+    b.next_way(w, no)
+    b.mark_cold(no)
+    b.slow_store_element(o, key, v, slot, literal)
+    b.end_way(mut w)
+    b.join_ways(w)
+    true
+}
 fn Builder.try_store_element(mut b: Builder, o: u32, key: u32, v: u32, slot: u64, literal: bool) -> bool needs { Rt } {
     let iso = b.iso
     let maps = b.seen_maps(slot)
     let mode: u32 = STORE_IN_BOUNDS
     let known = b.known_map(o)
+    if known == NO_MAP {
+        let settled = b.settled_map(slot)
+        if settled != NO_MAP { return b.store_to_settled(o, key, v, slot, literal, settled) }
+    }
     // An array of Smis that is known to get something else here, as a literal does: it becomes an array of any values first.
     let wider = NO_MAP
     for x in feedback_maps(iso, b.units[b.cur].vector, slot) {
@@ -634,10 +668,17 @@ fn Builder.try_store_element(mut b: Builder, o: u32, key: u32, v: u32, slot: u64
             let from = map_elements_kind(known)
             if !to.is_weak() || from > HOLEY_SMI_ELEMENTS || known != nc(iso, js_array_map_slot(from)) || is_double_kind(map_elements_kind(to.val())) { return false }
             wider = nc(iso, js_array_map_slot(if from == PACKED_SMI_ELEMENTS { PACKED_ELEMENTS } else { HOLEY_ELEMENTS }))
-        } else if config & H_KIND_MASK != SH_ELEMENT { return false }
+        } else if config & H_KIND_MASK != SH_ELEMENT && (known == NO_MAP || x.map == known) { return false }
+        // What happens to arrays with other maps than the known one does not matter here, but it tells whether they grow.
         if (config >> 6) & 3 != STORE_IN_BOUNDS { mode = (config >> 6) & 3 }
     }
     if maps.len() == 0 || b.kind_of(key) & TY_NUMBER == 0 { return false }
+    if known != NO_MAP {
+        // An array of a kind that was never seen here may not take the value.
+        let seen = false
+        for m in maps { if map_elements_kind(m) == map_elements_kind(known) { seen = true } }
+        if !seen { return false }
+    }
     if known != NO_MAP { maps = [if wider != NO_MAP { wider } else { known }] }
     let kind = 0u64
     match common_kind(maps) {

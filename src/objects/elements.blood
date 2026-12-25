@@ -243,6 +243,7 @@ pub fn set_map_and_elements(iso: Iso, o: Val, m: Val, e: Val) needs { Rt } {
 pub fn grow_and_convert(iso: Iso, o: Val, to0: u8, capacity: u64) needs { Rt } fails { JsThrow } {
     let from_kind = js_elements_kind(o)
     if is_smi_or_object_kind(from_kind) || from_kind == FAST_STRING_WRAPPER_ELEMENTS { update_no_elements_protector(iso, o) }
+    if to0 != from_kind { update_literal(iso, o, to0) }
     let old = backing_store(o, from_kind)
     let new = convert_elements(iso, old, from_kind, is_double_kind(to0), capacity, 0, 0)?
     if to0 == FAST_SLOPPY_ARGUMENTS_ELEMENTS {
@@ -252,11 +253,41 @@ pub fn grow_and_convert(iso: Iso, o: Val, to0: u8, capacity: u64) needs { Rt } f
     let to = if is_holey_kind(from_kind) { holey_kind(to0) } else { to0 }
     set_map_and_elements(iso, o, map_transition_elements_to(iso, o.map(), to), new)
 }
+
+/// Which literal made an array: V8 puts an AllocationMemento behind the array for that, which lasts until the next scavenge. Nothing moves here, so a
+/// table of the last arrays does it: the array, then its boilerplate, or the feedback vector and the slot of an empty literal. A collection clears it.
+const ISO_LITERALS_MADE: u64 = ISO_BUILTINS_MORE + 0x800
+const LITERALS_MADE: u64 = 64
+pub fn remember_literal(iso: Iso, a: Val, from: Val, slot: u64) needs { std.Unsafe } {
+    let at = iso.addr + ISO_LITERALS_MADE + ((a.bits >> 5) % LITERALS_MADE) * 24
+    st(at, a.bits)
+    st(at + 8, from.bits)
+    st(at + 16, slot)
+}
+pub fn forget_literals(iso: Iso) needs { std.Unsafe } { fill_words(iso.addr + ISO_LITERALS_MADE, 0, LITERALS_MADE * 3) }
+/// JSObject::UpdateAllocationSite: the next arrays of the literal that made `o` get elements of the kind `to` at once.
+fn update_literal(iso: Iso, o: Val, to0: u8) needs { Rt } {
+    let at = iso.addr + ISO_LITERALS_MADE + ((o.bits >> 5) % LITERALS_MADE) * 24
+    if ld(at) != o.bits || !is_fast_kind(to0) { return }
+    let from = Val { bits: ld(at + 8) }
+    if is_js_array(from) {
+        // Not for large ones, as with kMaximumArrayBytesToPretransition
+        if js_array_len(from) <= 1024 && is_fast_kind(js_elements_kind(from)) && is_more_general_kind_transition(js_elements_kind(from), to0) { transition_elements_kind(iso, from, to0) }
+        return
+    }
+    let slot = ld(at + 16)
+    let old = feedback_get(from, slot)
+    if !old.is_smi() { return }
+    let kind = old.val().usmi().to_u8()
+    let to = if is_holey_kind(kind) { holey_kind(to0) } else { to0 }
+    if is_more_general_kind_transition(kind, to) { feedback_set(iso, from, slot, smi(to.to_i32()).strong()) }
+}
 /// JSObject::TransitionElementsKind
 pub fn transition_elements_kind(iso: Iso, o: Val, to0: u8) needs { Rt } {
     let from = js_elements_kind(o)
     let to = if is_holey_kind(from) { holey_kind(to0) } else { to0 }
     if from == to { return }
+    update_literal(iso, o, to)
     if js_elements(o) == iso.empty_fixed_array() || is_double_kind(from) == is_double_kind(to) { return migrate_to_map(iso, o, map_transition_elements_to(iso, o.map(), to)) }
     // The capacity stays the same, so this cannot fail.
     match try grow_and_convert(iso, o, to, fa_len(js_elements(o))) { .Ok(_) => (), .Err(_) => fatal<()>("invalid size when transitioning elements kind") }
