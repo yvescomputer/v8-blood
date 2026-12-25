@@ -73,14 +73,15 @@ class Private extends Returns { #t = 42; static get(o) { return o.#t; } static h
 {
   const known = new Map(), kept = [];
   let hits = 0, misses = 0;
+  // The first ones all have the name, so that code is made for a dictionary.
   for (let i = 0; i < 2000; i++) {
     const p = new Proxy({}, {});
     if (i & 1) known.set(p, i);
-    if (i % 3) new Private(p);
+    if (i < 20 || i % 3) new Private(p);
     if (i & 2) known.set(p, i);
     kept.push(p);
     try { hits += Private.get(p); } catch (e) { misses += e instanceof TypeError; }
-    if (Private.has(p) !== i % 3 > 0 || known.get(p) !== (i & 3 ? i : undefined)) console.log('wrong at', i);
+    if (Private.has(p) !== (i < 20 || i % 3 > 0) || known.get(p) !== (i & 3 ? i : undefined)) console.log('wrong at', i);
   }
   console.log(hits, misses, kept.filter(p => Private.has(p)).length);
 }
