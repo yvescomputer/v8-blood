@@ -1,0 +1,145 @@
+/// The machine code that resumes a generator for compiled code.
+/// Port of ResumeGeneratorTrampoline in V8 src/builtins/x64/builtins-x64.cc and of GeneratorPrototypeResume in src/builtins/builtins-generator-gen.cc
+namespace v8
+
+/// Functions with more parameters go through the runtime.
+const MAX_RESUMED_PARAMETERS: i32 = 64
+
+/// The displacement of a field from a tagged pointer
+priv fn field_at(offset: u64) -> i32 { (offset - 1).to_i32() }
+/// A call of %GeneratorPrototype%.next, which is `known`, on a generator. The arguments are on the register stack already, `at` bytes below fp.
+/// What it gives: see generator_resume_bare
+fn Gen.call_resume(mut c: Gen, g: Graph, v: u32, n: Nd, frame: u64, at: u64, argc: u64) needs { Rt } {
+    c.load_object(RCX, n.imm)
+    c.a.mov_imm(RDX, smi_u(argc).bits)
+    c.a.lea(RSI, mem(RBX, 0 - at.to_i32()))
+    if frame != 0 { c.a.lea(RBX, mem(RBX, 0 - frame.to_i32())) }
+    if c.resume == 0 { c.resume = c.a.label() + 1 }
+    c.a.call_label(c.resume - 1)
+    if frame != 0 { c.a.lea(RBX, mem(RBX, frame.to_i32())) }
+    c.a.alu_mem(1, ALU_CMP, RAX, root_slot(R_EXCEPTION))
+    if g.catches(n.fs) {
+        let l = c.exit_at_position(g, n.fs, EXIT_EXCEPTION, c.at * 2 + 1, NO_NODE)
+        c.a.jcc(CC_E, l)
+    } else { c.a.jcc(CC_E, c.epilogue) }
+    let slow = c.a.label()
+    c.a.mov_imm(R10, c.code.bits - 1 + CODE_FLAGS)
+    c.a.test8_mem_imm(mem(R10, 0), CODE_MARKED_FOR_DEOPTIMIZATION.to_u8())
+    c.a.jcc(CC_NE, slow)
+    c.a.switch_section()
+    // The interpreter wants the result object.
+    c.a.bind(slow)
+    c.set_frame_at(frame, at)
+    c.a.load(RSI, mem(RBX, 0 - at.to_i32()))
+    c.a.mov(RDX, RAX)
+    c.call_helper(JH_GENERATOR_RESULT)
+    let l = c.exit_at_position(g, n.after, EXIT_LAZY, c.at * 2 + 1, v)
+    c.a.jmp(l)
+    c.a.switch_section()
+    c.take_result(g, v)
+}
+/// RSI: the address of the receiver, which is a generator, with at least one argument behind it. RCX: the function `next`, RDX: the number of arguments as
+/// a Smi, RBX: the caller's fp. The result is in RAX.
+fn Gen.resume_code(mut c: Gen) needs { Rt } {
+    let slow = c.a.label()
+    let ready = c.a.label()
+    let round = c.a.label()
+    let filled = c.a.label()
+    let threw = c.a.label()
+    let finished = c.a.label()
+    let fp = 0 - FRAME_ARGUMENTS.to_i32()
+    c.a.align(16)
+    c.a.bind(c.resume - 1)
+    c.a.load(R9, mem(RSI, 0))
+    // The frame of next(), as stack traces show it
+    c.a.mov_imm(RAX, smi_u(FRAME_BUILTIN.to_u64()).bits)
+    c.a.store(mem(RSI, fp + FRAME_RETURN.to_i32()), RAX)
+    c.a.store(mem(RSI, fp), RBX)
+    c.a.load(RAX, mem(RCX, field_at(JS_FUNCTION_CONTEXT)))
+    c.a.store(mem(RSI, fp - FRAME_CONTEXT.to_i32()), RAX)
+    c.a.store(mem(RSI, fp - FRAME_FUNCTION.to_i32()), RCX)
+    c.a.store(mem(RSI, fp - FRAME_ARGC.to_i32()), RDX)
+    c.a.load(R11, root_slot(R_UNDEFINED_VALUE))
+    c.a.store(mem(RSI, fp - FRAME_NEW_TARGET.to_i32()), R11)
+    c.a.load(R10, mem(R9, field_at(JS_GENERATOR_OBJECT_CONTINUATION)))
+    c.a.test(1, R10, R10)
+    c.a.jcc(CC_S, slow)
+    c.a.load(RDI, mem(R9, field_at(JS_GENERATOR_OBJECT_FUNCTION)))
+    c.a.load(R8, mem(RDI, field_at(JS_FUNCTION_FEEDBACK_CELL)))
+    c.a.load(R10, mem(R8, field_at(FEEDBACK_CELL_ENTRY)))
+    c.a.test(1, R10, R10)
+    c.a.jcc(CC_E, slow)
+    c.a.load(R8, mem(R8, field_at(FEEDBACK_CELL_CODE)))
+    c.a.load32(R8, mem(R8, field_at(CODE_PARAMETER_COUNT)))
+    c.a.alu_imm(0, ALU_CMP, R8, MAX_RESUMED_PARAMETERS)
+    c.a.jcc(CC_A, slow)
+    // What was sent. undefined is older than any generator.
+    c.a.load(RAX, mem(RSI, 8))
+    c.a.store(mem(R9, field_at(JS_GENERATOR_OBJECT_INPUT_OR_DEBUG_POS)), RAX)
+    c.a.alu(1, ALU_CMP, RAX, R11)
+    c.a.jcc(CC_E, ready)
+    c.a.test8_imm(RAX, 1)
+    c.a.jcc(CC_E, ready)
+    for r in [RSI, RDI, R8, R9, R10] { c.a.push(r) }
+    c.a.mov(RSI, R9)
+    c.a.mov(RDX, RAX)
+    c.call_helper(JH_RECORD_WRITE)
+    for r in [R10, R9, R8, RDI, RSI] { c.a.pop(r) }
+    c.a.bind(ready)
+    c.a.mov_imm(RAX, smi(RESUME_NEXT_TRY_SKIP_ALLOC).bits)
+    c.a.store(mem(R9, field_at(JS_GENERATOR_OBJECT_RESUME_MODE)), RAX)
+    // The receiver and the parameters go below the frame of next().
+    c.a.mov(RCX, RDI)
+    c.a.mov(RAX, R8)
+    c.a.lea(RDX, mem(RSI, 0 - BUILTIN_FRAME_BYTES.to_i32()))
+    c.a.shift_imm(1, SH_SHL, R8, 3)
+    c.a.alu(1, ALU_SUB, RDX, R8)
+    c.a.load(R8, mem(R9, field_at(JS_GENERATOR_OBJECT_RECEIVER)))
+    c.a.store(mem(RDX, 0), R8)
+    c.a.load(R8, mem(R9, field_at(JS_GENERATOR_OBJECT_PARAMETERS_AND_REGISTERS)))
+    c.a.alu_imm(1, ALU_SUB, RAX, 1)
+    c.a.mov(R11, RAX)
+    c.a.bind(round)
+    c.a.test(1, R11, R11)
+    c.a.jcc(CC_E, filled)
+    c.a.load(RDI, mem_index(R8, R11, 3, (FIXED_ARRAY_BASE_SIZE - 9).to_i32()))
+    c.a.store(mem_index(RDX, R11, 3, 0), RDI)
+    c.a.alu_imm(1, ALU_SUB, R11, 1)
+    c.a.jmp(round)
+    c.a.bind(filled)
+    c.a.store_imm(mem(RDX, -8), 0)
+    c.a.mov(R8, R9)
+    c.a.lea(RBX, mem(RSI, fp))
+    c.a.push(R9)
+    c.a.call_reg(R10)
+    c.a.pop(RCX)
+    c.a.load(RBX, mem(RBX, 0))
+    c.a.alu_mem(1, ALU_CMP, RAX, root_slot(R_EXCEPTION))
+    c.a.jcc(CC_E, threw)
+    c.a.load(R10, mem(RCX, field_at(JS_GENERATOR_OBJECT_CONTINUATION)))
+    c.a.test(1, R10, R10)
+    c.a.jcc(CC_S, finished)
+    c.a.ret()
+    c.a.bind(finished)
+    c.a.mov_imm(R10, smi(RESUME_NEXT_FINISHED).bits)
+    c.a.store(mem(RCX, field_at(JS_GENERATOR_OBJECT_RESUME_MODE)), R10)
+    c.a.bind(threw)
+    c.a.mov_imm(R10, smi(GENERATOR_CLOSED).bits)
+    c.a.store(mem(RCX, field_at(JS_GENERATOR_OBJECT_CONTINUATION)), R10)
+    c.a.ret()
+    // It is finished, runs already or has no code: the builtin does it, in the same frame.
+    c.a.bind(slow)
+    c.a.load(RAX, mem(RCX, field_at(JS_FUNCTION_CONTEXT)))
+    c.a.store(root_slot(R_CURRENT_CONTEXT), RAX)
+    c.a.lea(RAX, mem(RSI, 0 - BUILTIN_FRAME_BYTES.to_i32()))
+    c.a.store(iso_slot(ISO_REGISTERS_TOP), RAX)
+    c.a.lea(RAX, mem(RSI, fp))
+    c.a.store(iso_slot(ISO_FRAME), RAX)
+    c.a.shift_imm(1, SH_SHR, RDX, 32)
+    c.a.mov(RDI, R13)
+    c.a.mov_imm(RAX, builtin_entry(c.iso, sfi_data(root_list_at(c.iso.g(ISO_CLOSURE_INFOS)).get(CL_GENERATOR_RESUME)).usmi()))
+    c.a.push(RCX)
+    c.a.call_reg(RAX)
+    c.a.pop(RCX)
+    c.a.ret()
+}

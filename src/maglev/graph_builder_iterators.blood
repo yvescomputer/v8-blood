@@ -11,6 +11,7 @@ const KB_SET_ENTRIES: u32 = 95
 const KB_SET_VALUES: u32 = 96
 const KB_COLLECTION_NEXT: u32 = 97
 const KB_STRING_ITERATOR: u32 = 98
+const KB_GENERATOR_NEXT: u32 = 115
 const KB_STRING_NEXT: u32 = 99
 /// ITERATE_* are added to it.
 const KB_ARRAY_ITERATOR: u32 = 100
@@ -23,6 +24,7 @@ fn mark_iterator_builtins(iso: Iso, native: Val) needs { Rt } {
     mark_builtin(iso, ctx_get(native, NC_INITIAL_MAP_ITERATOR_PROTOTYPE), "next", KB_COLLECTION_NEXT)
     mark_builtin(iso, ctx_get(native, NC_INITIAL_SET_ITERATOR_PROTOTYPE), "next", KB_COLLECTION_NEXT)
     mark_builtin(iso, ctx_get(native, NC_INITIAL_STRING_ITERATOR_PROTOTYPE), "next", KB_STRING_NEXT)
+    mark_builtin(iso, ctx_get(native, NC_INITIAL_GENERATOR_PROTOTYPE), "next", KB_GENERATOR_NEXT)
     let iterator = iso.root(R_ITERATOR_SYMBOL)
     mark_builtin_function(get_data_property(iso, ctx_get(native, NC_INITIAL_ITERATOR_PROTOTYPE), iterator), KB_ITERATOR_SELF)
     mark_builtin_function(get_data_property(iso, map_prototype(function_initial_map(ctx_get(native, NC_STRING_FUNCTION))), iterator), KB_STRING_ITERATOR)
@@ -55,12 +57,27 @@ fn Builder.iterator_method(mut b: Builder, vector: Val, slot: u64) -> (Val, Vec<
 }
 fn Builder.get_iterator_with(mut b: Builder, x: Insn) -> bool needs { Rt } {
     let (f, maps) = b.iterator_method(b.units[b.cur].vector, x.b.to_u32().to_u64())
-    if f == NO_VAL { return false }
-    b.speculate_on_builtin()
+    if f == NO_VAL { return b.get_own_iterator(x) }
     let o0 = b.reg(x.a)
     let o = b.tagged(o0)
     if !b.check_receiver_maps(o, maps) { return false }
     b.call_known(b.const_tagged(f), f, [o])
+    true
+}
+/// The same for things with too many maps, which are their own iterators. That is what generators are, whose functions have a map each.
+fn Builder.get_own_iterator(mut b: Builder, x: Insn) -> bool needs { Rt } {
+    let vector = b.units[b.cur].vector
+    let seen = feedback_get(vector, x.c.to_u32().to_u64())
+    if b.avoid & JIT_NO_BUILTINS != 0 || feedback_maps(b.iso, vector, x.b.to_u32().to_u64()).len() != 0 || !seen.is_weak() || !is_js_function(seen.val()) { return false }
+    if known_builtin(b.iso, seen.val()) != KB_ITERATOR_SELF { return false }
+    b.speculate_on_builtin()
+    let o0 = b.reg(x.a)
+    let o = b.tagged(o0)
+    let method = b.call_runtime_quiet(JH_ITERATOR_METHOD, [o], TY_ANY)
+    let fs = b.state()
+    let _ = b.emit(Nd { op: J_CHECK_VALUE, a: method, imm: seen.val().bits, fs })
+    b.learn_type(o, TY_RECEIVER)
+    b.set_acc(o)
     true
 }
 fn Builder.remember_iterator(mut b: Builder, it: u32, of: u32, kind: u16) {
@@ -72,7 +89,7 @@ fn Builder.iteration_of(b: Builder, it: u32) -> u64 {
     for i in 0..b.iterations.len() { if b.iterations[i].iterator == it { return i } }
     NOT_FOUND
 }
-fn Builder.reduce_iterator_builtin(mut b: Builder, id: u32, args: Vec<u32>) -> bool needs { Rt } {
+fn Builder.reduce_iterator_builtin(mut b: Builder, id: u32, f: Val, args: Vec<u32>) -> bool needs { Rt } {
     let o = args[0]
     match id {
         KB_ITERATOR_SELF => {
@@ -92,6 +109,7 @@ fn Builder.reduce_iterator_builtin(mut b: Builder, id: u32, args: Vec<u32>) -> b
             true
         }
         KB_COLLECTION_NEXT => b.reduce_collection_next(o)
+        KB_GENERATOR_NEXT => b.reduce_generator_next(f, args)
         KB_STRING_ITERATOR => {
             if b.kind_of(o) & TY_ANY != TY_STRING { return false }
             let m = nc(b.iso, NC_INITIAL_STRING_ITERATOR_MAP)

@@ -155,3 +155,46 @@ fn Builder.invoke_intrinsic(mut b: Builder, x: Insn) -> bool needs { Rt } {
     }
     true
 }
+/// %GeneratorPrototype%.next. The generator gives the bare value if it can, and the result object is made here, where it is often not needed at all.
+fn Builder.reduce_generator_next(mut b: Builder, f: Val, args: Vec<u32>) -> bool needs { Rt } {
+    let g = b.tagged(args[0])
+    if b.avoid & JIT_NO_BARE_RESULTS != 0 { return false }
+    if !b.are_all(g, JS_GENERATOR_OBJECT_TYPE) {
+        // Every generator function has its own map for its generators, so there can be many. Whoever calls this function has one of them, though.
+        if b.known_maps(g).len() != 0 || b.type_of_node(g) & TY_RECEIVER == 0 { return false }
+        let fs = b.state()
+        let s = b.g.states[fs.to_u64()]
+        s.avoid = JIT_NO_BARE_RESULTS
+        b.g.states.push(s)
+        let is_one = b.emit(Nd { op: J_HAS_TYPE, rep: JR_BOOL, ty: TY_BOOLEAN, a: g, x: JS_GENERATOR_OBJECT_TYPE.to_i32(), imm: JS_GENERATOR_OBJECT_TYPE.to_u64(), reads: FX_MAP })
+        let (yes, no) = b.branch(is_one)
+        b.block = no
+        let _ = b.emit(Nd { op: J_DEOPT, fs: (b.g.states.len() - 1).to_u32() })
+        b.stop()
+        b.block = yes
+        b.learn_type(g, TY_RECEIVER)
+    }
+    let list: Vec<u32> = [b.const_tagged(f), g]
+    for k in 1..args.len() { list.push(b.tagged(args[k])) }
+    let fs = b.call_state()
+    let at = b.g.add_list(list)
+    let r = b.emit(Nd { op: J_CALL, rep: JR_TAG, list: at, count: list.len().to_u32(), x: 3, imm: f.bits, fs, reads: FX_ANY, writes: FX_ANY })
+    b.forget_reachable()
+    b.set_acc(r)
+    // Who leaves the code from here on goes on behind the call.
+    let after = b.state_at(b.units[b.cur].insn + 1, NO_NODE)
+    b.g.nodes[r.to_u64()].after = after
+    b.g.states[after.to_u64()].avoid = JIT_NO_BARE_RESULTS
+    let m = b.load_generator_field(g, JS_GENERATOR_OBJECT_RESUME_MODE, TY_SMI)
+    let mode = b.int32(m)
+    let bare = b.compare_words(J_CMP_I32, CC_GE, mode, b.g.const_i32(RESUME_NEXT_ALLOC_SKIPPED))
+    let (yes, no) = b.branch(bare)
+    b.block = no
+    let _ = b.emit(Nd { op: J_DEOPT, fs: after })
+    b.stop()
+    b.block = yes
+    let done = b.compare_words(J_CMP_I32, CC_E, mode, b.g.const_i32(RESUME_NEXT_FINISHED))
+    let o = b.iterator_result_with(r, b.tagged(done))
+    b.set_acc(o)
+    true
+}
