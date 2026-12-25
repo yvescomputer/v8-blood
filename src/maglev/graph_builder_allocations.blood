@@ -49,6 +49,8 @@ fn Builder.copy_of(mut b: Builder, o: Val, depth: u32) -> u32 needs { Rt } {
     if !b.can_copy(o, depth) { return NO_NODE }
     let iso = b.iso
     let m = o.map()
+    // The runtime looks at the literal again when its map is deprecated.
+    b.depend(m, MAP_DEPENDENT_CODE, DEP_TRANSITION)
     let words: Vec<u32> = [b.const_tagged(m), b.const_tagged(iso.empty_fixed_array()), b.copy_of_elements(o, depth)]
     for i in 3..map_instance_size(m) / 8 {
         let x = o.f(i * 8)
@@ -137,21 +139,21 @@ fn function_context_native(b: Builder) -> Val needs { std.Unsafe } { native_cont
 // ---- new
 
 /// Whether `new` is in the graph with the object made here. ReduceConstruct
-fn Builder.reduce_construct(mut b: Builder, f: Val, args: Vec<u32>) -> bool needs { Rt } {
+fn Builder.reduce_construct(mut b: Builder, f: Val, new_target: Val, args: Vec<u32>) -> bool needs { Rt } {
     let iso = b.iso
     let shared = function_shared(f)
-    if sfi_has_builtin_id(shared) || !is_constructor(f) || is_derived_constructor(sfi_kind(shared)) || is_resumable_function(sfi_kind(shared)) || function_native_context(f) != native_context(iso) { return false }
-    let m = function_initial_map(f)
-    if m == NO_VAL || map_type(m) != JS_OBJECT_TYPE || map_is_dictionary(m) || map_instance_size(m) > 256 { return false }
-    if map_construction_counter(m) != NO_SLACK_TRACKING { complete_slack_tracking(iso, m) }
-    b.depend(m, MAP_DEPENDENT_CODE, DEP_INITIAL_MAP_CHANGED)
+    if sfi_has_builtin_id(shared) || !is_constructor(f) || is_resumable_function(sfi_kind(shared)) || function_native_context(f) != native_context(iso) { return false }
+    if is_derived_constructor(sfi_kind(shared)) { return b.inline_derived(f, new_target, args) }
+    let m = b.instance_map(f, new_target)
+    if m == NO_VAL { return false }
     let words = b.plain_object_words(m)
     let o = b.new_js_object(m, words)
     let all: Vec<u32> = [o]
     for a in args { all.push(a) }
     let target = b.const_tagged(f)
-    if b.can_inline(f, all, true) {
-        b.inline_call(f, all, target)
+    if b.can_inline(f, all, new_target) {
+        let t = b.const_tagged(new_target)
+        b.inline_call(f, all, t)
         if b.block == NO_NODE { return true }
         let r = b.acc()
         let ty = b.kind_of(r) & TY_ANY
@@ -173,6 +175,7 @@ fn Builder.reduce_construct(mut b: Builder, f: Val, args: Vec<u32>) -> bool need
         b.join_ways(w)
         return true
     }
+    if f != new_target { return false }
     let list: Vec<u32> = [target]
     for a in all { list.push(b.tagged(a)) }
     let fs = b.call_state()
@@ -181,6 +184,32 @@ fn Builder.reduce_construct(mut b: Builder, f: Val, args: Vec<u32>) -> bool need
     b.forget()
     b.pending = n
     b.set_acc(n)
+    true
+}
+
+/// The constructor of a class that extends another. It makes `this` by calling super.
+fn Builder.inline_derived(mut b: Builder, f: Val, new_target: Val, args: Vec<u32>) -> bool needs { Rt } {
+    let all: Vec<u32> = [b.const_tagged(b.iso.root(R_THE_HOLE_VALUE))]
+    for a in args { all.push(a) }
+    if !b.can_inline(f, all, new_target) { return false }
+    let t = b.const_tagged(new_target)
+    b.inline_call(f, all, t)
+    if b.block == NO_NODE { return true }
+    let r = b.acc()
+    if b.kind_of(r) & TY_ANY == TY_RECEIVER { return true }
+    let v = b.tagged(r)
+    let w = b.begin_ways()
+    let c = b.emit(Nd { op: J_HAS_TYPE, rep: JR_BOOL, ty: TY_BOOLEAN, a: v, x: FIRST_JS_RECEIVER_TYPE.to_i32(), imm: 0xffff, reads: FX_MAP })
+    let (yes, no) = b.branch(c)
+    b.block = no
+    let _ = b.call_helper(JH_NO_OBJECT, [])
+    b.pending = NO_NODE
+    b.stop()
+    b.next_way(w, yes)
+    b.set_acc(v)
+    b.learn_type(v, TY_RECEIVER)
+    b.end_way(mut w)
+    b.join_ways(w)
     true
 }
 

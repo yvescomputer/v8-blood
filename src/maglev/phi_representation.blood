@@ -232,6 +232,76 @@ fn Builder.convert_inputs(mut b: Builder) needs { Rt } {
     }
 }
 
+// ---- sums that are cut to 32 bits
+
+/// Whether the double is a sum of integers without any rounding. Returns how large it can be, or 0
+fn Graph.exact_sum(g: Graph, v: u32, depth: u32) -> f64 {
+    let n = g.nodes[v.to_u64()]
+    match n.op {
+        J_I32_TO_F64 => 2147483648.0
+        J_I64_TO_F64 => {
+            let m = g.nodes[n.a.to_u64()]
+            if m.op == J_I32_TO_I64 { return 2147483648.0 }
+            // A word of an array, or the result of >>>
+            if m.op == J_SHR_I32 || m.op == J_LOAD_ELEMENT { 4294967296.0 } else { 0.0 }
+        }
+        J_CONST_F64 => {
+            let x = f64.from_bits(n.imm)
+            if x.abs() <= 4294967296.0 && x.floor() == x { x.abs() + 1.0 } else { 0.0 }
+        }
+        J_ADD_F64 | J_SUB_F64 => {
+            if depth == 0 { return 0.0 }
+            let x = g.exact_sum(n.a, depth - 1)
+            let y = g.exact_sum(n.b, depth - 1)
+            if x == 0.0 || y == 0.0 { 0.0 } else { x + y }
+        }
+        _ => 0.0,
+    }
+}
+/// The low 32 bits of such a sum
+fn Graph.narrow_sum(mut g: Graph, v: u32, block: u32, mut out: Vec<u32>) -> u32 {
+    let n = g.nodes[v.to_u64()]
+    match n.op {
+        J_I32_TO_F64 => n.a
+        J_CONST_F64 => g.const_i32(f64.from_bits(n.imm).to_i64().to_u64().to_u32().to_i32())
+        J_I64_TO_F64 => {
+            if g.nodes[n.a.to_u64()].op == J_I32_TO_I64 { return g.nodes[n.a.to_u64()].a }
+            let x = g.add_node(Nd { op: J_I64_TRUNCATE, rep: JR_I32, ty: TY_SMI, a: n.a, block })
+            out.push(x)
+            x
+        }
+        _ => {
+            let a = g.narrow_sum(n.a, block, mut out)
+            let b = g.narrow_sum(n.b, block, mut out)
+            let x = g.add_node(Nd { op: if n.op == J_ADD_F64 { J_ADD_WRAP } else { J_SUB_WRAP }, rep: JR_I32, ty: TY_SMI, a, b, block })
+            out.push(x)
+            x
+        }
+    }
+}
+/// Sums of doubles of which only the low 32 bits count are made of integers, as long as doubles would have been exact.
+pub fn Graph.narrow_truncations(mut g: Graph) {
+    for b in 0..g.blocks.len() {
+        let some = false
+        for v in g.blocks[b].nodes { if g.nodes[v.to_u64()].op == J_F64_TRUNCATE { some = true } }
+        if !some { continue }
+        let nodes: Vec<u32> = []
+        for i in 0..g.blocks[b].nodes.len() {
+            let v = g.blocks[b].nodes[i]
+            let n = g.nodes[v.to_u64()]
+            let top = if n.op == J_F64_TRUNCATE { g.nodes[n.a.to_u64()].op } else { 0u16 }
+            if (top == J_ADD_F64 || top == J_SUB_F64) && g.exact_sum(n.a, 12) > 0.0 {
+                let x = g.narrow_sum(n.a, b.to_u32(), mut nodes)
+                // The node takes over what the last sum does.
+                let _ = nodes.pop() ?? 0
+                g.nodes[v.to_u64()] = g.nodes[x.to_u64()]
+            }
+            nodes.push(v)
+        }
+        g.blocks[b].nodes = nodes.clone()
+    }
+}
+
 // ---- dead nodes
 
 /// Drops the nodes that nobody needs, and counts the uses of the others.

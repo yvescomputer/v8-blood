@@ -1,0 +1,186 @@
+/// Constructors of classes and what they do with `super`, and instanceof.
+/// Port of the parts of V8 src/maglev/maglev-graph-builder.cc about VisitGetSuperConstructor, VisitFindNonDefaultConstructorOrConstruct,
+/// VisitConstructForwardAllArgs, BuildCheckConstructResult and TryBuildFastInstanceOf
+namespace v8
+
+/// The constructor above another one, or NO_VAL if that may change. DependOnStablePrototypeChain
+fn Builder.super_of(mut b: Builder, f: Val) -> Val needs { std.Unsafe } {
+    if !b.depend_on_stable_map(f.map()) { return NO_VAL }
+    map_prototype(f.map())
+}
+/// The constructor that does something, from `start` upwards. The first result: whether that is the default one of a base class. NO_VAL: nobody knows
+fn Builder.find_constructor(mut b: Builder, start: Val) -> (bool, Val) needs { Rt } {
+    let c = start
+    if !b.depend_on_protector(R_ARRAY_ITERATOR_PROTECTOR) { return (false, NO_VAL) }
+    while is_js_function(c) {
+        let s = function_shared(c)
+        if sfi_flags(s) & SFI_REQUIRES_MEMBERS_INITIALIZER != 0 || si_flags(ctx_scope_info(function_context(c))) & SI_CLASS_SCOPE_HAS_PRIVATE_BRAND != 0 { return (false, c) }
+        let kind = sfi_kind(s)
+        if kind == FK_DEFAULT_BASE_CONSTRUCTOR { return (true, c) }
+        if kind != FK_DEFAULT_DERIVED_CONSTRUCTOR { return (false, c) }
+        c = b.super_of(c)
+        if c == NO_VAL { return (false, NO_VAL) }
+    }
+    (false, c)
+}
+/// The map of the objects that `new_target` gets from a constructor of a base class, or NO_VAL. It is part of the graph.
+fn Builder.instance_map(mut b: Builder, constructor: Val, new_target: Val) -> Val needs { Rt } {
+    if !is_js_function(new_target) || !has_prototype_slot(new_target) { return NO_VAL }
+    let m = function_initial_map(new_target)
+    if m == NO_VAL || map_constructor(m) != constructor || map_type(m) != JS_OBJECT_TYPE || map_is_dictionary(m) || map_instance_size(m) > 256 { return NO_VAL }
+    if map_construction_counter(m) != NO_SLACK_TRACKING { complete_slack_tracking(b.iso, m) }
+    b.depend(m, MAP_DEPENDENT_CODE, DEP_INITIAL_MAP_CHANGED)
+    m
+}
+/// Whether a constructor with calls of super can go into its caller
+fn Builder.can_inline_super(mut b: Builder, f: Val, a: Analysis, new_target: Val) -> bool needs { Rt } {
+    let uses = false
+    let skips = false
+    for i in a.code {
+        if i.op == BC_GET_SUPER_CONSTRUCTOR { uses = true }
+        if i.op == BC_FIND_NON_DEFAULT_CONSTRUCTOR_OR_CONSTRUCT { skips = true }
+    }
+    if !uses { return true }
+    if new_target == NO_VAL || !is_derived_constructor(sfi_kind(function_shared(f))) { return false }
+    let c = b.super_of(f)
+    if c == NO_VAL || !is_constructor(c) { return false }
+    if skips {
+        let (base, found) = b.find_constructor(c)
+        if found == NO_VAL || !is_constructor(found) || base && b.instance_map(found, new_target) == NO_VAL { return false }
+    }
+    true
+}
+/// The function whose code is being built, if that is known
+fn Builder.current_function(b: Builder) -> Val needs { std.Unsafe } { b.constant_of(b.g.units[b.units[b.cur].id.to_u64()].closure) }
+
+fn Builder.visit_get_super(mut b: Builder, x: Insn) needs { Rt } {
+    let f = b.constant_of(b.acc())
+    if f == NO_VAL && b.units[b.cur].parent != NO_NODE { f = b.current_function() }
+    if f != NO_VAL && is_js_function(f) {
+        let c = b.super_of(f)
+        if c != NO_VAL {
+            let v = b.const_tagged(c)
+            return b.set_register(x.a, v)
+        }
+    }
+    b.interpret_here(x)
+}
+fn Builder.visit_find_constructor(mut b: Builder, x: Insn) needs { Rt } {
+    let c = b.constant_of(b.reg(x.a))
+    let t = b.constant_of(b.reg(x.b))
+    if t == NO_VAL && b.units[b.cur].parent != NO_NODE { t = b.constant_of(b.g.units[b.units[b.cur].id.to_u64()].new_target) }
+    if c == NO_VAL { return b.interpret_here(x) }
+    let (base, found) = b.find_constructor(c)
+    if found == NO_VAL { return b.interpret_here(x) }
+    let v = NO_NODE
+    if base {
+        let m = if t == NO_VAL { NO_VAL } else { b.instance_map(found, t) }
+        if m == NO_VAL { return b.interpret_here(x) }
+        let words = b.plain_object_words(m)
+        v = b.new_js_object(m, words)
+    } else { v = b.const_tagged(found) }
+    let flag = b.const_bool(base)
+    b.set_register(x.c, flag)
+    b.set_register(x.c + 1, v)
+}
+fn Builder.visit_super_check(mut b: Builder, x: Insn) needs { Rt } {
+    let hole = b.iso.root(R_TDZ_HOLE_VALUE)
+    if x.op == BC_THROW_IF_NOT_SUPER_CONSTRUCTOR {
+        let c = b.constant_of(b.reg(x.a))
+        if c != NO_VAL && is_constructor(c) { return }
+        return b.interpret_here(x)
+    }
+    let v = b.acc()
+    let c = b.constant_of(v)
+    if x.op == BC_THROW_SUPER_ALREADY_CALLED_IF_NOT_TDZ_HOLE {
+        if c == hole { return }
+        if c != NO_VAL || b.g.n(v).rep != JR_TAG { return b.deopt(0) }
+        let fs = b.state()
+        let _ = b.emit(Nd { op: J_CHECK_VALUE, a: v, imm: hole.bits, fs })
+        return
+    }
+    if c == hole { return b.deopt(0) }
+    if c != NO_VAL || b.g.n(v).rep != JR_TAG || b.type_of_node(v) & TY_OTHER == 0 { return }
+    let fs = b.state()
+    let _ = b.emit(Nd { op: J_CHECK_NOT_VALUE, a: v, imm: hole.bits, fs })
+}
+/// `super(...args)` with all arguments that the function has got
+fn Builder.visit_forward_args(mut b: Builder, x: Insn) needs { Rt } {
+    if b.units[b.cur].parent == NO_NODE { return b.interpret_call(x) }
+    let f0 = b.reg(x.a)
+    let t0 = b.acc()
+    let args = b.units[b.cur].args.clone()
+    b.construct(f0, t0, args)
+}
+fn Builder.construct(mut b: Builder, f0: u32, t0: u32, args: Vec<u32>) needs { Rt } {
+    let f = b.tagged(f0)
+    let t = b.tagged(t0)
+    let target = b.constant_of(f)
+    let new_target = b.constant_of(t)
+    if target != NO_VAL && new_target != NO_VAL && is_js_function(target) && b.reduce_construct(target, new_target, args) { return }
+    let list: Vec<u32> = [f, t]
+    for a in args { list.push(b.tagged(a)) }
+    let fs = b.call_state()
+    let at = b.g.add_list(list)
+    let n = b.emit(Nd { op: J_CONSTRUCT, rep: JR_TAG, ty: TY_RECEIVER, list: at, count: list.len().to_u32(), fs, reads: FX_ANY, writes: FX_ANY })
+    b.forget()
+    b.pending = n
+    b.set_acc(n)
+}
+
+// ---- instanceof
+
+/// What the prototype chain of objects with the map says, or .None if it has something special
+fn chain_has(iso: Iso, m0: Val, prototype: Val) -> Option<bool> needs { std.Unsafe } {
+    let m = m0
+    if !is_js_receiver_type(map_type(m)) { return .Some(false) }
+    while true {
+        if is_special_receiver_type(map_type(m)) { return .None }
+        let p = map_prototype(m)
+        if p == prototype { return .Some(true) }
+        if p == iso.null() { return .Some(false) }
+        m = p.map()
+    }
+    .None
+}
+fn Builder.reduce_instance_of(mut b: Builder, x: Insn, o: u32, c: u32) -> bool needs { Rt } {
+    let iso = b.iso
+    if b.avoid & JIT_NO_BUILTINS != 0 { return false }
+    let f = b.constant_of(c)
+    let check = false
+    if f == NO_VAL {
+        let seen = feedback_get(b.units[b.cur].vector, x.b.to_u32().to_u64())
+        if !seen.is_weak() { return false }
+        f = seen.val()
+        check = true
+    }
+    if !is_js_function(f) || !has_prototype_slot(f) { return false }
+    let m = function_initial_map(f)
+    if m == NO_VAL || has_type(f.f(JS_FUNCTION_WITH_PROTOTYPE_PROTOTYPE_OR_INITIAL_MAP), TUPLE2_TYPE) { return false }
+    let a = b.find_load(f.map(), iso.root(R_HAS_INSTANCE_SYMBOL), f)
+    if a.kind != AC_CONSTANT || a.value != nc(iso, NC_FUNCTION_HAS_INSTANCE) || !b.depend_on_stable_map(f.map()) { return false }
+    if check {
+        let fs = b.state()
+        let _ = b.emit(Nd { op: J_CHECK_VALUE, a: c, imm: f.bits, fs })
+    }
+    b.depend(m, MAP_DEPENDENT_CODE, DEP_INITIAL_MAP_CHANGED)
+    let prototype = map_prototype(m)
+    let maps = b.known_maps(o)
+    if maps.len() != 0 {
+        let first = chain_has(iso, maps[0], prototype)
+        let same = first is .Some(_)
+        for k in maps { if (chain_has(iso, k, prototype) ?? false) != (first ?? false) || chain_has(iso, k, prototype) is .None { same = false } }
+        if same {
+            for k in maps { if is_js_receiver_type(map_type(k)) { b.depend_on_chain(k) } }
+            let r = b.const_bool(first ?? false)
+            b.set_acc(r)
+            return true
+        }
+    }
+    b.speculate_on_builtin()
+    b.g.keep(prototype.bits)
+    let fs = b.state()
+    let r = b.emit(Nd { op: J_HAS_PROTOTYPE, rep: JR_BOOL, ty: TY_BOOLEAN, a: o, imm: prototype.bits, fs, reads: FX_MAP })
+    b.set_acc(r)
+    true
+}

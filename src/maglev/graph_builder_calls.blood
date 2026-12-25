@@ -56,7 +56,7 @@ fn Builder.visit_call(mut b: Builder, x: Insn) needs { Rt } {
 fn Builder.call_known(mut b: Builder, f: u32, target: Val, args: Vec<u32>) needs { Rt } {
     if target != NO_VAL {
         if b.reduce_builtin(target, args) { return }
-        if b.can_inline(target, args, false) { return b.inline_call(target, args, NO_NODE) }
+        if b.can_inline(target, args, NO_VAL) { return b.inline_call(target, args, NO_NODE) }
     }
     let r = b.call_function(f, target, args)
     if r != NO_NODE { b.set_acc(r) }
@@ -69,10 +69,10 @@ const MAX_INLINED_BYTES_OF_SMALL: u64 = 3000
 const MAX_INLINE_DEPTH: u32 = 6
 
 /// CanInlineCall
-fn Builder.can_inline(mut b: Builder, f: Val, args: Vec<u32>, construct: bool) -> bool needs { Rt } {
+fn Builder.can_inline(mut b: Builder, f: Val, args: Vec<u32>, new_target: Val) -> bool needs { Rt } {
     let c = b.cur
     let shared = function_shared(f)
-    if !can_optimize(b.iso, f) || !is_best_effort_code_coverage(b.iso) || !construct && is_class_constructor(sfi_kind(shared)) || function_native_context(f) != native_context(b.iso) || b.units[c].depth >= MAX_INLINE_DEPTH { return false }
+    if !can_optimize(b.iso, f) || !is_best_effort_code_coverage(b.iso) || new_target == NO_VAL && is_class_constructor(sfi_kind(shared)) || function_native_context(f) != native_context(b.iso) || b.units[c].depth >= MAX_INLINE_DEPTH { return false }
     let bytecode = sfi_data(shared)
     let bytes = bytecode_len(bytecode)
     if bytes > MAX_INLINED_FUNCTION || b.inlined + bytes > (if bytes <= SMALL_FUNCTION { MAX_INLINED_BYTES_OF_SMALL } else { MAX_INLINED_BYTES }) { return false }
@@ -89,7 +89,7 @@ fn Builder.can_inline(mut b: Builder, f: Val, args: Vec<u32>, construct: bool) -
     for i in a.code {
         if i.op == BC_GET_ITERATOR { if b.iterated_maps(function_feedback_vector(f), i.b.to_u32().to_u64()).len() == 0 { return false } } else if !can_be_inlined(i.op) { return false }
     }
-    true
+    b.can_inline_super(f, a, new_target)
 }
 /// BuildInlineFunction: the body of `f` in place of the call. The accumulator gets what it returns.
 /// `new_target`: NO_NODE for a call without new. The caller of a constructor looks at the result.
@@ -120,9 +120,11 @@ fn Builder.inline_call(mut b: Builder, f: Val, args0: Vec<u32>, new_target: u32)
     let register = bytecode.u32_at(BYTECODE_ARRAY_INCOMING_NEW_TARGET_OR_GENERATOR_REGISTER)
     if register != 0 && new_target != NO_NODE { env.slots[a.slot_of(REGISTER_FILE_START - register.to_i32())] = new_target }
     let depth = b.units[caller].depth + 1
+    let all: Vec<u32> = []
+    for i in 1..args.len() { all.push(args[i]) }
     let n = a.code.len()
     let id = (b.g.units.len() - 1).to_u32()
-    b.units.push(Unit { id, bytecode, vector, shared, peeled: Vec.filled<u8>(a.loops.len(), 0), waiting: no_edges(n), a, env, open: [], returns: [], parent, parent_handles: handles, depth, sloppy: sfi_flags(shared) & (SFI_NATIVE | SFI_STRICT) == 0, insn: 0 })
+    b.units.push(Unit { id, bytecode, vector, shared, peeled: Vec.filled<u8>(a.loops.len(), 0), waiting: no_edges(n), a, env, open: [], returns: [], parent, parent_handles: handles, depth, sloppy: sfi_flags(shared) & (SFI_NATIVE | SFI_STRICT) == 0, insn: 0, args: all })
     let unit = b.units.len() - 1
     b.cur = unit
     b.build_body(0)
@@ -169,32 +171,15 @@ fn Builder.visit_construct(mut b: Builder, x: Insn) needs { Rt } {
     let t = b.tagged(t0)
     let seen = feedback_get(b.units[b.cur].vector, x.d.to_u32().to_u64())
     if seen == b.iso.root(R_UNINITIALIZED_SYMBOL).strong() { return b.deopt(1) }
-    if f == t {
-        let target = b.constant_of(f)
-        if target == NO_VAL && seen.is_weak() && is_js_function(seen.val()) && is_constructor(seen.val()) {
-            let fs = b.state()
-            let _ = b.emit(Nd { op: J_CHECK_VALUE, a: f, imm: seen.val().bits, fs })
-            target = seen.val()
-            f = b.const_tagged(target)
-            t = f
-        }
-        if target != NO_VAL && is_js_function(target) {
-            let args: Vec<u32> = []
-            for i in 0..x.c { args.push(b.reg(x.b + i)) }
-            if b.reduce_construct(target, args) { return }
-        }
+    if f == t && b.constant_of(f) == NO_VAL && seen.is_weak() && is_js_function(seen.val()) && is_constructor(seen.val()) {
+        let fs = b.state()
+        let _ = b.emit(Nd { op: J_CHECK_VALUE, a: f, imm: seen.val().bits, fs })
+        f = b.const_tagged(seen.val())
+        t = f
     }
-    let list: Vec<u32> = [f, t]
-    for i in 0..x.c {
-        let v = b.reg(x.b + i)
-        list.push(b.tagged(v))
-    }
-    let fs = b.call_state()
-    let at = b.g.add_list(list)
-    let n = b.emit(Nd { op: J_CONSTRUCT, rep: JR_TAG, ty: TY_RECEIVER, list: at, count: list.len().to_u32(), fs, reads: FX_ANY, writes: FX_ANY })
-    b.forget()
-    b.pending = n
-    b.set_acc(n)
+    let args: Vec<u32> = []
+    for i in 0..x.c { args.push(b.reg(x.b + i)) }
+    b.construct(f, t, args)
 }
 /// The calls with a list of arguments that nobody knows yet
 fn Builder.interpret_call(mut b: Builder, x: Insn) needs { Rt } { b.fail_with(bc_name(x.op)) }
