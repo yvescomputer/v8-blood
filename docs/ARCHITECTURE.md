@@ -1,6 +1,6 @@
 # V8 in Blood: architecture contract
 
-Status: normative. Reference source: `~/Projects/v8-blood-refs/v8` (commit 9fc97780). Port V8's algorithms and
+Status: normative. Reference source: [V8](https://github.com/v8/v8) at commit 9fc97780 (here in `~/Projects/v8-blood-refs/v8`). Port V8's algorithms and
 structure; depart from it only where this file says so or Blood forces it, and record each departure in `docs/DEPARTURES.md`.
 Blood 0.0.22. Reference: `~/Projects/v8-blood-refs/blood/docs/guide`, `.../skills/blood`, `blood guide <topic>`.
 
