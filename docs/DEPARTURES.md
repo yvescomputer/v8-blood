@@ -6,6 +6,9 @@
   instead (Oilpan's `StickyUnmark` scheme, `heap/cppgc-internal`): a minor GC starts from roots plus remembered old objects.
 - One reserved region per isolate; page metadata and mark bitmaps live in side tables indexed by page number.
 - The remembered set records whole old objects (one bit in a side table plus a list), not slots.
+- What survives one minor collection is old, where V8's scavenger wants two. Once a script has made a `WeakRef`, a `FinalizationRegistry` or a weak
+  collection's token, it takes two here too, since scripts could tell the difference then.
+- A minor collection sweeps the linear areas since the last one and nothing else. The young generation is 16 MB and grows to 64 MB while much survives.
 - Ephemerons are iterated to a fixpoint without V8's linear fallback.
 - Marking and sweeping run on the calling thread, stop-the-world. No concurrent or incremental marking, no black allocation.
 - No pointer compression, sandbox, external pointer tables, read-only heap sharing or shared heap.
@@ -82,7 +85,8 @@
 - **Normalization and case mapping** use tables that `tools/strings/gen_unicode_text.py` makes from the UCD, where V8 asks ICU.
 - **String builder.** `StringBuilder` doubles its buffer; V8 makes a cons string of parts. `String.prototype.replace` of one character works
   on the flat string, and names made by adding strings are internalized without the feedback cache.
-- **RegExp.** Patterns are always interpreted: there is no native regexp code and no tier-up. A replacement pattern is expanded for each match
+- **RegExp.** Machine code for a pattern is made of its bytecode (`src/regexp/regexp_native.blood`), as with `--regexp-assemble-from-bytecode`, not by a
+  macro assembler of its own. A replacement pattern is expanded for each match
   instead of being compiled to parts. The code of the linear engine is not cached.
 
 ## Temporal
@@ -152,8 +156,9 @@ Behaviour that is left out or done elsewhere:
 - There is no homomorphic state, so a site that sees many maps with one layout becomes megamorphic. `CloneObjectIC` has no side-step transitions, and object
   literals and arrays have no allocation sites or mementos: an array literal does not learn the elements kind of the arrays before it.
 - `DefineKeyedOwnPropertyInLiteral` records no feedback. `for-in` has no `ForInEnumeratorHolder`.
-- Interrupts at loops and calls are termination, garbage collection and the first feedback vector. There is nothing to tier up to; the natives that ask about
-  optimized code answer as with `--jitless`, and `%GetFeedback` returns undefined.
+- Interrupts at loops and calls are termination, garbage collection, the first feedback vector and the compiler. `%GetFeedback` returns undefined.
+- The stub caches keep their entries through minor collections, as nothing moves. Generic keyed accesses put handlers for fields in them, where V8 looks at the
+  descriptors each time.
 - `instanceof` and loads of the length of a typed array do the work of `Function.prototype[Symbol.hasInstance]` and of the `length` getter in place where
   neither can throw or call a script.
 - `--stack-size` is the size of the register stack; the native stack may be eight times as big, because Blood's frames are bigger than V8's.
@@ -183,6 +188,22 @@ Behaviour that is left out or done elsewhere:
 - The coverage counters of a function are a byte array that is found by the unique id of its `SharedFunctionInfo`, not by a `DebugInfo`. The binary coverage modes are left out.
 - `--print-bytecode` prints objects of the constant pool by type and name, without addresses.
 - There is one compilation at a time, on the main thread.
+- A function that is compiled lazily interns the names of an outer scope only if its own source text mentions them, when that scope has 32 or more. V8 interns
+  them all. With escapes or characters beyond ASCII in the source it is all of them here too.
+
+## Optimizing compiler (`src/maglev`)
+- There is one compiler, between Maglev and Turbofan: Maglev's way from bytecode and feedback to a graph, with checks that leave the code, and
+  Turbofan's passes that pay off most (escape analysis, number truncation, inlining of functions, accessors, constructors and array callbacks). No
+  Sparkplug, no Turboshaft, no second tier. It compiles on the main thread, when a function has used up its interrupt budget (`--invocation-count-for-maglev`).
+- x64 with AVX and BMI2 only; other processors interpret everything, as `--jitless` does.
+- Compiled code runs on the interpreter's register stack for its frame header and keeps values in registers and on the native stack. An exit writes the
+  interpreter's frame and goes on there. The frames of inlined functions are written when something can look at them: calls, exceptions, collections.
+- Code and its exits refer to objects strongly: maps, prototypes and functions that are embedded live as long as the code. V8 holds maps weakly there.
+- Code that depends on something is thrown away when it changes, as in V8. After several exits a function is compiled with fewer assumptions, and at last not at all.
+- Bytecodes that are rare in hot code are not in the graph: the code calls the interpreter's handler for that one bytecode.
+- Loads don't change the elements kind of what they read, and an array literal does not learn from the arrays before it.
+- `f.arguments` of an inlined function has its numbers in boxes that belong to the code; reading them copies.
+- `%GetOptimizationStatus` and the natives like it answer for this compiler as if it were Maglev, so tests that ask for Turbofan's status differ.
 
 ## Builtins of objects, functions, arrays, iterators, errors and proxies
 - An array method that V8 has as a fast and a slow Torque path is one function with a fast loop that hands over to the generic one.

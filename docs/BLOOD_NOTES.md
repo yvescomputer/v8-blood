@@ -63,6 +63,8 @@ What the stages so far ran into, with the way around it.
 - Only tests and `main` can `provide { std.Unsafe }`. Nest the rest inside: `provide { std.Unsafe } { provide { Sys } { .. } }`.
 - `std.sys.Stdio` next to extern services gives "unsupported construct". `std.SecureMap.new()` needs `std.sys.Random`.
 - A `@c_fn` export is kept only when a root refers to it: `if false { let _ = f(0) }`.
+- A `@c_fn` function is for C only: Blood code may not call it. Machine code gets the address of one from the service declaration (`src/base/memory.blood`).
+- `provide { std.Unsafe }` may only be opened by `main`, tests and functions for C that have no `needs`.
 - Machine code is called through an extern service method with `@indirect`, whose first argument is the address.
 
 ## Borrowing

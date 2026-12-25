@@ -66,10 +66,15 @@ At `@c_fn` boundaries a throw becomes the `Exception` sentinel return value. Int
   positions. JS frames live on an mmap'd register stack separate from the native stack; JS-to-JS calls do not recurse
   natively. Generators copy their frame to the heap as V8 does.
 - Maps with transitions, descriptor arrays, dictionary mode, elements kinds, feedback vectors and ICs as in V8.
-- Tiers: Ignition, Sparkplug, Maglev, Turboshaft/TurboFan. Sparkplug keeps the interpreter's register-stack frame, so it
-  tiers up and OSRs without translation. Maglev and Turboshaft spill to the native stack (scanned conservatively) and carry
-  V8's deopt frame translations. JIT code returns to the dispatcher for calls into other tiers: Blood has no guaranteed tail
-  calls. x64 first; other backends follow behind the same assembler interface.
+- Tiers: Ignition, and one optimizing compiler in `src/maglev`. `compile_optimized` (`compiler.blood`) is the way through it: `build_graph` (bytecode, feedback
+  and inlining, `graph_builder*.blood`), `choose_phis` and `narrow_truncations` (representations), `number_values`, `remove_objects` (escape analysis),
+  `prune_branches`, `allocate_registers`, `generate_code`, `finish_compilation`. Nodes are `J_*`, representations `JR_*`, exits `EXIT_*`.
+- Registers of compiled code: RBX the frame, R13 the isolate, RAX, R10 and R11 scratch, all others are allocated. The native stack is scanned conservatively, so a
+  tagged value may be in any register or slot. Everything a collection must not free otherwise is in the code's list of objects.
+- Compiled code calls two kinds of functions: helpers in Blood (`JH_*`, `runtime_helpers.blood`, C calling convention, may collect and throw), and stubs in machine
+  code (`STUB_*`, `stubs.blood`, made once for an isolate; they call nothing and leave what is unusual to a helper).
+- `python3 tools/compiler/run.py` runs `tools/compiler/samples` in five modes, among them code after one call, checks that the interpreter agrees, and collections all the
+  time. A new optimization gets a sample there with node's output.
 
 ## Interfaces of stage 2
 Several tracks build on these. Extend them in your own files; change their meaning only together with everybody who uses them.
