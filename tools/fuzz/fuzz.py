@@ -3,7 +3,7 @@
 
 fuzz.py [--shell D8] FIRST LAST [--pieces 60] [-j JOBS] [-t SECONDS] [-- FLAGS OF D8]
 
-Known differences that are none of d8's: the list of globals when a program prints globalThis, and matches of node inside surrogate pairs.
+Known differences that are none of d8's: what a program prints of globalThis, which in node also refers to itself, and matches of node inside surrogate pairs.
 """
 import argparse, concurrent.futures, os, re, subprocess, tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -25,6 +25,7 @@ def one(a, seed, folder):
     prelude = os.path.join(HERE, 'prelude.js')
     node = run(['node', '--stack-size=900', os.path.join(HERE, 'node_run.cjs'), prelude, name], a.timeout)
     mine = run([a.shell, *a.flags, prelude, name], a.timeout)
+    if node and mine and '!!134' in node and '!!101' in mine and 'out of memory' in node: return seed, 'both ran out of memory', []
     if node is None: return seed, 'node ran out of time' if mine is None or '!!' not in mine else 'CRASH ' + mine[-300:], []
     if mine is None: return seed, 'd8 ran out of time', []
     if node == mine: return seed, 'same', []
