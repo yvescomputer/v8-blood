@@ -1,0 +1,197 @@
+/// Iterators over Maps, Sets and strings, and what makes them and those of arrays.
+/// Port of the parts of V8 src/compiler/js-call-reducer.cc about collection, string and array iterators, and of VisitGetIterator in
+/// src/maglev/maglev-graph-builder.cc
+namespace v8
+
+const KB_ITERATOR_SELF: u32 = 91
+const KB_MAP_ENTRIES: u32 = 92
+const KB_MAP_KEYS: u32 = 93
+const KB_MAP_VALUES: u32 = 94
+const KB_SET_ENTRIES: u32 = 95
+const KB_SET_VALUES: u32 = 96
+const KB_COLLECTION_NEXT: u32 = 97
+const KB_STRING_ITERATOR: u32 = 98
+const KB_STRING_NEXT: u32 = 99
+/// ITERATE_* are added to it.
+const KB_ARRAY_ITERATOR: u32 = 100
+
+fn mark_iterator_builtins(iso: Iso, native: Val) needs { Rt } {
+    let map = map_prototype(ctx_get(native, NC_JS_MAP_MAP))
+    let set = ctx_get(native, NC_INITIAL_SET_PROTOTYPE)
+    for (name, id) in [("entries", KB_MAP_ENTRIES), ("keys", KB_MAP_KEYS), ("values", KB_MAP_VALUES)] { mark_builtin(iso, map, name, id) }
+    for (name, id) in [("entries", KB_SET_ENTRIES), ("values", KB_SET_VALUES)] { mark_builtin(iso, set, name, id) }
+    mark_builtin(iso, ctx_get(native, NC_INITIAL_MAP_ITERATOR_PROTOTYPE), "next", KB_COLLECTION_NEXT)
+    mark_builtin(iso, ctx_get(native, NC_INITIAL_SET_ITERATOR_PROTOTYPE), "next", KB_COLLECTION_NEXT)
+    mark_builtin(iso, ctx_get(native, NC_INITIAL_STRING_ITERATOR_PROTOTYPE), "next", KB_STRING_NEXT)
+    let iterator = iso.root(R_ITERATOR_SYMBOL)
+    mark_builtin_function(get_data_property(iso, ctx_get(native, NC_INITIAL_ITERATOR_PROTOTYPE), iterator), KB_ITERATOR_SELF)
+    mark_builtin_function(get_data_property(iso, map_prototype(function_initial_map(ctx_get(native, NC_STRING_FUNCTION))), iterator), KB_STRING_ITERATOR)
+    mark_builtin_function(ctx_get(native, NC_ARRAY_KEYS_ITERATOR), KB_ARRAY_ITERATOR + ITERATE_KEYS.to_u32())
+    mark_builtin_function(ctx_get(native, NC_ARRAY_VALUES_ITERATOR), KB_ARRAY_ITERATOR + ITERATE_VALUES.to_u32())
+    mark_builtin_function(ctx_get(native, NC_ARRAY_ENTRIES_ITERATOR), KB_ARRAY_ITERATOR + ITERATE_ENTRIES.to_u32())
+}
+/// What makes the iterators for everything that a GetIterator bytecode has seen, with the maps, if it can be done here: it gives an object for sure.
+/// NO_VAL if not
+fn Builder.iterator_method(mut b: Builder, vector: Val, slot: u64) -> (Val, Vec<Val>) needs { Rt } {
+    let none: Vec<Val> = []
+    if b.avoid & JIT_NO_BUILTINS != 0 { return (NO_VAL, none) }
+    let maps: Vec<Val> = []
+    let f = NO_VAL
+    for x in feedback_maps(b.iso, vector, slot) {
+        let m = map_try_update(b.iso, x.map)
+        if m == NO_MAP { return (NO_VAL, none) }
+        let a = b.find_load(m, b.iso.root(R_ITERATOR_SYMBOL), NO_VAL)
+        if a.kind != AC_CONSTANT || f != NO_VAL && a.value != f { return (NO_VAL, none) }
+        f = a.value
+        if !maps.contains(m) { maps.push(m) }
+    }
+    if maps.len() == 0 || !is_callable_js_function(f) { return (NO_VAL, none) }
+    let id = known_builtin(b.iso, f)
+    let t = map_type(maps[0])
+    for m in maps { if map_type(m) != t && !(t < FIRST_NONSTRING_TYPE && map_type(m) < FIRST_NONSTRING_TYPE) { return (NO_VAL, none) } }
+    let fits = id == KB_ITERATOR_SELF && is_js_receiver_type(t) || id == KB_MAP_ENTRIES && t == JS_MAP_TYPE || id == KB_SET_VALUES && t == JS_SET_TYPE ||
+        id == KB_STRING_ITERATOR && t < FIRST_NONSTRING_TYPE || id == 0 && is_generator_function(sfi_kind(function_shared(f)))
+    if fits { (f, maps) } else { (NO_VAL, none) }
+}
+fn Builder.get_iterator_with(mut b: Builder, x: Insn) -> bool needs { Rt } {
+    let (f, maps) = b.iterator_method(b.units[b.cur].vector, x.b.to_u32().to_u64())
+    if f == NO_VAL { return false }
+    b.speculate_on_builtin()
+    let o0 = b.reg(x.a)
+    let o = b.tagged(o0)
+    if !b.check_receiver_maps(o, maps) { return false }
+    b.call_known(b.const_tagged(f), f, [o])
+    true
+}
+fn Builder.remember_iterator(mut b: Builder, it: u32, of: u32, kind: u16) {
+    b.iterations.push(Iteration { iterator: it, array: of, maps: [], kind: kind.to_u32() })
+    b.set_acc(it)
+}
+/// The iteration of an iterator that was made here
+fn Builder.iteration_of(b: Builder, it: u32) -> u64 {
+    for i in 0..b.iterations.len() { if b.iterations[i].iterator == it { return i } }
+    NOT_FOUND
+}
+fn Builder.reduce_iterator_builtin(mut b: Builder, id: u32, args: Vec<u32>) -> bool needs { Rt } {
+    let o = args[0]
+    match id {
+        KB_ITERATOR_SELF => {
+            b.set_acc(o)
+            true
+        }
+        KB_MAP_ENTRIES | KB_MAP_KEYS | KB_MAP_VALUES | KB_SET_ENTRIES | KB_SET_VALUES => {
+            if !b.are_all(o, if id >= KB_SET_ENTRIES { JS_SET_TYPE } else { JS_MAP_TYPE }) { return false }
+            let slot = if id == KB_MAP_ENTRIES { NC_MAP_KEY_VALUE_ITERATOR_MAP } else if id == KB_MAP_KEYS { NC_MAP_KEY_ITERATOR_MAP } else if id == KB_MAP_VALUES { NC_MAP_VALUE_ITERATOR_MAP } else if id == KB_SET_ENTRIES { NC_SET_KEY_VALUE_ITERATOR_MAP } else { NC_SET_VALUE_ITERATOR_MAP }
+            let m = nc(b.iso, slot)
+            let c = b.tagged(o)
+            let words = b.plain_object_words(m)
+            words[JS_COLLECTION_ITERATOR_TABLE / 8] = b.emit(Nd { op: J_LOAD, rep: JR_TAG, ty: TY_OTHER, a: c, x: (JS_COLLECTION_TABLE - 1).to_i32(), reads: FX_ANY })
+            words[JS_COLLECTION_ITERATOR_INDEX / 8] = b.const_tagged(SMI_ZERO)
+            let it = b.new_js_object(m, words)
+            b.remember_iterator(it, NO_NODE, map_type(m))
+            true
+        }
+        KB_COLLECTION_NEXT => b.reduce_collection_next(o)
+        KB_STRING_ITERATOR => {
+            if b.kind_of(o) & TY_ANY != TY_STRING { return false }
+            let m = nc(b.iso, NC_INITIAL_STRING_ITERATOR_MAP)
+            let s = b.tagged(o)
+            let words = b.plain_object_words(m)
+            words[JS_STRING_ITERATOR_STRING / 8] = s
+            words[JS_STRING_ITERATOR_INDEX / 8] = b.const_tagged(SMI_ZERO)
+            let it = b.new_js_object(m, words)
+            b.remember_iterator(it, s, JS_STRING_ITERATOR_TYPE)
+            true
+        }
+        KB_STRING_NEXT => b.reduce_string_next(o)
+        _ => {
+            let maps = b.known_maps(o)
+            if !b.are_all(o, JS_ARRAY_TYPE) || common_kind(maps) is .None { return false }
+            b.new_array_iterator(b.tagged(o), maps, id - KB_ARRAY_ITERATOR)
+            true
+        }
+    }
+}
+/// A new array with these elements
+fn Builder.new_array_of(mut b: Builder, values: Vec<u32>) -> u32 needs { Rt } {
+    let words: Vec<u32> = [b.const_tagged(b.iso.root(R_FIXED_ARRAY_MAP)), b.word(values.len())]
+    for v in values { words.push(b.tagged(v)) }
+    let elements = b.new_object(words, NEW_TAGGED, TY_OTHER)
+    let m = nc(b.iso, js_array_map_slot(PACKED_ELEMENTS))
+    let empty = b.const_tagged(b.iso.empty_fixed_array())
+    b.new_js_object(m, [b.const_tagged(m), empty, elements, b.const_tagged(smi_u(values.len()))])
+}
+/// %MapIteratorPrototype%.next and %SetIteratorPrototype%.next
+fn Builder.reduce_collection_next(mut b: Builder, it: u32) -> bool needs { Rt } {
+    let k = b.iteration_of(it)
+    let t: u16 = 0
+    if k != NOT_FOUND { t = b.iterations[k].kind.to_u16() } else {
+        let m = b.known_map(it)
+        if m == NO_MAP { return false }
+        t = map_type(m)
+    }
+    if t < FIRST_JS_COLLECTION_ITERATOR_TYPE || t > LAST_JS_COLLECTION_ITERATOR_TYPE { return false }
+    let of_map = t <= JS_MAP_VALUE_ITERATOR_TYPE
+    let o = b.tagged(it)
+    let entry = b.emit(Nd {
+        op: J_NEXT_ENTRY, rep: JR_WORD, ty: TY_OTHER, a: o, x: if of_map { 2 } else { 1 }, reads: FX_ANY,
+        writes: fx_field(JS_COLLECTION_ITERATOR_TABLE) | fx_field(JS_COLLECTION_ITERATOR_INDEX),
+    })
+    let w = b.begin_ways()
+    let none = b.emit(Nd { op: J_CMP_IMM, rep: JR_BOOL, ty: TY_BOOLEAN, a: entry, imm: 0 })
+    let (no, yes) = b.branch(none)
+    b.block = no
+    let direct = b.iteration_ends(mut w)
+    b.next_way(w, yes)
+    let value = if t == JS_MAP_VALUE_ITERATOR_TYPE { b.word_of_entry(entry, 8) } else { b.word_of_entry(entry, 0) }
+    if t == JS_MAP_KEY_VALUE_ITERATOR_TYPE {
+        let second = b.word_of_entry(entry, 8)
+        value = b.new_array_of([value, second])
+    } else if t == JS_SET_KEY_VALUE_ITERATOR_TYPE { value = b.new_array_of([value, value]) }
+    let r = b.iterator_result(value, false)
+    b.set_acc(r)
+    if direct { return true }
+    b.end_way(mut w)
+    b.join_ways(w)
+    true
+}
+fn Builder.word_of_entry(mut b: Builder, entry: u32, x: i32) -> u32 { b.emit(Nd { op: J_LOAD, rep: JR_TAG, ty: TY_ANY, a: entry, x, reads: FX_ANY }) }
+/// The result of an iterator that is at its end. Whether control has gone where that leads, see `leave_iteration`
+fn Builder.iteration_ends(mut b: Builder, mut w: Ways) -> bool needs { Rt } {
+    let u = b.undefined()
+    let last = b.iterator_result(u, true)
+    b.set_acc(last)
+    let direct = b.leave_iteration(last)
+    if !direct { b.end_way(mut w) }
+    direct
+}
+/// %StringIteratorPrototype%.next for an iterator that was made here
+fn Builder.reduce_string_next(mut b: Builder, it: u32) -> bool needs { Rt } {
+    let k = b.iteration_of(it)
+    if k == NOT_FOUND || b.iterations[k].kind != JS_STRING_ITERATOR_TYPE.to_u32() { return false }
+    let s = b.iterations[k].array
+    let field = fx_field(JS_STRING_ITERATOR_INDEX)
+    let at = (JS_STRING_ITERATOR_INDEX - 1).to_i32()
+    let index = b.emit(Nd { op: J_LOAD, rep: JR_TAG, ty: TY_SMI, a: it, x: at, reads: field })
+    let i = b.int32(index)
+    let n = b.string_length(s)
+    let w = b.begin_ways()
+    let more = b.compare_words(J_CMP_U32, CC_B, i, n)
+    let (yes, no) = b.branch(more)
+    b.block = no
+    let direct = b.iteration_ends(mut w)
+    b.next_way(w, yes)
+    let flat = b.emit(Nd { op: J_FLAT_STRING, rep: JR_TAG, ty: TY_STRING, a: s })
+    let c = b.emit(Nd { op: J_CHAR_CODE_AT, rep: JR_I32, ty: TY_SMI, a: flat, b: i })
+    let v = b.emit(Nd { op: J_CODE_POINT_STRING, rep: JR_TAG, ty: TY_STRING, a: flat, b: i, c })
+    let units = b.string_length(v)
+    let next = b.op2(J_ADD_WRAP, JR_I32, i, units)
+    let t = b.tagged(next)
+    let _ = b.emit(Nd { op: J_STORE, a: it, b: t, x: at, imm: 0, writes: field })
+    let r = b.iterator_result(v, false)
+    b.set_acc(r)
+    if direct { return true }
+    b.end_way(mut w)
+    b.join_ways(w)
+    true
+}
