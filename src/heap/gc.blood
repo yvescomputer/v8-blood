@@ -32,9 +32,13 @@ fn perform_gc(iso: Iso, sp: u64) needs { Rt } {
     let full = iso.g(ISO_GC_KIND) == GC_FULL
     let verify = iso.g(ISO_VERIFY_HEAP) != 0
     if verify { verify_heap(iso, !full) }
+    let trace = flag(iso, FLAG_TRACE_GC)
+    let began = if trace { monotonic_nanoseconds(iso) } else { 0.0 }
+    let before_all = iso.g(ISO_LIVE_BYTES) + iso.g(ISO_YOUNG_BYTES)
+    let remembered = rv_len(iso.addr + ISO_REMEMBERED)
     iso.s(ISO_IN_GC, 1)
-    // V8's scavenger promotes what survives twice. Here once is enough, except with this flag, with which scripts can tell the difference.
-    let ages = !full && flag(iso, FLAG_HANDLE_WEAK_REF_WEAKLY_IN_MINOR_GC)
+    // V8's scavenger promotes what survives twice. Here once is enough, unless there is something with which scripts can tell the difference.
+    let ages = !full && iso.g(ISO_HAS_WEAK_REFS) != 0 && flag(iso, FLAG_HANDLE_WEAK_REF_WEAKLY_IN_MINOR_GC)
     iso.s(ISO_COUNTS_AGES, if ages { 1 } else { 0 })
     if full {
         clear_mark_bits(iso)
@@ -61,11 +65,19 @@ fn perform_gc(iso: Iso, sp: u64) needs { Rt } {
     let before = iso.g(ISO_LIVE_BYTES)
     if !ages { clear_remembered_set(iso) }
     sweep(iso, full)
-    if ages { age_survivors(iso, certain) }
+    if ages {
+        age_survivors(iso, certain)
+        forget_uninteresting(iso)
+    }
     iso.s(ISO_GC_EPOCH, iso.g(ISO_GC_EPOCH) + 1)
     iso.s(ISO_YOUNG_BYTES, 0)
     if full { iso.s(ISO_OLD_LIMIT, next_old_limit(iso)) } else { adapt_young_limit(iso, iso.g(ISO_LIVE_BYTES).saturating_sub(before)) }
     iso.s(ISO_IN_GC, 0)
+    if trace {
+        let kind = if full { "Mark-sweep" } else { "Minor mark-sweep, $remembered old objects" }
+        let time = ((monotonic_nanoseconds(iso) - began) / 10_000.0).round() / 100.0
+        write_text(1, "[$kind: ${before_all / MB} -> ${iso.g(ISO_LIVE_BYTES) / MB} MB, $time ms]\n")
+    }
     if verify { verify_heap(iso, false) }
 }
 
@@ -75,8 +87,7 @@ const ISO_SURVIVORS: u64 = ISO_HEAP_MORE + 8
 const ISO_AGED: u64 = ISO_HEAP_MORE + 32
 
 /// The semispace copy of V8's Scavenger::PromotingAllocation: an object that has survived its first minor collection stays young, the second
-/// makes it old. Being young means not being marked. Old objects stay in the remembered set from then on, whether or not they still point
-/// to young ones; the next full collection empties it. Survivors from `certain` on were found through the native stack only and stay young.
+/// makes it old. Being young means not being marked. What was made old goes to the remembered set, since it may point to young objects. Survivors from `certain` on were found through the native stack only and stay young.
 fn age_survivors(iso: Iso, certain: u64) needs { Rt } {
     let survivors = iso.addr + ISO_SURVIVORS
     let n: u64 = 0
@@ -97,6 +108,38 @@ fn age_survivors(iso: Iso, certain: u64) needs { Rt } {
         rv_push(iso.addr + ISO_AGED, v.bits)
     }
 }
+/// Drops the old objects from the remembered set that point to no young ones.
+fn forget_uninteresting(iso: Iso) needs { Rt } {
+    let r = iso.addr + ISO_REMEMBERED
+    let n: u64 = 0
+    for i in 0..rv_len(r) {
+        let v = Val { bits: rv_get(r, i) }
+        if !has_bit(iso, REMEMBERED_BITS, v) { continue }
+        if is_marked(iso, v) && !points_to_young(iso, v) { clear_bit(iso, REMEMBERED_BITS, v) } else {
+            rv_set(r, n, v.bits)
+            n += 1
+        }
+    }
+    st(r + 8, n)
+}
+@overflow(wrap)
+fn points_to_young(iso: Iso, v: Val) -> bool needs { Rt } {
+    let id = v.map().u8_at(MAP_VISITOR_ID)
+    if id == VIS_EPHEMERON_HASH_TABLE || id == VIS_JS_WEAK_REF || id == VIS_WEAK_CELL || !is_marked(iso, v.map()) { return true }
+    let b = body_of(v)
+    for (from, to) in [(b.a0, b.a1), (b.b0, b.b1), (b.w0, b.w1)] {
+        let p = v.addr() + from
+        while p < v.addr() + to {
+            let m = MaybeVal { bits: ld(p) }
+            if !m.is_smi() && !m.is_cleared() && !is_marked(iso, m.val()) { return true }
+            p += 8
+        }
+    }
+    false
+}
+/// Whether a WeakRef or a FinalizationRegistry was ever made
+pub const ISO_HAS_WEAK_REFS: u64 = ISO_HEAP_MORE + 64
+
 fn forget_ages(iso: Iso) needs { Rt } {
     let aged = iso.addr + ISO_AGED
     while rv_len(aged) != 0 { clear_bit(iso, AGE_BITS, Val { bits: rv_pop(aged) }) }
