@@ -74,6 +74,10 @@ struct Gen {
     shift: i32
     /// For the printer: each node and a label where its code starts
     marks: Vec<(u32, u32)>
+    /// What this code has written to the headers of frames and is still there: the place as the distance from fp, and what it is. See `Gen.has_word`.
+    known: Vec<(i32, u64)>
+    /// The same at the end of each block
+    known_at: Vec<Vec<(i32, u64)>>
 }
 
 const CALLEE_SAVED: [u8; 4] = [RBP, R12, R14, R15]
@@ -93,7 +97,7 @@ fn generate_code(iso: Iso, g: Graph, move l: Allocation, code: Val, needs_regist
     let registers = g.units[0].registers.to_u64()
     let c = Gen {
         iso, a: Asm.new(), l, blocks: [], empty: [], made: [], exits: [], meta: [], exit_at: [], objects: [], doubles: [], code, helpers: [], low: if needs_registers || osr { FRAME_FEEDBACK_VECTOR + registers * 8 } else { FRAME_NEW_TARGET_SAVED },
-        frame_bytes: 0, epilogue: 0, leave: 0, at: 0, next_move: 0, osr, shift: 0, marks: [],
+        frame_bytes: 0, epilogue: 0, leave: 0, at: 0, next_move: 0, osr, shift: 0, marks: [], known: [], known_at: [],
     }
     let addresses = helper_addresses()
     for x in addresses { c.helpers.push(x) }
@@ -197,8 +201,51 @@ fn Gen.convert_receiver_of_frame(mut c: Gen, global_proxy: u64) {
     c.a.jmp(back)
     c.a.switch_section()
 }
+/// The words of frames that are there whichever way led to a block
+fn Gen.known_from_predecessors(mut c: Gen, g: Graph, b: u32) {
+    c.known.clear()
+    let preds = g.blocks[b.to_u64()].preds
+    if preds.len() == 0 { return }
+    for p in preds { if p >= b { return } }
+    for k in c.known_at[preds[0].to_u64()] {
+        let everywhere = true
+        for i in 1..preds.len() { everywhere = everywhere && has_pair(c.known_at[preds[i].to_u64()], k) }
+        if everywhere { c.known.push(k) }
+    }
+}
+fn has_pair(l: [(i32, u64)], k: (i32, u64)) -> bool {
+    for x in l { if x.0 == k.0 && x.1 == k.1 { return true } }
+    false
+}
+/// Whether the word at fp + `at` is `what` already. If not, the caller writes it. `what`: the bits of a constant, NODE_WORD and a node, or FRAME_WORD
+/// and the distance of a frame from fp.
+fn Gen.has_word(mut c: Gen, at: i32, what: u64) -> bool {
+    // Slow paths come and go: what they write is not there on the other way.
+    let slow = c.a.in_slow_section()
+    for i in 0..c.known.len() {
+        if c.known[i].0 != at { continue }
+        if c.known[i].1 == what { return !slow }
+        if slow { c.known.retain(|k| k.0 != at) } else { c.known[i] = (at, what) }
+        return false
+    }
+    if !slow { c.known.push((at, what)) }
+    false
+}
+/// Whether the word at fp + `at` is a Smi, whose low half is 0
+fn Gen.has_smi(c: Gen, at: i32) -> bool {
+    for k in c.known { if k.0 == at { return k.1 >> 62 == 0 && k.1 & 0xffff_ffff == 0 } }
+    false
+}
+/// What is further than `end` from fp belongs to whoever is called now.
+fn Gen.forget_words(mut c: Gen, end: u64) {
+    let limit = 0 - end.to_i32()
+    c.known.retain(|k| k.0 >= limit)
+}
+const NODE_WORD: u64 = 0x8000_0000_0000_0000
+const FRAME_WORD: u64 = 0x4000_0000_0000_0000
 /// ISO_FRAME, the top of the register stack and the function's own context, for a C function that neither throws nor runs scripts.
 fn Gen.set_frame(mut c: Gen) {
+    c.forget_words(c.low)
     c.a.store(iso_slot(ISO_FRAME), RBX)
     c.a.lea(R10, mem(RBX, 0 - c.low.to_i32()))
     c.a.store(iso_slot(ISO_REGISTERS_TOP), R10)
@@ -413,7 +460,11 @@ fn Gen.find_empty_blocks(mut c: Gen, g: Graph) {
     }
 }
 fn Gen.block(mut c: Gen, g: Graph, b: u32) needs { Rt } {
-    if c.empty[b.to_u64()] { return }
+    c.known_from_predecessors(g, b)
+    if !c.empty[b.to_u64()] { c.block_nodes(g, b) }
+    c.known_at.push(c.known.clone())
+}
+fn Gen.block_nodes(mut c: Gen, g: Graph, b: u32) needs { Rt } {
     c.a.start_block(g.blocks[b.to_u64()].cold)
     c.a.bind(c.blocks[b.to_u64()])
     c.at = c.l.block_from[b.to_u64()] / 2
@@ -623,6 +674,7 @@ fn Gen.publish(mut c: Gen, g: Graph, fs: u32) -> u64 needs { Rt } {
         return c.low
     }
     let (at, end) = c.write_frames(g, fs)
+    c.forget_words(end)
     if at == 0 { c.a.store(iso_slot(ISO_FRAME), RBX) } else {
         c.a.lea(R10, mem(RBX, 0 - at.to_i32()))
         c.a.store(iso_slot(ISO_FRAME), R10)
@@ -640,7 +692,7 @@ fn Gen.publish(mut c: Gen, g: Graph, fs: u32) -> u64 needs { Rt } {
 fn Gen.write_frames(mut c: Gen, g: Graph, fs: u32) -> (u64, u64) needs { Rt } {
     let state = g.states[fs.to_u64()]
     if state.parent == NO_NODE {
-        c.a.store32_imm(mem(RBX, 4 - FRAME_BYTECODE_OFFSET.to_i32()), state.offset)
+        if !c.has_word(0 - FRAME_BYTECODE_OFFSET.to_i32(), state.offset.to_u64() << 32) { c.a.store32_imm(mem(RBX, 4 - FRAME_BYTECODE_OFFSET.to_i32()), state.offset) }
         return (0, c.low)
     }
     let (outer, end) = c.write_frames(g, state.parent)
@@ -650,27 +702,40 @@ fn Gen.write_frames(mut c: Gen, g: Graph, fs: u32) -> (u64, u64) needs { Rt } {
     let base = 0 - fp.to_i32()
     for i in 0..slots {
         let v = if i < u.parameters.to_u64() && (i == 0 || u.sloppy) { g.lists[state.list.to_u64() + i] } else if i >= u.parameters.to_u64() && i - u.parameters.to_u64() < u.extra_count.to_u64() { g.lists[u.extra.to_u64() + i - u.parameters.to_u64()] } else { NO_NODE }
+        let at = base + (FRAME_ARGUMENTS + i * 8).to_i32()
+        if c.has_word(at, if v == NO_NODE { c.iso.undefined().bits } else { NODE_WORD | v.to_u64() }) { continue }
         let r = if v == NO_NODE {
             c.a.load(R10, root_slot(R_UNDEFINED_VALUE))
             R10
         } else { c.tagged_value(g, v) }
-        c.a.store(mem(RBX, base + (FRAME_ARGUMENTS + i * 8).to_i32()), r)
+        c.a.store(mem(RBX, at), r)
     }
-    c.a.mov_imm(R10, u.flags << 32)
-    c.a.store(mem(RBX, base + FRAME_RETURN.to_i32()), R10)
-    c.a.lea(R10, mem(RBX, 0 - outer.to_i32()))
-    c.a.store(mem(RBX, base), R10)
-    let context = c.gp(g, g.lists[(state.list + u.parameters).to_u64()], R10)
-    c.a.store(mem(RBX, base - FRAME_CONTEXT.to_i32()), context)
-    let f = c.gp(g, if u.closure != NO_NODE { u.closure } else { state.closure }, R10)
-    c.a.store(mem(RBX, base - FRAME_FUNCTION.to_i32()), f)
-    c.a.mov_imm(R10, u.argc.to_u64() << 32)
-    c.a.store(mem(RBX, base - FRAME_ARGC.to_i32()), R10)
-    c.load_object(R10, u.bytecode)
-    c.a.store(mem(RBX, base - FRAME_BYTECODE_ARRAY.to_i32()), R10)
-    c.a.mov_imm(R10, state.offset.to_u64() << 32)
-    c.a.store(mem(RBX, base - FRAME_BYTECODE_OFFSET.to_i32()), R10)
+    c.smi_word(base + FRAME_RETURN.to_i32(), u.flags.to_u32())
+    if !c.has_word(base, FRAME_WORD | outer) {
+        c.a.lea(R10, mem(RBX, 0 - outer.to_i32()))
+        c.a.store(mem(RBX, base), R10)
+    }
+    c.node_word(g, base - FRAME_CONTEXT.to_i32(), g.lists[(state.list + u.parameters).to_u64()])
+    c.node_word(g, base - FRAME_FUNCTION.to_i32(), if u.closure != NO_NODE { u.closure } else { state.closure })
+    c.smi_word(base - FRAME_ARGC.to_i32(), u.argc)
+    if !c.has_word(base - FRAME_BYTECODE_ARRAY.to_i32(), u.bytecode) {
+        c.load_object(R10, u.bytecode)
+        c.a.store(mem(RBX, base - FRAME_BYTECODE_ARRAY.to_i32()), R10)
+    }
+    c.smi_word(base - FRAME_BYTECODE_OFFSET.to_i32(), state.offset)
     (fp, fp + FRAME_BYTECODE_OFFSET)
+}
+fn Gen.node_word(mut c: Gen, g: Graph, at: i32, v: u32) {
+    if c.has_word(at, NODE_WORD | v.to_u64()) { return }
+    let r = c.gp(g, v, R10)
+    c.a.store(mem(RBX, at), r)
+}
+fn Gen.smi_word(mut c: Gen, at: i32, n: u32) {
+    let half = c.has_smi(at) && !c.a.in_slow_section()
+    if c.has_word(at, n.to_u64() << 32) { return }
+    if half { return c.a.store32_imm(mem(RBX, at + 4), n) }
+    c.a.mov_imm(R10, n.to_u64() << 32)
+    c.a.store(mem(RBX, at), R10)
 }
 /// A value of a frame state as a tagged one, without an allocation: only the receiver of an inlined function comes here. RAX or R10 or its own register
 fn Gen.tagged_value(mut c: Gen, g: Graph, v: u32) -> u8 {
