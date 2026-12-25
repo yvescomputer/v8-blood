@@ -66,6 +66,8 @@ fn Builder.depend_on_chain(mut b: Builder, m: Val) needs { Rt } {
     let cell = get_or_create_validity_cell(b.iso, m)
     if cell != NO_VALIDITY_CELL { b.depend(cell, 0, 0) }
 }
+/// Names like "Infinity" and "-1" are elements of typed arrays, if not of others.
+fn may_be_number(name: Val) -> bool needs { std.Unsafe } { is_string(name) && str_len(name) != 0 && (char_at(name, 0) < 0x61 || char_at(name, 0) > 0x7a) }
 /// ComputePropertyAccessInfo for loads. `known`: the receiver, if it is a constant
 fn Builder.find_load(mut b: Builder, m: Val, name: Val, known: Val) -> Access needs { Rt } {
     let iso = b.iso
@@ -85,8 +87,7 @@ fn Builder.find_load(mut b: Builder, m: Val, name: Val, known: Val) -> Access ne
     }
     while true {
         if is_special_receiver_type(map_type(x)) || map_is_dictionary(x) || map_bits1(x, MAP_IS_ACCESS_CHECK_NEEDED) || !is_js_object_type(map_type(x)) { return NO_ACCESS }
-        // Names like "Infinity" are elements of typed arrays.
-        if is_typed_array_or_rab_gsab_kind(map_elements_kind(x)) && is_string(name) && str_len(name) != 0 && (char_at(name, 0) < 0x61 || char_at(name, 0) > 0x7a) { return NO_ACCESS }
+        if is_typed_array_or_rab_gsab_kind(map_elements_kind(x)) && may_be_number(name) { return NO_ACCESS }
         let i = map_find_descriptor(iso, x, name)
         if i != NOT_FOUND {
             let d = da_details(map_descriptors(x), i)
@@ -115,6 +116,8 @@ fn Builder.find_load(mut b: Builder, m: Val, name: Val, known: Val) -> Access ne
             b.depend_on_field(a)
             return a
         }
+        // Private symbols are not looked for in prototypes.
+        if is_any_private(name) { return NO_ACCESS }
         let next = map_prototype(x)
         if next == iso.null() {
             b.depend_on_chain(m)
@@ -300,12 +303,13 @@ fn Builder.find_store(mut b: Builder, m: Val, name: Val, own: bool) -> Access ne
         b.depend_on_field(a)
         return a
     }
+    if is_any_private(name) { return NO_ACCESS }
     if !own {
         // A setter or a property that is read-only, further up
         let p = map_prototype(m)
         while p != iso.null() {
             let x = p.map()
-            if is_special_receiver_type(map_type(x)) || map_is_dictionary(x) || !is_js_object_type(map_type(x)) { return NO_ACCESS }
+            if is_special_receiver_type(map_type(x)) || map_is_dictionary(x) || !is_js_object_type(map_type(x)) || is_typed_array_or_rab_gsab_kind(map_elements_kind(x)) && may_be_number(name) { return NO_ACCESS }
             let k = map_find_descriptor(iso, x, name)
             if k != NOT_FOUND {
                 let d = da_details(map_descriptors(x), k)
@@ -442,7 +446,7 @@ fn Builder.hole_is_undefined(mut b: Builder, maps: Vec<Val>) -> bool needs { std
 fn Builder.elements_of(mut b: Builder, o: u32) -> u32 { b.emit(Nd { op: J_LOAD, rep: JR_TAG, ty: TY_OTHER, a: o, x: (JS_OBJECT_ELEMENTS - 1).to_i32(), reads: FX_ELEMENTS_POINTER }) }
 /// The number of elements that `o` can have. An array's is its length, that of others the size of their elements.
 fn Builder.elements_length(mut b: Builder, o: u32, elements: u32, arrays: bool) -> u32 {
-    if arrays { b.array_length(o) } else { b.emit(Nd { op: J_LOAD_I32, rep: JR_I32, ty: TY_SMI, a: elements, x: (FIXED_ARRAY_BASE_LENGTH + 3).to_i32() }) }
+    if arrays { b.array_length(o) } else { b.emit(Nd { op: J_LOAD_I32, rep: JR_I32, ty: TY_SMI, a: elements, x: (FIXED_ARRAY_BASE_LENGTH - 1).to_i32() }) }
 }
 fn Builder.check_bounds(mut b: Builder, i: u32, n: u32) {
     let fs = b.state()
@@ -601,7 +605,9 @@ fn Builder.try_store_element(mut b: Builder, o: u32, key: u32, v: u32, slot: u64
         let (p, n) = b.typed_array_parts(o)
         let x = if kind == MEM_F32 || kind == MEM_F64 { b.float64(v) } else if kind == MEM_U8_CLAMPED { b.clamped(v) } else { b.truncated(v, false) }
         b.check_bounds(i, n)
-        let _ = b.emit(Nd { op: J_STORE_ELEMENT, a: p, b: i, c: x, imm: if kind == MEM_U8_CLAMPED { MEM_U8 } else { kind }, writes: FX_RAW_ELEMENTS })
+        let fs = b.state()
+        let _ = b.emit(Nd { op: J_CHECK_MUTABLE, a: o, fs, reads: FX_TYPED_ARRAY })
+        let _ = b.emit(Nd { op: J_STORE_ELEMENT, a: p, b: i, c: x, imm: if kind == MEM_U8_CLAMPED { MEM_U8 } else if kind == MEM_F64 { MEM_F64 | MEM_ANY_NAN } else { kind }, writes: FX_RAW_ELEMENTS })
         return true
     }
     let smis = false
@@ -641,7 +647,7 @@ fn Builder.try_store_element(mut b: Builder, o: u32, key: u32, v: u32, slot: u64
     let end = b.emit(Nd { op: J_CMP_I32, rep: JR_BOOL, ty: TY_BOOLEAN, a: i, b: n, x: CC_E.to_i32() })
     let (append, elsewhere) = b.branch(end)
     b.block = append
-    let room = b.emit(Nd { op: J_LOAD_I32, rep: JR_I32, ty: TY_SMI, a: elements, x: (FIXED_ARRAY_BASE_LENGTH + 3).to_i32() })
+    let room = b.emit(Nd { op: J_LOAD_I32, rep: JR_I32, ty: TY_SMI, a: elements, x: (FIXED_ARRAY_BASE_LENGTH - 1).to_i32() })
     let fits = b.emit(Nd { op: J_CMP_U32, rep: JR_BOOL, ty: TY_BOOLEAN, a: i, b: room, x: CC_B.to_i32() })
     let (inside, full) = b.branch(fits)
     b.block = inside
