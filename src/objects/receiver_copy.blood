@@ -8,6 +8,7 @@ namespace v8
 pub fn copy_data_properties(iso: Iso, target: Val, source: Val, excluded: [Val], use_set: bool) needs { Rt } fails { JsThrow } {
     if source.is_smi() || (!is_js_receiver(source) && !(is_string(source) && str_len(source) > 0)) { return }
     let from = to_object(iso, source, NO_VAL)?
+    if copy_fields(iso, target, from, excluded, use_set)? { return }
     // The order of the fast path is the order of the keys here: indices, strings, then symbols.
     let keys = collect_keys(iso, from, true, ALL_PROPERTIES, false, false, false)?
     if !has_type(from, JS_PROXY_TYPE) && !has_fast_properties(from) && !has_type(target, JS_PROXY_TYPE) && has_fast_properties(target) && map_is_extensible(target.map()) && !is_js_global_proxy(target) {
@@ -18,15 +19,64 @@ pub fn copy_data_properties(iso: Iso, target: Val, source: Val, excluded: [Val],
     for i in 0..fa_len(keys) {
         let name = fa_get(keys, i)
         if is_excluded(iso, excluded, name) { continue }
-        let k = key_of_value(iso, name)
-        let d = own_property_descriptor(iso, from, k)?
-        if d is .Some(x) {
-            if !x.enumerable() { continue }
-            let v = get_property(iso, from, k)?
-            if use_set { let _ = set_property(iso, target, k, v, .Throw)? } else { let _ = create_data_property(iso, target, k, v, .Throw)? }
-        }
+        copy_one_property(iso, target, from, key_of_value(iso, name), use_set)?
     }
     keep_alive(keys)
+}
+fn copy_one_property(iso: Iso, target: Val, from: Val, k: Key, use_set: bool) needs { Rt } fails { JsThrow } {
+    if own_property_descriptor(iso, from, k)? is .Some(x) {
+        if !x.enumerable() { return }
+        let v = get_property(iso, from, k)?
+        if use_set { let _ = set_property(iso, target, k, v, .Throw)? } else { let _ = create_data_property(iso, target, k, v, .Throw)? }
+    }
+}
+/// FastAssign: goes through the descriptors of an object that has nothing but named properties. False if the objects are not that simple.
+fn copy_fields(iso: Iso, target: Val, from: Val, excluded: [Val], use_set: bool) -> bool needs { Rt } fails { JsThrow } {
+    let m = from.map()
+    if !is_js_object(from) || !only_simple_properties(m) || map_is_deprecated(m) || !is_fast_kind(map_elements_kind(m)) || fa_len(js_elements(from)) != 0 { return false }
+    if from == target || !is_js_object(target) || is_special_receiver_type(map_type(target.map())) { return false }
+    let d = map_descriptors(m)
+    let n = map_own_descriptors(m)
+    // A setter or getter can change the object.
+    let same = true
+    let symbols = false
+    for round in 0..2u32 {
+        if round == 1 && !symbols { break }
+        for i in 0..n {
+            let name = da_key(d, i)
+            let x = da_details(d, i)
+            if is_symbol(name) != (round == 1) {
+                symbols = symbols || round == 0
+                continue
+            }
+            if round == 1 && symbol_private_kind(name) != 0 || excluded.len() != 0 && is_excluded(iso, excluded, name) { continue }
+            if same && !x.is_accessor() {
+                if x.is_dont_enum() { continue }
+                let v = if x.location() == LOCATION_FIELD { field_value(iso, from, x) } else { da_strong_value(d, i) }
+                if store_known_field(iso, target, name, v, use_set) { continue }
+            }
+            copy_one_property(iso, target, from, Key { name, index: NO_INDEX }, use_set)?
+            if from.map() != m { same = false }
+        }
+    }
+    keep_alive(m)
+    keep_alive(d)
+    true
+}
+/// Writes to a field that is there, or that a transition adds of which is known that no prototype has a say in it.
+fn store_known_field(iso: Iso, o: Val, name: Val, v: Val, use_set: bool) -> bool needs { Rt } {
+    let m = o.map()
+    if map_is_dictionary(m) || map_is_prototype(m) || map_is_deprecated(m) || !map_is_extensible(m) { return false }
+    let d = map_descriptors(m)
+    let i = da_search(iso, d, name, map_own_descriptors(m))
+    if i == NOT_FOUND {
+        let t = search_transition(iso, m, name, KIND_DATA, NONE)
+        return t != NO_MAP && !map_is_dictionary(t) && store_transition_case(iso, o, t, v, use_set)
+    }
+    let x = da_details(d, i)
+    if x.is_accessor() || x.location() != LOCATION_FIELD || x.constness() == CONST || x.attributes() != NONE || !field_can_hold(d, i, x, v) { return false }
+    write_to_field(iso, o, x, v)
+    true
 }
 /// HasExcludedProperty
 fn is_excluded(iso: Iso, excluded: [Val], name: Val) -> bool needs { Rt } {
