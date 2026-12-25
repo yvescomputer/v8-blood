@@ -1,0 +1,157 @@
+/// Generators and async functions: how they go on where they stopped, and stop.
+/// Port of the visitors of SwitchOnGeneratorState, ResumeGenerator and SuspendGenerator in V8 src/maglev/maglev-graph-builder.cc
+///
+/// V8 lets a resumed function jump into the middle of a loop, whose header then has values for everything. Here the first round of such a
+/// loop is a copy, as for a loop that is peeled, and only the copy is entered in the middle. The loop itself keeps one way in.
+namespace v8
+
+/// The offsets of the ResumeGenerator bytecodes that a SwitchOnGeneratorState goes to
+pub fn generator_targets(ba: Val, i: Insn) -> Vec<u32> needs { std.Unsafe } {
+    let r: Vec<u32> = []
+    let base = i.offset + (if i.scale == 0 { 0 } else { 1 })
+    for k in 0..i.c.to_u64() { r.push(base + constant(ba.bits, i.b.to_u64() + k).usmi().to_u32()) }
+    r
+}
+fn Builder.load_generator_field(mut b: Builder, g: u32, offset: u64, ty: u16) -> u32 {
+    b.emit(Nd { op: J_LOAD, rep: JR_TAG, ty, a: g, x: (offset - 1).to_i32(), reads: FX_ANY })
+}
+fn Builder.store_generator_field(mut b: Builder, g: u32, offset: u64, v: u32) {
+    let _ = b.emit(Nd { op: J_STORE, a: g, b: v, x: (offset - 1).to_i32(), imm: if b.g.is_constant(v) || b.type_of_node(v) & TY_ANY == TY_SMI { 0 } else { 1 }, writes: FX_PROPERTIES })
+}
+/// VisitSwitchOnGeneratorState
+fn Builder.switch_on_generator_state(mut b: Builder, x: Insn) needs { Rt } {
+    let c = b.cur
+    let targets = generator_targets(b.units[c].bytecode, x)
+    if targets.len() == 0 { return }
+    let g0 = b.reg(x.a)
+    let g = b.tagged(g0)
+    let fresh = b.is_word(g, b.iso.undefined().bits)
+    let (start, resume) = b.branch(fresh)
+    b.block = resume
+    let env = b.units[c].env.clone()
+    let state = b.load_generator_field(g, JS_GENERATOR_OBJECT_CONTINUATION, TY_SMI)
+    let i = b.int32(state)
+    let running = b.const_tagged(smi(GENERATOR_EXECUTING))
+    b.store_generator_field(g, JS_GENERATOR_OBJECT_CONTINUATION, running)
+    b.units[c].env.context = b.load_generator_field(g, JS_GENERATOR_OBJECT_CONTEXT, TY_OTHER)
+    b.learn_type(g, TY_RECEIVER)
+    let from = b.block
+    if targets.len() > 1 {
+        let _ = b.emit(Nd { op: J_SWITCH, a: i, imm: 0 })
+        for t in targets {
+            let k = b.g.new_block()
+            b.link(from, k)
+            b.block = k
+            b.go_to(b.units[c].a.at[t.to_u64()])
+        }
+    } else { b.go_to(b.units[c].a.at[targets[0].to_u64()]) }
+    b.units[c].env = env
+    b.block = start
+}
+/// Whether any bytecode writes to the parameter in this slot
+fn Builder.is_assigned(b: Builder, slot: u64) -> bool {
+    let c = b.cur
+    for i in b.units[c].a.code { if i.op != BC_RESUME_GENERATOR && written_slots(b.units[c].a, i).contains(slot) { return true } }
+    false
+}
+fn generator_file_offset(i: u64) -> i32 { (FIXED_ARRAY_BASE_SIZE + i * 8 - 1).to_i32() }
+/// VisitSuspendGenerator: parameters and registers go in the generator object, as far as somebody reads them later.
+fn Builder.suspend_generator(mut b: Builder, x: Insn) needs { Rt } {
+    // The interpreter does what ends its own call.
+    if b.osr { return b.deopt(EXIT_LOOP.to_i32()) }
+    let c = b.cur
+    let g0 = b.reg(x.a)
+    let g = b.tagged(g0)
+    let file = b.load_generator_field(g, JS_GENERATOR_OBJECT_PARAMETERS_AND_REGISTERS, TY_OTHER)
+    let parameters = b.units[c].a.parameters - 1
+    // The first suspension of a generator stores all parameters. An async function can start with any.
+    let stored = is_generator_function(sfi_kind(b.units[c].shared)) && x.d != 0
+    let behind = b.units[c].insn + 2
+    for i in 0..parameters + x.c.to_u64() {
+        let s = 2 + i
+        if i < parameters { if stored && !b.is_assigned(s) { continue } } else {
+            s = b.units[c].a.slot_of(x.b + (i - parameters).to_i32())
+            if !b.units[c].a.is_live(behind, s) { continue }
+        }
+        let v0 = b.get(s)
+        if v0 == NO_NODE { continue }
+        let v = b.tagged(v0)
+        let _ = b.emit(Nd { op: J_STORE, a: file, b: v, x: generator_file_offset(i), imm: if b.type_of_node(v) & TY_ANY == TY_SMI { 0 } else { 1 }, writes: FX_TAGGED_ELEMENTS })
+    }
+    let context = b.units[c].env.context
+    b.store_generator_field(g, JS_GENERATOR_OBJECT_CONTEXT, context)
+    let state = b.const_tagged(smi(x.d))
+    b.store_generator_field(g, JS_GENERATOR_OBJECT_CONTINUATION, state)
+    let v = b.acc()
+    let t = b.tagged(v)
+    let _ = b.emit(Nd { op: J_RETURN, a: t, x: x.offset.to_i32() })
+    b.block = NO_NODE
+}
+/// VisitResumeGenerator
+fn Builder.resume_generator_here(mut b: Builder, x: Insn) needs { Rt } {
+    let c = b.cur
+    let g0 = b.reg(x.a)
+    let g = b.tagged(g0)
+    let file = b.load_generator_field(g, JS_GENERATOR_OBJECT_PARAMETERS_AND_REGISTERS, TY_OTHER)
+    let parameters = b.units[c].a.parameters - 1
+    let stale = b.const_tagged(b.iso.root(R_STALE_REGISTER))
+    let behind = b.units[c].insn + 1
+    for i in 0..x.c.to_u64() {
+        let r = x.b + i.to_i32()
+        let s = b.units[c].a.slot_of(r)
+        // It has the generator already.
+        if r == x.a || !b.units[c].a.is_live(behind, s) { continue }
+        let at = generator_file_offset(parameters + i)
+        let v = b.emit(Nd { op: J_LOAD, rep: JR_TAG, ty: TY_ANY, a: file, x: at, reads: FX_ANY })
+        // Nothing stays alive because it was in a register once.
+        let _ = b.emit(Nd { op: J_STORE, a: file, b: stale, x: at, imm: 0, writes: FX_TAGGED_ELEMENTS })
+        b.set(s, v)
+    }
+    let input = b.load_generator_field(g, JS_GENERATOR_OBJECT_INPUT_OR_DEBUG_POS, TY_ANY)
+    let undefined = b.undefined()
+    b.store_generator_field(g, JS_GENERATOR_OBJECT_INPUT_OR_DEBUG_POS, undefined)
+    b.set_acc(input)
+}
+/// The intrinsics of generators. False if the runtime has to do it.
+fn Builder.invoke_intrinsic(mut b: Builder, x: Insn) -> bool needs { Rt } {
+    match x.a.to_u32().to_u8() {
+        INTRINSIC_GENERATOR_GET_RESUME_MODE => {
+            let g0 = b.reg(x.b)
+            let g = b.tagged(g0)
+            let m = b.load_generator_field(g, JS_GENERATOR_OBJECT_RESUME_MODE, TY_SMI)
+            b.set_acc(m)
+        }
+        INTRINSIC_GENERATOR_CLOSE => {
+            let g0 = b.reg(x.b)
+            let g = b.tagged(g0)
+            let closed = b.const_tagged(smi(GENERATOR_CLOSED))
+            b.store_generator_field(g, JS_GENERATOR_OBJECT_CONTINUATION, closed)
+            let u = b.undefined()
+            b.set_acc(u)
+        }
+        INTRINSIC_GENERATOR_YIELD_RESULT => {
+            let v = b.reg(x.b)
+            let g0 = b.reg(x.b + 1)
+            let g = b.tagged(g0)
+            // Whoever asked for the bare value learns that it is one.
+            let m = b.load_generator_field(g, JS_GENERATOR_OBJECT_RESUME_MODE, TY_SMI)
+            let i = b.int32(m)
+            let skip = b.compare_words(J_CMP_I32, CC_E, i, b.g.const_i32(RESUME_NEXT_TRY_SKIP_ALLOC))
+            let w = b.begin_ways()
+            let (yes, no) = b.branch(skip)
+            b.block = yes
+            let skipped = b.const_tagged(smi(RESUME_NEXT_ALLOC_SKIPPED))
+            b.store_generator_field(g, JS_GENERATOR_OBJECT_RESUME_MODE, skipped)
+            let t = b.tagged(v)
+            b.set_acc(t)
+            b.end_way(mut w)
+            b.next_way(w, no)
+            let r = b.iterator_result(v, false)
+            b.set_acc(r)
+            b.end_way(mut w)
+            b.join_ways(w)
+        }
+        _ => return false
+    }
+    true
+}

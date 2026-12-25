@@ -90,6 +90,8 @@ pub struct Builder {
     pub loop_phis: Vec<u32>
     /// Whether a frame of the interpreter has to exist for bytecodes that run there
     pub needs_registers: bool
+    /// Whether the code starts in a loop, with the frame of the interpreter, which goes on after it
+    osr: bool
     pub specialized: bool
     /// The call whose state behind it is not made yet
     pending: u32
@@ -119,7 +121,7 @@ const MAX_FACTS: u64 = 400
 fn new_env(slots: u64) -> Env { Env { slots: Vec.filled<u32>(slots, NO_NODE), context: NO_NODE, facts: [] } }
 
 pub fn Builder.new(iso: Iso) -> Builder {
-    Builder { bounds: [], captive: [], receiver_of_super: NO_NODE, body: no_array_body(), iso, g: Graph.new(), units: [], cur: 0, block: NO_NODE, before: NO_NODE, failed: false, reason: "", inlined: 0, inlined_in_all: 0, loop_phis: [], needs_registers: false, specialized: false, pending: NO_NODE, fresh: [], iterations: [], avoid: 0 }
+    Builder { bounds: [], captive: [], receiver_of_super: NO_NODE, body: no_array_body(), iso, g: Graph.new(), units: [], cur: 0, block: NO_NODE, before: NO_NODE, failed: false, reason: "", inlined: 0, inlined_in_all: 0, loop_phis: [], needs_registers: false, osr: false, specialized: false, pending: NO_NODE, fresh: [], iterations: [], avoid: 0 }
 }
 fn Builder.fail_with(mut b: Builder, reason: str) {
     if !b.failed { b.reason = reason.clone() }
@@ -670,18 +672,20 @@ fn Builder.build_body(mut b: Builder, start: u64) needs { Rt } {
         if l != NO_NODE {
             let info = b.units[c].a.loops[l.to_u64()]
             let bytes = b.units[c].a.code[info.end.to_u64()].next - b.units[c].a.code[i].offset
-            if b.units[c].peeled[l.to_u64()] == 0 && info.innermost && bytes <= MAX_PEELED_BYTES { b.units[c].peeled[l.to_u64()] = 1 } else { b.open_loop(l.to_u64(), i) }
+            if b.units[c].peeled[l.to_u64()] == 0 && (info.innermost && bytes <= MAX_PEELED_BYTES || info.resumes) { b.units[c].peeled[l.to_u64()] = 1 } else { b.open_loop(l.to_u64(), i) }
         }
         let x = b.units[c].a.code[i]
         if x.op == BC_JUMP_LOOP {
             let h = b.units[c].a.at[x.target.to_u64()].to_u64()
             let k = b.units[c].a.loop_at[h].to_u64()
-            if b.units[c].peeled[k] == 1 {
+            let open = b.units[c].open.len()
+            // A function that went on in the middle of the loop starts its next round.
+            let entered = b.units[c].peeled[k] == 0 && b.units[c].a.loops[k].resumes && (open == 0 || b.units[c].open[open - 1].index != k)
+            if b.units[c].peeled[k] == 1 || entered {
                 b.units[c].peeled[k] = 2
                 i = h
                 continue
             }
-            let open = b.units[c].open.len()
             // Code that started in an inner loop does not know this one: the interpreter goes on.
             if open == 0 || b.units[c].open[open - 1].index != k { b.deopt(EXIT_LOOP.to_i32()) } else { b.close_loop(h) }
         } else {
@@ -717,6 +721,7 @@ fn Builder.mark_loops(mut b: Builder) {
 pub fn build_graph(iso: Iso, f: Val, osr: u32, avoid: u32) -> Result<Builder, str> needs { Rt } {
     let b = Builder.new(iso)
     b.avoid = avoid
+    b.osr = osr != NO_NODE
     let shared = function_shared(f)
     let bytecode = sfi_data(shared)
     let vector = function_feedback_vector(f)

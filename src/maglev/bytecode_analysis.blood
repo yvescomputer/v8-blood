@@ -18,9 +18,9 @@ pub struct Insn {
     /// Where it jumps to, or NO_NODE
     pub target: u32
 }
-/// One bytecode loop: the header's instruction and that of its JumpLoop
+/// One bytecode loop: the header's instruction and that of its JumpLoop, and whether a generator can go on in it
 @derive(Copy)
-pub struct LoopInfo { pub header: u32, pub end: u32, pub parent: u32, pub innermost: bool }
+pub struct LoopInfo { pub header: u32, pub end: u32, pub parent: u32, pub innermost: bool, pub resumes: bool }
 
 pub struct Analysis {
     pub code: Vec<Insn>
@@ -94,6 +94,7 @@ fn Analysis.decode(mut a: Analysis, ba: Val) needs { Rt } {
     a.is_target = Vec.filled<bool>(a.code.len(), false)
     for i in a.code {
         if i.target != NO_NODE && i.op != BC_JUMP_LOOP { a.is_target[a.at[i.target.to_u64()].to_u64()] = true }
+        if i.op == BC_SWITCH_ON_GENERATOR_STATE { for t in generator_targets(ba, i) { a.is_target[a.at[t.to_u64()].to_u64()] = true } }
         if i.op == BC_SWITCH_ON_SMI_NO_FEEDBACK { for t in switch_targets(ba, i) { a.is_target[a.at[t.to_u64()].to_u64()] = true } }
     }
 }
@@ -110,7 +111,8 @@ fn Analysis.find_loops(mut a: Analysis) {
     for i in 0..a.code.len() {
         if a.code[i].op != BC_JUMP_LOOP { continue }
         let h = a.at[a.code[i].target.to_u64()]
-        a.loops.push(LoopInfo { header: h, end: i.to_u32(), parent: NO_NODE, innermost: true })
+        a.loops.push(LoopInfo { header: h, end: i.to_u32(), parent: NO_NODE, innermost: true, resumes: false })
+        for k in h.to_u64()..i { if a.code[k].op == BC_RESUME_GENERATOR { a.loops[a.loops.len() - 1].resumes = true } }
     }
     a.loops.sort_by(|x, y| if x.header == y.header { y.end.cmp(x.end) } else { x.header.cmp(y.header) })
     for i in 0..a.loops.len() {
@@ -209,10 +211,16 @@ fn Analysis.find_liveness(mut a: Analysis, ba: Val) needs { Rt } {
                 for w in 0..words { set[w] |= a.live[t * words + w] }
             }
             if i.op == BC_SWITCH_ON_SMI_NO_FEEDBACK { for t0 in switch_targets(ba, i) { for w in 0..words { set[w] |= a.live[a.at[t0.to_u64()].to_u64() * words + w] } } }
+            if i.op == BC_SWITCH_ON_GENERATOR_STATE { for t0 in generator_targets(ba, i) { for w in 0..words { set[w] |= a.live[a.at[t0.to_u64()].to_u64() * words + w] } } }
+            // What the function reads after it goes on
+            if i.op == BC_SUSPEND_GENERATOR { for w in 0..words { set[w] = a.live[(k + 2) * words + w] } }
             if bc_writes_or_clobbers_accumulator(i.op) { set[0] = set[0] & ~1u64 }
             for s in writes[k] { set[s / 64] = set[s / 64] & ~(1u64 << (s & 63)) }
             if bc_reads_accumulator(i.op) { set[0] |= 1u64 }
-            for s in reads[k] { set[s / 64] |= 1u64 << (s & 63) }
+            if i.op != BC_SUSPEND_GENERATOR { for s in reads[k] { set[s / 64] |= 1u64 << (s & 63) } } else {
+                let s = a.slot_of(i.a)
+                set[s / 64] |= 1u64 << (s & 63)
+            }
             if handler[k] != NO_NODE {
                 // The handler finds the exception in the accumulator.
                 let t = handler[k].to_u64()
