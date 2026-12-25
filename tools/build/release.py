@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """Builds a fast program: release.py -o PROGRAM [ENTRY] [--symbols] [--work DIR] [--pgo | --plain]
 
-1. A copy of the sources gets marks. Blood 0.0.22 compiles functions in shards and copies only 40 unmarked small functions of other
-   shards into each one, the cheapest first, so without marks nearly every load from the JS heap is a call (6 times slower). Every
-   small function without a mark of its own gets one: @inline(always) if it is one line of up to 120 characters, @inline(never) up to
-   25 lines, and @cold for the functions that install builtins or are in files of COLD_FILES. The copy is in DIR (default:
-   PROGRAM.build), never in the repository. Other functions that take or pass closures stay as they are.
-2. native.py compiles the LLVM IR of that copy as one module, without the tests for null before raw loads and stores.
-3. With --pgo it builds with counters first, runs training/*.js, and compiles once more with what they counted.
---plain replaces 2 and 3 by `blood build --release`, which needs no clang; so does a machine without the LLVM tools.
+`blood build --emit ir` writes LLVM IR, which native.py compiles as one module, without the tests for null before raw loads and stores.
+With --pgo it builds with counters first, runs training/*.js, and compiles once more with what they counted.
+
+--plain uses `blood build --release` instead, which needs no clang; so does a machine without the LLVM tools. Blood 0.0.22 compiles
+functions in shards and copies only 40 unmarked small functions of other shards into each one, the cheapest first, so without marks
+nearly every load from the JS heap is a call (6 times slower). --plain therefore builds a copy of the sources in which every small
+function without a mark of its own has one: @inline(always) if it is one line of up to 120 characters, @inline(never) up to 25 lines,
+and @cold for the functions that install builtins or are in files of COLD_FILES. Other functions that take or pass closures stay as they are.
+
+What is made on the way is in DIR (default: PROGRAM.build), never in the repository.
 """
 import argparse, os, re, shutil, subprocess, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -59,19 +61,7 @@ def annotate(text, cold_file):
         out.append(line)
     return '\n'.join(out)
 
-def main():
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('entry', nargs='?')
-    p.add_argument('-o', '--output', required=True)
-    p.add_argument('--symbols', action='store_true')
-    p.add_argument('--work')
-    p.add_argument('--pgo', action='store_true')
-    p.add_argument('--plain', action='store_true')
-    a = p.parse_args()
-    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    output = os.path.abspath(a.output)
-    work = os.path.abspath(a.work or output + '.build')
-    os.makedirs(work, exist_ok=True)
+def copy_with_marks(root, work):
     shutil.copy(os.path.join(root, 'package.blood'), work)
     wanted = set()
     for folder, _, names in os.walk(os.path.join(root, 'src')):
@@ -88,12 +78,27 @@ def main():
     for folder, _, names in os.walk(os.path.join(work, 'src')):
         for name in names:
             if os.path.join(folder, name) not in wanted: os.remove(os.path.join(folder, name))
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('entry', nargs='?', default='v8.d8.main')
+    p.add_argument('-o', '--output', required=True)
+    p.add_argument('--symbols', action='store_true')
+    p.add_argument('--work')
+    p.add_argument('--pgo', action='store_true')
+    p.add_argument('--plain', action='store_true')
+    a = p.parse_args()
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    output = os.path.abspath(a.output)
+    work = os.path.abspath(a.work or output + '.build')
+    os.makedirs(work, exist_ok=True)
     plain = a.plain or not all(shutil.which(tool) for tool in native.TOOLS)
-    if plain and not a.plain: print('release.py: no LLVM tools; the program will be about a third slower', file=sys.stderr)
+    if plain:
+        if not a.plain: print('release.py: no LLVM tools, so this is a --plain build, which is much slower', file=sys.stderr)
+        copy_with_marks(root, work)
+        return subprocess.run(['blood', 'build', a.entry, '--release', '-o', output] + (['--symbols'] if a.symbols else []), cwd=work).returncode
     ir = os.path.join(work, 'ir')
-    command = ['blood', 'build'] + ([a.entry] if a.entry else []) + ['--release']
-    if plain: return subprocess.run(command + ['-o', output] + (['--symbols'] if a.symbols else []), cwd=work).returncode
-    code = subprocess.run(command + ['--emit', 'ir', '-o', ir], cwd=work).returncode
+    code = subprocess.run(['blood', '--db', os.path.join(work, 'db'), 'build', a.entry, '--release', '--emit', 'ir', '-o', ir], cwd=root).returncode
     return code or native.build(ir, output, work, a.pgo, a.symbols)
 
 if __name__ == '__main__': sys.exit(main())
