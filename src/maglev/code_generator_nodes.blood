@@ -115,6 +115,38 @@ fn Gen.divide(mut c: Gen, g: Graph, v: u32, n: Nd, remainder: bool) {
         c.a.switch_section()
         return c.done(g, v, RAX)
     }
+    if remainder && k > 2 {
+        // The quotient is the high part of the product with 2^(31 + s) / k, rounded up, where 2^s >= k: exact for a dividend below 2^31.
+        let s: u32 = 0
+        while 1u64 << s < k.to_u64() { s += 1 }
+        let negative = c.a.label()
+        let end = c.a.label()
+        c.a.movl(RAX, x)
+        c.a.test(0, RAX, RAX)
+        c.a.jcc(CC_S, negative)
+        c.a.mov_imm(R10, (1u64 << (31 + s)) / k.to_u64() + 1)
+        c.a.imul(1, R10, RAX)
+        c.a.shift_imm(1, SH_SHR, R10, (31 + s).to_u8())
+        c.a.imul_imm(0, R10, R10, k)
+        c.a.alu(0, ALU_SUB, RAX, R10)
+        c.a.bind(end)
+        c.a.switch_section()
+        c.a.bind(negative)
+        // -2^31 is one more than the rule is good for, but as an unsigned number it is still a dividend below 2^32.
+        c.a.neg(0, RAX)
+        c.a.mov(R11, RDX)
+        c.a.mov_imm(R10, k.to_u64())
+        c.a.alu(0, ALU_XOR, RDX, RDX)
+        c.a.div(0, R10)
+        c.a.movl(RAX, RDX)
+        c.a.mov(RDX, R11)
+        c.a.test(0, RAX, RAX)
+        c.a.jcc(CC_E, out)
+        c.a.neg(0, RAX)
+        c.a.jmp(end)
+        c.a.switch_section()
+        return c.done(g, v, RAX)
+    }
     let y = c.gp(g, n.b, R10)
     c.a.movl(R10, y)
     c.a.movl(RAX, x)
@@ -354,19 +386,39 @@ fn Gen.barrier(mut c: Gen, host: u8, may_be_smi: bool) {
     c.a.bind(end)
     c.a.switch_section()
     c.a.bind(slow)
+    // The object is old: nothing to do if the value is too, or if the object is in the remembered set. Both are numbers of bits now.
+    c.a.alu_mem(1, ALU_SUB, RAX, iso_slot(ISO_REGION))
+    c.a.shift_imm(1, SH_SHR, RAX, 3)
+    c.a.mov(R10, RAX)
+    c.a.shift_imm(1, SH_SHR, R10, 6)
+    c.a.shift_imm(1, SH_SHL, R10, 3)
+    c.a.alu_mem(1, ALU_ADD, R10, iso_slot(ISO_MARK_BITS))
+    c.a.load(R10, mem(R10, 0))
+    c.a.bt(R10, RAX)
+    c.a.jcc(CC_B, end)
+    c.a.mov(R10, R11)
+    c.a.shift_imm(1, SH_SHR, R10, 6)
+    c.a.shift_imm(1, SH_SHL, R10, 3)
+    c.a.alu_mem(1, ALU_ADD, R10, iso_slot(ISO_MARK_BITS))
+    c.a.load(R10, mem(R10, REMEMBERED_BITS.to_i32()))
+    c.a.bt(R10, R11)
+    c.a.jcc(CC_B, end)
     // Back from the number of the bit to the object
-    c.a.shift_imm(1, SH_SHL, R11, 3)
-    c.a.alu_mem(1, ALU_ADD, R11, iso_slot(ISO_REGION))
-    c.a.alu_imm(1, ALU_ADD, R11, 1)
     let bytes = c.save_live()
     c.a.mov(RSI, R11)
+    c.a.shift_imm(1, SH_SHL, RSI, 3)
+    c.a.alu_mem(1, ALU_ADD, RSI, iso_slot(ISO_REGION))
+    c.a.alu_imm(1, ALU_ADD, RSI, 1)
     c.a.mov(RDX, RAX)
+    c.a.shift_imm(1, SH_SHL, RDX, 3)
+    c.a.alu_mem(1, ALU_ADD, RDX, iso_slot(ISO_REGION))
+    c.a.alu_imm(1, ALU_ADD, RDX, 1)
     c.finish_slow_call(JH_RECORD_WRITE, bytes)
     c.a.jmp(end)
     c.a.switch_section()
 }
 /// Stores the tagged value `b` at `m`, which is in the object in register `host`.
-fn Gen.store_tagged(mut c: Gen, g: Graph, m: Mem, host: u8, b: u32, barrier: bool) {
+fn Gen.store_tagged(mut c: Gen, g: Graph, m: Mem, host: u8, b: u32, barrier: bool) needs { std.Unsafe } {
     let small = small_constant(g, b)
     if small is .Some(k) { return c.a.store_imm(m, k) }
     if !barrier {
@@ -374,6 +426,11 @@ fn Gen.store_tagged(mut c: Gen, g: Graph, m: Mem, host: u8, b: u32, barrier: boo
         return c.a.store(m, x)
     }
     let n = g.n(b)
+    if n.op == J_CONST && n.imm & 1 != 0 && is_marked(c.iso, Val { bits: n.imm }) {
+        // The code holds the object, so it stays old.
+        c.load_constant(RAX, n)
+        return c.a.store(m, RAX)
+    }
     if n.op == J_CONST { c.load_constant(RAX, n) } else {
         let x = c.gp(g, b, RAX)
         c.a.mov(RAX, x)
@@ -1069,7 +1126,7 @@ fn element_scale(kind: u64) -> u8 {
         _ => 0
     }
 }
-fn Gen.memory_node(mut c: Gen, g: Graph, v: u32, n: Nd) {
+fn Gen.memory_node(mut c: Gen, g: Graph, v: u32, n: Nd) needs { std.Unsafe } {
     match n.op {
         J_LOAD | J_LOAD_WORD | J_LOAD_FRAME => {
             let d = c.dst(g, v, RAX)
@@ -1236,13 +1293,25 @@ fn Gen.memory_node(mut c: Gen, g: Graph, v: u32, n: Nd) {
             c.a.mov(RAX, e)
             let slow = c.a.label()
             let end = c.a.label()
-            c.a.load(R10, root_slot(R_FIXED_ARRAY_MAP))
-            c.a.alu_to_mem(1, ALU_CMP, mem(RAX, -1), R10)
-            c.a.jcc(CC_NE, slow)
+            if n.imm != MEM_F64 || n.c == NO_NODE {
+                c.a.load(R10, root_slot(R_FIXED_ARRAY_MAP))
+                c.a.alu_to_mem(1, ALU_CMP, mem(RAX, -1), R10)
+                c.a.jcc(CC_NE, slow)
+            }
+            if n.c != NO_NODE {
+                // Room for one more behind the length `c`
+                let length = c.gp(g, n.c, R10)
+                c.a.alu_to_mem(0, ALU_CMP, mem(RAX, (FIXED_ARRAY_BASE_LENGTH - 1).to_i32()), length)
+                c.a.jcc(CC_BE, slow)
+            }
             c.a.bind(end)
             c.a.switch_section()
             c.a.bind(slow)
-            c.slow_call(g, JH_WRITABLE_ELEMENTS, [n.a])
+            c.slow_call(g, if n.c != NO_NODE { JH_ROOM_FOR_ONE } else { JH_WRITABLE_ELEMENTS }, [n.a])
+            if n.c != NO_NODE {
+                c.a.test(1, RAX, RAX)
+                c.exit_if(g, n, CC_E)
+            }
             c.a.jmp(end)
             c.a.switch_section()
             c.done(g, v, RAX)
@@ -1411,7 +1480,7 @@ fn Gen.store_in_context_cell(mut c: Gen, g: Graph, n: Nd, done: u32) {
     c.a.jmp(done)
     c.a.bind(slow)
 }
-fn Gen.store_element(mut c: Gen, g: Graph, n: Nd) {
+fn Gen.store_element(mut c: Gen, g: Graph, n: Nd) needs { std.Unsafe } {
     let kind = n.imm & 15
     let m = c.element_mem(g, n, element_scale(kind))
     match kind {

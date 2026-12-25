@@ -490,9 +490,10 @@ fn Builder.try_load_element(mut b: Builder, o: u32, key: u32, slot: u64) -> bool
     let maps = b.seen_maps(slot)
     let mode: u32 = 0
     for x in feedback_maps(b.iso, b.units[b.cur].vector, slot) { mode |= handler_load_mode(x.handler) }
+    // Without maps the access has seen too much, names perhaps. A known map says nothing about the key.
+    if maps.len() == 0 { return false }
     let known = b.known_map(o)
     if known != NO_MAP { maps = [known] }
-    if maps.len() == 0 { return false }
     let strings = true
     for m in maps { if !map_is_string(m) { strings = false } }
     if strings { return b.load_character(o, key, mode) }
@@ -600,16 +601,23 @@ fn Builder.try_store_element(mut b: Builder, o: u32, key: u32, v: u32, slot: u64
     let iso = b.iso
     let maps = b.seen_maps(slot)
     let mode: u32 = STORE_IN_BOUNDS
+    let known = b.known_map(o)
+    // An array of Smis that is known to get something else here, as a literal does: it becomes an array of any values first.
+    let wider = NO_MAP
     for x in feedback_maps(iso, b.units[b.cur].vector, slot) {
         let h = if x.handler.is_strong() { x.handler.val().f(LOAD_HANDLER_SMI_HANDLER) } else if x.handler.is_smi() { x.handler.val() } else { return false }
         let config = h.usmi().to_u32()
         // A store that changes the kind of the elements, or something slower
-        if config & H_KIND_MASK != SH_ELEMENT { return false }
+        if config & H_KIND_MASK == SH_ELEMENTS_TRANSITION && x.map == known {
+            let to = x.handler.val().mf(LOAD_HANDLER_DATA1)
+            let from = map_elements_kind(known)
+            if !to.is_weak() || from > HOLEY_SMI_ELEMENTS || known != nc(iso, js_array_map_slot(from)) || is_double_kind(map_elements_kind(to.val())) { return false }
+            wider = nc(iso, js_array_map_slot(if from == PACKED_SMI_ELEMENTS { PACKED_ELEMENTS } else { HOLEY_ELEMENTS }))
+        } else if config & H_KIND_MASK != SH_ELEMENT { return false }
         if (config >> 6) & 3 != STORE_IN_BOUNDS { mode = (config >> 6) & 3 }
     }
-    let known = b.known_map(o)
-    if known != NO_MAP { maps = [known] }
     if maps.len() == 0 || b.kind_of(key) & TY_NUMBER == 0 { return false }
+    if known != NO_MAP { maps = [if wider != NO_MAP { wider } else { known }] }
     let kind = 0u64
     match common_kind(maps) {
         .Some(k) => { kind = k }
@@ -635,6 +643,12 @@ fn Builder.try_store_element(mut b: Builder, o: u32, key: u32, v: u32, slot: u64
         if k <= HOLEY_SMI_ELEMENTS { smis = true }
         if map_type(m) == JS_ARRAY_TYPE && may_have_read_only_length(m) { return false }
         b.depend_on_chain(m)
+    }
+    if wider != NO_MAP {
+        b.g.keep(wider.bits)
+        let _ = b.emit(Nd { op: J_STORE_MAP, a: o, imm: wider.bits, writes: FX_MAP })
+        if !b.fresh.contains(o) { b.forget() }
+        b.learn(o, FACT_MAP, wider.bits, false)
     }
     b.check_maps(o, maps)
     let i = b.int32(key)
@@ -665,28 +679,27 @@ fn Builder.try_store_element(mut b: Builder, o: u32, key: u32, v: u32, slot: u64
     let end = b.emit(Nd { op: J_CMP_I32, rep: JR_BOOL, ty: TY_BOOLEAN, a: i, b: n, x: CC_E.to_i32() })
     let (append, elsewhere) = b.branch(end)
     b.block = append
-    let room = b.emit(Nd { op: J_LOAD_I32, rep: JR_I32, ty: TY_SMI, a: elements, x: (FIXED_ARRAY_BASE_LENGTH - 1).to_i32() })
-    let fits = b.emit(Nd { op: J_CMP_U32, rep: JR_BOOL, ty: TY_BOOLEAN, a: i, b: room, x: CC_B.to_i32() })
-    let (inside, full) = b.branch(fits)
-    b.block = inside
-    let e2 = b.writable_elements(o, elements, kind, mode)
+    let e2 = b.room_for_one(o, elements, n, kind)
     b.put_element(e2, i, x, kind)
     let one = b.g.const_i32(1)
     let longer = b.op2(J_ADD_WRAP, JR_I32, i, one)
     let _ = b.emit(Nd { op: J_STORE_I32, a: o, b: longer, x: (JS_ARRAY_LENGTH + 3).to_i32(), writes: FX_ARRAY_LENGTH })
     b.end_way(mut w)
-    for rest in [elsewhere, full] {
-        b.next_way(w, rest)
-        b.g.blocks[rest.to_u64()].cold = true
-        b.slow_store_element(o, key, v, slot, literal)
-        b.end_way(mut w)
-    }
+    b.next_way(w, elsewhere)
+    b.g.blocks[elsewhere.to_u64()].cold = true
+    b.slow_store_element(o, key, v, slot, literal)
+    b.end_way(mut w)
     b.join_ways(w)
     true
 }
 fn Builder.put_element(mut b: Builder, elements: u32, i: u32, x: u32, kind: u64) {
     let barrier = kind == MEM_TAG && b.type_of_node(x) & TY_ANY != TY_SMI
     let _ = b.emit(Nd { op: J_STORE_ELEMENT, a: elements, b: i, c: x, x: (FIXED_ARRAY_BASE_SIZE - 1).to_i32(), imm: if barrier { kind | MEM_BARRIER } else { kind }, writes: if kind == MEM_F64 { FX_DOUBLE_ELEMENTS } else { FX_TAGGED_ELEMENTS } })
+}
+/// The elements of an array of length `n`, after there is room for one more
+fn Builder.room_for_one(mut b: Builder, o: u32, elements: u32, n: u32, kind: u64) -> u32 needs { Rt } {
+    let fs = b.state()
+    b.emit(Nd { op: J_WRITABLE_ELEMENTS, rep: JR_TAG, ty: TY_OTHER, a: o, b: elements, c: n, imm: kind, fs, reads: FX_ELEMENTS_POINTER | FX_ARRAY_LENGTH, writes: FX_ELEMENTS_POINTER })
 }
 /// Elements of literals are shared until somebody writes to them.
 fn Builder.writable_elements(mut b: Builder, o: u32, elements: u32, kind: u64, mode: u32) -> u32 needs { Rt } {
