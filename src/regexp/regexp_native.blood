@@ -1,0 +1,633 @@
+/// Machine code for regexps, made of their bytecode.
+/// Stands in for V8 src/regexp/x64/regexp-macro-assembler-x64.cc and src/regexp/regexp-bytecodes-to-native code (--regexp-assemble-from-bytecode)
+///
+/// The code gets the address of a block of memory (NM_*), in which the registers of the regexp and the backtrack stack follow. The stack holds
+/// addresses of code, positions and values of registers, 8 bytes each. If it is full the code gives up (NATIVE_STACK_FULL), and the match starts again
+/// with a larger one. Loops that look for the next place where a match can start look at 16 characters at a time in one-byte strings.
+///   RBP the block, RDI the subject, R9 its length, RCX the position, RDX the current character, R8 the top of the stack, RBX where interrupts are
+namespace v8.regexp
+
+pub const NM_SUBJECT: u64 = 0
+pub const NM_LENGTH: u64 = 8
+pub const NM_START: u64 = 16
+pub const NM_PREVIOUS: u64 = 24
+pub const NM_STACK_END: u64 = 32
+const NM_CURRENT: i32 = 40
+const NM_CHARACTER: i32 = 48
+const NM_STACK: i32 = 56
+pub const NM_REGISTERS: u64 = 64
+
+pub const NATIVE_FAILURE: u64 = 0
+pub const NATIVE_SUCCESS: u64 = 1
+pub const NATIVE_STACK_FULL: u64 = 2
+pub const NATIVE_TERMINATED: u64 = 3
+
+const RAX: u8 = v8.RAX
+const RCX: u8 = v8.RCX
+const RDX: u8 = v8.RDX
+const RBX: u8 = v8.RBX
+const RSP: u8 = v8.RSP
+const RBP: u8 = v8.RBP
+const RSI: u8 = v8.RSI
+const RDI: u8 = v8.RDI
+const R8: u8 = v8.R8
+const R9: u8 = v8.R9
+const R10: u8 = v8.R10
+const R11: u8 = v8.R11
+
+struct Native {
+    a: v8.Asm
+    words: Vec<u32>
+    one_byte: bool
+    /// By word: the label of the bytecode there, once something jumps to it
+    labels: Vec<u32>
+    fail: u32
+    full: u32
+    terminated: u32
+    leave: u32
+    back_ref: u64
+}
+
+/// Where the backtrack stack starts, for so many registers
+pub fn native_stack_start(registers: u64) -> u64 { NM_REGISTERS + (registers * 4 + 7) / 8 * 8 }
+
+/// `interrupts`: the address of the word whose lowest bit ends a match. `back_ref`: the C function that compares back references: (block, what)
+pub fn generate_native(words: [u32], one_byte: bool, registers: u64, interrupts: u64, back_ref: u64) -> Vec<u8> {
+    let a = v8.Asm.new()
+    let fail = a.label()
+    let full = a.label()
+    let terminated = a.label()
+    let leave = a.label()
+    let all: Vec<u32> = Vec.with_capacity(words.len())
+    for w in words { all.push(w) }
+    let c = Native { a, words: all, one_byte, labels: Vec.filled(words.len() + 1, 0xffff_ffffu32), fail, full, terminated, leave, back_ref }
+    c.a.push(RBP)
+    c.a.push(RBX)
+    c.a.alu_imm(1, v8.ALU_SUB, RSP, 8)
+    c.a.mov(RBP, RDI)
+    c.a.mov_imm(RBX, interrupts)
+    c.load_state()
+    c.a.load(RCX, v8.mem(RBP, NM_START.to_i32()))
+    c.a.load(RDX, v8.mem(RBP, NM_PREVIOUS.to_i32()))
+    c.a.lea(R8, v8.mem(RBP, native_stack_start(registers).to_i32()))
+    let pc = 0u64
+    while pc < words.len() {
+        let l = c.at(pc.to_u32())
+        c.a.bind(l)
+        c.bytecode(pc)
+        pc += (bytecode_size(words[pc].to_u8()) / 4).to_u64()
+    }
+    // What a jump to the end would do; there is none.
+    if c.labels[words.len()] != 0xffff_ffff { c.a.bind(c.labels[words.len()]) }
+    c.a.int3()
+    for (l, r) in [(c.full, NATIVE_STACK_FULL), (c.terminated, NATIVE_TERMINATED), (c.fail, NATIVE_FAILURE)] {
+        c.a.bind(l)
+        c.a.mov_imm(RAX, r)
+        c.a.jmp(c.leave)
+    }
+    c.a.bind(c.leave)
+    c.a.alu_imm(1, v8.ALU_ADD, RSP, 8)
+    c.a.pop(RBX)
+    c.a.pop(RBP)
+    c.a.ret()
+    c.a.finish()
+    c.a.buf
+}
+fn Native.load_state(mut c: Native) {
+    c.a.load(RDI, v8.mem(RBP, NM_SUBJECT.to_i32()))
+    c.a.load(R9, v8.mem(RBP, NM_LENGTH.to_i32()))
+}
+/// The label of the bytecode at a word
+fn Native.at(mut c: Native, word: u32) -> u32 {
+    let i = word.to_u64()
+    if c.labels[i] == 0xffff_ffff { c.labels[i] = c.a.label() }
+    c.labels[i]
+}
+/// The label that word `i` jumps to
+fn Native.to(mut c: Native, i: u64) -> u32 { c.at(c.words[i]) }
+fn register(r: u32) -> v8.Mem { v8.mem(RBP, (NM_REGISTERS + r.to_u64() * 4).to_i32()) }
+/// The character at `offset` from the position
+fn Native.place(c: Native, offset: i32) -> v8.Mem { if c.one_byte { v8.mem_index(RDI, RCX, 0, offset) } else { v8.mem_index(RDI, RCX, 1, offset * 2) } }
+fn Native.load_one(mut c: Native, offset: i32) {
+    let m = c.place(offset)
+    if c.one_byte { c.a.load_u8(RDX, m) } else { c.a.load_u16(RDX, m) }
+}
+fn Native.load_two(mut c: Native, offset: i32) {
+    let m = c.place(offset)
+    if c.one_byte { c.a.load_u16(RDX, m) } else { c.a.load32(RDX, m) }
+}
+fn Native.load_four(mut c: Native, offset: i32) {
+    let m = c.place(offset)
+    c.a.load32(RDX, m)
+}
+/// Goes to the label if there is no character at `offset`.
+fn Native.check_bounds(mut c: Native, offset: i32, l: u32) {
+    if offset == 0 { c.a.alu(1, v8.ALU_CMP, RCX, R9) } else {
+        c.a.lea(R10, v8.mem(RCX, offset))
+        c.a.alu(1, v8.ALU_CMP, R10, R9)
+    }
+    c.a.jcc(v8.CC_AE, l)
+}
+fn Native.advance(mut c: Native, by: i32) { if by != 0 { c.a.alu_imm(1, v8.ALU_ADD, RCX, by) } }
+/// R10 goes on the stack.
+fn Native.push(mut c: Native, r: u8) {
+    c.a.alu_mem(1, v8.ALU_CMP, R8, v8.mem(RBP, NM_STACK_END.to_i32()))
+    c.a.jcc(v8.CC_AE, c.full)
+    c.a.store(v8.mem(R8, 0), r)
+    c.a.alu_imm(1, v8.ALU_ADD, R8, 8)
+}
+/// Compares the current character, or some bits of it.
+fn Native.compare(mut c: Native, x: u32, mask: u32) {
+    let r = RDX
+    if mask != 0xffff_ffff {
+        c.a.movl(RAX, RDX)
+        c.a.alu_imm(0, v8.ALU_AND, RAX, mask.to_i32())
+        r = RAX
+    }
+    c.a.alu_imm(0, v8.ALU_CMP, r, x.to_i32())
+}
+/// The table of 128 bits at word `i` in R10 and R11
+fn Native.load_table(mut c: Native, i: u64) {
+    c.a.mov_imm(R10, c.words[i].to_u64() | c.words[i + 1].to_u64() << 32)
+    c.a.mov_imm(R11, c.words[i + 2].to_u64() | c.words[i + 3].to_u64() << 32)
+}
+/// CC_B if the bit of the current character is set in the table
+fn Native.test_table(mut c: Native) {
+    c.a.mov(RAX, R10)
+    c.a.test8_imm(RDX, 64)
+    c.a.cmov(1, v8.CC_NE, RAX, R11)
+    c.a.bt(RAX, RDX)
+}
+fn Native.compare_range(mut c: Native, from: u32, to: u32) {
+    c.a.lea32(RAX, v8.mem(RDX, 0 - from.to_i32()))
+    c.a.alu_imm(0, v8.ALU_CMP, RAX, (to - from).to_i32())
+}
+
+// ---- 16 characters at a time
+
+/// 16 bytes behind the code
+fn Native.bytes(mut c: Native, x: [u8; 16]) -> v8.Mem {
+    let l = c.a.label()
+    c.a.switch_section()
+    c.a.bind(l)
+    for b in x { c.a.b(b) }
+    c.a.switch_section()
+    v8.mem_label(l)
+}
+const VX: u8 = 0
+/// The start of such a loop: there are 16 characters at `offset`, and they are in XMM0. `bound`: what has to be there for each of them
+fn Native.start_wide(mut c: Native, offset: i32, bound: i32, next: u32) {
+    let far = std.num.max(offset, bound) + 15
+    c.a.lea(RAX, v8.mem(RCX, far))
+    c.a.alu(1, v8.ALU_CMP, RAX, R9)
+    c.a.jcc(v8.CC_AE, next)
+    let m = c.place(offset)
+    c.a.vex_rm(2, 1, 0, 0x6f, 0, 0, m)
+}
+/// The end of it: the bits in RAX are the characters that were looked for.
+fn Native.end_wide(mut c: Native, again: u32, offset: i32, found: u32) {
+    let some = c.a.label()
+    c.a.test(0, RAX, RAX)
+    c.a.jcc(v8.CC_NE, some)
+    c.a.alu_imm(1, v8.ALU_ADD, RCX, 16)
+    c.a.jmp(again)
+    c.a.switch_section()
+    c.a.bind(some)
+    // bsf
+    c.a.rr(0, 0, 1, 0xbc, RAX, RAX)
+    c.a.alu(1, v8.ALU_ADD, RCX, RAX)
+    c.load_one(offset)
+    c.a.jmp(found)
+    c.a.switch_section()
+}
+/// Looks for a character whose bit in the table at word `i` is set; with `outside`, for one whose bit isn't, or that is not in the table at all.
+fn Native.skip_wide(mut c: Native, i: u64, offset: i32, bound: i32, found: u32, outside: bool) {
+    let columns: [u8; 16] = [0; 16]
+    for x in 0..128u64 { if (c.words[i + x / 32] >> (x % 32).to_u32()) & 1 != 0 { columns[x % 16] |= 1u8 << (x / 16).to_u8() } }
+    let rows: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128]
+    let low: [u8; 16] = [if outside { 0x8f } else { 0x0f }; 16]
+    let low4: [u8; 16] = [0x0f; 16]
+    let m1 = c.bytes(columns)
+    let m2 = c.bytes(rows)
+    let m3 = c.bytes(low)
+    let m4 = c.bytes(low4)
+    c.a.vex_rm(2, 1, 0, 0x6f, 1, 0, m1)
+    c.a.vex_rm(2, 1, 0, 0x6f, 2, 0, m2)
+    c.a.vex_rm(2, 1, 0, 0x6f, 3, 0, m3)
+    c.a.vex_rm(2, 1, 0, 0x6f, 4, 0, m4)
+    c.a.vex_rr(1, 1, 0, 0xef, 5, 5, 5)
+    let again = c.a.label()
+    let next = c.a.label()
+    c.a.bind(again)
+    c.start_wide(offset, bound, next)
+    // vpand, vpsrlw 4, vpand, vpshufb twice, vpand, vpcmpeqb 0, vpmovmskb
+    c.a.vex_rr(1, 1, 0, 0xdb, 6, 0, 3)
+    c.a.vex_rr(1, 1, 0, 0x71, 2, 7, 0)
+    c.a.b(4)
+    c.a.vex_rr(1, 1, 0, 0xdb, 7, 7, 4)
+    c.a.vex_rr(1, 2, 0, 0x00, 6, 1, 6)
+    c.a.vex_rr(1, 2, 0, 0x00, 7, 2, 7)
+    c.a.vex_rr(1, 1, 0, 0xdb, 6, 6, 7)
+    c.a.vex_rr(1, 1, 0, 0x74, 6, 6, 5)
+    c.a.vex_rr(1, 1, 0, 0xd7, RAX, 0, 6)
+    if !outside { c.a.alu_imm(0, v8.ALU_XOR, RAX, 0xffff) }
+    c.end_wide(again, offset, found)
+    c.a.bind(next)
+}
+/// Looks for one of two characters.
+fn Native.skip_wide_to(mut c: Native, x: u32, y: u32, offset: i32, bound: i32, found: u32) {
+    let xs: [u8; 16] = [x.to_u8(); 16]
+    let ys: [u8; 16] = [y.to_u8(); 16]
+    let m1 = c.bytes(xs)
+    let m2 = c.bytes(ys)
+    c.a.vex_rm(2, 1, 0, 0x6f, 1, 0, m1)
+    if x != y { c.a.vex_rm(2, 1, 0, 0x6f, 2, 0, m2) }
+    let again = c.a.label()
+    let next = c.a.label()
+    c.a.bind(again)
+    c.start_wide(offset, bound, next)
+    c.a.vex_rr(1, 1, 0, 0x74, 6, 0, 1)
+    if x != y {
+        c.a.vex_rr(1, 1, 0, 0x74, 7, 0, 2)
+        c.a.vex_rr(1, 1, 0, 0xeb, 6, 6, 7)
+    }
+    c.a.vex_rr(1, 1, 0, 0xd7, RAX, 0, 6)
+    c.end_wide(again, offset, found)
+    c.a.bind(next)
+}
+
+// ---- the bytecodes
+
+fn Native.bytecode(mut c: Native, pc: u64) {
+    let insn = c.words[pc]
+    let w1 = if pc + 1 < c.words.len() { c.words[pc + 1] } else { 0u32 }
+    match insn.to_u8() {
+        BC_PUSH_CURRENT_POSITION => c.push(RCX)
+        BC_PUSH_BACKTRACK => {
+            let l = c.to(pc + 1)
+            c.a.lea(R10, v8.mem_label(l))
+            c.push(R10)
+        }
+        BC_PUSH_REGISTER => {
+            c.a.load_s32(R10, register(hi_u(insn)))
+            c.push(R10)
+        }
+        BC_SET_REGISTER => c.a.store32_imm(register(hi_u(insn)), w1)
+        BC_CLEAR_REGISTERS => for i in hi_u(insn)..lo_u(w1) + 1 { c.a.store32_imm(register(i), 0xffff_ffff) }
+        BC_ADVANCE_REGISTER => c.a.alu_mem_imm(0, v8.ALU_ADD, register(hi_u(insn)), lo_i(w1))
+        BC_WRITE_CURRENT_POSITION_TO_REGISTER => {
+            let r = RCX
+            if lo_i(w1) != 0 {
+                c.a.lea(R10, v8.mem(RCX, lo_i(w1)))
+                r = R10
+            }
+            c.a.store32(register(hi_u(insn)), r)
+        }
+        BC_READ_CURRENT_POSITION_FROM_REGISTER => c.a.load_s32(RCX, register(hi_u(insn)))
+        BC_WRITE_STACK_POINTER_TO_REGISTER => {
+            c.a.mov(R10, R8)
+            c.a.alu(1, v8.ALU_SUB, R10, RBP)
+            c.a.store32(register(hi_u(insn)), R10)
+        }
+        BC_READ_STACK_POINTER_FROM_REGISTER => {
+            c.a.load_s32(R8, register(hi_u(insn)))
+            c.a.alu(1, v8.ALU_ADD, R8, RBP)
+        }
+        BC_POP_CURRENT_POSITION => {
+            c.a.alu_imm(1, v8.ALU_SUB, R8, 8)
+            c.a.load(RCX, v8.mem(R8, 0))
+        }
+        BC_POP_REGISTER => {
+            c.a.alu_imm(1, v8.ALU_SUB, R8, 8)
+            c.a.load(R10, v8.mem(R8, 0))
+            c.a.store32(register(hi_u(insn)), R10)
+        }
+        BC_BACKTRACK => {
+            c.a.test8_mem_imm(v8.mem(RBX, 0), 1)
+            c.a.jcc(v8.CC_NE, c.terminated)
+            c.a.alu_imm(1, v8.ALU_SUB, R8, 8)
+            c.a.jmp_mem(v8.mem(R8, 0))
+        }
+        BC_FAIL => c.a.jmp(c.fail)
+        BC_SUCCEED => {
+            c.a.mov_imm(RAX, NATIVE_SUCCESS)
+            c.a.jmp(c.leave)
+        }
+        BC_ADVANCE_CURRENT_POSITION => c.advance(hi_i(insn))
+        BC_GO_TO => c.go_to(pc + 1, pc + 2)
+        BC_ADVANCE_CP_AND_GOTO => {
+            c.advance(hi_i(insn))
+            c.go_to(pc + 1, pc + 2)
+        }
+        BC_CHECK_FIXED_LENGTH_LOOP => {
+            let next = c.a.label()
+            c.a.alu_mem(1, v8.ALU_CMP, RCX, v8.mem(R8, -8))
+            c.a.jcc(v8.CC_NE, next)
+            c.a.alu_imm(1, v8.ALU_SUB, R8, 8)
+            let l = c.to(pc + 1)
+            c.a.jmp(l)
+            c.a.bind(next)
+        }
+        BC_LOAD_CURRENT_CHARACTER => {
+            let l = c.to(pc + 2)
+            c.check_bounds(w1.to_i32(), l)
+            c.load_one(hi_i(insn))
+        }
+        BC_LOAD_CURRENT_CHARACTER_UNCHECKED => c.load_one(hi_i(insn))
+        BC_LOAD_2_CURRENT_CHARS => {
+            let l = c.to(pc + 2)
+            c.check_bounds(w1.to_i32(), l)
+            c.load_two(hi_i(insn))
+        }
+        BC_LOAD_2_CURRENT_CHARS_UNCHECKED => c.load_two(hi_i(insn))
+        BC_LOAD_4_CURRENT_CHARS => {
+            let l = c.to(pc + 2)
+            c.check_bounds(w1.to_i32(), l)
+            c.load_four(hi_i(insn))
+        }
+        BC_LOAD_4_CURRENT_CHARS_UNCHECKED => c.load_four(hi_i(insn))
+        BC_CHECK_4_CHARS => c.compare_and_go(w1, 0xffff_ffff, v8.CC_E, pc + 2)
+        BC_CHECK_CHARACTER => c.compare_and_go(hi_u(insn), 0xffff_ffff, v8.CC_E, pc + 1)
+        BC_CHECK_NOT_4_CHARS => c.compare_and_go(w1, 0xffff_ffff, v8.CC_NE, pc + 2)
+        BC_CHECK_NOT_CHARACTER => c.compare_and_go(hi_u(insn), 0xffff_ffff, v8.CC_NE, pc + 1)
+        BC_AND_CHECK_4_CHARS => c.compare_and_go(w1, c.words[pc + 2], v8.CC_E, pc + 3)
+        BC_CHECK_CHARACTER_AFTER_AND => c.compare_and_go(hi_u(insn), w1, v8.CC_E, pc + 2)
+        BC_AND_CHECK_NOT_4_CHARS => c.compare_and_go(w1, c.words[pc + 2], v8.CC_NE, pc + 3)
+        BC_CHECK_NOT_CHARACTER_AFTER_AND => c.compare_and_go(hi_u(insn), w1, v8.CC_NE, pc + 2)
+        BC_CHECK_NOT_CHARACTER_AFTER_MINUS_AND => {
+            c.a.lea32(RAX, v8.mem(RDX, 0 - lo_u(w1).to_i32()))
+            c.a.alu_imm(0, v8.ALU_AND, RAX, hi_u(w1).to_i32())
+            c.a.alu_imm(0, v8.ALU_CMP, RAX, hi_u(insn).to_i32())
+            let l = c.to(pc + 2)
+            c.a.jcc(v8.CC_NE, l)
+        }
+        BC_CHECK_CHARACTER_IN_RANGE => {
+            c.compare_range(hi_u(insn), lo_u(w1))
+            let l = c.to(pc + 2)
+            c.a.jcc(v8.CC_BE, l)
+        }
+        BC_CHECK_CHARACTER_NOT_IN_RANGE => {
+            c.compare_range(hi_u(insn), lo_u(w1))
+            let l = c.to(pc + 2)
+            c.a.jcc(v8.CC_A, l)
+        }
+        BC_CHECK_BIT_IN_TABLE => {
+            c.load_table(pc + 2)
+            c.test_table()
+            let l = c.to(pc + 1)
+            c.a.jcc(v8.CC_B, l)
+        }
+        BC_CHECK_CHARACTER_LT => c.compare_and_go(hi_u(insn), 0xffff_ffff, v8.CC_B, pc + 1)
+        BC_CHECK_CHARACTER_GT => c.compare_and_go(hi_u(insn), 0xffff_ffff, v8.CC_A, pc + 1)
+        BC_IF_REGISTER_LT | BC_IF_REGISTER_GE => {
+            c.a.alu_mem_imm(0, v8.ALU_CMP, register(hi_u(insn)), w1.to_i32())
+            let l = c.to(pc + 2)
+            c.a.jcc(if insn.to_u8() == BC_IF_REGISTER_LT { v8.CC_L } else { v8.CC_GE }, l)
+        }
+        BC_IF_REGISTER_EQ_POS => {
+            c.a.alu_mem(0, v8.ALU_CMP, RCX, register(hi_u(insn)))
+            let l = c.to(pc + 1)
+            c.a.jcc(v8.CC_E, l)
+        }
+        BC_CHECK_NOT_BACK_REF => c.back_reference(hi_u(insn), pc + 1)
+        BC_CHECK_NOT_BACK_REF_NO_CASE | BC_CHECK_NOT_BACK_REF_NO_CASE_UNICODE | BC_CHECK_NOT_BACK_REF_BACKWARD | BC_CHECK_NOT_BACK_REF_NO_CASE_BACKWARD |
+        BC_CHECK_NOT_BACK_REF_NO_CASE_UNICODE_BACKWARD => {
+            c.a.store(v8.mem(RBP, NM_CURRENT), RCX)
+            c.a.store(v8.mem(RBP, NM_CHARACTER), RDX)
+            c.a.store(v8.mem(RBP, NM_STACK), R8)
+            c.a.mov(RDI, RBP)
+            c.a.mov_imm(RSI, insn.to_u8().to_u64() | (if c.one_byte { 256 } else { 0 }) | hi_u(insn).to_u64() << 16)
+            c.a.mov_imm(RAX, c.back_ref)
+            c.a.call_reg(RAX)
+            c.load_state()
+            c.a.load(RCX, v8.mem(RBP, NM_CURRENT))
+            c.a.load(RDX, v8.mem(RBP, NM_CHARACTER))
+            c.a.load(R8, v8.mem(RBP, NM_STACK))
+            c.a.test(0, RAX, RAX)
+            let l = c.to(pc + 1)
+            c.a.jcc(v8.CC_S, l)
+            c.a.movl(RCX, RAX)
+        }
+        BC_CHECK_AT_START | BC_CHECK_NOT_AT_START => {
+            c.a.alu_imm(1, v8.ALU_CMP, RCX, 0 - hi_i(insn))
+            let l = c.to(pc + 1)
+            c.a.jcc(if insn.to_u8() == BC_CHECK_AT_START { v8.CC_E } else { v8.CC_NE }, l)
+        }
+        BC_SET_CURRENT_POSITION_FROM_END => {
+            let next = c.a.label()
+            c.a.lea(R10, v8.mem(R9, 0 - hi_i(insn)))
+            c.a.alu(1, v8.ALU_CMP, R10, RCX)
+            c.a.jcc(v8.CC_LE, next)
+            c.a.mov(RCX, R10)
+            c.load_one(-1)
+            c.a.bind(next)
+        }
+        BC_CHECK_POSITION => {
+            let l = c.to(pc + 1)
+            c.check_bounds(hi_i(insn), l)
+        }
+        BC_CHECK_SPECIAL_CLASS_RANGES => c.special_class((insn >> 8) & 0xff, pc + 1)
+        BC_SKIP_UNTIL_CHAR | BC_SKIP_UNTIL_CHAR_AND | BC_SKIP_UNTIL_CHAR_OR_CHAR | BC_SKIP_UNTIL_BIT_IN_TABLE | BC_SKIP_UNTIL_GT_OR_NOT_BIT_IN_TABLE => c.skip_loop(pc)
+        BC_SKIP_UNTIL_ONE_OF_MASKED => {
+            let again = c.a.label()
+            let on = c.a.label()
+            let end = c.to(pc + 11)
+            let x = c.to(pc + 9)
+            let y = c.to(pc + 10)
+            c.a.bind(again)
+            c.check_bounds(c.words[pc + 4].to_i32(), end)
+            c.load_four(hi_i(insn))
+            c.compare(c.words[pc + 2], c.words[pc + 3])
+            c.a.jcc(v8.CC_NE, on)
+            c.compare(c.words[pc + 5], c.words[pc + 6])
+            c.a.jcc(v8.CC_E, x)
+            c.compare(c.words[pc + 7], c.words[pc + 8])
+            c.a.jcc(v8.CC_E, y)
+            c.a.bind(on)
+            c.advance(lo_i(w1))
+            c.a.jmp(again)
+        }
+        BC_SKIP_UNTIL_ONE_OF_MASKED_3 => c.skip_masked3(pc)
+        _ => v8.base.fatal<()>("unreachable: regexp bytecode")
+    }
+}
+/// Compares what register `r` and the next one enclose with what follows, and goes to where word `i` says if they differ.
+fn Native.back_reference(mut c: Native, r: u32, i: u64) {
+    let no = c.to(i)
+    let again = c.a.label()
+    let differ = c.a.label()
+    let done = c.a.label()
+    c.a.load_s32(R10, register(r))
+    c.a.load_s32(R11, register(r + 1))
+    c.a.test(1, R10, R10)
+    c.a.jcc(v8.CC_S, done)
+    c.a.lea(RAX, v8.mem_index(R11, RCX, 0, 0))
+    c.a.alu(1, v8.ALU_SUB, RAX, R10)
+    c.a.alu(1, v8.ALU_CMP, R10, R11)
+    c.a.jcc(v8.CC_GE, done)
+    c.a.alu(1, v8.ALU_CMP, RAX, R9)
+    c.a.jcc(v8.CC_G, no)
+    c.a.bind(again)
+    let scale: u8 = if c.one_byte { 0 } else { 1 }
+    if c.one_byte {
+        c.a.load_u8(RAX, v8.mem_index(RDI, R10, scale, 0))
+        c.a.load_u8(RSI, v8.mem_index(RDI, RCX, scale, 0))
+    } else {
+        c.a.load_u16(RAX, v8.mem_index(RDI, R10, scale, 0))
+        c.a.load_u16(RSI, v8.mem_index(RDI, RCX, scale, 0))
+    }
+    c.a.alu(0, v8.ALU_CMP, RAX, RSI)
+    c.a.jcc(v8.CC_NE, differ)
+    c.a.alu_imm(1, v8.ALU_ADD, R10, 1)
+    c.a.alu_imm(1, v8.ALU_ADD, RCX, 1)
+    c.a.alu(1, v8.ALU_CMP, R10, R11)
+    c.a.jcc(v8.CC_L, again)
+    c.a.jmp(done)
+    c.a.bind(differ)
+    c.a.alu(1, v8.ALU_SUB, RCX, R10)
+    c.a.load_s32(R10, register(r))
+    c.a.alu(1, v8.ALU_ADD, RCX, R10)
+    c.a.jmp(no)
+    c.a.bind(done)
+}
+/// Goes to where word `i` says, unless that is what follows at word `next`.
+fn Native.go_to(mut c: Native, i: u64, next: u64) {
+    if c.words[i].to_u64() == next { return }
+    let l = c.to(i)
+    c.a.jmp(l)
+}
+fn Native.compare_and_go(mut c: Native, x: u32, mask: u32, cc: u8, target: u64) {
+    c.compare(x, mask)
+    let l = c.to(target)
+    c.a.jcc(cc, l)
+}
+/// Goes to where word `i` says if the character is not in the class.
+fn Native.special_class(mut c: Native, set: u32, i: u64) {
+    let no = c.to(i)
+    let yes = c.a.label()
+    match set {
+        's' => {
+            c.a.alu_imm(0, v8.ALU_CMP, RDX, 0x20)
+            c.a.jcc(v8.CC_E, yes)
+            c.compare_range('\t', '\r')
+            c.a.jcc(v8.CC_BE, yes)
+            c.a.alu_imm(0, v8.ALU_CMP, RDX, 0xa0)
+            c.a.jcc(v8.CC_NE, no)
+        }
+        'd' | 'D' => {
+            c.compare_range('0', '9')
+            c.a.jcc(if set == 'd' { v8.CC_A } else { v8.CC_BE }, no)
+        }
+        'w' | 'W' => {
+            c.a.alu_imm(0, v8.ALU_CMP, RDX, 127)
+            c.a.jcc(v8.CC_A, if set == 'w' { no } else { yes })
+            c.a.mov_imm(R10, 0x03ff_0000_0000_0000)
+            c.a.mov_imm(R11, 0x07ff_fffe_87ff_fffe)
+            c.test_table()
+            c.a.jcc(if set == 'w' { v8.CC_AE } else { v8.CC_B }, no)
+        }
+        'n' | '.' => {
+            let line = if set == 'n' { yes } else { no }
+            for x in [0x0ai32, 0x0d] {
+                c.a.alu_imm(0, v8.ALU_CMP, RDX, x)
+                c.a.jcc(v8.CC_E, line)
+            }
+            if !c.one_byte {
+                c.compare_range(0x2028, 0x2029)
+                c.a.jcc(v8.CC_BE, line)
+            }
+            if set == 'n' { c.a.jmp(no) }
+        }
+        '*' => ()
+        _ => v8.base.fatal<()>("unreachable: special class")
+    }
+    c.a.bind(yes)
+}
+/// The loops that look at one character in each round
+fn Native.skip_loop(mut c: Native, pc: u64) {
+    let insn = c.words[pc]
+    let op = insn.to_u8()
+    let w = c.words[pc + 1]
+    let offset = hi_i(insn)
+    let table = op == BC_SKIP_UNTIL_BIT_IN_TABLE || op == BC_SKIP_UNTIL_GT_OR_NOT_BIT_IN_TABLE
+    let k = pc + (if table { 6 } else if op == BC_SKIP_UNTIL_CHAR { 2 } else { 3 })
+    let bound = c.words[k].to_i32()
+    let found = c.to(k + 1)
+    let end = c.to(k + 2)
+    let by = lo_i(w)
+    if by == 1 && c.one_byte {
+        if op == BC_SKIP_UNTIL_BIT_IN_TABLE { c.skip_wide(pc + 2, offset, bound, found, false) }
+        if op == BC_SKIP_UNTIL_GT_OR_NOT_BIT_IN_TABLE && hi_u(w) == 127 { c.skip_wide(pc + 2, offset, bound, found, true) }
+        if op == BC_SKIP_UNTIL_CHAR && hi_u(w) < 256 { c.skip_wide_to(hi_u(w), hi_u(w), offset, bound, found) }
+        if op == BC_SKIP_UNTIL_CHAR_OR_CHAR && hi_u(w) < 256 && lo_u(c.words[pc + 2]) < 256 { c.skip_wide_to(hi_u(w), lo_u(c.words[pc + 2]), offset, bound, found) }
+    }
+    if table { c.load_table(pc + 2) }
+    // The table is in R10 and R11, so the bound is compared in another register.
+    let again = c.a.label()
+    c.a.bind(again)
+    c.a.lea(RAX, v8.mem(RCX, bound))
+    c.a.alu(1, v8.ALU_CMP, RAX, R9)
+    c.a.jcc(v8.CC_AE, end)
+    c.load_one(offset)
+    if op == BC_SKIP_UNTIL_CHAR || op == BC_SKIP_UNTIL_CHAR_OR_CHAR {
+        c.compare(hi_u(w), 0xffff_ffff)
+        c.a.jcc(v8.CC_E, found)
+        if op == BC_SKIP_UNTIL_CHAR_OR_CHAR {
+            c.compare(lo_u(c.words[pc + 2]), 0xffff_ffff)
+            c.a.jcc(v8.CC_E, found)
+        }
+    } else if op == BC_SKIP_UNTIL_CHAR_AND {
+        c.compare(hi_u(w), c.words[pc + 2])
+        c.a.jcc(v8.CC_E, found)
+    } else if op == BC_SKIP_UNTIL_BIT_IN_TABLE {
+        c.test_table()
+        c.a.jcc(v8.CC_B, found)
+    } else {
+        c.a.alu_imm(0, v8.ALU_CMP, RDX, hi_u(w).to_i32())
+        c.a.jcc(v8.CC_A, found)
+        c.test_table()
+        c.a.jcc(v8.CC_AE, found)
+    }
+    c.advance(by)
+    c.a.jmp(again)
+}
+/// See `skip_until_one_of_masked3`.
+fn Native.skip_masked3(mut c: Native, pc: u64) {
+    let offset = hi_i(c.words[pc])
+    let by = lo_i(c.words[pc + 1])
+    let bc0 = c.a.label()
+    let bc1 = c.a.label()
+    let bc3 = c.a.label()
+    let bc4 = c.a.label()
+    c.a.bind(bc0)
+    if by == 1 { c.skip_wide(pc + 2, offset, offset, bc1, false) }
+    c.load_table(pc + 2)
+    let again = c.a.label()
+    c.a.bind(again)
+    c.a.lea(RAX, v8.mem(RCX, offset))
+    c.a.alu(1, v8.ALU_CMP, RAX, R9)
+    c.a.jcc(v8.CC_AE, bc1)
+    c.load_one(offset)
+    c.test_table()
+    c.a.jcc(v8.CC_B, bc1)
+    c.advance(by)
+    c.a.jmp(again)
+    c.a.bind(bc1)
+    let end = c.to(pc + 7)
+    c.check_bounds(c.words[pc + 6].to_i32(), end)
+    c.load_four(lo_i(c.words[pc + 8]))
+    c.compare(c.words[pc + 9], c.words[pc + 10])
+    c.a.jcc(v8.CC_E, bc4)
+    c.a.bind(bc3)
+    c.advance(lo_i(c.words[pc + 11]))
+    c.a.jmp(bc0)
+    c.a.bind(bc4)
+    c.check_bounds(c.words[pc + 12].to_i32(), bc3)
+    c.load_four(lo_i(c.words[pc + 13]))
+    for k in [14u64, 17, 20] {
+        c.compare(c.words[pc + k], c.words[pc + k + 1])
+        let l = c.to(pc + k + 2)
+        c.a.jcc(v8.CC_E, l)
+    }
+    c.a.jmp(bc3)
+}

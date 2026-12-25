@@ -16,9 +16,15 @@ const ISO_CODES: u64 = ISO_CODEGEN + 8
 pub const ISO_ENTER_CODE: u64 = ISO_CODEGEN + 32
 /// The accumulator for the interpreter when code that started in a loop hands its frame back
 pub const ISO_HANDED_BACK: u64 = ISO_CODEGEN + 40
+/// The memory of machine code of regexps: its address and size
+const ISO_REGEXP_MEMORY: u64 = ISO_CODEGEN + 80
+/// Whether the processor has what the generated code uses: 0 not known, 1 yes, 2 no
+const ISO_CPU_IS_FIT: u64 = ISO_CODEGEN + 96
 const CODE_BLOCK_HEADER: u64 = 64
 /// CodeKind::MAGLEV
 pub const CODE_KIND_MAGLEV: u32 = 11
+/// CodeKind::REGEXP
+pub const CODE_KIND_REGEXP: u32 = 3
 
 pub fn code_flags(code: Val) -> u32 needs { std.Unsafe } { code.u32_at(CODE_FLAGS) }
 
@@ -32,6 +38,29 @@ pub fn code_range(iso: Iso) -> v8.codegen.CodeRange needs { Rt } {
         }
     }
     v8.codegen.CodeRange { addr: iso.g(ISO_CODE_RANGE) }
+}
+/// CpuFeatures::IsSupported for AVX and BMI2, which the generated code uses everywhere. Without them everything is interpreted.
+pub fn is_cpu_fit(iso: Iso) -> bool needs { Rt } {
+    if iso.g(ISO_CPU_IS_FIT) == 0 { iso.s(ISO_CPU_IS_FIT, if probe_cpu(iso) { 1 } else { 2 }) }
+    iso.g(ISO_CPU_IS_FIT) == 1
+}
+fn probe_cpu(iso: Iso) -> bool needs { Rt } {
+    let range = code_range(iso)
+    let r: Result<u64, v8.codegen.CodeSpaceExhausted> = try range.install(v8.codegen.x64.cpuid_stub_code())
+    let stub = r.ok() ?? 0
+    if stub == 0 { return false }
+    let ids = Sys.call3(stub, 0, 0, 0).to_u32()
+    let ecx = Sys.call3(stub, 1, 0, 1).to_u32()
+    let ebx = if ids >= 7 { (Sys.call3(stub, 7, 0, 0) >> 32).to_u32() } else { 0 }
+    range.free(stub)
+    // OSXSAVE and AVX, BMI2
+    if ecx & 0x1800_0000 != 0x1800_0000 || ebx & 0x100 == 0 { return false }
+    let r2: Result<u64, v8.codegen.CodeSpaceExhausted> = try range.install(v8.codegen.x64.xgetbv_stub_code())
+    let stub2 = r2.ok() ?? 0
+    if stub2 == 0 { return false }
+    let enabled = Sys.call3(stub2, 0, 0, 0)
+    range.free(stub2)
+    enabled & 6 == 6
 }
 /// (start, size) of the memory that code can be in, for the scan of the native stack
 fn code_region(iso: Iso) -> (u64, u64) needs { std.Unsafe } {
@@ -61,6 +90,8 @@ fn sweep_code(iso: Iso) needs { Rt } {
     }
 }
 fn free_code_range(iso: Iso) needs { Rt } {
+    if iso.g(ISO_REGEXP_MEMORY) != 0 { let _ = Sys.munmap(iso.g(ISO_REGEXP_MEMORY), iso.g(ISO_REGEXP_MEMORY + 8)) }
+    iso.s(ISO_REGEXP_MEMORY, 0)
     rv_free(iso.addr + ISO_CODES)
     rv_free(iso.addr + ISO_CODE_OF_CELLS)
     if iso.g(ISO_CODE_RANGE) != 0 { v8.codegen.CodeRange { addr: iso.g(ISO_CODE_RANGE) }.release() }

@@ -150,6 +150,109 @@ fn regexp_code(iso: Iso, data: Val, c: Chars) -> Val needs { Rt } fails { JsThro
     store_field(iso, data, REG_EXP_DATA_BACKTRACK_LIMIT, smi_u(re.backtrack_limit.to_u64()))
     code
 }
+/// RegExpImpl::TierUpTick and CompileIrregexp for machine code: the code for subjects like this one, or NO_VAL as long as the interpreter runs it
+fn regexp_native_code(iso: Iso, data: Val, bytecode: Val, one_byte: bool, length: u64) -> Val needs { Rt } {
+    let offset = if one_byte { REG_EXP_DATA_CODE } else { REG_EXP_DATA_UC16_CODE }
+    let known = data.f(offset)
+    if known.is_heap() { return known }
+    // A Smi that is not 0 says that there won't be any.
+    if known != SMI_ZERO || flag(iso, FLAG_REGEXP_INTERPRET_ALL) || flag(iso, FLAG_JITLESS) { return NO_VAL }
+    let ticks = data.f(REG_EXP_DATA_TICKS_UNTIL_TIER_UP).usmi()
+    if flag(iso, FLAG_REGEXP_TIER_UP) && ticks < flag_int(iso, FLAG_REGEXP_TIER_UP_TICKS).to_u64() && length < LONG_SUBJECT {
+        store_init(data, REG_EXP_DATA_TICKS_UNTIL_TIER_UP, smi_u(ticks + 1))
+        return NO_VAL
+    }
+    let words = byte_array_len(bytecode) / 4 - CODE_HEADER
+    if words > MAX_NATIVE_REGEXP || data.f(REG_EXP_DATA_BACKTRACK_LIMIT) != SMI_ZERO || !is_cpu_fit(iso) {
+        store_init(data, offset, smi(1))
+        return NO_VAL
+    }
+    let registers = data.f(REG_EXP_DATA_MAX_REGISTER_COUNT).usmi()
+    let bytes = with_u32s(byte_array_data(bytecode) + CODE_HEADER * 4, words, |w| v8.regexp.generate_native(w, one_byte, registers, iso.addr + ISO_INTERRUPT_REQUESTS, Sys.regexp_back_ref().raw()))
+    let code = new_code_object(iso, CODE_KIND_REGEXP)
+    code.set_u32(CODE_STACK_SLOTS, registers.to_u32())
+    if !install_instructions(iso, code, bytes) {
+        store_init(data, offset, smi(1))
+        return NO_VAL
+    }
+    store_field(iso, data, offset, code)
+    code
+}
+/// Subjects from this length on are worth the machine code at once.
+const LONG_SUBJECT: u64 = 1000
+/// Bytecode of more words than this stays as it is. kRegExpTooLargeToOptimize
+const MAX_NATIVE_REGEXP: u64 = 20_000
+const FIRST_REGEXP_MEMORY: u64 = 1 << 16
+const MAX_REGEXP_MEMORY: u64 = 1 << 26
+
+/// The memory for a match, with room for at least `bytes`
+fn regexp_memory(iso: Iso, bytes: u64) -> u64 needs { Rt } {
+    let size = iso.g(ISO_REGEXP_MEMORY + 8)
+    let at = iso.g(ISO_REGEXP_MEMORY)
+    if at != 0 && size >= bytes { return at }
+    if at != 0 { let _ = Sys.munmap(at, size) }
+    size = FIRST_REGEXP_MEMORY
+    while size < bytes { size *= 2 }
+    at = Sys.mmap(0, size, 3, 0x22, -1, 0)
+    if at >= 0xffff_ffff_ffff_f000 { fatal<()>("Fatal process out of memory: RegExpStack") }
+    iso.s(ISO_REGEXP_MEMORY, at)
+    iso.s(ISO_REGEXP_MEMORY + 8, size)
+    at
+}
+@c_fn("v8b_regexp_back_ref") fn regexp_back_ref(at: u64, what: u64) -> u64 {
+    provide { std.Unsafe } { provide { Sys } {
+        let registers = at + v8.regexp.NM_REGISTERS + (what >> 16) * 4
+        let from = ld32(registers).to_i32()
+        let len = ld32(registers + 4).to_i32() - from
+        let current = ld(at + 40).to_u32().to_i32()
+        let subject = ld(at + v8.regexp.NM_SUBJECT)
+        let n = ld(at + v8.regexp.NM_LENGTH)
+        let r = if what & 256 != 0 { with_bytes(subject, n, |s| v8.regexp.check_back_ref(what.to_u8(), s, from, len, current)) } else { with_units(subject, n, |s| v8.regexp.check_back_ref(what.to_u8(), s, from, len, current)) }
+        r.to_u32().to_u64()
+    } }
+}
+/// `match_words` with machine code. Nothing is allocated in the heap while it runs.
+fn run_native_regexp(iso: Iso, code: Val, c: Chars, mut out: [i32], per_match: u64, start: u64, unicode: bool) -> (v8.regexp.MatchResult, i32) needs { Rt } {
+    let registers = code.u32_at(CODE_STACK_SLOTS).to_u64()
+    let entry = code.u64_at(CODE_INSTRUCTION_START)
+    let need = v8.regexp.native_stack_start(registers) + 4096
+    let at = regexp_memory(iso, need)
+    let wanted = out.len() / per_match
+    let position = start
+    let found = 0u64
+    while found < wanted {
+        st(at + v8.regexp.NM_SUBJECT, c.addr)
+        st(at + v8.regexp.NM_LENGTH, c.len)
+        st(at + v8.regexp.NM_START, position)
+        st(at + v8.regexp.NM_PREVIOUS, if position == 0 { 10 } else if c.one_byte { ld8(c.addr + position - 1).to_u64() } else { ld16(c.addr + (position - 1) * 2).to_u64() })
+        st(at + v8.regexp.NM_STACK_END, at + iso.g(ISO_REGEXP_MEMORY + 8) - 16)
+        let k = 0u64
+        while k < registers {
+            st(at + v8.regexp.NM_REGISTERS + k * 4, 0xffff_ffff_ffff_ffff)
+            k += 2
+        }
+        let r = Sys.call3(entry, at, 0, 0)
+        if r == v8.regexp.NATIVE_STACK_FULL {
+            let size = iso.g(ISO_REGEXP_MEMORY + 8)
+            if size >= MAX_REGEXP_MEMORY { return (.Exception, found.to_i32()) }
+            at = regexp_memory(iso, size * 2)
+            continue
+        }
+        if r == v8.regexp.NATIVE_TERMINATED { return (.Terminated, found.to_i32()) }
+        if r == v8.regexp.NATIVE_FAILURE { break }
+        let base = found * per_match
+        for i in 0..per_match { out[base + i] = ld32(at + v8.regexp.NM_REGISTERS + i * 4).to_i32() }
+        found += 1
+        let next = out[base + 1].to_u64()
+        if next == out[base].to_u64() {
+            // Zero-length matches
+            next += if unicode && !c.one_byte && next + 1 < c.len && v8.strings.is_lead_surrogate(ld16(c.addr + next * 2).to_u32()) && v8.strings.is_trail_surrogate(ld16(c.addr + next * 2 + 2).to_u32()) { 2 } else { 1 }
+            if next > c.len { break }
+        }
+        position = next
+    }
+    (if found > 0 { .Success } else { .Failure }, found.to_i32())
+}
 /// The filters in the header of a code array.
 fn code_filters(at: u64) -> v8.regexp.QuickCheckFilters needs { std.Unsafe } {
     v8.regexp.QuickCheckFilters {
@@ -193,14 +296,16 @@ pub fn regexp_exec_raw(iso: Iso, data: Val, subject: Val, index: u64, mut out: [
     let registers = data.f(REG_EXP_DATA_MAX_REGISTER_COUNT).usmi().to_i32()
     let limit = data.f(REG_EXP_DATA_BACKTRACK_LIMIT).usmi().to_u32()
     let unicode = flags.is_either_unicode()
-    let r = with_u32s(at + CODE_HEADER * 4, words, |w| -> (v8.regexp.MatchResult, i32) {
+    let native = regexp_native_code(iso, data, code, c.one_byte, c.len - std.num.min(index, c.len))
+    let r = if native != NO_VAL { run_native_regexp(iso, native, c, mut out, per_match.to_u64(), index, unicode) } else { with_u32s(at + CODE_HEADER * 4, words, |w| -> (v8.regexp.MatchResult, i32) {
         if c.one_byte {
             with_bytes(c.addr, c.len, |s| v8.regexp.match_words(w, s, mut scratch, mut out, per_match, registers, from, unicode, limit, || has_interrupt(iso, INTERRUPT_TERMINATE_EXECUTION)))
         } else {
             with_units(c.addr, c.len, |s| v8.regexp.match_words(w, s, mut scratch, mut out, per_match, registers, from, unicode, limit, || has_interrupt(iso, INTERRUPT_TERMINATE_EXECUTION)))
         }
-    })
+    }) }
     keep_alive(code)
+    keep_alive(native)
     keep_alive(subject)
     match r.0 {
         .Success | .Failure => r.1.to_u64(),
