@@ -4,12 +4,14 @@ escaping_objects and traces, which see how Node calls a script; the interpreter 
 
 run.py [--shell D8] [-j JOBS] [NAME...]
 
-The modes: nearly everything compiled at once; the usual thresholds; compiled at once with a verified heap and many collections; the interpreter alone.
+The modes: nearly everything compiled at once; the usual thresholds; compiled at once with a verified heap and many collections; the same with objects
+that survive two collections before they are old; the interpreter alone.
 """
 import argparse, concurrent.futures, os, re, subprocess, sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 SOON = ['--invocation-count-for-feedback-allocation=1', '--invocation-count-for-maglev=2']
-MODES = {'soon': SOON, 'usual': [], 'verified': SOON + ['--gc-interval=997', '--verify-heap'], 'collections': SOON + ['--gc-interval=97'], 'interpreter': ['--jitless']}
+MODES = {'soon': SOON, 'usual': [], 'verified': SOON + ['--gc-interval=997', '--verify-heap'], 'collections': SOON + ['--gc-interval=97'], 'ages': SOON + ['--gc-interval=499', '--verify-heap', '--handle-weak-ref-weakly-in-minor-gc'],
+         'interpreter': ['--jitless']}
 
 def run(shell, name, mode):
     try:

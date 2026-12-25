@@ -73,7 +73,7 @@ At `@c_fn` boundaries a throw becomes the `Exception` sentinel return value. Int
   tagged value may be in any register or slot. Everything a collection must not free otherwise is in the code's list of objects.
 - Compiled code calls two kinds of functions: helpers in Blood (`JH_*`, `runtime_helpers.blood`, C calling convention, may collect and throw), and stubs in machine
   code (`STUB_*`, `stubs.blood`, made once for an isolate; they call nothing and leave what is unusual to a helper).
-- `python3 tools/compiler/run.py` runs `tools/compiler/samples` in five modes, among them code after one call, checks that the interpreter agrees, and collections all the
+- `python3 tools/compiler/run.py` runs `tools/compiler/samples` in six modes, among them code after one call, checks that the interpreter agrees, and collections all the
   time. A new optimization gets a sample there with node's output.
 
 ## Interfaces of stage 2

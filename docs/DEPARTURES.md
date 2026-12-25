@@ -6,8 +6,8 @@
   instead (Oilpan's `StickyUnmark` scheme, `heap/cppgc-internal`): a minor GC starts from roots plus remembered old objects.
 - One reserved region per isolate; page metadata and mark bitmaps live in side tables indexed by page number.
 - The remembered set records whole old objects (one bit in a side table plus a list), not slots.
-- What survives one minor collection is old, where V8's scavenger wants two. Once a script has made a `WeakRef`, a `FinalizationRegistry` or a weak
-  collection's token, it takes two here too, since scripts could tell the difference then.
+- What survives one minor collection is old, where V8's scavenger wants two. With `--handle-weak-ref-weakly-in-minor-gc` it takes two
+  here too once a script has made a `WeakRef` or a `FinalizationRegistry`, since scripts could tell the difference then.
 - A minor collection sweeps the linear areas since the last one and nothing else. The young generation is 16 MB and grows to 64 MB while much survives.
 - Ephemerons are iterated to a fixpoint without V8's linear fallback.
 - Marking and sweeping run on the calling thread, stop-the-world. No concurrent or incremental marking, no black allocation.
