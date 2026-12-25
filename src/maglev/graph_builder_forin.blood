@@ -1,0 +1,142 @@
+/// for-in loops whose keys and fields come from the enum cache of the object's map.
+/// Port of the parts of V8 src/maglev/maglev-graph-builder.cc about VisitForInPrepare, VisitForInNext and TryBuildGetKeyedPropertyWithEnumeratedKey
+namespace v8
+
+/// ToObject, which does nothing for most
+fn Builder.to_object(mut b: Builder, x: Insn) needs { Rt } {
+    let v = b.acc()
+    if b.kind_of(v) & TY_ANY != TY_RECEIVER {
+        if b.avoid & JIT_NO_BUILTINS != 0 {
+            let t = b.tagged(v)
+            let r = b.call_helper_typed(JH_TO_OBJECT, [t], TY_RECEIVER)
+            return b.set_register(x.a, r)
+        }
+        b.speculate_on_builtin()
+        b.check_receiver(v)
+    }
+    b.set_register(x.a, v)
+}
+fn Builder.for_in_enumerate(mut b: Builder, x: Insn) needs { Rt } {
+    let o0 = b.reg(x.a)
+    let o = b.tagged(o0)
+    let r = b.call_helper(JH_FOR_IN_ENUMERATE, [o])
+    b.set_acc(r)
+}
+fn Builder.for_in_feedback(b: Builder, slot: u64) -> u64 needs { Rt } {
+    let f = feedback_get(b.units[b.cur].vector, slot).val()
+    if f.is_smi() { f.usmi() } else { 0 }
+}
+/// A field that never changes, or only to something that is as good
+fn Builder.fixed_field(mut b: Builder, o: u32, offset: u64) -> u32 { b.emit(Nd { op: J_LOAD, rep: JR_TAG, ty: TY_OTHER, a: o, x: (offset - 1).to_i32() }) }
+
+fn Builder.for_in_prepare(mut b: Builder, x: Insn) needs { Rt } {
+    let slot = x.b.to_u32().to_u64()
+    let feedback = b.for_in_feedback(slot)
+    if feedback == 0 { return b.deopt(1) }
+    let e0 = b.acc()
+    let e = b.tagged(e0)
+    if feedback == FOR_IN_ANY {
+        let fv = b.vector_node()
+        let s = b.word(slot)
+        let keys = b.call_runtime_quiet(JH_FOR_IN_KEYS, [e, fv, s], TY_OTHER)
+        let n = b.call_runtime_quiet(JH_FOR_IN_LENGTH, [e], TY_SMI)
+        b.set_register(x.a, e)
+        b.set_register(x.a + 1, keys)
+        b.set_register(x.a + 2, n)
+    } else {
+        b.check_heap(e)
+        let fs = b.state()
+        let _ = b.emit(Nd { op: J_CHECK_TYPE, a: e, x: MAP_TYPE.to_i32(), imm: MAP_TYPE.to_u64(), fs })
+        let bits = b.emit(Nd { op: J_LOAD_I32, rep: JR_I32, ty: TY_SMI, a: e, x: (MAP_BIT_FIELD3 - 1).to_i32(), reads: FX_MAP })
+        let mask = b.g.const_i32(0x3ff)
+        let n = b.int32_op(J_AND_I32, bits, mask)
+        let cache = b.enum_cache_of(e)
+        let keys = b.fixed_field(cache, ENUM_CACHE_KEYS)
+        if feedback == FOR_IN_ENUM_CACHE_KEYS_AND_INDICES {
+            let indices = b.fixed_field(cache, ENUM_CACHE_INDICES)
+            let have = b.emit(Nd { op: J_LOAD_I32, rep: JR_I32, ty: TY_SMI, a: indices, x: (FIXED_ARRAY_BASE_LENGTH - 1).to_i32() })
+            let enough = b.compare_ints(CC_LE, n, have)
+            let _ = b.emit(Nd { op: J_CHECK_BOOL, a: enough, x: 1, fs })
+        }
+        b.set_register(x.a, e)
+        b.set_register(x.a + 1, keys)
+        b.set_register(x.a + 2, n)
+    }
+    let zero = b.const_tagged(SMI_ZERO)
+    b.set_acc(zero)
+}
+fn Builder.enum_cache_of(mut b: Builder, map: u32) -> u32 {
+    // Other maps that share the descriptors can give them a longer cache, which starts with the same keys.
+    let d = b.fixed_field(map, MAP_INSTANCE_DESCRIPTORS)
+    b.fixed_field(d, DESCRIPTOR_ARRAY_ENUM_CACHE)
+}
+fn Builder.for_in_next(mut b: Builder, x: Insn) needs { Rt } {
+    let slot = x.d.to_u32().to_u64()
+    let feedback = b.for_in_feedback(slot)
+    if feedback == 0 { return b.deopt(1) }
+    let o0 = b.reg(x.a)
+    let o = b.tagged(o0)
+    let i0 = b.reg(x.b)
+    let e0 = b.reg(x.c)
+    let e = b.tagged(e0)
+    let k0 = b.reg(x.c + 1)
+    let keys = b.tagged(k0)
+    if feedback == FOR_IN_ANY {
+        let i = b.tagged(i0)
+        let r = b.call_helper(JH_FOR_IN_NEXT, [o, i, e, keys])
+        return b.set_acc(r)
+    }
+    let same = b.has_enumerated_map(o, e)
+    let fs = b.state()
+    let _ = b.emit(Nd { op: J_CHECK_BOOL, a: same, x: 1, fs })
+    b.learn(o, FACT_ENUMERATED, e.to_u64(), false)
+    let i = b.int32(i0)
+    let r = b.emit(Nd { op: J_LOAD_ELEMENT, rep: JR_TAG, ty: TY_STRING | TY_INTERNALIZED, a: keys, b: i, x: (FIXED_ARRAY_BASE_SIZE - 1).to_i32(), imm: MEM_TAG })
+    b.set_acc(r)
+}
+fn Builder.has_enumerated_map(mut b: Builder, o: u32, e: u32) -> u32 needs { Rt } {
+    let m = b.emit(Nd { op: J_LOAD, rep: JR_TAG, ty: TY_OTHER, a: o, x: -1, reads: FX_MAP })
+    b.same_word(m, e)
+}
+/// `o[key]`, where the key is the one that the loop is at
+fn Builder.get_enumerated(mut b: Builder, x: Insn) needs { Rt } {
+    let keyed = x
+    keyed.b = x.d
+    let e0 = b.reg(x.c)
+    let e = b.tagged(e0)
+    let with_fields = false
+    for i in b.units[b.cur].a.code { if i.op == BC_FOR_IN_PREPARE && i.a == x.c && b.for_in_feedback(i.b.to_u32().to_u64()) == FOR_IN_ENUM_CACHE_KEYS_AND_INDICES { with_fields = true } }
+    let o0 = b.reg(x.a)
+    if !with_fields || b.g.n(o0).rep != JR_TAG { return b.get_keyed(keyed) }
+    if b.fact(o0, FACT_ENUMERATED) is .Some(f) && f.x == e.to_u64() {
+        let r = b.enumerated_field_of(o0, e, x)
+        return b.set_acc(r)
+    }
+    if b.type_of_node(o0) & TY_SMI != 0 && b.never_ran(x.d.to_u32().to_u64()) { b.check_heap(o0) } else if b.type_of_node(o0) & TY_SMI != 0 { return b.get_keyed(keyed) }
+    let w = b.begin_ways()
+    let same = b.has_enumerated_map(o0, e)
+    let (yes, no) = b.branch(same)
+    b.block = yes
+    let r = b.enumerated_field_of(o0, e, x)
+    b.set_acc(r)
+    b.end_way(mut w)
+    b.next_way(w, no)
+    b.mark_cold(no)
+    let k0 = w.saved.slots[0]
+    let k = b.tagged(k0)
+    let fv = b.vector_node()
+    let s = b.word(x.d.to_u32().to_u64())
+    let v = b.call_helper(JH_KEYED_LOAD, [fv, s, o0, k])
+    b.set_acc(v)
+    b.end_way(mut w)
+    b.join_ways(w)
+}
+fn Builder.enumerated_field_of(mut b: Builder, o: u32, e: u32, x: Insn) -> u32 needs { Rt } {
+    let cache = b.enum_cache_of(e)
+    let indices = b.fixed_field(cache, ENUM_CACHE_INDICES)
+    let i0 = b.reg(x.b)
+    let i = b.int32(i0)
+    let field = b.emit(Nd { op: J_LOAD_ELEMENT, rep: JR_TAG, ty: TY_SMI, a: indices, b: i, x: (FIXED_ARRAY_BASE_SIZE - 1).to_i32(), imm: MEM_TAG })
+    let at = b.int32(field)
+    b.emit(Nd { op: J_FIELD_BY_INDEX, rep: JR_TAG, ty: TY_ANY, a: o, b: at, reads: FX_ANY })
+}
