@@ -42,7 +42,7 @@ Without `--pgo` the build takes about 30 seconds and the result is some 10 % slo
 | Memory | a generational mark-sweep collector that doesn't move objects |
 | **Missing** | `Intl`, WebAssembly, the debugger, snapshots, V8's C++ API, and compilers for anything but x64 |
 
-So it isn't all of V8. Of the 3,207 source files that [docs/LEDGER.tsv](docs/LEDGER.tsv) follows, 638 are ported, 423 in part and 2,144 not, among them WebAssembly, Turbofan and
+So it isn't all of V8. Of the 3,307 source files that [docs/LEDGER.tsv](docs/LEDGER.tsv) follows, 638 are ported, 423 in part, 102 have no use here and 2,144 are not ported, among them WebAssembly, Turbofan and
 all other processors. V8's Sparkplug, Maglev and Turbofan are replaced by a single compiler written for this project.
 
 ## How it was made
