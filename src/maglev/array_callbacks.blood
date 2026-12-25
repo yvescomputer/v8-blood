@@ -1,4 +1,4 @@
-/// The array methods that call a function for each element, in place of their calls. Stands in for TryReduceArrayForEach, TryReduceArrayMap and
+/// The methods of arrays, Maps and Sets that call a function for each element, in place of their calls. Stands in for TryReduceArrayForEach, TryReduceArrayMap and
 /// their relatives in V8 src/maglev/maglev-graph-builder.cc and src/compiler/js-call-reducer.cc.
 /// V8 builds these loops by hand and has a continuation builtin for every place where such code can be left. Here each method has a second body
 /// in JavaScript whose bytecode the graph builder inlines. When the code is left inside of it, the interpreter goes on with that bytecode, in a frame
@@ -18,9 +18,14 @@ const AB_FIND_INDEX: u64 = 6
 const AB_REDUCE: u64 = 7
 /// reduce with an initial value
 const AB_REDUCE_FROM: u64 = 8
+/// Map.prototype.forEach and Set.prototype.forEach
+const AB_MAP_FOR_EACH: u64 = 9
+const AB_SET_FOR_EACH: u64 = 10
+const AB_COUNT: u64 = 11
 
 /// They run with a fast array as their receiver and a function that can be called: the code in front of them has checked that.
 /// %Call and %CreateDataProperty are built in special ways below.
+/// Those of Maps and Sets also get an iterator that nobody else sees, and the builtin that is its next().
 fn array_body_source(id: u64) -> str {
     match id {
         AB_FOR_EACH => "(function(f,t){'use strict';const n=this.length;for(let i=0;i<n;i++)if(i in this)%Call(f,t,this[i],i,this)})",
@@ -31,15 +36,20 @@ fn array_body_source(id: u64) -> str {
         AB_FIND => "(function(f,t){'use strict';const n=this.length;for(let i=0;i<n;i++){const x=this[i];if(%Call(f,t,x,i,this))return x}})",
         AB_FIND_INDEX => "(function(f,t){'use strict';const n=this.length;for(let i=0;i<n;i++)if(%Call(f,t,this[i],i,this))return i;return -1})",
         AB_REDUCE => "(function(f){'use strict';const n=this.length;let a=this[0];for(let i=1;i<n;i++)if(i in this)a=%Call(f,undefined,a,this[i],i,this);return a})",
+        AB_MAP_FOR_EACH => "(function(f,t,n,it){'use strict';let r;while(r=%Call(n,it),!r.done){const e=r.value,k=e[0],v=e[1];%Call(f,t,v,k,this)}})",
+        AB_SET_FOR_EACH => "(function(f,t,n,it){'use strict';let r;while(r=%Call(n,it),!r.done){const v=r.value;%Call(f,t,v,v,this)}})",
         _ => "(function(f,a){'use strict';const n=this.length;for(let i=0;i<n;i++)if(i in this)a=%Call(f,undefined,a,this[i],i,this);return a})",
     }
 }
 /// Behind the bodies: the SharedFunctionInfo of Array.prototype.push
-const PUSH_SHARED: u64 = (AB_REDUCE_FROM + 1) * 2
+const PUSH_SHARED: u64 = AB_COUNT * 2
+/// Those of the next() of the iterators over Maps and Sets
+const MAP_NEXT_SHARED: u64 = PUSH_SHARED + 1
+const SET_NEXT_SHARED: u64 = PUSH_SHARED + 2
 fn array_bodies(iso: Iso) -> RootList needs { Rt } {
     if iso.g(ISO_ARRAY_BODIES) == 0 {
         let l = RootList.new(iso)
-        for _ in 0..PUSH_SHARED + 1 { let _ = l.push(iso.undefined()) }
+        for _ in 0..SET_NEXT_SHARED + 1 { let _ = l.push(iso.undefined()) }
         iso.s(ISO_ARRAY_BODIES, l.address())
     }
     root_list_at(iso.g(ISO_ARRAY_BODIES))
@@ -50,6 +60,14 @@ fn mark_array_callbacks(iso: Iso, a: Val) needs { Rt } {
         ("forEach", AB_FOR_EACH), ("map", AB_MAP), ("filter", AB_FILTER), ("some", AB_SOME), ("every", AB_EVERY), ("find", AB_FIND), ("findIndex", AB_FIND_INDEX), ("reduce", AB_REDUCE),
     ] { mark_builtin(iso, a, name, KB_ARRAY_CALLBACK + id.to_u32()) }
     array_bodies(iso).set(PUSH_SHARED, function_shared(get_data_property(iso, a, intern(iso, "push"))))
+}
+/// The same for Maps and Sets
+fn mark_collection_callbacks(iso: Iso, native: Val) needs { Rt } {
+    mark_builtin(iso, map_prototype(ctx_get(native, NC_JS_MAP_MAP)), "forEach", KB_COLLECTION_FOR_EACH)
+    mark_builtin(iso, ctx_get(native, NC_INITIAL_SET_PROTOTYPE), "forEach", KB_COLLECTION_FOR_EACH)
+    for (slot, prototype) in [(MAP_NEXT_SHARED, NC_INITIAL_MAP_ITERATOR_PROTOTYPE), (SET_NEXT_SHARED, NC_INITIAL_SET_ITERATOR_PROTOTYPE)] {
+        array_bodies(iso).set(slot, function_shared(get_data_property(iso, ctx_get(native, prototype), intern(iso, "next"))))
+    }
 }
 /// The SharedFunctionInfo and the bytecode of a body
 fn array_body(iso: Iso, id: u64) -> (Val, Val) needs { Rt } {
@@ -92,15 +110,9 @@ fn Builder.reduce_array_callback(mut b: Builder, f: Val, id0: u64, args0: Vec<u3
         for m in maps { if m.f(MAP_PROTOTYPE) != nc(iso, NC_INITIAL_ARRAY_PROTOTYPE) { return false } }
         if !b.depend_on_protector(R_ARRAY_SPECIES_PROTECTOR) { return false }
     }
-    if !b.is_function(args[1]) {
-        if b.type_of_node(args[1]) & TY_RECEIVER == 0 { return false }
-        b.speculate_on_builtin()
-        let c = b.tagged(args[1])
-        b.check_heap(c)
-        let fs = b.state()
-        let _ = b.emit(Nd { op: J_CHECK_TYPE, a: c, x: FIRST_JS_FUNCTION_TYPE.to_i32(), imm: LAST_JS_FUNCTION_TYPE.to_u64(), fs, reads: FX_MAP })
-        args[1] = c
-    }
+    let callback = b.checked_callback(args[1])
+    if callback == NO_NODE { return false }
+    args[1] = callback
     if id == AB_REDUCE {
         // Without an element there is nothing to start with, and the builtin throws.
         b.speculate_on_builtin()
@@ -111,6 +123,79 @@ fn Builder.reduce_array_callback(mut b: Builder, f: Val, id0: u64, args0: Vec<u3
     b.body = ArrayBody { id, maps, holey, element: NO_NODE, result: NO_NODE, decided: false }
     b.inline_call(f, args, NO_NODE)
     true
+}
+/// The argument that has to be a function, NO_NODE if it isn't
+fn Builder.checked_callback(mut b: Builder, f: u32) -> u32 needs { Rt } {
+    if b.is_function(f) { return f }
+    if b.type_of_node(f) & TY_RECEIVER == 0 { return NO_NODE }
+    b.speculate_on_builtin()
+    let c = b.tagged(f)
+    b.check_heap(c)
+    let fs = b.state()
+    let _ = b.emit(Nd { op: J_CHECK_TYPE, a: c, x: FIRST_JS_FUNCTION_TYPE.to_i32(), imm: LAST_JS_FUNCTION_TYPE.to_u64(), fs, reads: FX_MAP })
+    c
+}
+/// forEach of a Map or a Set
+fn Builder.reduce_collection_for_each(mut b: Builder, f: Val, args: Vec<u32>) -> bool needs { Rt } {
+    if args.len() < 2 || b.units.len() > 12 { return false }
+    let of_map = b.are_all(args[0], JS_MAP_TYPE)
+    if !of_map && !b.are_all(args[0], JS_SET_TYPE) { return false }
+    let callback = b.checked_callback(args[1])
+    if callback == NO_NODE { return false }
+    let iso = b.iso
+    let next = new_js_function(iso, array_bodies(iso).get(if of_map { MAP_NEXT_SHARED } else { SET_NEXT_SHARED }), native_context(iso))
+    let it = b.new_collection_iterator(args[0], if of_map { NC_MAP_KEY_VALUE_ITERATOR_MAP } else { NC_SET_VALUE_ITERATOR_MAP })
+    let t = if args.len() > 2 { args[2] } else { b.undefined() }
+    b.body = ArrayBody { id: if of_map { AB_MAP_FOR_EACH } else { AB_SET_FOR_EACH }, maps: [], holey: false, element: NO_NODE, result: NO_NODE, decided: false }
+    b.inline_call(f, [args[0], callback, t, b.const_tagged(next), it], NO_NODE)
+    true
+}
+/// The bytecodes of the bodies for Maps and Sets. What next() gives never becomes an object: between it and the last look at the entry nothing can
+/// leave the code, and no register that is still needed has the result or the pair in it.
+fn Builder.visit_in_collection_body(mut b: Builder, x: Insn) -> bool needs { Rt } {
+    let u = b.cur
+    let of_map = b.units[u].body.id == AB_MAP_FOR_EACH
+    let entry = b.units[u].body.element
+    match x.op {
+        BC_CALL_RUNTIME => {
+            let f = b.tagged(b.reg(x.b))
+            if x.c != 2 {
+                b.call_in_body(f, x)
+                return true
+            }
+            let e = b.next_entry(b.reg(x.b + 1), of_map)
+            b.remember_element(e)
+            let nothing = b.undefined()
+            b.set_acc(nothing)
+        }
+        BC_GET_NAMED_PROPERTY => {
+            // `done` comes first, `value` behind the branch on it.
+            if !b.units[u].body.decided {
+                let none = b.emit(Nd { op: J_CMP_IMM, rep: JR_BOOL, ty: TY_BOOLEAN, a: entry, imm: 0 })
+                b.set_acc(none)
+            } else if !of_map {
+                let v = b.word_of_entry(entry, 0)
+                b.set_acc(v)
+            }
+            b.units[u].body.decided = !b.units[u].body.decided
+        }
+        BC_GET_KEYED_PROPERTY => {
+            let index = b.constant_of(b.acc())
+            let v = b.word_of_entry(entry, if index == SMI_ZERO { 0 } else { 8 })
+            b.set_acc(v)
+        }
+        _ => return false
+    }
+    true
+}
+/// %Call(f, receiver, ...)
+fn Builder.call_in_body(mut b: Builder, f: u32, x: Insn) needs { Rt } {
+    let args: Vec<u32> = []
+    for k in 1..x.c { args.push(b.reg(x.b + k)) }
+    let c = b.constant_of(f)
+    let target = if c != NO_VAL && is_callable_js_function(c) { c } else { NO_VAL }
+    if target == NO_VAL && b.inline_closure(f, MaybeVal { bits: 0 }, args) { return }
+    b.call_known(f, target, args)
 }
 /// The element at `i` of the array that a body goes through, which is known to be inside
 fn Builder.body_element(mut b: Builder, o: u32, i: u32) -> u32 needs { Rt } {
@@ -129,6 +214,7 @@ fn Builder.body_element(mut b: Builder, o: u32, i: u32) -> u32 needs { Rt } {
 /// The bytecodes of a body that mean something special there. Whether `x` was one
 fn Builder.visit_in_body(mut b: Builder, x: Insn) -> bool needs { Rt } {
     let u = b.cur
+    if b.units[u].body.id >= AB_MAP_FOR_EACH { return b.visit_in_collection_body(x) }
     match x.op {
         BC_GET_NAMED_PROPERTY => {
             let o = b.reg(x.a)
@@ -188,17 +274,10 @@ fn Builder.visit_in_body(mut b: Builder, x: Insn) -> bool needs { Rt } {
         }
         BC_CREATE_EMPTY_ARRAY_LITERAL => b.new_body_result()
         BC_CALL_RUNTIME => {
-            let list: Vec<u32> = []
-            for k in 0..x.c { list.push(b.reg(x.b + k)) }
             if x.a.to_u32().to_u64() == RT_CALL {
-                let f = b.tagged(list[0])
-                let args: Vec<u32> = []
-                for k in 1..list.len() { args.push(list[k]) }
-                let c = b.constant_of(f)
-                let target = if c != NO_VAL && is_callable_js_function(c) { c } else { NO_VAL }
-                if target == NO_VAL && b.inline_closure(f, MaybeVal { bits: 0 }, args) { return true }
-                b.call_known(f, target, args)
-            } else { b.add_to_result(list[0], list[2]) }
+                let f = b.tagged(b.reg(x.b))
+                b.call_in_body(f, x)
+            } else { b.add_to_result(b.reg(x.b), b.reg(x.b + 2)) }
         }
         _ => return false
     }

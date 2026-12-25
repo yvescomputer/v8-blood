@@ -14,6 +14,7 @@ const KB_STRING_ITERATOR: u32 = 98
 const KB_GENERATOR_NEXT: u32 = 115
 const KB_REGEXP_TEST: u32 = 116
 const KB_REGEXP_EXEC: u32 = 117
+const KB_COLLECTION_FOR_EACH: u32 = 118
 const KB_STRING_NEXT: u32 = 99
 /// ITERATE_* are added to it.
 const KB_ARRAY_ITERATOR: u32 = 100
@@ -29,6 +30,7 @@ fn mark_iterator_builtins(iso: Iso, native: Val) needs { Rt } {
     mark_builtin(iso, ctx_get(native, NC_INITIAL_GENERATOR_PROTOTYPE), "next", KB_GENERATOR_NEXT)
     mark_builtin(iso, ctx_get(native, NC_REGEXP_PROTOTYPE), "test", KB_REGEXP_TEST)
     mark_builtin(iso, ctx_get(native, NC_REGEXP_PROTOTYPE), "exec", KB_REGEXP_EXEC)
+    mark_collection_callbacks(iso, native)
     let iterator = iso.root(R_ITERATOR_SYMBOL)
     mark_builtin_function(get_data_property(iso, ctx_get(native, NC_INITIAL_ITERATOR_PROTOTYPE), iterator), KB_ITERATOR_SELF)
     mark_builtin_function(get_data_property(iso, map_prototype(function_initial_map(ctx_get(native, NC_STRING_FUNCTION))), iterator), KB_STRING_ITERATOR)
@@ -112,6 +114,23 @@ fn Builder.iteration_of(b: Builder, it: u32) -> u64 {
     for i in 0..b.iterations.len() { if b.iterations[i].iterator == it { return i } }
     NOT_FOUND
 }
+/// `slot`: where the native context has the map for the kind of iterator
+fn Builder.new_collection_iterator(mut b: Builder, o: u32, slot: u64) -> u32 needs { Rt } {
+    let m = nc(b.iso, slot)
+    let c = b.tagged(o)
+    let words = b.plain_object_words(m)
+    words[JS_COLLECTION_ITERATOR_TABLE / 8] = b.emit(Nd { op: J_LOAD, rep: JR_TAG, ty: TY_OTHER, a: c, x: (JS_COLLECTION_TABLE - 1).to_i32(), reads: FX_ANY })
+    words[JS_COLLECTION_ITERATOR_INDEX / 8] = b.const_tagged(SMI_ZERO)
+    b.new_js_object(m, words)
+}
+/// The address of the next entry, with the iterator moved behind it, or 0
+fn Builder.next_entry(mut b: Builder, it: u32, of_map: bool) -> u32 needs { Rt } {
+    let o = b.tagged(it)
+    b.emit(Nd {
+        op: J_NEXT_ENTRY, rep: JR_WORD, ty: TY_OTHER, a: o, x: if of_map { 2 } else { 1 }, reads: FX_ANY,
+        writes: fx_field(JS_COLLECTION_ITERATOR_TABLE) | fx_field(JS_COLLECTION_ITERATOR_INDEX),
+    })
+}
 fn Builder.reduce_iterator_builtin(mut b: Builder, id: u32, f: Val, args: Vec<u32>) -> bool needs { Rt } {
     let o = args[0]
     match id {
@@ -122,15 +141,11 @@ fn Builder.reduce_iterator_builtin(mut b: Builder, id: u32, f: Val, args: Vec<u3
         KB_MAP_ENTRIES | KB_MAP_KEYS | KB_MAP_VALUES | KB_SET_ENTRIES | KB_SET_VALUES => {
             if !b.are_all(o, if id >= KB_SET_ENTRIES { JS_SET_TYPE } else { JS_MAP_TYPE }) { return false }
             let slot = if id == KB_MAP_ENTRIES { NC_MAP_KEY_VALUE_ITERATOR_MAP } else if id == KB_MAP_KEYS { NC_MAP_KEY_ITERATOR_MAP } else if id == KB_MAP_VALUES { NC_MAP_VALUE_ITERATOR_MAP } else if id == KB_SET_ENTRIES { NC_SET_KEY_VALUE_ITERATOR_MAP } else { NC_SET_VALUE_ITERATOR_MAP }
-            let m = nc(b.iso, slot)
-            let c = b.tagged(o)
-            let words = b.plain_object_words(m)
-            words[JS_COLLECTION_ITERATOR_TABLE / 8] = b.emit(Nd { op: J_LOAD, rep: JR_TAG, ty: TY_OTHER, a: c, x: (JS_COLLECTION_TABLE - 1).to_i32(), reads: FX_ANY })
-            words[JS_COLLECTION_ITERATOR_INDEX / 8] = b.const_tagged(SMI_ZERO)
-            let it = b.new_js_object(m, words)
-            b.remember_iterator(it, NO_NODE, map_type(m))
+            let it = b.new_collection_iterator(o, slot)
+            b.remember_iterator(it, NO_NODE, map_type(nc(b.iso, slot)))
             true
         }
+        KB_COLLECTION_FOR_EACH => b.reduce_collection_for_each(f, args)
         KB_COLLECTION_NEXT => b.reduce_collection_next(o)
         KB_REGEXP_TEST | KB_REGEXP_EXEC => {
             if args.len() < 2 || b.kind_of(args[1]) & TY_STRING == 0 || !b.are_all(o, JS_REG_EXP_TYPE) { return false }
@@ -178,11 +193,7 @@ fn Builder.reduce_collection_next(mut b: Builder, it: u32) -> bool needs { Rt } 
     }
     if t < FIRST_JS_COLLECTION_ITERATOR_TYPE || t > LAST_JS_COLLECTION_ITERATOR_TYPE { return false }
     let of_map = t <= JS_MAP_VALUE_ITERATOR_TYPE
-    let o = b.tagged(it)
-    let entry = b.emit(Nd {
-        op: J_NEXT_ENTRY, rep: JR_WORD, ty: TY_OTHER, a: o, x: if of_map { 2 } else { 1 }, reads: FX_ANY,
-        writes: fx_field(JS_COLLECTION_ITERATOR_TABLE) | fx_field(JS_COLLECTION_ITERATOR_INDEX),
-    })
+    let entry = b.next_entry(it, of_map)
     let w = b.begin_ways()
     let none = b.emit(Nd { op: J_CMP_IMM, rep: JR_BOOL, ty: TY_BOOLEAN, a: entry, imm: 0 })
     let (no, yes) = b.branch(none)
