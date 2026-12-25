@@ -1,0 +1,56 @@
+/// Arithmetic of BigInts with at most one digit, without the general algorithms.
+/// Stands in for the fast paths of V8 src/builtins/bigint.tq (BigIntAddNoThrow and others), src/builtins/builtins-bigint-gen.h and for the BigInt64
+/// operations of src/compiler/simplified-lowering.cc
+namespace v8
+
+/// BigInt of the 128-bit number `high`:`low`
+fn bigint_of_two(iso: Iso, low: u64, high: u64, negative: bool) -> Val needs { Rt } {
+    let n: u64 = if high != 0 { 2 } else if low != 0 { 1 } else { 0 }
+    let b = allocate_raw(iso, BIG_INT_SIZE + n * 8)
+    store_init(b, 0, iso.root(R_BIGINT_MAP))
+    b.set_u64(BIG_INT_BITFIELD, (n << 1) | if negative && n != 0 { 1 } else { 0 })
+    if n > 0 { b.set_u64(BIG_INT_SIZE, low) }
+    if n > 1 { b.set_u64(BIG_INT_SIZE + 8, high) }
+    b
+}
+@inline(always)
+fn first_digit(x: Val) -> u64 needs { std.Unsafe } { if bigint_len(x) == 0 { 0 } else { bigint_digit(x, 0) } }
+/// `x op y` if both have one digit at most and the operation is easy then, otherwise NO_VAL
+@overflow(wrap)
+fn small_bigint_operation(iso: Iso, op: u64, x: Val, y: Val) -> Val needs { Rt } {
+    if bigint_len(x) > 1 || bigint_len(y) > 1 { return NO_VAL }
+    let a = first_digit(x)
+    let b = first_digit(y)
+    let xs = bigint_sign(x)
+    let ys = bigint_sign(y)
+    match op {
+        OP_ADD | OP_SUBTRACT => {
+            if op == OP_SUBTRACT { ys = !ys }
+            if xs == ys {
+                let sum = a + b
+                bigint_of_two(iso, sum, if sum < a { 1 } else { 0 }, xs)
+            } else if a >= b { bigint_of_two(iso, a - b, 0, xs) } else { bigint_of_two(iso, b - a, 0, ys) }
+        }
+        OP_MULTIPLY => {
+            let p = a.mul_wide(b)
+            bigint_of_two(iso, p.lo, p.hi, xs != ys)
+        }
+        OP_DIVIDE => if b == 0 { NO_VAL } else { bigint_of_two(iso, a / b, 0, xs != ys) }
+        OP_MODULUS => if b == 0 { NO_VAL } else { bigint_of_two(iso, a % b, 0, xs) }
+        OP_BITWISE_AND => if xs || ys { NO_VAL } else { bigint_of_two(iso, a & b, 0, false) }
+        OP_BITWISE_OR => if xs || ys { NO_VAL } else { bigint_of_two(iso, a | b, 0, false) }
+        OP_BITWISE_XOR => if xs || ys { NO_VAL } else { bigint_of_two(iso, a ^ b, 0, false) }
+        OP_SHIFT_LEFT => if ys || b >= 64 { NO_VAL } else { bigint_of_two(iso, a << b, if b == 0 { 0 } else { a >> (64 - b) }, xs) }
+        OP_SHIFT_RIGHT => if xs || ys { NO_VAL } else { bigint_of_two(iso, if b >= 64 { 0 } else { a >> b }, 0, false) }
+        _ => NO_VAL,
+    }
+}
+/// The order of two such BigInts: -1, 0, 1, or 2 if one is longer
+fn small_bigint_order(x: Val, y: Val) -> i32 needs { std.Unsafe } {
+    if bigint_len(x) > 1 || bigint_len(y) > 1 { return 2 }
+    let a = first_digit(x)
+    let b = first_digit(y)
+    if bigint_sign(x) != bigint_sign(y) { return if bigint_sign(x) { -1 } else { 1 } }
+    if a == b { return 0 }
+    if (a < b) != bigint_sign(x) { -1 } else { 1 }
+}
