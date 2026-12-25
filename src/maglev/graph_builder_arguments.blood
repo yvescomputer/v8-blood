@@ -1,0 +1,200 @@
+/// Arguments objects and rest parameters, calls that get their arguments from an array, calls of bound functions, and loads from `super`.
+/// Port of the parts of V8 src/maglev/maglev-graph-builder.cc about VisitCreateMappedArguments, VisitCreateRestParameter, ReduceCallWithArrayLike,
+/// ReduceFunctionPrototypeApplyCallWithReceiver, TryReduceFunctionPrototypeCall and VisitGetNamedPropertyFromSuper
+namespace v8
+
+const ARGUMENTS_MAPPED: u64 = 0
+const ARGUMENTS_UNMAPPED: u64 = 1
+const ARGUMENTS_REST: u64 = 2
+/// Calls with more arguments than these from an array are left to the runtime.
+const MAX_SPREAD: u64 = 16
+
+/// Whether the arguments object of a function can be made where the function is inlined: not if it shares variables with the function.
+fn can_inline_arguments(shared: Val, op: u8) -> bool needs { std.Unsafe } { op != BC_CREATE_MAPPED_ARGUMENTS || sfi_parameters(shared) == 0 }
+
+fn Builder.create_arguments(mut b: Builder, x: Insn) needs { Rt } {
+    let c = b.cur
+    let iso = b.iso
+    let kind = if x.op == BC_CREATE_MAPPED_ARGUMENTS { ARGUMENTS_MAPPED } else if x.op == BC_CREATE_UNMAPPED_ARGUMENTS { ARGUMENTS_UNMAPPED } else { ARGUMENTS_REST }
+    if b.units[c].parent == NO_NODE {
+        let fp = b.g.constant_node(7, Nd { op: J_FP, rep: JR_WORD })
+        let k = b.word(kind)
+        let r = b.call_runtime_quiet(JH_ARGUMENTS, [fp, k, b.units[c].env.context], TY_RECEIVER)
+        return b.set_acc(r)
+    }
+    let shared = b.units[c].shared
+    let args = b.units[c].args.clone()
+    let from = if kind == ARGUMENTS_REST { std.num.min(sfi_parameters(shared), args.len()) } else { 0 }
+    let n = args.len() - from
+    let empty = b.const_tagged(iso.empty_fixed_array())
+    let elements = empty
+    if n != 0 {
+        let words: Vec<u32> = [b.const_tagged(iso.root(R_FIXED_ARRAY_MAP)), b.word(n)]
+        for i in from..args.len() { words.push(b.tagged(args[i])) }
+        elements = b.new_object(words, NEW_TAGGED, TY_OTHER)
+    }
+    let length = b.const_tagged(smi_u(n))
+    if kind == ARGUMENTS_REST {
+        let m = nc(iso, js_array_map_slot(PACKED_ELEMENTS))
+        let o = b.new_js_object(m, [b.const_tagged(m), empty, elements, length])
+        return b.set_acc(o)
+    }
+    let m = nc(iso, if kind == ARGUMENTS_MAPPED { NC_SLOPPY_ARGUMENTS_MAP } else { NC_STRICT_ARGUMENTS_MAP })
+    let words = b.plain_object_words(m)
+    words[JS_OBJECT_ELEMENTS / 8] = elements
+    words[JS_ARGUMENTS_LENGTH / 8] = length
+    if kind == ARGUMENTS_MAPPED { words[JS_ARGUMENTS_CALLEE / 8] = if b.units[c].closure != NO_NODE { b.units[c].closure } else { b.g.units[b.units[c].id.to_u64()].closure } }
+    let o = b.new_js_object(m, words)
+    b.set_acc(o)
+}
+/// The elements of an array or an arguments object that was made here, if it is known how many there are. `iterated`: they are read by the iterator
+/// of arrays, and not one by one.
+fn Builder.list_of(mut b: Builder, o: u32, iterated: bool) -> Option<Vec<u32>> needs { Rt } {
+    let m = b.known_map(o)
+    let elements = b.known_field(o, JS_OBJECT_ELEMENTS)
+    if m == NO_MAP || elements == NO_NODE { return .None }
+    let kind = map_elements_kind(m)
+    let length: i32 = -1
+    if map_type(m) == JS_ARRAY_TYPE {
+        if !is_fast_kind(kind) || map_prototype(m) != nc(b.iso, NC_INITIAL_ARRAY_PROTOTYPE) { return .None }
+        let n = b.known_field(o, JS_ARRAY_LENGTH)
+        if n != NO_NODE { length = b.int_constant(n) ?? -1 }
+    } else {
+        // Iterating over an arguments object looks up its iterator, which is a property that can be changed.
+        if map_type(m) != JS_ARGUMENTS_OBJECT_TYPE || iterated || kind != PACKED_ELEMENTS { return .None }
+        let n = b.fresh_field(o, JS_ARGUMENTS_LENGTH)
+        if n == NO_NODE { return .None }
+        length = b.int_constant(n) ?? -1
+    }
+    if length < 0 || length.to_u64() > MAX_SPREAD { return .None }
+    if iterated && !b.depend_on_protector(R_ARRAY_ITERATOR_PROTECTOR) { return .None }
+    let holey = is_holey_kind(kind)
+    if holey && !b.hole_is_undefined([m]) { return .None }
+    let r: Vec<u32> = []
+    let how = common_kind([m]) ?? 255
+    for i in 0..length {
+        let at = b.g.const_i32(i)
+        r.push(b.fast_load(elements, at, how, holey, true, kind <= HOLEY_SMI_ELEMENTS))
+    }
+    .Some(r)
+}
+/// A call of `f`, whatever it is. `seen`: the feedback of the call
+fn Builder.call_seen(mut b: Builder, f: u32, args: Vec<u32>, seen: MaybeVal, slot: u64) needs { Rt } {
+    let target = b.call_target(f, seen, slot)
+    if target == NO_VAL && (b.inline_closure(f, seen, args) || b.call_bound(f, seen, args)) { return }
+    b.call_known(f, target, args)
+}
+/// ReduceCallForConstant for a JSBoundFunction
+fn Builder.call_bound(mut b: Builder, f: u32, seen: MaybeVal, args: Vec<u32>) -> bool needs { Rt } {
+    let o = b.constant_of(f)
+    let check = false
+    if o == NO_VAL {
+        if !seen.is_weak() || !has_type(seen.val(), JS_BOUND_FUNCTION_TYPE) { return false }
+        o = seen.val()
+        check = true
+    }
+    if !has_type(o, JS_BOUND_FUNCTION_TYPE) { return false }
+    let last = innermost_bound(o)
+    let target = last.f(JS_BOUND_FUNCTION_BOUND_TARGET_FUNCTION)
+    let bound = bound_arguments(o, [])
+    if !is_callable_js_function(target) || is_class_constructor(sfi_kind(function_shared(target))) || bound.len() > MAX_SPREAD { return false }
+    if check {
+        let fs = b.state()
+        b.g.keep(o.bits)
+        let _ = b.emit(Nd { op: J_CHECK_VALUE, a: f, imm: o.bits, fs })
+    }
+    let all: Vec<u32> = [b.const_tagged(last.f(JS_BOUND_FUNCTION_BOUND_THIS))]
+    for v in bound { all.push(b.const_tagged(v)) }
+    for i in 1..args.len() { all.push(args[i]) }
+    b.call_known(b.const_tagged(target), target, all)
+    true
+}
+/// A call of a function that a builtin gets as its receiver, for which there is no feedback
+fn Builder.call_receiver(mut b: Builder, f0: u32, args: Vec<u32>) -> bool needs { Rt } {
+    let f = b.constant_of(b.plain(f0))
+    if f != NO_VAL {
+        let k = known_builtin(b.iso, f)
+        if !is_callable_js_function(f) || is_class_constructor(sfi_kind(function_shared(f))) || k == KB_CALL || k == KB_APPLY { return false }
+        b.call_known(b.const_tagged(f), f, args)
+        return true
+    }
+    let t = b.tagged(f0)
+    if b.type_of_node(t) & TY_RECEIVER == 0 { return false }
+    if b.inline_closure(t, CLEARED, args) { return true }
+    let m = b.known_map(t)
+    if m == NO_MAP || map_type(m) < FIRST_CALLABLE_JS_FUNCTION_TYPE || map_type(m) > LAST_CALLABLE_JS_FUNCTION_TYPE {
+        b.speculate_on_builtin()
+        b.check_heap(t)
+        let fs = b.state()
+        let _ = b.emit(Nd { op: J_CHECK_TYPE, a: t, x: FIRST_CALLABLE_JS_FUNCTION_TYPE.to_i32(), imm: LAST_CALLABLE_JS_FUNCTION_TYPE.to_u64(), fs, reads: FX_MAP })
+    }
+    let r = b.call_function(t, NO_VAL, args)
+    if r != NO_NODE { b.set_acc(r) }
+    true
+}
+fn Builder.reduce_function_call(mut b: Builder, args: Vec<u32>) -> bool needs { Rt } {
+    let rest: Vec<u32> = []
+    for k in 1..args.len() { rest.push(args[k]) }
+    if rest.len() == 0 { rest.push(b.undefined()) }
+    b.call_receiver(args[0], rest)
+}
+fn Builder.reduce_function_apply(mut b: Builder, args: Vec<u32>) -> bool needs { Rt } {
+    let all: Vec<u32> = [if args.len() > 1 { args[1] } else { b.undefined() }]
+    if args.len() > 2 {
+        let l = b.constant_of(args[2])
+        if l == NO_VAL || l != b.iso.undefined() && l != b.iso.null() {
+            match b.list_of(b.tagged(args[2]), false) {
+                .Some(r) => for v in r { all.push(v) }
+                .None => return false
+            }
+        }
+    }
+    b.call_receiver(args[0], all)
+}
+/// CallWithSpread and ConstructWithSpread where the elements are known. Whether it is in the graph
+fn Builder.spread_call(mut b: Builder, x: Insn, f0: u32) -> bool needs { Rt } {
+    let last = b.reg(x.b + x.c - 1)
+    if b.g.n(last).rep != JR_TAG { return false }
+    let args: Vec<u32> = []
+    for i in 0..x.c - 1 { args.push(b.reg(x.b + i)) }
+    match b.list_of(last, true) {
+        .Some(r) => for v in r { args.push(v) }
+        .None => return false
+    }
+    let f = b.tagged(f0)
+    if x.op == BC_CONSTRUCT_WITH_SPREAD {
+        let t = b.acc()
+        b.construct(f, t, args)
+        return true
+    }
+    let slot = x.d.to_u32().to_u64()
+    let seen = feedback_get(b.units[b.cur].vector, slot)
+    b.call_seen(f, args, seen, slot)
+    true
+}
+/// `super.name`: the property comes from the prototype of the object that the method belongs to, and getters get the receiver.
+fn Builder.get_from_super(mut b: Builder, x: Insn) needs { Rt } {
+    let slot = x.c.to_u32().to_u64()
+    if b.never_ran(slot) { return b.deopt(1) }
+    let h = b.acc()
+    let home = b.tagged(h)
+    let receiver0 = b.reg(x.a)
+    let receiver = b.tagged(receiver0)
+    let known = b.constant_of(home)
+    let start = NO_NODE
+    if known != NO_VAL && known.is_heap() && b.depend_on_stable_map(known.map()) { start = b.const_tagged(map_prototype(known.map())) } else {
+        b.check_heap(home)
+        let m = b.emit(Nd { op: J_LOAD, rep: JR_TAG, ty: TY_OTHER, a: home, x: -1, reads: FX_MAP })
+        start = b.emit(Nd { op: J_LOAD, rep: JR_TAG, ty: TY_ANY & ~TY_SMI, a: m, x: (MAP_PROTOTYPE - 1).to_i32(), reads: FX_ANY })
+    }
+    let name = b.constant_at(x.b)
+    b.receiver_of_super = receiver
+    let done = b.try_load(start, name, slot)
+    b.receiver_of_super = NO_NODE
+    if done { return }
+    let fv = b.vector_node()
+    let s = b.word(slot)
+    let k = b.const_tagged(name)
+    let r = b.call_helper(JH_LOAD_SUPER, [fv, s, receiver, start, k])
+    b.set_acc(r)
+}

@@ -49,9 +49,7 @@ fn Builder.visit_call(mut b: Builder, x: Insn) needs { Rt } {
     let slot = call_slot(x)
     let seen = feedback_get(b.units[b.cur].vector, slot)
     if seen == b.iso.root(R_UNINITIALIZED_SYMBOL).strong() { return b.deopt(1) }
-    let target = b.call_target(f, seen, slot)
-    if target == NO_VAL && b.inline_closure(f, seen, args) { return }
-    b.call_known(f, target, args)
+    b.call_seen(f, args, seen, slot)
 }
 /// The call of `target`, or of an unknown function if it is NO_VAL. The result is in the accumulator.
 fn Builder.call_known(mut b: Builder, f: u32, target: Val, args: Vec<u32>) needs { Rt } {
@@ -104,6 +102,11 @@ fn Builder.is_first_round(b: Builder) -> bool {
     false
 }
 
+/// A sloppy function that is called on undefined or null gets the global proxy.
+fn Builder.stands_for_global(b: Builder, v: u32) -> bool needs { std.Unsafe } {
+    let c = b.constant_of(v)
+    c != NO_VAL && is_null_or_undefined(b.iso, c)
+}
 /// CanInlineCall
 fn Builder.can_inline(mut b: Builder, f: Val, args: Vec<u32>, new_target: Val) -> bool needs { Rt } {
     let c = b.cur
@@ -113,15 +116,14 @@ fn Builder.can_inline(mut b: Builder, f: Val, args: Vec<u32>, new_target: Val) -
     let bytes = bytecode_len(bytecode)
     if bytes > MAX_INLINED_FUNCTION || b.inlined_in_all + bytes > MAX_INLINED_BYTES_IN_ALL || b.inlined + bytes > (if bytes <= SMALL_FUNCTION { MAX_INLINED_BYTES_OF_SMALL } else { MAX_INLINED_BYTES }) { return false }
     // Sloppy functions want an object as their receiver.
-    let n = b.g.n(args[0])
-    if wants_object_receiver(shared) && b.type_of_node(args[0]) & TY_ANY != TY_RECEIVER && (n.op != J_CONST || n.imm != b.iso.undefined().bits) { return false }
+    if wants_object_receiver(shared) && b.type_of_node(args[0]) & TY_ANY != TY_RECEIVER && !b.stands_for_global(args[0]) { return false }
     // A function that calls itself is taken twice at most.
     let same = 0u64
     for u in b.units { if u.shared == shared { same += 1 } }
     if same > 1 { return false }
     let a = analyze_bytecode(bytecode)
     for i in a.code {
-        if i.op == BC_GET_ITERATOR { if b.iterated_maps(function_feedback_vector(f), i.b.to_u32().to_u64()).len() == 0 { return false } } else if !can_be_inlined(i.op) { return false }
+        if i.op == BC_GET_ITERATOR { if b.iterated_maps(function_feedback_vector(f), i.b.to_u32().to_u64()).len() == 0 { return false } } else if !can_be_inlined(i.op) || !can_inline_arguments(shared, i.op) { return false }
     }
     b.can_inline_super(f, a, new_target)
 }
@@ -143,7 +145,7 @@ fn Builder.inline_call(mut b: Builder, f: Val, args0: Vec<u32>, new_target: u32,
     let parent = b.state()
     let handles = b.is_caught()
     let args = args0.clone()
-    if wants_object_receiver(shared) && b.g.n(args[0]).op == J_CONST && b.g.n(args[0]).imm == iso.undefined().bits { args[0] = b.const_tagged(ctx_get(context_native_context(function_context(f)), NC_GLOBAL_PROXY)) }
+    if wants_object_receiver(shared) && b.stands_for_global(args[0]) { args[0] = b.const_tagged(ctx_get(context_native_context(function_context(f)), NC_GLOBAL_PROXY)) }
     let constant = if closure == NO_NODE { b.const_tagged(f) } else { NO_NODE }
     let context = if closure == NO_NODE { b.const_tagged(function_context(f)) } else { context0 }
     // f.arguments has all of them.
@@ -204,13 +206,13 @@ fn Builder.call_function(mut b: Builder, f: u32, target: Val, args: Vec<u32>) ->
     let list: Vec<u32> = [f]
     if target != NO_VAL { list[0] = b.const_tagged(target) }
     for a in args { list.push(b.tagged(a)) }
-    if target != NO_VAL && wants_object_receiver(function_shared(target)) && !sfi_has_builtin_id(function_shared(target)) && b.constant_of(list[1]) == b.iso.undefined() {
+    if target != NO_VAL && wants_object_receiver(function_shared(target)) && !sfi_has_builtin_id(function_shared(target)) && b.stands_for_global(list[1]) {
         list[1] = b.const_tagged(ctx_get(function_native_context(target), NC_GLOBAL_PROXY))
     }
     let fs = b.call_state()
     let at = b.g.add_list(list)
     let n = b.emit(Nd { op: J_CALL, rep: JR_TAG, list: at, count: list.len().to_u32(), imm: if target == NO_VAL { 0 } else { target.bits }, fs, reads: FX_ANY, writes: FX_ANY })
-    b.forget()
+    b.forget_reachable()
     b.pending = n
     n
 }
@@ -242,6 +244,7 @@ fn Builder.visit_special_call(mut b: Builder, x: Insn) needs { Rt } {
         return b.call_known(f, target, args)
     }
     let f = b.reg(x.a)
+    if b.spread_call(x, f) { return }
     list.push(b.tagged(f))
     let construct = x.op == BC_CONSTRUCT_WITH_SPREAD
     if construct {
@@ -255,7 +258,7 @@ fn Builder.visit_special_call(mut b: Builder, x: Insn) needs { Rt } {
     let fs = b.call_state()
     let at = b.g.add_list(list)
     let n = b.emit(Nd { op: if construct { J_CONSTRUCT } else { J_CALL }, rep: JR_TAG, ty: if construct { TY_RECEIVER } else { TY_ANY }, x: 2, list: at, count: list.len().to_u32(), fs, reads: FX_ANY, writes: FX_ANY })
-    b.forget()
+    b.forget_reachable()
     b.pending = n
     b.set_acc(n)
 }

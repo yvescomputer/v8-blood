@@ -93,6 +93,10 @@ pub struct Builder {
     pending: u32
     /// Objects made here whose fields are still what they were made with
     fresh: Vec<u32>
+    /// Objects made here that nothing else can reach so far: calls leave them alone. Those from in front of a loop don't count in it.
+    captive: Vec<u32>
+    /// What getters get as their receiver while a property of `super` is loaded, or NO_NODE
+    receiver_of_super: u32
     iterations: Vec<Iteration>
     /// Speculation that already failed: JIT_NO_* bits
     pub avoid: u32
@@ -111,7 +115,7 @@ const MAX_FACTS: u64 = 400
 fn new_env(slots: u64) -> Env { Env { slots: Vec.filled<u32>(slots, NO_NODE), context: NO_NODE, facts: [] } }
 
 pub fn Builder.new(iso: Iso) -> Builder {
-    Builder { body: no_array_body(), iso, g: Graph.new(), units: [], cur: 0, block: NO_NODE, before: NO_NODE, failed: false, reason: "", inlined: 0, inlined_in_all: 0, loop_phis: [], needs_registers: false, specialized: false, pending: NO_NODE, fresh: [], iterations: [], avoid: 0 }
+    Builder { captive: [], receiver_of_super: NO_NODE, body: no_array_body(), iso, g: Graph.new(), units: [], cur: 0, block: NO_NODE, before: NO_NODE, failed: false, reason: "", inlined: 0, inlined_in_all: 0, loop_phis: [], needs_registers: false, specialized: false, pending: NO_NODE, fresh: [], iterations: [], avoid: 0 }
 }
 fn Builder.fail_with(mut b: Builder, reason: str) {
     if !b.failed { b.reason = reason.clone() }
@@ -126,8 +130,22 @@ fn Builder.emit(mut b: Builder, n: Nd) -> u32 {
     x.block = b.block
     let i = b.g.add_node(x)
     if b.block != NO_NODE { b.g.blocks[b.block.to_u64()].nodes.push(i) }
+    if b.captive.len() != 0 { b.let_go(n) }
     i
 }
+/// The objects that a node stores somewhere or hands on are not captive any more.
+fn Builder.let_go(mut b: Builder, n: Nd) {
+    let inside = match n.op {
+        J_LOAD | J_LOAD_I32 | J_LOAD_F64 | J_LOAD_LENGTH | J_CHECK_HEAP | J_CHECK_MAP | J_CHECK_MAPS | J_CHECK_TYPE | J_CHECK_VALUE | J_CHECK_NOT_VALUE | J_HAS_MAP | J_HAS_TYPE | J_IS_SMI | J_CMP_IMM |
+        J_STORE | J_STORE_I32 | J_STORE_F64 | J_STORE_MAP | J_WRITABLE_ELEMENTS | J_LOAD_ELEMENT | J_STORE_ELEMENT => true,
+        _ => false,
+    }
+    if !inside { b.release(n.a) }
+    b.release(n.b)
+    b.release(n.c)
+    for k in n.list..n.list + n.count { b.release(b.g.lists[k.to_u64()]) }
+}
+fn Builder.release(mut b: Builder, o: u32) { if o != NO_NODE && b.captive.contains(o) { b.captive.retain(|x| x != o) } }
 /// Puts a node in front of the last one of a block that is complete.
 fn Builder.emit_at_end(mut b: Builder, block: u32, n: Nd) -> u32 {
     let x = n
@@ -270,6 +288,14 @@ fn Builder.forget(mut b: Builder) {
     b.fresh = []
     let c = b.cur
     b.units[c].env.facts.retain(|f| f.kind != FACT_MAP && f.kind != FACT_MAPS && f.kind < FACT_FIELD || f.stable)
+}
+/// The same after a call, which can't reach captive objects.
+fn Builder.forget_reachable(mut b: Builder) {
+    if b.captive.len() == 0 { return b.forget() }
+    let captive = b.captive.clone()
+    b.fresh.retain(|x| captive.contains(x))
+    let c = b.cur
+    b.units[c].env.facts.retain(|f| f.kind != FACT_MAP && f.kind != FACT_MAPS && f.kind < FACT_FIELD || f.stable || captive.contains(f.node))
 }
 /// What is in a field of an object, if this code has put it there, or NO_NODE. Only the length and the elements of arrays and the index of array
 /// iterators are remembered.
@@ -492,6 +518,7 @@ fn Builder.merge_values(mut b: Builder, block: u32, inputs: Vec<u32>) -> u32 nee
         let from = b.g.blocks[block.to_u64()].preds[k]
         converted.push(b.convert_at_end(from, inputs[k], rep))
     }
+    for v in converted { b.release(v) }
     let list = b.g.add_list(converted)
     let phi = b.g.add_node(Nd { op: J_PHI, rep, ty: if interned { ty | TY_INTERNALIZED } else { ty }, list, count: converted.len().to_u32(), block })
     b.g.blocks[block.to_u64()].phis.push(phi)
@@ -537,6 +564,7 @@ fn Builder.convert_constant(mut b: Builder, v: u32, rep: u8) -> u32 needs { Rt }
 /// The header of a loop: phis for everything that the loop writes.
 fn Builder.open_loop(mut b: Builder, l: u64, at: u64) needs { Rt } {
     b.fresh = []
+    b.captive = []
     let c = b.cur
     let entry = b.state_at(at, NO_NODE)
     let from = b.block
