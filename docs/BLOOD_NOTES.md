@@ -95,6 +95,22 @@ What the stages so far ran into, with the way around it.
   shards, those of its own namespace first. When hundreds of small closures (`|i, a| js(i, try f(i, a))`) are in reach, they fill that pool and
   `std.ffi.MutPtr.read` is a call in the hottest loop: the interpreter was 3 to 4 times slower without a change to it. A function that has an owning
   `fn` type in its signature is not a candidate, which is why `js` has the parameter `_out_of_line: Option<fn(u64) -> u64>`.
-- `tools/build/release.py` builds from a copy of the sources in which installers and other cold functions are marked `@cold`. Look at the machine code
-  (`perf annotate`) after a merge that adds many builtins.
+- `blood build --emit ir -o DIR` writes the LLVM IR of all shards, with a `bootstrap.sh` that compiles it with clang alone. `tools/build/release.py`
+  uses it: linked into one module the shards and their limit of 40 are gone, and every step below can be done without a change to Blood or the sources.
+  Geometric mean of `tools/bench` against `node --jitless`, one after the other:
+  | step | |
+  |---|---:|
+  | `blood build --release` with marked sources (now `--plain`) | 1.78 |
+  | no test for null in `std.ffi.MutPtr.read` and `write`, one module, first quick paths in the ICs | 1.30 |
+  | counts from `tools/build/training` (`--pgo`) | 1.18 |
+  | no added marks; doubles, typed arrays and `instanceof` without calls | 1.08 |
+  | the dispatch copied into every handler, without a test of its range | 1.00 |
+- Extra `@inline(never)` marks help only the shards. In one module they cost 5 to 15 % of the instructions.
+- Blood gives a `match` over a `u8` to LLVM as a switch over an `i8`. If all 256 values have an arm, the jump has no test of its range; `_` does not
+  count. Ranges are no patterns: the values have to be written out. By default LLVM does not copy such a large jump into its predecessors
+  (`-tail-dup-pred-size`, `-tail-dup-succ-size`).
+- `blood build --pgo`, `--lto` and `BLOOD_CPU`: only `--pgo` changes the program.
+- How much native stack a function takes depends on what is inlined into it. A recursion that is limited by a count and not by `stack_check` needs
+  `@inline(never)` on what it calls; `tools/deep_nesting.py` and `tools/deep_regexp.js` look for overflows.
+- Without `perf`, count instructions (`perf_event_open`) to compare two builds: they vary by less than 0.1 % when other programs run, times by 10 %.
 - `@inline(always)` works across shards; plain `@inline` is a hint.

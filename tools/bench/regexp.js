@@ -1,0 +1,2 @@
+var print=globalThis.print||console.log;var __t0;function bench(name,f,n){f();const t=performance.now();for(let i=0;i<n;i++)f();print(name+' '+((performance.now()-t)/n).toFixed(1));}
+let s='';for(let i=0;i<4000;i++)s+='user'+i+'@mail'+i%9+'.example.com, 192.168.'+i%255+'.1 "quoted '+i+'" <a href="x'+i+'">\n';bench('regexp',()=>{let n=0;n+=s.match(/[\w.]+@[\w.]+\.com/g).length;n+=s.replace(/\d+\.\d+\.\d+\.\d+/g,'IP').length;n+=[...s.matchAll(/<a\s+href="([^"]*)">/g)].length;n+=s.split(/,\s*|\n/).length;n+=(s.match(/(?:quoted|unquoted) (\d+)/gi)||[]).length;return n;},3);

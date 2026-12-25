@@ -1,0 +1,2 @@
+var print=globalThis.print||console.log;var __t0;function bench(name,f,n){f();const t=performance.now();for(let i=0;i<n;i++)f();print(name+' '+((performance.now()-t)/n).toFixed(1));}
+bench('strings',()=>{let s='';const m=new Map;for(let i=0;i<60000;i++){const k='w'+(i*7919%5000);m.set(k,(m.get(k)||0)+1);s+=k+' ';}const w=s.split(' ');let h=0;for(let i=0;i<s.length;i+=3)h=(h*31+s.charCodeAt(i))|0;const o={};for(const x of w)o[x]=(o[x]||0)+1;return Object.keys(o).sort().join('').toUpperCase().indexOf('W999')+h+w.map(x=>x.slice(1)).join('').length;},3);

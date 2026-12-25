@@ -1,0 +1,2 @@
+var print=globalThis.print||console.log;var __t0;function bench(name,f,n){f();const t=performance.now();for(let i=0;i<n;i++)f();print(name+' '+((performance.now()-t)/n).toFixed(1));}
+const mk=d=>d?{l:mk(d-1),r:mk(d-1)}:{l:null,r:null};const ck=t=>t.l?1+ck(t.l)+ck(t.r):1;bench('binarytrees',()=>{const long=mk(14);let s=0;for(let d=4;d<=14;d+=2)for(let i=0;i<1<<(14-d+2);i++)s+=ck(mk(d));if(ck(long)!==32767)throw 1;},2);

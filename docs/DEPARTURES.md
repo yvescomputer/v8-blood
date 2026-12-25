@@ -9,6 +9,10 @@
 - Ephemerons are iterated to a fixpoint without V8's linear fallback.
 - Marking and sweeping run on the calling thread, stop-the-world. No concurrent or incremental marking, no black allocation.
 - No pointer compression, sandbox, external pointer tables, read-only heap sharing or shared heap.
+- The conservative scan can take a value that an earlier call left on the native stack for a live one, so one dead object more or less survives a
+  collection, and which one depends on the build. Nothing piles up: the next call on the same path overwrites it. V8 has the same with
+  `--conservative-stack-scanning`. `array-buffer-limit` and `weakrefs/minor-gc-two-weakrefs` of mjsunit fail for this reason in some builds.
+- Builds of `release.py` have no test for null before raw loads and stores: a bug that would trap in `blood test` ends the program with SIGSEGV.
 
 ## Objects
 - Instance types are numbered here, not by torque. V8's ordering constraints (string bits, receiver ranges) hold; numbers
@@ -150,6 +154,8 @@ Behaviour that is left out or done elsewhere:
 - `DefineKeyedOwnPropertyInLiteral` records no feedback. `for-in` has no `ForInEnumeratorHolder`.
 - Interrupts at loops and calls are termination, garbage collection and the first feedback vector. There is nothing to tier up to; the natives that ask about
   optimized code answer as with `--jitless`, and `%GetFeedback` returns undefined.
+- `instanceof` and loads of the length of a typed array do the work of `Function.prototype[Symbol.hasInstance]` and of the `length` getter in place where
+  neither can throw or call a script.
 - `--stack-size` is the size of the register stack; the native stack may be eight times as big, because Blood's frames are bigger than V8's.
 - A chain of bound functions is followed in a loop, and its arguments are collected once.
 

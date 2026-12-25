@@ -1,0 +1,2 @@
+var print=globalThis.print||console.log;var __t0;function bench(name,f,n){f();const t=performance.now();for(let i=0;i<n;i++)f();print(name+' '+((performance.now()-t)/n).toFixed(1));}
+bench('arrays_sort_hof',()=>{let s=7;const a=Array.from({length:40000},()=>s=s*48271%2147483647);const b=a.map(x=>x%1000).filter(x=>x&1).reduce((x,y)=>x+y,0);a.sort((x,y)=>x-y);let c=0;for(let i=1;i<a.length;i++)if(a[i-1]>a[i])throw 1;for(const x of a)c^=x;return b+c+[...a].reverse().slice(0,100).flatMap(x=>[x,x]).length;},3);

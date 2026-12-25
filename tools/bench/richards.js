@@ -1,0 +1,6 @@
+var print=globalThis.print||console.log;var __t0;function bench(name,f,n){f();const t=performance.now();for(let i=0;i<n;i++)f();print(name+' '+((performance.now()-t)/n).toFixed(1));}
+// Richards in the style of the classic benchmark, written for this check: tasks as linked objects, packets in queues
+class Packet{constructor(l,i,k){this.link=l;this.id=i;this.kind=k;this.datum=0;this.data=[0,0,0,0];}}
+class Task{constructor(s,id,pri,q,fn){this.s=s;this.id=id;this.pri=pri;this.q=q;this.fn=fn;this.held=false;this.wait=true;this.link=s.list;s.list=this;s.map[id]=this;}add(p){p.link=null;if(!this.q)this.q=p;else{let x=this.q;while(x.link)x=x.link;x.link=p;}this.wait=false;}}
+class Sched{constructor(){this.list=null;this.map=[];this.n=0;}run(k){while(k-->0){let t=this.list;while(t){if(!t.held&&!t.wait){let p=t.q;if(p){t.q=p.link;if(!t.q)t.wait=true;}t.fn(p);}t=t.link;}}}send(p,id){this.n++;this.map[id].add(p);}}
+bench('richards',()=>{const s=new Sched;for(let i=0;i<6;i++){const id=i;const t=new Task(s,i,i*10,null,p=>{if(p){for(let j=0;j<4;j++){p.data[j]=(p.data[j]+id+j)&255;p.datum+=p.data[j];}p.kind^=1;s.send(p,(id+(p.kind?1:5))%6);}});}for(let i=0;i<12;i++)s.send(new Packet(null,i,i&1),i%6);s.run(9000);if(s.n<50000)throw s.n;},3);

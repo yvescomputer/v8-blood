@@ -5,27 +5,39 @@ engines as interpreters, workers and the collector. There is no Intl, no WebAsse
 no debugger, no snapshot and no public API. `docs/LEDGER.tsv` has the state of every file of V8, `docs/DEPARTURES.md` says where the port does things
 in another way.
 
-Measured on 2026-12-24 with commit 53d5767, `python3 tools/build/release.py -o out/d8`, V8 9fc97780 and test262 3bdf15a6e2.
+Measured on 2026-12-25 with commit 85e6e4c, `python3 tools/build/release.py --pgo -o out/d8`, V8 9fc97780 and test262 3bdf15a6e2.
 
 ## Building d8, and speed
 
 ```
-python3 tools/build/release.py -o out/d8          # about 10 s; --symbols for a debugger
+python3 tools/build/release.py --pgo -o out/d8    # about 90 s; --symbols for a debugger; without --pgo about 30 s and 10 % slower
+python3 tools/bench/run.py out/d8 "node --jitless" node
+python3 tools/deep_nesting.py out/d8              # after changes to the build: no input may overflow the native stack
 ```
 
-This is the only way to build a d8 for suites and timings. A plain `blood build` gives a program that is about 6 times slower, because
-Blood 0.0.22 inlines only a few unmarked functions across its shards; `release.py` marks them in a copy of the sources. All runners take
-`out/d8` by default. Interpreter only, user time, the middle of three runs on a Ryzen 9 9950X3D:
+This is the way to build a d8 for suites and timings. It needs clang and llvm-link of LLVM 23, which compile the LLVM IR that Blood writes; `--plain` does
+without them and is 1.8 times slower. `docs/BLOOD_NOTES.md` says what each step brings. All runners take `out/d8` by default. Best of three runs, on a
+Ryzen 9 9950X3D:
 
-| program | d8 | node --jitless | node |
-|---|---:|---:|---:|
-| `fib(32)`, recursive | 0.16 s | 0.11 s | 0.02 s |
-| 20 million reads of array elements, summed | 0.36 s | 0.19 s | 0.02 s |
-| 5 million `new P(i)` with a method call each | 0.42 s | 0.16 s | 0.02 s |
-| 1 million updates of a Map with 5000 string keys | 0.17 s | 0.09 s | 0.06 s |
-| 800000 properties `o['key' + i]` with fresh keys | 0.55 s | | 0.29 s |
+| `tools/bench` | d8 | node --jitless | node | d8 / jitless |
+|---|---:|---:|---:|---:|
+| arrays | 14.9 ms | 15.6 ms | 8.4 ms | 0.96 |
+| binarytrees | 35.8 ms | 29.9 ms | 6.0 ms | 1.20 |
+| crypto | 21.9 ms | 17.2 ms | 0.4 ms | 1.27 |
+| deltablue | 19.7 ms | 16.8 ms | 1.3 ms | 1.17 |
+| fannkuch | 8.5 ms | 12.2 ms | 1.5 ms | 0.70 |
+| fib | 9.3 ms | 9.3 ms | 1.0 ms | 1.00 |
+| json | 3.7 ms | 2.8 ms | 2.9 ms | 1.32 |
+| nbody | 43.8 ms | 40.3 ms | 0.9 ms | 1.09 |
+| raytrace | 10.8 ms | 9.6 ms | 0.8 ms | 1.13 |
+| regexp | 3.4 ms | 7.7 ms | 1.5 ms | 0.44 |
+| richards | 10.6 ms | 11.0 ms | 0.6 ms | 0.96 |
+| spectral | 14.6 ms | 14.8 ms | 0.5 ms | 0.99 |
+| splay | 56.0 ms | 43.0 ms | 11.8 ms | 1.30 |
+| strings | 20.5 ms | 17.7 ms | 12.2 ms | 1.16 |
+| geometric mean | | | | **1.01** |
 
-There is no machine code yet, so `node --jitless` is the fair comparison and plain `node` the goal.
+There is no machine code yet, so `node --jitless` is the fair comparison. Plain `node`, which has its compilers, is 8 times faster.
 
 ## test262
 
@@ -39,7 +51,7 @@ node tools/test262/status.mjs out/test262.json          # the tables below
 A test passes if all its runs (strict and sloppy, module, raw) pass. A crash is a signal, a trap of Blood or a path that is not ported. Skipped tests
 are not counted as passed.
 
-54111 tests; 96729 of 97098 runs passed.
+54111 tests; 96731 of 97098 runs passed.
 
 | directory | pass | fail | crash | timeout | skipped |
 |---|---:|---:|---:|---:|---:|
@@ -48,8 +60,8 @@ are not counted as passed.
 | harness | 119 | 0 | 0 | 0 | 0 |
 | intl402 | 0 | 0 | 0 | 0 | 3436 |
 | language | 23830 | 157 | 0 | 0 | 0 |
-| staging | 1479 | 7 | 0 | 1 | 0 |
-| **total** | 50428 | 246 | 0 | 1 | 3436 |
+| staging | 1480 | 7 | 0 | 0 | 0 |
+| **total** | 50429 | 246 | 0 | 0 | 3436 |
 
 | builtin (`built-ins/`) | pass | fail | crash | timeout | skipped |
 |---|---:|---:|---:|---:|---:|
@@ -189,16 +201,16 @@ flags and files that a test asks for.
 
 | | tests |
 |---|---:|
-| pass | 7303 |
+| pass | 7301 |
 | skip themselves (`assertOptimized` and `assertMaglevved` of mjsunit.js end a test early, because this engine reports lite mode) | 897 |
 | fail and are expected to by V8's status file | 3 |
 | fail an assertion about the tier that a function or a regexp has reached | 48 |
-| fail | 32 |
+| fail | 34 |
 | crash (all of them traps at a path that is not ported, `unimplemented: ..`) | 13 |
 | **run** | 8296 |
 
 
-Only 7303 of these tests say something about the engine. The 897 that end early check little more than that their first lines run.
+Only 7301 of these tests say something about the engine. The 897 that end early check little more than that their first lines run.
 
 Left out, 2408 tests:
 
@@ -214,7 +226,7 @@ Left out, 2408 tests:
 | 13 | Intl |
 | 5 | `bugs/`, which V8 expects to fail |
 
-The 45 tests that fail or crash, without those about tiers:
+The 47 tests that fail or crash, without those about tiers:
 
 | tests | what is missing |
 |---:|---|
@@ -233,11 +245,12 @@ The 45 tests that fail or crash, without those about tiers:
 | 1 | an extension whose source comes from `--expose-gc-as` (`maglev/regress-590864023`) |
 | 1 | the suppression of `Math.pow` for the correctness fuzzer (`regress-564012076`) |
 | 1 | case folding of regexps as V8 does it without Intl; this engine always folds with the full Unicode tables (`es6/unicode-regexp-ignore-case-noi18n`) |
+| 2 | an object that a collection should have freed, kept by an old value on the native stack: `array-buffer-limit`, `weakrefs/minor-gc-two-weakrefs`. They pass in other builds |
 | 3 | wrong results whose cause has not been found: `regress-577749896` and `maglev/regress/regress-584120805` (both overflow the stack on purpose), `regress-crbug-1442801` (`d8.terminate` during an import) |
 
 ## Unit tests
 
-`blood test` and `blood test --release` pass on the measured commit: 1054 tests each, in 6 shards.
+`blood test` and `blood test --release` pass on the measured commit: 1063 tests each. `globals script under GC stress` needs more than the default 30 s: `--timeout 300`.
 
 ## Audit of the ledger
 
