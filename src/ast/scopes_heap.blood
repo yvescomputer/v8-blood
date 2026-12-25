@@ -253,19 +253,93 @@ pub fn ast_string_of(mut strings: v8.ast.AstStrings, s: Val) -> v8.ast.StringId 
     id
 }
 
+fn context_local_at(s: Val, name: v8.ast.StringId, i: u64) -> v8.ast.ContextLocal needs { std.Unsafe } {
+    let v = si_local_info(s, i)
+    v8.ast.ContextLocal {
+        name, index: (si_context_header_length(s) + i).to_i32(), mode: variable_mode_from_number(v.mode()), needs_initialization: v.needs_initialization(),
+        maybe_assigned: v.maybe_assigned(), is_static: v.is_static(), initializer_position: si_initializer_position(s, v),
+    }
+}
+
+/// The names that a function can ask the scopes around it for: whatever looks like an identifier in its source, and the parser's own names.
+///
+/// V8's scopes look a name up in the ScopeInfo on the heap. Here the parser knows nothing of the heap and gets its variables in advance. In a big script each
+/// function is compiled by itself, and only a few of the thousands of names around it matter to it.
+struct SourceNames { source: Val, start: u64, end: u64, state: u8 = 0, found: Vec<Val> = [] }
+/// Scopes with fewer variables are read as a whole.
+const NAMES_FROM_SOURCE: u64 = 32
+const NAMES_UNREAD: u8 = 0
+const NAMES_READ: u8 = 1
+const NAMES_UNKNOWN: u8 = 2
+/// Fills `found`, once. False if the source has escapes or characters that are not ASCII: then all names are needed.
+@overflow(wrap)
+fn SourceNames.read_source(mut n: SourceNames, iso: Iso, strings: v8.ast.AstStrings) -> bool needs { Rt } {
+    if n.state != NAMES_UNREAD { return n.state == NAMES_READ }
+    n.state = NAMES_UNKNOWN
+    let c = flat_chars(n.source).sub(n.start, n.end - n.start)
+    // A set of the strings seen, by address
+    let seen: Vec<u64> = []
+    let size = round_up_pow2(std.num.max(c.len / 4, 64))
+    for _ in 0..size { seen.push(0) }
+    let i: u64 = 0
+    while i < c.len {
+        let x = c.at(i)
+        if x >= 0x80 || x == '\\' && i + 1 < c.len && c.at(i + 1) == 'u' { return false }
+        if !is_name_char(x) {
+            i += 1
+            continue
+        }
+        let from = i
+        while i < c.len && is_name_char(c.at(i)) { i += 1 }
+        if x >= '0' && x <= '9' { continue }
+        n.look_up(iso, c.sub(from, i - from), mut seen)
+        // A private name is asked for with its #.
+        if x == '#' { n.look_up(iso, c.sub(from + 1, i - from - 1), mut seen) }
+    }
+    for k in 0..v8.ast.string_constant_count() {
+        let id = v8.ast.string_constant(k)
+        if strings.length(id) == 0 || strings.char_at(id, 0) != '.' { continue }
+        let b = strings.one_byte_chars(id)
+        let p = scratch(iso, b.len() + 1)
+        let _ = Sys.install(p, b)
+        n.look_up(iso, Chars { addr: p, len: b.len(), one_byte: true }, mut seen)
+    }
+    n.state = NAMES_READ
+    true
+}
+@inline fn is_name_char(x: u16) -> bool { x >= 'a' && x <= 'z' || x >= 'A' && x <= 'Z' || x >= '0' && x <= '9' || x == '_' || x == '$' || x == '#' }
+@overflow(wrap)
+fn SourceNames.look_up(mut n: SourceNames, iso: Iso, c: Chars, mut seen: Vec<u64>) needs { Rt } {
+    if c.len == 0 { return }
+    let s = if c.len == 1 { iso.root(R_SINGLE_CHARACTER_STRINGS + c.at(0).to_u64()) } else { string_table_find(iso, c, hash_chars(iso, c)) }
+    if s == SMI_ZERO { return }
+    let mask = seen.len() - 1
+    let i = (s.bits >> 4) & mask
+    let steps: u64 = 0
+    while seen[i] != 0 {
+        if seen[i] == s.bits { return }
+        i = (i + 1) & mask
+        steps += 1
+        // A full table only means that a name may be found twice.
+        if steps > 32 { break }
+    }
+    if steps <= 32 { seen[i] = s.bits }
+    n.found.push(s)
+}
+
 /// What DeserializeScopeChain reads of a scope info.
-fn scope_info_data(iso: Iso, mut strings: v8.ast.AstStrings, s: Val) -> v8.ast.ScopeInfoData needs { Rt } {
+fn scope_info_data(iso: Iso, mut strings: v8.ast.AstStrings, s: Val, mut names: SourceNames) -> v8.ast.ScopeInfoData needs { Rt } {
     let flags = si_flags(s)
     let header = si_context_header_length(s).to_i32()
     let context_locals: Vec<v8.ast.ContextLocal> = []
-    si_each_local(iso, s, |name, i| {
-        let v = si_local_info(s, i)
-        context_locals.push(v8.ast.ContextLocal {
-            name: ast_string_of(mut strings, name), index: header + i.to_i32(), mode: variable_mode_from_number(v.mode()),
-            needs_initialization: v.needs_initialization(), maybe_assigned: v.maybe_assigned(), is_static: v.is_static(),
-            initializer_position: si_initializer_position(s, v),
-        })
-    })
+    if si_context_local_count(s) >= NAMES_FROM_SOURCE && names.read_source(iso, strings) {
+        for n in names.found {
+            let i = si_local_index(iso, s, n)
+            if i != NOT_FOUND { context_locals.push(context_local_at(s, ast_string_of(mut strings, n), i)) }
+        }
+    } else {
+        si_each_local(iso, s, |name, i| context_locals.push(context_local_at(s, ast_string_of(mut strings, name), i)))
+    }
     let module_locals: Vec<v8.ast.ModuleLocal> = []
     for i in 0..si_module_variable_count(s) {
         let m = si_module_variable_at(s, i)
@@ -296,7 +370,7 @@ fn scope_info_data(iso: Iso, mut strings: v8.ast.AstStrings, s: Val) -> v8.ast.S
     if flags & SI_HAS_SAVED_CLASS_VARIABLE != 0 {
         let i = si_saved_class_variable(iso, s).to_i32()
         info.saved_class_variable_index = i
-        for l in info.context_locals { if l.index == header + i { info.saved_class_variable_name = l.name } }
+        si_each_local(iso, s, |name, k| { if k.to_i32() == i { info.saved_class_variable_name = ast_string_of(mut strings, name) } })
     }
     info
 }
@@ -306,7 +380,7 @@ pub struct OuterScopeInfos { pub data: Vec<v8.ast.ScopeInfoData>, pub heap: Val 
 /// The reading side of Parser::DeserializeScopeChain and Scope::DeserializeScopeChain. `info` is undefined if nothing around has a context.
 ///
 /// V8 walks the chain of scope infos and, by way of the scripts, the evals in it that have none. The parser wants to know both in one list.
-pub fn outer_scope_infos(iso: Iso, mut strings: v8.ast.AstStrings, info0: Val, script0: Val, is_eval: bool) -> OuterScopeInfos needs { Rt } {
+pub fn outer_scope_infos(iso: Iso, mut strings: v8.ast.AstStrings, info0: Val, script0: Val, is_eval: bool, move names: SourceNames) -> OuterScopeInfos needs { Rt } {
     let undefined = iso.undefined()
     let data: Vec<v8.ast.ScopeInfoData> = []
     let heap = new_fixed_array(iso, 4)
@@ -333,7 +407,7 @@ pub fn outer_scope_infos(iso: Iso, mut strings: v8.ast.AstStrings, info0: Val, s
             eval_outer = if script == undefined { undefined } else { script_eval_from_scope_info(iso, script) }
             continue
         }
-        let d = scope_info_data(iso, mut strings, info)
+        let d = scope_info_data(iso, mut strings, info, mut names)
         if d.scope_type == .Eval {
             if script != undefined && script_eval_from_shared(iso, script) != undefined {
                 d.eval_position = script.f(SCRIPT_EVAL_FROM_POSITION).smi()
