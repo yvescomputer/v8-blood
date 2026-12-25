@@ -67,7 +67,11 @@ fn perform_gc(iso: Iso, sp: u64) needs { Rt } {
     clear_json_caches(iso)
     let before = iso.g(ISO_LIVE_BYTES)
     if !ages { clear_remembered_set(iso) }
-    sweep(iso, full)
+    // Objects that are young for a second time are anywhere.
+    let areas = !full && !ages && rv_len(iso.addr + ISO_AGED) == 0
+    if areas { sweep_areas(iso) }
+    sweep(iso, full, areas)
+    rv_clear(iso.addr + ISO_AREAS)
     if ages {
         age_survivors(iso, certain)
         forget_uninteresting(iso)
@@ -248,8 +252,52 @@ fn process_js_weak_refs(iso: Iso) needs { Rt } {
 
 // ---- sweeping
 
-/// Sweeps every page that can hold garbage: all of them after a full marking, those with young objects after a minor one.
-fn sweep(iso: Iso, full: bool) needs { Rt } {
+/// Frees what is dead in the linear areas since the last collection. The free lists of their pages stay as they are.
+@overflow(wrap)
+fn sweep_areas(iso: Iso) needs { Rt } {
+    let zap = iso.g(ISO_VERIFY_HEAP) != 0
+    let areas = iso.addr + ISO_AREAS
+    let k: u64 = 0
+    while k < rv_len(areas) {
+        let start = rv_get(areas, k)
+        let end = start + rv_get(areas, k + 1)
+        k += 2
+        if start == end { continue }
+        let page = page_of(iso, start)
+        let base = page_start(iso, page)
+        let words = mark_words(iso, page)
+        let free_start = start
+        let freed: u64 = 0
+        let i = (start - base) / 512
+        let last = (end - 1 - base) / 512
+        let w = ld(words + i * 8) & (std.u64.MAX << ((start - base) / 8 & 63).to_u32())
+        while true {
+            while w != 0 {
+                let o = base + (i * 64 + w.trailing_zeros()) * 8
+                if o >= end { break }
+                w = w & (w - 1)
+                if o > free_start {
+                    freed += o - free_start
+                    sweep_gap(iso, free_start, o - free_start, zap)
+                }
+                free_start = o + object_size(at(o))
+            }
+            if i == last { break }
+            i += 1
+            w = ld(words + i * 8)
+        }
+        if free_start < end {
+            freed += end - free_start
+            sweep_gap(iso, free_start, end - free_start, zap)
+        }
+        let m = pm(iso, page)
+        st(m + PM_ALLOCATED, ld(m + PM_ALLOCATED) - freed)
+    }
+}
+
+/// Sweeps every page that can hold garbage: all of them after a full marking, those with young objects after a minor one. `areas`: `sweep_areas` has
+/// done that already, so that only empty pages are left.
+fn sweep(iso: Iso, full: bool, areas: bool) needs { Rt } {
     let live: u64 = 0
     let zap = iso.g(ISO_VERIFY_HEAP) != 0
     let p: u64 = 0
@@ -269,7 +317,15 @@ fn sweep(iso: Iso, full: bool) needs { Rt } {
             continue
         }
         if kind == PAGE_NORMAL {
-            if ld(m + PM_SEALED) == 0 && (full || ld(m + PM_YOUNG) != 0) { sweep_page(iso, p, full, zap) }
+            if ld(m + PM_SEALED) == 0 && (full || ld(m + PM_YOUNG) != 0) {
+                if !areas { sweep_page(iso, p, full, zap) } else {
+                    st(m + PM_YOUNG, 0)
+                    if ld(m + PM_ALLOCATED) == 0 {
+                        evict_free_list_items(iso, p)
+                        release_pages(iso, p, 1)
+                    }
+                }
+            }
             live += ld(m + PM_ALLOCATED)
         }
         p += 1
@@ -319,6 +375,7 @@ fn sweep_gap(iso: Iso, addr: u64, size: u64, zap: bool) needs { std.Unsafe } {
 /// Makes everything allocated so far read-only: always live, never traced again. It may only point to other sealed objects.
 pub fn seal_read_only_heap(iso: Iso) needs { Rt } {
     free_linear_area(iso)
+    rv_clear(iso.addr + ISO_AREAS)
     for p in 0..iso.g(ISO_PAGES_END) {
         let m = pm(iso, p)
         check(ld(m + PM_KIND) == PAGE_NORMAL, "no large objects in the read-only heap")
@@ -500,6 +557,7 @@ pub fn free_heap(iso: Iso) needs { Rt } {
     free_code_range(iso)
     rv_free(iso.addr + ISO_SURVIVORS)
     rv_free(iso.addr + ISO_AGED)
+    rv_free(iso.addr + ISO_AREAS)
     let v = iso.addr + ISO_WORKLIST
     while v <= stores {
         rv_free(v)
