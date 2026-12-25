@@ -43,6 +43,8 @@ struct Gen {
     l: Allocation
     /// Labels of blocks
     blocks: Vec<u32>
+    /// Blocks without any code: their label is that of the block behind them
+    empty: Vec<bool>
     exits: Vec<Exit>
     /// What the deoptimizer reads: see `describe`
     meta: Vec<u32>
@@ -82,12 +84,13 @@ fn used_callee_saved(l: Allocation) -> u32 {
 fn generate_code(iso: Iso, g: Graph, move l: Allocation, code: Val, needs_registers: bool, osr: bool) -> Gen needs { Rt } {
     let registers = g.units[0].registers.to_u64()
     let c = Gen {
-        iso, a: Asm.new(), l, blocks: [], exits: [], meta: [], exit_at: [], objects: [], doubles: [], code, helpers: [], low: if needs_registers || osr { FRAME_FEEDBACK_VECTOR + registers * 8 } else { FRAME_NEW_TARGET_SAVED },
+        iso, a: Asm.new(), l, blocks: [], empty: [], exits: [], meta: [], exit_at: [], objects: [], doubles: [], code, helpers: [], low: if needs_registers || osr { FRAME_FEEDBACK_VECTOR + registers * 8 } else { FRAME_NEW_TARGET_SAVED },
         frame_bytes: 0, epilogue: 0, leave: 0, at: 0, next_move: 0, osr, shift: 0,
     }
     let addresses = helper_addresses()
     for x in addresses { c.helpers.push(x) }
     for _ in g.blocks { c.blocks.push(c.a.label()) }
+    c.find_empty_blocks(g)
     c.epilogue = c.a.label()
     c.leave = c.a.label()
     c.prologue(g, needs_registers)
@@ -374,7 +377,27 @@ fn Gen.source(c: Gen, g: Graph, v: u32) -> u32 { if is_constant_op(g.n(v).op) { 
 
 // ---- blocks
 
+/// Blocks that only jump, where no value has to move
+fn Gen.find_empty_blocks(mut c: Gen, g: Graph) {
+    for b in 0..g.blocks.len() {
+        let only = g.blocks[b].nodes.len() == 1 && g.blocks[b].phis.len() == 0 && g.blocks[b].preds.len() == 1 && g.nodes[g.blocks[b].nodes[0].to_u64()].op == J_JUMP
+        if only {
+            let from = g.blocks[b].preds[0]
+            let to = g.blocks[b].succs[0]
+            let at = c.l.position[g.blocks[b].nodes[0].to_u64()]
+            for m in c.l.moves { if m.at == at || m.at == at + 1 { only = false } }
+            if to.to_u64() <= b || g.blocks[from.to_u64()].succs.len() > 1 && c.l.edge_moves(g, from, b.to_u32()).len() != 0 || c.l.edge_moves(g, b.to_u32(), to).len() != 0 { only = false }
+        }
+        c.empty.push(only)
+    }
+    let b = g.blocks.len()
+    while b > 0 {
+        b -= 1
+        if c.empty[b] { c.blocks[b] = c.blocks[g.blocks[b].succs[0].to_u64()] }
+    }
+}
 fn Gen.block(mut c: Gen, g: Graph, b: u32) needs { Rt } {
+    if c.empty[b.to_u64()] { return }
     c.a.start_block(g.blocks[b.to_u64()].cold)
     c.a.bind(c.blocks[b.to_u64()])
     c.at = c.l.block_from[b.to_u64()] / 2
@@ -425,8 +448,10 @@ fn Gen.go(mut c: Gen, g: Graph, from: u32, to: u32) { if !c.follows(g, from, to)
 fn Gen.follows(c: Gen, g: Graph, from: u32, to: u32) -> bool {
     let cold = g.blocks[from.to_u64()].cold
     let next = from + 1
-    while next.to_u64() < g.blocks.len() && g.blocks[next.to_u64()].cold != cold { next += 1 }
-    next == to
+    while next.to_u64() < g.blocks.len() && (g.blocks[next.to_u64()].cold != cold || c.empty[next.to_u64()]) { next += 1 }
+    let end = to
+    while c.empty[end.to_u64()] { end = g.blocks[end.to_u64()].succs[0] }
+    next == end
 }
 /// The end of a block with two ends, on the condition `v`. `fused`: a comparison that has not been made yet
 fn Gen.branch(mut c: Gen, g: Graph, b: u32, v: u32, fused: bool) {

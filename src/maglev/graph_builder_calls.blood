@@ -50,8 +50,83 @@ fn Builder.visit_call(mut b: Builder, x: Insn) needs { Rt } {
     let seen = feedback_get(b.units[b.cur].vector, slot)
     if seen == b.iso.root(R_UNINITIALIZED_SYMBOL).strong() { return b.deopt(1) }
     let target = b.call_target(f, seen, slot)
+    if target != NO_VAL && b.can_inline(target, args) { return b.inline_call(target, args) }
     let r = b.call_function(f, target, args)
     if r != NO_NODE { b.set_acc(r) }
+}
+/// A function of so many bytes always goes into its caller.
+const SMALL_FUNCTION: u64 = 27
+const MAX_INLINED_FUNCTION: u64 = 460
+const MAX_INLINED_BYTES: u64 = 1000
+const MAX_INLINED_BYTES_OF_SMALL: u64 = 3000
+const MAX_INLINE_DEPTH: u32 = 6
+
+/// CanInlineCall
+fn Builder.can_inline(b: Builder, f: Val, args: Vec<u32>) -> bool needs { Rt } {
+    let c = b.cur
+    let shared = function_shared(f)
+    if !can_optimize(b.iso, f) || is_class_constructor(sfi_kind(shared)) || b.units[c].depth >= MAX_INLINE_DEPTH { return false }
+    let bytecode = sfi_data(shared)
+    let bytes = bytecode_len(bytecode)
+    if bytes > MAX_INLINED_FUNCTION || b.inlined + bytes > (if bytes <= SMALL_FUNCTION { MAX_INLINED_BYTES_OF_SMALL } else { MAX_INLINED_BYTES }) { return false }
+    // Sloppy functions want an object as their receiver.
+    let n = b.g.n(args[0])
+    if sfi_flags(shared) & (SFI_NATIVE | SFI_STRICT) == 0 && b.type_of_node(args[0]) & TY_ANY != TY_RECEIVER && (n.op != J_CONST || n.imm != b.iso.undefined().bits) { return false }
+    // A function that calls itself is taken twice at most.
+    let same = 0u64
+    for u in b.units { if u.shared == shared { same += 1 } }
+    if same > 1 { return false }
+    let a = analyze_bytecode(bytecode)
+    for i in a.code { if !can_be_inlined(i.op) { return false } }
+    true
+}
+/// BuildInlineFunction: the body of `f` in place of the call. The accumulator gets what it returns.
+fn Builder.inline_call(mut b: Builder, f: Val, args0: Vec<u32>) needs { Rt } {
+    let iso = b.iso
+    let shared = function_shared(f)
+    let bytecode = sfi_data(shared)
+    let vector = function_feedback_vector(f)
+    let a = analyze_bytecode(bytecode)
+    let parent = b.state()
+    let handles = b.is_caught()
+    let args = args0.clone()
+    if sfi_flags(shared) & (SFI_NATIVE | SFI_STRICT) == 0 && b.g.n(args[0]).op == J_CONST && b.g.n(args[0]).imm == iso.undefined().bits { args[0] = b.const_tagged(ctx_get(context_native_context(function_context(f)), NC_GLOBAL_PROXY)) }
+    let closure = b.const_tagged(f)
+    let context = b.const_tagged(function_context(f))
+    let caller = b.cur
+    let at = b.units[caller].a.code[b.units[caller].insn]
+    // The interpreter returns behind this bytecode, if it has to finish the function.
+    let flags = FRAME_FROM_JS.to_u64() | (at.next - at.offset).to_u64() << FRAME_RETURN_SIZE_SHIFT
+    b.g.units.push(UnitInfo { shared: shared.bits, closure, bytecode: bytecode.bits, vector: vector.bits, parameters: a.parameters.to_u32(), registers: a.registers.to_u32(), argc: (args.len() - 1).to_u32(), flags, new_target: NO_NODE })
+    b.g.keep(bytecode.bits)
+    b.g.keep(vector.bits)
+    b.g.keep(shared.bits)
+    b.inlined += bytecode_len(bytecode)
+    let undefined = b.undefined()
+    let env = Env { slots: Vec.filled<u32>(1 + a.parameters + a.registers, undefined), context, facts: b.units[caller].env.facts.clone() }
+    for i in 0..a.parameters { if i < args.len() { env.slots[1 + i] = args[i] } }
+    let depth = b.units[caller].depth + 1
+    let n = a.code.len()
+    let id = (b.g.units.len() - 1).to_u32()
+    b.units.push(Unit { id, bytecode, vector, shared, peeled: Vec.filled<u8>(a.loops.len(), 0), waiting: no_edges(n), a, env, open: [], returns: [], parent, parent_handles: handles, depth, insn: 0 })
+    let unit = b.units.len() - 1
+    b.cur = unit
+    b.build_body(0)
+    let edges: Vec<Edge> = []
+    for e in b.units[unit].returns { edges.push(Edge { block: e.block, env: Env { slots: [e.env.slots[0]], context, facts: e.env.facts.clone() } }) }
+    if edges.len() == 1 {
+        b.block = edges[0].block
+        b.units[unit].env = edges[0].env.clone()
+    } else if edges.len() > 1 { b.join_edges(edges, NOT_FOUND) } else { b.block = NO_NODE }
+    let result = b.units[unit].env.slots[0]
+    let facts = b.units[unit].env.facts.clone()
+    b.cur = caller
+    b.units.truncate(unit)
+    b.before = NO_NODE
+    b.pending = NO_NODE
+    if b.block == NO_NODE { return }
+    b.units[caller].env.facts = facts
+    b.set_acc(result)
 }
 /// The function that is called here, checked, or NO_VAL
 fn Builder.call_target(mut b: Builder, f: u32, seen: MaybeVal, slot: u64) -> Val needs { Rt } {

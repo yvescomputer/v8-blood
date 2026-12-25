@@ -1,0 +1,301 @@
+/// Drops what the graph computes, loads or checks a second time.
+/// Stands in for V8 src/maglev/maglev-known-node-aspects.h, maglev-optimizer.cc and maglev-range-analysis.h.
+///
+/// One walk over the blocks in their order. A node that does the same as an earlier one, whose block dominates this one, is replaced by it. What
+/// memory holds is numbered: every kind of memory (the FX_* bits) has a version, which changes with each write, and a load is the same as another if
+/// the versions of what it reads are the same. The first round of an innermost loop is in front of the loop, so what does not depend on the round is
+/// done there once.
+/// Conditions of branches are known in the blocks behind them: they show that an index is in bounds, or that a sum does not overflow.
+namespace v8
+
+@derive(Copy)
+struct Known { op: u16, a: u32, b: u32, c: u32, x: i32, imm: u64, stamp: u64, node: u32, block: u32, next: u32 }
+/// A condition that is true or false in `block` and what it dominates
+@derive(Copy)
+struct Decided { op: u16, cc: u8, a: u32, b: u32, node: u32, yes: bool, block: u32 }
+
+struct Numbering {
+    table: Vec<Known>
+    heads: Vec<u32>
+    idom: Vec<u32>
+    /// At the end of each block, 32 versions
+    versions: Vec<u32>
+    now: Vec<u32>
+    last: u32
+    decided: Vec<Decided>
+    same: Vec<u32>
+}
+const NUMBERING_BUCKETS: u64 = 1024
+
+@overflow(wrap)
+fn mix(h: u64, x: u64) -> u64 { (h ^ x) * 0x9e37_79b9_7f4a_7c15u64 ^ ((h ^ x) * 0x9e37_79b9_7f4a_7c15u64 >> 29) }
+
+/// Whether a node that does the same can take its place
+fn can_be_shared(n: Nd) -> bool {
+    if n.writes != 0 || n.op == J_CHECK_MUTABLE { return n.op == J_CHECK_MUTABLE }
+    if n.op >= J_CHECK_SMI && n.op <= J_CHECK_MAPS { return n.op != J_DEOPT && n.op != J_CHECK_MEMORY }
+    if n.op >= J_TAG_TO_I32 && n.op <= J_CMP_U32 { return true }
+    match n.op {
+        J_LOAD | J_LOAD_F64 | J_LOAD_I32 | J_LOAD_WORD | J_LOAD_ELEMENT | J_CHAR_CODE_AT | J_STRING_LENGTH | J_LOAD_CONTEXT | J_LOAD_LENGTH | J_DATA_POINTER | J_CHAR_TO_STRING | J_HOLE_TO_UNDEFINED | J_ELEMENT_F64_TO_TAG => true,
+        _ => false,
+    }
+}
+fn Numbering.stamp(v: Numbering, reads: u32) -> u64 {
+    let h = 0u64
+    let bits = reads
+    while bits != 0 {
+        let k = bits.trailing_zeros()
+        h = mix(h, k.to_u64() << 32 | v.now[k.to_u64()].to_u64())
+        bits = bits & (bits - 1)
+    }
+    h
+}
+fn bucket_of(k: Known) -> u64 { mix(mix(mix(k.op.to_u64() << 32 | k.a.to_u64(), k.b.to_u64() << 32 | k.c.to_u64()), k.imm), k.x.to_u32().to_u64()) & (NUMBERING_BUCKETS - 1) }
+fn Numbering.dominates(v: Numbering, x: u32, y: u32) -> bool {
+    let k = y
+    while k != NO_NODE && k > x { k = v.idom[k.to_u64()] }
+    k == x
+}
+fn Numbering.find(v: Numbering, k: Known) -> u32 {
+    let i = v.heads[bucket_of(k)]
+    while i != NO_NODE {
+        let e = v.table[i.to_u64()]
+        if e.op == k.op && e.a == k.a && e.b == k.b && e.c == k.c && e.x == k.x && e.imm == k.imm && e.stamp == k.stamp && v.dominates(e.block, k.block) { return e.node }
+        i = e.next
+    }
+    NO_NODE
+}
+fn Numbering.add(mut v: Numbering, k: Known) {
+    let h = bucket_of(k)
+    let e = k
+    e.next = v.heads[h]
+    v.heads[h] = v.table.len().to_u32()
+    v.table.push(e)
+}
+fn Numbering.write(mut v: Numbering, bits0: u32) {
+    let bits = bits0
+    while bits != 0 {
+        let k = bits.trailing_zeros().to_u64()
+        v.last += 1
+        v.now[k] = v.last
+        bits = bits & (bits - 1)
+    }
+}
+@inline fn Numbering.now_is(v: Numbering, n: u32) -> u32 { if n == NO_NODE || n.to_u64() >= v.same.len() || v.same[n.to_u64()] == NO_NODE { n } else { v.same[n.to_u64()] } }
+
+fn known_of(n: Nd, stamp: u64, node: u32, block: u32) -> Known { Known { op: n.op, a: n.a, b: n.b, c: n.c, x: n.x, imm: n.imm, stamp, node, block, next: NO_NODE } }
+
+pub fn Graph.number_values(mut g: Graph) {
+    let count = g.blocks.len()
+    let v = Numbering { table: [], heads: Vec.filled<u32>(NUMBERING_BUCKETS, NO_NODE), idom: Vec.filled<u32>(count, NO_NODE), versions: Vec.filled<u32>(count * 32, 0), now: Vec.filled<u32>(32, 0), last: 0, decided: [], same: Vec.filled<u32>(g.nodes.len(), NO_NODE) }
+    for b in 0..count {
+        g.enter_block(mut v, b)
+        for i in 0..g.blocks[b].phis.len() {
+            let p = g.blocks[b].phis[i]
+            let s = g.single_input(v, p)
+            if s != NO_NODE { v.same[p.to_u64()] = s }
+        }
+        let kept: Vec<u32> = []
+        for i in 0..g.blocks[b].nodes.len() {
+            let x = g.blocks[b].nodes[i]
+            if g.number_node(mut v, x, b.to_u32()) { kept.push(x) }
+        }
+        g.blocks[b].nodes = kept
+        for k in 0..32u64 { v.versions[b * 32 + k] = v.now[k] }
+    }
+    for i in 0..g.lists.len() { g.lists[i] = v.now_is(g.lists[i]) }
+    for i in 0..g.nodes.len() {
+        g.nodes[i].a = v.now_is(g.nodes[i].a)
+        g.nodes[i].b = v.now_is(g.nodes[i].b)
+        g.nodes[i].c = v.now_is(g.nodes[i].c)
+    }
+    for i in 0..g.units.len() {
+        g.units[i].closure = v.now_is(g.units[i].closure)
+        g.units[i].new_target = v.now_is(g.units[i].new_target)
+    }
+    for i in 0..g.states.len() { g.states[i].receiver = v.now_is(g.states[i].receiver) }
+    for b in 0..count { 
+        let phis: Vec<u32> = []
+        for p in g.blocks[b].phis { if v.same[p.to_u64()] == NO_NODE { phis.push(p) } }
+        g.blocks[b].phis = phis
+    }
+}
+/// The dominator of the block and the versions at its start
+fn Graph.enter_block(mut g: Graph, mut v: Numbering, b: u64) {
+    if g.blocks[b].preds.len() == 0 { return }
+    let first = g.blocks[b].preds[0]
+    let d = first
+    for p in g.blocks[b].preds {
+        if p.to_u64() >= b { continue }
+        let q = p
+        while d != q {
+            while d > q { d = v.idom[d.to_u64()] }
+            while q > d { q = v.idom[q.to_u64()] }
+        }
+    }
+    v.idom[b] = d
+    for k in 0..32u64 {
+        let x = v.versions[first.to_u64() * 32 + k]
+        let same = true
+        for p in g.blocks[b].preds { if p.to_u64() < b && v.versions[p.to_u64() * 32 + k] != x { same = false } }
+        if !same {
+            v.last += 1
+            x = v.last
+        }
+        v.now[k] = x
+    }
+    let end = g.blocks[b].loop_end
+    if end != NO_NODE {
+        let writes: u32 = 0
+        for k in b..end.to_u64() + 1 { for x in g.blocks[k].nodes { writes = writes | g.nodes[x.to_u64()].writes } }
+        v.write(writes)
+    }
+    // The way here from a branch tells what its condition was.
+    if g.blocks[b].preds.len() == 1 {
+        let last = g.blocks[first.to_u64()].nodes[g.blocks[first.to_u64()].nodes.len() - 1]
+        let n = g.nodes[last.to_u64()]
+        if n.op == J_BRANCH { g.decide(mut v, n.a, g.blocks[first.to_u64()].succs[0] == b.to_u32(), b.to_u32()) }
+    }
+}
+fn Graph.decide(mut g: Graph, mut v: Numbering, c0: u32, yes0: bool, block: u32) {
+    let c = c0
+    let yes = yes0
+    while g.nodes[c.to_u64()].op == J_NOT {
+        c = g.nodes[c.to_u64()].a
+        yes = !yes
+    }
+    let n = g.nodes[c.to_u64()]
+    if is_constant_op(n.op) { return }
+    let cc = n.x.to_u8()
+    v.decided.push(Decided { op: n.op, cc: if yes { cc } else { cc ^ 1 }, a: n.a, b: n.b, node: c, yes, block })
+}
+/// The value of a phi all of whose inputs are the same
+fn Graph.single_input(g: Graph, v: Numbering, p: u32) -> u32 {
+    let n = g.nodes[p.to_u64()]
+    let r = NO_NODE
+    for k in n.list..n.list + n.count {
+        let x = v.now_is(g.lists[k.to_u64()])
+        if x == p { continue }
+        if r != NO_NODE && r != x { return NO_NODE }
+        r = x
+    }
+    // A value further down that comes around a loop can still be replaced itself.
+    if r != NO_NODE && !g.is_constant(r) && g.nodes[r.to_u64()].block > n.block { return NO_NODE }
+    if r != NO_NODE && g.nodes[r.to_u64()].rep != n.rep { return NO_NODE }
+    r
+}
+/// Whether the node stays where it is
+fn Graph.number_node(mut g: Graph, mut v: Numbering, x: u32, block: u32) -> bool {
+    let i = x.to_u64()
+    g.nodes[i].a = v.now_is(g.nodes[i].a)
+    g.nodes[i].b = v.now_is(g.nodes[i].b)
+    g.nodes[i].c = v.now_is(g.nodes[i].c)
+    let n = g.nodes[i]
+    for k in n.list..n.list + n.count { g.lists[k.to_u64()] = v.now_is(g.lists[k.to_u64()]) }
+    if n.op == J_BRANCH {
+        g.known_condition(v, i, block)
+        return true
+    }
+    if n.op == J_CHECK_BOUNDS && g.is_below(v, n.a, n.b, block) && g.is_natural(v, n.a, block, 0) { return false }
+    if n.op == J_ADD_I32 && g.sum_fits(v, n, block) {
+        g.nodes[i].op = J_ADD_WRAP
+        g.nodes[i].mark = 1
+    }
+    if n.op == J_SUB_I32 && g.is_positive_constant(n.b) && g.is_natural(v, n.a, block, 0) { g.nodes[i].op = J_SUB_WRAP }
+    n = g.nodes[i]
+    if can_be_shared(n) {
+        let k = known_of(n, v.stamp(n.reads), x, block)
+        // The maps of a check are in a list, which is a new one each time.
+        if n.op == J_CHECK_MAPS { return true }
+        let old = v.find(k)
+        if old != NO_NODE {
+            v.same[i] = old
+            return false
+        }
+        v.add(k)
+        return true
+    }
+    if n.writes != 0 {
+        v.write(n.writes)
+        // What was stored is what a load gives now.
+        let load = match n.op { J_STORE => J_LOAD, J_STORE_F64 => J_LOAD_F64, J_STORE_I32 => J_LOAD_I32, _ => 0u16 }
+        if load != 0 { v.add(Known { op: load, a: n.a, b: NO_NODE, c: NO_NODE, x: n.x, imm: 0, stamp: v.stamp(n.writes), node: n.b, block, next: NO_NODE }) }
+        if n.op == J_STORE_MAP { v.add(Known { op: J_CHECK_MAP, a: n.a, b: NO_NODE, c: NO_NODE, x: 0, imm: n.imm, stamp: v.stamp(FX_MAP), node: x, block, next: NO_NODE }) }
+        if n.op == J_STORE_ELEMENT && n.imm & 15 == MEM_TAG { v.add(Known { op: J_LOAD_ELEMENT, a: n.a, b: n.b, c: NO_NODE, x: n.x, imm: MEM_TAG, stamp: v.stamp(n.writes), node: n.c, block, next: NO_NODE }) }
+    }
+    true
+}
+
+// ---- what conditions tell
+
+/// A branch whose condition was decided further up gets a constant.
+fn Graph.known_condition(mut g: Graph, v: Numbering, i: u64, block: u32) {
+    let c = g.nodes[i].a
+    let turned = false
+    while g.nodes[c.to_u64()].op == J_NOT {
+        c = g.nodes[c.to_u64()].a
+        turned = !turned
+    }
+    for d in v.decided {
+        if d.node == c && v.dominates(d.block, block) {
+            let yes = d.yes != turned
+            g.nodes[i].a = g.constant_node((if yes { 1 } else { 0 }) << 4 | 4, Nd { op: J_CONST_I32, rep: JR_BOOL, ty: TY_BOOLEAN, imm: if yes { 1 } else { 0 } })
+            return
+        }
+    }
+}
+/// Whether a < b, both int32, is known
+fn Graph.is_below(g: Graph, v: Numbering, a: u32, b: u32, block: u32) -> bool {
+    for d in v.decided {
+        if d.op != J_CMP_I32 && d.op != J_CMP_U32 { continue }
+        let below = d.a == a && d.b == b && (d.cc == CC_L || d.cc == CC_B) || d.a == b && d.b == a && (d.cc == CC_G || d.cc == CC_A)
+        if below && v.dominates(d.block, block) { return true }
+    }
+    // The first one of a loop's rounds is known where the index is a constant.
+    let x = g.nodes[a.to_u64()]
+    let y = g.nodes[b.to_u64()]
+    x.op == J_CONST_I32 && y.op == J_CONST_I32 && x.imm.to_i64() < y.imm.to_i64()
+}
+fn Graph.is_positive_constant(g: Graph, x: u32) -> bool { g.nodes[x.to_u64()].op == J_CONST_I32 && g.nodes[x.to_u64()].imm.to_i64() >= 0 }
+/// Whether an int32 is known not to be negative
+fn Graph.is_natural(g: Graph, v: Numbering, x: u32, block: u32, depth: u32) -> bool {
+    let n = g.nodes[x.to_u64()]
+    match n.op {
+        J_CONST_I32 => return n.imm.to_i64() >= 0
+        J_LOAD_I32 | J_STRING_LENGTH | J_CHAR_CODE_AT | J_LOAD_LENGTH | J_CLAMP_U8 => return n.op != J_LOAD_I32 || n.reads != FX_CELL
+        J_LOAD_ELEMENT => return n.imm == MEM_U8 || n.imm == MEM_U16
+        J_AND_I32 => return g.is_positive_constant(v.now_is(n.a)) || g.is_positive_constant(v.now_is(n.b))
+        J_PHI => {
+            if n.rep != JR_I32 || depth > 1 { return false }
+            for k in n.list..n.list + n.count {
+                let i = v.now_is(g.lists[k.to_u64()])
+                let m = g.nodes[i.to_u64()]
+                // Counting up, with a check for overflow or below something
+                if (m.op == J_ADD_I32 || m.op == J_ADD_WRAP && m.mark == 1) && v.now_is(m.a) == x && g.is_positive_constant(v.now_is(m.b)) { continue }
+                if !g.is_natural(v, i, NO_NODE, depth + 1) { return false }
+            }
+            return true
+        }
+        _ => ()
+    }
+    if block == NO_NODE { return false }
+    for d in v.decided {
+        if d.op != J_CMP_I32 || d.a != x && d.b != x || !v.dominates(d.block, block) { continue }
+        let cc = if d.a == x { d.cc } else if d.cc == CC_L { CC_G } else if d.cc == CC_G { CC_L } else if d.cc == CC_LE { CC_GE } else if d.cc == CC_GE { CC_LE } else { d.cc }
+        let other = g.nodes[(if d.a == x { d.b } else { d.a }).to_u64()]
+        if other.op != J_CONST_I32 { continue }
+        let k = other.imm.to_i64()
+        if (cc == CC_GE || cc == CC_E) && k >= 0 || cc == CC_G && k >= -1 { return true }
+    }
+    false
+}
+/// Whether a + 1 cannot overflow, since a is below something
+fn Graph.sum_fits(mut g: Graph, v: Numbering, n: Nd, block: u32) -> bool {
+    let one = g.nodes[n.b.to_u64()]
+    if one.op != J_CONST_I32 || one.imm != 1 { return false }
+    for d in v.decided {
+        if d.op != J_CMP_I32 || !(d.a == n.a && d.cc == CC_L || d.b == n.a && d.cc == CC_G) { continue }
+        if v.dominates(d.block, block) { return true }
+    }
+    false
+}
