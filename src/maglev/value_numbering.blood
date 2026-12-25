@@ -212,6 +212,39 @@ fn Graph.has_writable_elements(g: Graph, v: Numbering, o: u32, block: u32) -> bo
     let e = v.find(elements_load(o, v.stamp(FX_ELEMENTS_POINTER), NO_NODE, block))
     e != NO_NODE && g.nodes[e.to_u64()].op == J_WRITABLE_ELEMENTS && g.nodes[e.to_u64()].a == o
 }
+/// The value of a node that works on constants, or NO_NODE for a check that they pass. Loads from objects that are never made give more of them.
+fn Graph.fold_constants(mut g: Graph, n: Nd) -> Option<u32> {
+    if n.a == NO_NODE || n.a.to_u64() >= g.nodes.len() { return .None }
+    let x = g.nodes[n.a.to_u64()]
+    if x.op == J_CONST {
+        let is_smi = x.imm & 1 == 0
+        match n.op {
+            J_CHECK_SMI => return if is_smi { .Some(NO_NODE) } else { .None }
+            J_CHECK_HEAP => return if is_smi { .None } else { .Some(NO_NODE) }
+            J_CHECK_VALUE => return if x.imm == n.imm { .Some(NO_NODE) } else { .None }
+            J_CMP_IMM => return .Some(g.bool_constant(x.imm == n.imm))
+            J_IS_SMI => return .Some(g.bool_constant(is_smi))
+            J_UNTAG | J_TAG_TO_I32 | J_TAG_TRUNCATE => return if is_smi { .Some(g.const_i32((x.imm >> 32).to_u32().to_i32())) } else { .None }
+            J_NUMBER_TO_F64 | J_TAG_TO_F64 => return if is_smi { .Some(g.const_f64((x.imm >> 32).to_u32().to_i32().to_f64())) } else { .None }
+            _ => return .None
+        }
+    }
+    if x.op != J_CONST_I32 || x.rep != JR_I32 { return .None }
+    let l = (x.imm & 0xffff_ffff).to_u32().to_i32().to_i64()
+    if n.op == J_I32_TO_F64 { return .Some(g.const_f64(l.to_f64())) }
+    if n.b == NO_NODE || n.b.to_u64() >= g.nodes.len() { return .None }
+    let y = g.nodes[n.b.to_u64()]
+    if y.op != J_CONST_I32 || y.rep != JR_I32 { return .None }
+    let r = (y.imm & 0xffff_ffff).to_u32().to_i32().to_i64()
+    let sum = match n.op {
+        J_ADD_I32 | J_ADD_WRAP => l + r,
+        J_SUB_I32 | J_SUB_WRAP => l - r,
+        J_CMP_I32 => return if n.x == CC_NE.to_i32() { .None } else { .Some(g.bool_constant(holds(n.x.to_u32().to_u8(), l.to_f64(), r.to_f64()))) },
+        _ => return .None,
+    }
+    if sum < -2147483648 || sum > 2147483647 { return .None }
+    .Some(g.const_i32(sum.to_i32()))
+}
 /// Whether the node stays where it is
 fn Graph.number_node(mut g: Graph, mut v: Numbering, x: u32, block: u32) -> bool {
     let i = x.to_u64()
@@ -241,6 +274,13 @@ fn Graph.number_node(mut g: Graph, mut v: Numbering, x: u32, block: u32) -> bool
             return false
         }
         n = g.nodes[i]
+    }
+    match g.fold_constants(n) {
+        .Some(k) => {
+            if k != NO_NODE { v.same[i] = k }
+            return false
+        }
+        .None => ()
     }
     if n.op == J_CHECK_BOUNDS && g.is_below(v, n.a, n.b, block) && g.is_natural(v, n.a, block, 0) { return false }
     if n.op == J_ADD_I32 && g.sum_fits(v, n, block) {
