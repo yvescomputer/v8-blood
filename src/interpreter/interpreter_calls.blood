@@ -70,11 +70,11 @@ pub fn initialize_feedback_cell(iso: Iso, f: Val) needs { Rt } {
 }
 const MAX_INTERRUPT_BUDGET: u32 = 0x3fff_ffff
 /// JSFunction::SetInterruptBudget with TieringManager::InterruptBudgetFor: the first budget ends when it is time for a feedback vector.
-/// There are no tiers above the interpreter yet, but the later ones matter too: a loop answers interrupts when its budget ends.
+/// The next one ends when it is time for optimized code. A loop answers interrupts when its budget ends, so there is always one.
 pub fn set_interrupt_budget(iso: Iso, f: Val) needs { Rt } { function_feedback_cell(f).set_u32(FEEDBACK_CELL_INTERRUPT_BUDGET, interrupt_budget_for(iso, f)) }
 pub fn interrupt_budget_for(iso: Iso, f: Val) -> u32 needs { Rt } {
     let n = bytecode_len(sfi_data(function_shared(f)))
-    let calls = if !has_feedback_vector(f) { flag_int(iso, FLAG_INVOCATION_COUNT_FOR_FEEDBACK_ALLOCATION) } else if n > flag_int(iso, FLAG_MAX_OPTIMIZED_BYTECODE_SIZE).to_u64() { return MAX_INTERRUPT_BUDGET } else { flag_int(iso, FLAG_INVOCATION_COUNT_FOR_TURBOFAN) }
+    let calls = if !has_feedback_vector(f) { flag_int(iso, FLAG_INVOCATION_COUNT_FOR_FEEDBACK_ALLOCATION) } else if n > flag_int(iso, FLAG_MAX_OPTIMIZED_BYTECODE_SIZE).to_u64() { return MAX_INTERRUPT_BUDGET } else if can_optimize(iso, f) { flag_int(iso, FLAG_INVOCATION_COUNT_FOR_MAGLEV) } else { flag_int(iso, FLAG_INVOCATION_COUNT_FOR_TURBOFAN) }
     std.num.min(calls.to_u64() * n, MAX_INTERRUPT_BUDGET.to_u64()).to_u32()
 }
 
@@ -144,8 +144,22 @@ fn enter_call(iso: Iso, fp: u64, f: Val, c: Callee, argc: u64, size: u64) -> Val
         } else if !is_js_receiver(receiver) { convert_receiver_in_place(iso, f, c.args)? }
     }
     if c.bytecode == NO_VAL { return run_builtin(iso, fp, c.args, f, c.shared, argc, iso.undefined(), FRAME_BUILTIN)? }
+    let entry = code_entry(f)
+    if entry != 0 { return run_code(iso, fp, entry, c.args, argc, f, iso.undefined())? }
     push_interpreted_frame(iso, c.args, fp, FRAME_FROM_JS.to_u64() | (size << FRAME_RETURN_SIZE_SHIFT), f, c.bytecode, argc, iso.undefined())
     iso.undefined()
+}
+/// Runs optimized code for the interpreter, whose frame is at `fp`.
+@inline(never)
+fn run_code(iso: Iso, fp: u64, entry: u64, args: u64, argc: u64, f: Val, new_target: Val) -> Val needs { Rt } fails { JsThrow } {
+    let context = iso.root(R_CURRENT_CONTEXT)
+    let top = iso.g(ISO_REGISTERS_TOP)
+    let r = enter_code(iso, entry, args, argc, f, new_target)
+    iso.s(ISO_FRAME, fp)
+    iso.s(ISO_REGISTERS_TOP, top)
+    iso.set_root(R_CURRENT_CONTEXT, context)
+    if r == iso.root(R_EXCEPTION) { fail JsThrow {} }
+    r
 }
 /// The receiver of a sloppy function, in the function's realm: its global proxy for undefined and null, a wrapper for other primitives.
 @inline(never)
@@ -273,6 +287,13 @@ fn enter_construct(iso: Iso, fp: u64, f: Val, new_target: Val, c: Callee, argc: 
         return if is_js_receiver(r) { r } else { new_object_for(iso, f, new_target)? }
     }
     if !is_derived_constructor(sfi_kind(c.shared)) { construct_receiver(iso, f, new_target, c.args)? }
+    let entry = code_entry(f)
+    if entry != 0 {
+        let r = run_code(iso, fp, entry, c.args, argc, f, new_target)?
+        if is_js_receiver(r) { return r }
+        if is_derived_constructor(sfi_kind(c.shared)) { return type_error<Val>(iso, .DerivedConstructorReturnedNonObject, [])? }
+        return Val { bits: ld(c.args) }
+    }
     push_interpreted_frame(iso, c.args, fp, (FRAME_FROM_JS | FRAME_CONSTRUCT).to_u64() | (size << FRAME_RETURN_SIZE_SHIFT), f, c.bytecode, argc, new_target)
     iso.undefined()
 }

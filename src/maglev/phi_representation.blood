@@ -1,0 +1,263 @@
+/// Which phis hold numbers without a tag, and which nodes nobody needs.
+/// Stands in for V8 src/maglev/maglev-phi-representation-selector.cc and the post-hoc optimizations of src/maglev/maglev-post-hoc-optimizations-processors.h
+namespace v8
+
+/// What a phi's input says about it
+const PHI_UNKNOWN: u8 = 255
+
+/// The value in front of its conversion to a tagged one
+fn untagged(g: Graph, v: u32) -> u32 {
+    let n = g.n(v)
+    if n.op >= J_I32_TO_TAG && n.op <= J_F64_TO_TAG { n.a } else { v }
+}
+fn is_number_use(op: u16) -> bool {
+    match op {
+        J_TAG_TO_I32 | J_TAG_TO_F64 | J_TAG_TRUNCATE | J_UNTAG | J_NUMBER_TO_F64 | J_CHECKED_ODDBALL_TO_F64 | J_TRUTH => true,
+        _ => false,
+    }
+}
+fn Builder.choose_phis(mut b: Builder) needs { Rt } {
+    let count = b.g.nodes.len()
+    let choice = Vec.filled<u8>(count, PHI_UNKNOWN)
+    let numeric = Vec.filled<u8>(count, 0)
+    let all: Vec<u32> = []
+    for x in b.g.blocks { for p in x.phis { if b.g.n(p).rep == JR_TAG { all.push(p) } } }
+    if all.len() == 0 { return }
+    // How they are used: 1 as numbers, 2 by something that a number is bad for
+    for x in b.g.blocks {
+        for v in x.nodes {
+            let n = b.g.n(v)
+            if n.a == NO_NODE { continue }
+            if is_number_use(n.op) { numeric[n.a.to_u64()] = numeric[n.a.to_u64()] | 1 }
+            if n.op == J_CHECK_HEAP || n.op == J_CHECK_MAP { numeric[n.a.to_u64()] = numeric[n.a.to_u64()] | 2 }
+        }
+    }
+    let is_open = Vec.filled<bool>(count, false)
+    for p in all { is_open[p.to_u64()] = true }
+    // A phi whose value flows into another one that is used as a number is used as one.
+    let again = true
+    while again {
+        again = false
+        for p in all {
+            if numeric[p.to_u64()] == 0 { continue }
+            let n = b.g.n(p)
+            for k in n.list..n.list + n.count {
+                let i = b.g.lists[k.to_u64()].to_u64()
+                if is_open[i] && numeric[i] & 1 == 0 && numeric[p.to_u64()] & 1 != 0 {
+                    numeric[i] = numeric[i] | 1
+                    again = true
+                }
+            }
+        }
+    }
+    let speculate = b.avoid & JIT_NO_PHI_SPECULATION == 0
+    again = true
+    while again {
+        again = false
+        for p in all {
+            let n = b.g.n(p)
+            let r = PHI_UNKNOWN
+            let any_entry = false
+            for k in 0..n.count.to_u64() {
+                let i = b.g.lists[n.list.to_u64() + k]
+                let says = if is_open[i.to_u64()] { choice[i.to_u64()] } else { b.input_says(i) }
+                if says == JR_TAG && k == 0 && speculate && b.g.blocks[n.block.to_u64()].loop_end != NO_NODE && numeric[p.to_u64()] == 1 && b.could_be_number(i) {
+                    any_entry = true
+                    continue
+                }
+                if says == PHI_UNKNOWN || says == r { continue }
+                r = if r == PHI_UNKNOWN { says } else if says == JR_TAG || r == JR_TAG { JR_TAG } else { std.num.max(says, r) }
+            }
+            // Boxes at each use of a double that is only used as an object would cost more than they save.
+            if r == JR_F64 && numeric[p.to_u64()] & 1 == 0 || numeric[p.to_u64()] & 2 != 0 { r = JR_TAG }
+            if any_entry && r == JR_I64 { r = JR_F64 }
+            if any_entry && r == PHI_UNKNOWN { continue }
+            if r != choice[p.to_u64()] {
+                choice[p.to_u64()] = r
+                again = true
+            }
+        }
+    }
+    // Phis that only have each other as inputs, or an entry that is not known
+    for p in all { if choice[p.to_u64()] == PHI_UNKNOWN { choice[p.to_u64()] = JR_TAG } }
+    // One of these can have made an assumption of another one wrong.
+    again = true
+    while again {
+        again = false
+        for p in all {
+            if choice[p.to_u64()] == JR_TAG { continue }
+            let n = b.g.n(p)
+            for k in 0..n.count.to_u64() {
+                let i = b.g.lists[n.list.to_u64() + k]
+                let bad = is_open[i.to_u64()] && choice[i.to_u64()] == JR_TAG && (k != 0 || !speculate || b.g.blocks[n.block.to_u64()].loop_end == NO_NODE)
+                if bad {
+                    choice[p.to_u64()] = JR_TAG
+                    again = true
+                    break
+                }
+            }
+        }
+    }
+    for p in all {
+        let r = choice[p.to_u64()]
+        if r == JR_TAG { continue }
+        b.g.nodes[p.to_u64()].rep = r
+        b.g.nodes[p.to_u64()].ty = if r == JR_I32 { TY_SMI } else { TY_NUMBER }
+    }
+    b.convert_uses(count)
+    b.convert_inputs()
+}
+fn Builder.input_says(b: Builder, i: u32) -> u8 {
+    let n = b.g.n(untagged(b.g, i))
+    if n.op == J_CONST { return if n.imm & 1 == 0 { JR_I32 } else if n.ty == TY_HEAP_NUMBER { JR_F64 } else { JR_TAG } }
+    if n.rep == JR_BOOL || n.rep == JR_WORD { JR_TAG } else { n.rep }
+}
+fn Builder.could_be_number(b: Builder, i: u32) -> bool {
+    let n = b.g.n(i)
+    n.op != J_CONST && n.ty & TY_NUMBER != 0
+}
+/// Nodes that read phis whose representation has changed
+fn Builder.convert_uses(mut b: Builder, count: u64) needs { Rt } {
+    let same = Vec.filled<u32>(count, NO_NODE)
+    let replaced = false
+    for x in 0..b.g.blocks.len() {
+        let nodes: Vec<u32> = []
+        // The tagged value of a phi, made once in a block
+        let boxed: Vec<(u32, u32)> = []
+        for i in 0..b.g.blocks[x].nodes.len() {
+            let v = b.g.blocks[x].nodes[i]
+            let n = b.g.n(v)
+            let r = if n.a != NO_NODE && b.g.n(n.a).op == J_PHI { b.g.n(n.a).rep } else { JR_TAG }
+            let wants_tagged = n.op == J_CHECK_SMI || is_number_use(n.op) || !takes_number(n.op)
+            if r != JR_TAG && r != JR_BOOL && (is_number_use(n.op) || n.op == J_CHECK_SMI) {
+                let op = number_use(n.op, r)
+                if op == 0 {
+                    // The phi is what the conversion was made for.
+                    if v.to_u64() < count { same[v.to_u64()] = n.a }
+                    replaced = true
+                    continue
+                }
+                b.g.nodes[v.to_u64()].op = op
+                if op == J_CMP_I32 {
+                    b.g.nodes[v.to_u64()].b = b.g.const_i32(0)
+                    b.g.nodes[v.to_u64()].x = CC_NE.to_i32()
+                }
+                nodes.push(v)
+                continue
+            }
+            if wants_tagged {
+                for k in 0..3u64 + n.count.to_u64() {
+                    let input = if k == 0 { n.a } else if k == 1 { n.b } else if k == 2 { n.c } else { b.g.lists[n.list.to_u64() + k - 3] }
+                    if input == NO_NODE || b.g.n(input).op != J_PHI { continue }
+                    if !b.reads_tagged(n, k) { continue }
+                    let from = b.g.n(input).rep
+                    if from == JR_TAG || !is_number_rep(from) { continue }
+                    let t = NO_NODE
+                    for (p, y) in boxed { if p == input { t = y } }
+                    if t == NO_NODE {
+                        t = b.g.add_node(Nd { op: conversion(from, JR_TAG), rep: JR_TAG, ty: b.g.n(input).ty, a: input, block: x.to_u32() })
+                        nodes.push(t)
+                        boxed.push((input, t))
+                    }
+                    if k == 0 { b.g.nodes[v.to_u64()].a = t } else if k == 1 { b.g.nodes[v.to_u64()].b = t } else if k == 2 { b.g.nodes[v.to_u64()].c = t } else { b.g.lists[n.list.to_u64() + k - 3] = t }
+                }
+            }
+            nodes.push(v)
+        }
+        b.g.blocks[x].nodes = nodes
+    }
+    if !replaced { return }
+    // Everybody who read a conversion that is gone reads the phi.
+    for i in 0..b.g.nodes.len() {
+        let n = b.g.nodes[i]
+        if n.a != NO_NODE && n.a.to_u64() < count && same[n.a.to_u64()] != NO_NODE { b.g.nodes[i].a = same[n.a.to_u64()] }
+        if n.b != NO_NODE && n.b.to_u64() < count && same[n.b.to_u64()] != NO_NODE { b.g.nodes[i].b = same[n.b.to_u64()] }
+        if n.c != NO_NODE && n.c.to_u64() < count && same[n.c.to_u64()] != NO_NODE { b.g.nodes[i].c = same[n.c.to_u64()] }
+    }
+    for i in 0..b.g.lists.len() {
+        let v = b.g.lists[i]
+        if v != NO_NODE && v.to_u64() < count && same[v.to_u64()] != NO_NODE { b.g.lists[i] = same[v.to_u64()] }
+    }
+}
+/// Operations whose inputs are never tagged phis: arithmetic on numbers and comparisons of them
+fn takes_number(op: u16) -> bool { op >= J_I32_TO_F64 && op <= J_BOOL_TO_TAG && op != J_TAG_TO_BOOL || op >= J_ADD_I32 && op <= J_CMP_F64 || op == J_CMP_F64_ZERO || op == J_CMP_U32 || op == J_CHECK_BOUNDS || op == J_NOT || op == J_BRANCH || op == J_CHECK_NOT_HOLE_F64 }
+/// Whether input `k` of the node (0..2: a, b, c; then the list) is a tagged value
+fn Builder.reads_tagged(b: Builder, n: Nd, k: u64) -> bool {
+    match n.op {
+        J_LOAD_ELEMENT => k == 0,
+        J_STORE_ELEMENT => k == 0 || k == 2 && n.imm & 15 == MEM_TAG,
+        J_CHAR_CODE_AT => k == 0,
+        J_STORE_F64 | J_STORE_I32 => k == 0,
+        J_NEW_BOX | J_SWITCH => false,
+        _ => true,
+    }
+}
+/// What a conversion of a tagged number, or another question about it, becomes for one in `r`. 0: nothing is left to do.
+fn number_use(op: u16, r: u8) -> u16 {
+    match op {
+        J_TAG_TO_I32 | J_CHECK_SMI => if r == JR_I32 { 0 } else if r == JR_I64 { J_I64_TO_I32 } else { J_F64_TO_I32 }
+        J_UNTAG | J_TAG_TRUNCATE => if r == JR_I32 { 0 } else if r == JR_I64 { J_I64_TRUNCATE } else { J_F64_TRUNCATE }
+        J_TRUTH => if r == JR_I32 { J_CMP_I32 } else { J_CMP_F64_ZERO }
+        _ => if r == JR_I32 { J_I32_TO_F64 } else if r == JR_I64 { J_I64_TO_F64 } else { 0 }
+    }
+}
+/// The inputs of all phis get the representation of the phi.
+fn Builder.convert_inputs(mut b: Builder) needs { Rt } {
+    for x in 0..b.g.blocks.len() {
+        for i in 0..b.g.blocks[x].phis.len() {
+            let p = b.g.blocks[x].phis[i]
+            let n = b.g.n(p)
+            for k in 0..n.count.to_u64() {
+                let input = b.g.lists[n.list.to_u64() + k]
+                let from = b.g.blocks[x].preds[k]
+                if b.g.n(input).rep == n.rep { continue }
+                let v = if n.rep == JR_TAG { input } else { untagged(b.g, input) }
+                let r = b.g.n(v).rep
+                let new = if r == JR_TAG && !b.g.is_constant(v) {
+                    // Speculation: the value is checked at the entry of the loop.
+                    let fs = b.g.blocks[from.to_u64()].fs
+                    v8.base.check(n.rep != JR_I64, "a phi of 64-bit integers with a tagged input")
+                    b.emit_at_end(from, Nd { op: if n.rep == JR_I32 { J_TAG_TO_I32 } else { J_TAG_TO_F64 }, rep: n.rep, ty: if n.rep == JR_I32 { TY_SMI } else { TY_NUMBER }, a: v, fs })
+                } else { b.convert_at_end(from, v, n.rep) }
+                b.g.lists[n.list.to_u64() + k] = new
+            }
+        }
+    }
+}
+
+// ---- dead nodes
+
+/// Drops the nodes that nobody needs, and counts the uses of the others.
+pub fn Graph.drop_dead_nodes(mut g: Graph) {
+    let live = Vec.filled<bool>(g.nodes.len(), false)
+    let work: Vec<u32> = []
+    for i in 0..g.nodes.len() { g.nodes[i].uses = 0 }
+    for x in g.blocks {
+        for v in x.nodes {
+            if stays(g.nodes[v.to_u64()]) {
+                live[v.to_u64()] = true
+                work.push(v)
+            }
+        }
+    }
+    while work.len() > 0 {
+        let v = work.pop() ?? 0
+        let found: Vec<u32> = []
+        g.each_input(v, true, |x| found.push(x))
+        for x in found {
+            g.nodes[x.to_u64()].uses += 1
+            if !live[x.to_u64()] {
+                live[x.to_u64()] = true
+                work.push(x)
+            }
+        }
+    }
+    for b in 0..g.blocks.len() {
+        let nodes: Vec<u32> = []
+        for v in g.blocks[b].nodes { if live[v.to_u64()] { nodes.push(v) } }
+        g.blocks[b].nodes = nodes
+        let phis: Vec<u32> = []
+        for v in g.blocks[b].phis { if live[v.to_u64()] { phis.push(v) } }
+        g.blocks[b].phis = phis
+    }
+}

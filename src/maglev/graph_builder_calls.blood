@@ -1,0 +1,129 @@
+/// Calls, inlining, and what makes new objects.
+/// Port of the parts of V8 src/maglev/maglev-graph-builder.cc about BuildCallFromRegisterList, ReduceCall, TryBuildInlineCall and VisitConstruct
+namespace v8
+
+/// The arguments of a call bytecode, the receiver first
+fn Builder.call_arguments(mut b: Builder, x: Insn) -> Vec<u32> needs { Rt } {
+    let r: Vec<u32> = []
+    match x.op {
+        BC_CALL_ANY_RECEIVER | BC_CALL_PROPERTY => for i in 0..x.c { r.push(b.reg(x.b + i)) }
+        BC_CALL_PROPERTY0 => r.push(b.reg(x.b))
+        BC_CALL_PROPERTY1 => {
+            r.push(b.reg(x.b))
+            r.push(b.reg(x.c))
+        }
+        BC_CALL_PROPERTY2 => {
+            r.push(b.reg(x.b))
+            r.push(b.reg(x.c))
+            r.push(b.reg(x.d))
+        }
+        BC_CALL_UNDEFINED_RECEIVER => {
+            r.push(b.undefined())
+            for i in 0..x.c { r.push(b.reg(x.b + i)) }
+        }
+        BC_CALL_UNDEFINED_RECEIVER0 => r.push(b.undefined())
+        BC_CALL_UNDEFINED_RECEIVER1 => {
+            r.push(b.undefined())
+            r.push(b.reg(x.b))
+        }
+        _ => {
+            r.push(b.undefined())
+            r.push(b.reg(x.b))
+            r.push(b.reg(x.c))
+        }
+    }
+    r
+}
+fn call_slot(x: Insn) -> u64 {
+    match x.op {
+        BC_CALL_UNDEFINED_RECEIVER0 => x.b,
+        BC_CALL_PROPERTY0 | BC_CALL_UNDEFINED_RECEIVER1 => x.c,
+        BC_CALL_PROPERTY2 => x.e,
+        _ => x.d,
+    }.to_u32().to_u64()
+}
+fn Builder.visit_call(mut b: Builder, x: Insn) needs { Rt } {
+    let f0 = b.reg(x.a)
+    let f = b.tagged(f0)
+    let args = b.call_arguments(x)
+    let slot = call_slot(x)
+    let seen = feedback_get(b.units[b.cur].vector, slot)
+    if seen == b.iso.root(R_UNINITIALIZED_SYMBOL).strong() { return b.deopt(1) }
+    let target = b.call_target(f, seen, slot)
+    let r = b.call_function(f, target, args)
+    if r != NO_NODE { b.set_acc(r) }
+}
+/// The function that is called here, checked, or NO_VAL
+fn Builder.call_target(mut b: Builder, f: u32, seen: MaybeVal, slot: u64) -> Val needs { Rt } {
+    let n = b.g.n(f)
+    if n.op == J_CONST { return if is_callable_js_function(Val { bits: n.imm }) { Val { bits: n.imm } } else { NO_VAL } }
+    if !seen.is_weak() || feedback_get(b.units[b.cur].vector, slot + 1).bits & CALL_CONTENT_RECEIVER != 0 || !is_callable_js_function(seen.val()) { return NO_VAL }
+    let fs = b.state()
+    let _ = b.emit(Nd { op: J_CHECK_VALUE, a: f, imm: seen.val().bits, fs })
+    seen.val()
+}
+fn Builder.call_function(mut b: Builder, f: u32, target: Val, args: Vec<u32>) -> u32 needs { Rt } {
+    let list: Vec<u32> = [f]
+    if target != NO_VAL { list[0] = b.const_tagged(target) }
+    for a in args { list.push(b.tagged(a)) }
+    let fs = b.call_state()
+    let at = b.g.add_list(list)
+    let n = b.emit(Nd { op: J_CALL, rep: JR_TAG, list: at, count: list.len().to_u32(), imm: if target == NO_VAL { 0 } else { target.bits }, fs, reads: FX_ANY, writes: FX_ANY })
+    b.forget()
+    b.pending = n
+    n
+}
+fn Builder.visit_construct(mut b: Builder, x: Insn) needs { Rt } {
+    let f0 = b.reg(x.a)
+    let f = b.tagged(f0)
+    let t0 = b.acc()
+    let t = b.tagged(t0)
+    let list: Vec<u32> = [f, t]
+    for i in 0..x.c {
+        let v = b.reg(x.b + i)
+        list.push(b.tagged(v))
+    }
+    let fs = b.call_state()
+    let at = b.g.add_list(list)
+    let n = b.emit(Nd { op: J_CONSTRUCT, rep: JR_TAG, ty: TY_RECEIVER, list: at, count: list.len().to_u32(), fs, reads: FX_ANY, writes: FX_ANY })
+    b.forget()
+    b.pending = n
+    b.set_acc(n)
+}
+/// The calls with a list of arguments that nobody knows yet
+fn Builder.interpret_call(mut b: Builder, x: Insn) needs { Rt } { b.fail_with(bc_name(x.op)) }
+
+fn Builder.create_closure_here(mut b: Builder, x: Insn) needs { Rt } {
+    let cells = b.units[b.cur].vector.f(FEEDBACK_VECTOR_CLOSURE_FEEDBACK_CELL_ARRAY)
+    let s = b.const_tagged(b.constant_at(x.a))
+    let c = b.units[b.cur].env.context
+    let cell = b.const_tagged(fa_get(cells, x.b.to_u32().to_u64()))
+    let r = b.call_runtime_quiet(JH_NEW_CLOSURE, [s, c, cell], TY_RECEIVER)
+    b.set_acc(r)
+}
+fn Builder.create_function_context(mut b: Builder, x: Insn) needs { Rt } {
+    let s = b.const_tagged(b.constant_at(x.a))
+    let c = b.units[b.cur].env.context
+    let n = b.word(x.b.to_u32().to_u64() + MIN_CONTEXT_SLOTS)
+    let r = b.call_runtime_quiet(if x.op == BC_CREATE_FUNCTION_CONTEXT { JH_NEW_FUNCTION_CONTEXT } else { JH_NEW_CONTEXT_WITH_CELLS }, [s, c, n], TY_OTHER)
+    b.set_acc(r)
+}
+fn Builder.create_literal(mut b: Builder, x: Insn) needs { Rt } {
+    if x.op == BC_CREATE_EMPTY_OBJECT_LITERAL {
+        let m = b.const_tagged(object_function_initial_map(b.iso))
+        let r = b.call_runtime_quiet(JH_NEW_OBJECT, [m], TY_RECEIVER)
+        return b.set_acc(r)
+    }
+    let fv = b.vector_node()
+    if x.op == BC_CREATE_EMPTY_ARRAY_LITERAL {
+        let s = b.word(x.a.to_u32().to_u64())
+        let r = b.call_runtime_quiet(JH_NEW_EMPTY_ARRAY, [fv, s], TY_RECEIVER)
+        return b.set_acc(r)
+    }
+    let c = b.const_tagged(b.constant_at(x.a))
+    let s = b.word(x.b.to_u32().to_u64())
+    let flags = b.word(x.c.to_u32().to_u64())
+    let id = if x.op == BC_CREATE_OBJECT_LITERAL { JH_OBJECT_LITERAL } else if x.op == BC_CREATE_ARRAY_LITERAL { JH_ARRAY_LITERAL } else { JH_REGEXP_LITERAL }
+    let r = b.call_helper_typed(id, [fv, s, c, flags], TY_RECEIVER)
+    b.set_acc(r)
+}

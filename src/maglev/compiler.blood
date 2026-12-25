@@ -1,0 +1,141 @@
+/// Compiling a function, and the ways into its code.
+/// Stands in for V8 src/maglev/maglev-compiler.cc, src/maglev/maglev-concurrent-dispatcher.cc and src/codegen/compiler.cc (Compiler::CompileOptimized)
+namespace v8
+
+/// Why a function has no code yet
+const NEVER_OPTIMIZE: u32 = 0xffff
+/// After so many failed assumptions a function stays in the interpreter.
+const MAX_DEOPTS: u32 = 12
+
+/// Compiles `f`. `osr`: the offset of the loop where the code starts, with the frame of the interpreter, or NO_NODE. NO_VAL if that is not possible
+pub fn compile_optimized(iso: Iso, f: Val, osr: u32) -> Val needs { Rt } {
+    let cell = function_feedback_cell(f)
+    let trace = flag(iso, FLAG_TRACE_OPT)
+    // Graphs refer to objects by their addresses, where the collector does not see them.
+    let code = without_gc(iso, || {
+        let r = build_graph(iso, f, osr, cell.u32_at(FEEDBACK_CELL_DEOPTS) >> 16)
+        match r {
+            .Err(reason) => {
+                if trace { trace_line("[not optimized: ${string_text(iso, sfi_name(iso, function_shared(f)))}: $reason]") }
+                NO_VAL
+            }
+            .Ok(built) => {
+                let b = built
+                b.choose_phis()
+                b.g.drop_dead_nodes()
+                if flag(iso, FLAG_PRINT_MAGLEV_GRAPH) { b.g.print() }
+                finish_compilation(iso, b, f, cell, osr)
+            }
+        }
+    })
+    if code != NO_VAL && trace { trace_line("[optimized ${string_text(iso, sfi_name(iso, function_shared(f)))}${if osr == NO_NODE { "" } else { " at $osr" }}: ${code.u32_at(CODE_INSTRUCTION_SIZE)} bytes]") }
+    code
+}
+fn finish_compilation(iso: Iso, b: Builder, f: Val, cell: Val, osr: u32) -> Val needs { Rt } {
+    let code = new_code_object(iso, CODE_KIND_MAGLEV)
+    let places = allocate_registers(b.g)
+    let c = generate_code(iso, b.g, move places, code, b.needs_registers, osr != NO_NODE)
+    for k in b.g.constants { let _ = c.object_index(k) }
+    let objects = new_fixed_array(iso, c.objects.len())
+    for i in 0..c.objects.len() { fa_set(iso, objects, i, Val { bits: c.objects[i] }) }
+    store_init(code, CODE_OBJECTS, objects)
+    store_init(code, CODE_DEOPTIMIZATION_DATA, c.exit_table(iso, b.g))
+    store_init(code, CODE_POSITION_TABLE, iso.undefined())
+    store_init(code, CODE_BYTECODE_OR_INTERPRETER_DATA, Val { bits: b.g.units[0].bytecode })
+    store_init(code, CODE_FEEDBACK_CELL, cell)
+    code.set_u32(CODE_PARAMETER_COUNT, b.g.units[0].parameters)
+    // Where code for a loop starts; there is no builtin here.
+    code.set_u32(CODE_BUILTIN_ID, osr)
+    code.set_u32(CODE_STACK_SLOTS, c.frame_bytes / 8)
+    if flag(iso, FLAG_PRINT_MAGLEV_CODE) { c.print_code(iso) }
+    if !install_instructions(iso, code, c.a.buf) { return NO_VAL }
+    for d in b.g.deps { if d.off != 0 { install_dependency(iso, Val { bits: d.object }, d.off, code, d.groups) } else { depend_on_validity_cell(iso, Val { bits: d.object }, code) } }
+    code
+}
+/// The exits as the deoptimizer reads them, all in words of 32 bits: the number of units, for each the indices of its bytecode and vector in the
+/// objects of the code, its parameters, registers and arguments and the flags of its frame; then where each exit starts; then the exits.
+fn Gen.exit_table(mut c: Gen, iso: Iso, g: Graph) -> Val needs { Rt } {
+    let words: Vec<u32> = [g.units.len().to_u32()]
+    for u in g.units {
+        words.push(c.object_index(u.bytecode))
+        words.push(c.object_index(u.vector))
+        words.push(u.parameters)
+        words.push(u.registers)
+        words.push(u.argc)
+        words.push(u.flags.to_u32())
+    }
+    let base = words.len().to_u32() + c.exit_at.len().to_u32()
+    for x in c.exit_at { words.push(base + x) }
+    for x in c.meta { words.push(x) }
+    let t = new_byte_array(iso, words.len() * 4)
+    for i in 0..words.len() { st32(t.addr() + FIXED_ARRAY_BASE_SIZE + i * 4, words[i]) }
+    t
+}
+
+/// The code of `f`, if it has some that can be entered
+@inline(always)
+fn code_entry(f: Val) -> u64 needs { std.Unsafe } { f.f(JS_FUNCTION_FEEDBACK_CELL).u64_at(FEEDBACK_CELL_ENTRY) }
+
+/// Compiles `f` for its next call. False if it stays as it is
+pub fn optimize_function(iso: Iso, f: Val) -> bool needs { Rt } {
+    let cell = function_feedback_cell(f)
+    if cell.u64_at(FEEDBACK_CELL_ENTRY) != 0 { return true }
+    if !can_optimize(iso, f) { return false }
+    let code = compile_optimized(iso, f, NO_NODE)
+    if code == NO_VAL {
+        cell.set_u32(FEEDBACK_CELL_DEOPTS, NEVER_OPTIMIZE)
+        return false
+    }
+    store_field(iso, cell, FEEDBACK_CELL_CODE, code)
+    cell.set_u64(FEEDBACK_CELL_ENTRY, code.u64_at(CODE_INSTRUCTION_START))
+    true
+}
+fn can_optimize(iso: Iso, f: Val) -> bool needs { Rt } {
+    if !flag(iso, FLAG_MAGLEV) || flag(iso, FLAG_JITLESS) { return false }
+    let cell = function_feedback_cell(f)
+    let shared = function_shared(f)
+    if cell == iso.root(R_MANY_CLOSURES_CELL) || !has_feedback_vector(f) || sfi_has_builtin_id(shared) || sfi_data(shared).map() != iso.root(R_BYTECODE_ARRAY_MAP) { return false }
+    cell.u32_at(FEEDBACK_CELL_DEOPTS) & 0xffff < MAX_DEOPTS && !is_resumable_function(sfi_kind(shared)) && bytecode_len(sfi_data(shared)) <= flag_int(iso, FLAG_MAX_OPTIMIZED_BYTECODE_SIZE).to_u64() && !is_block_code_coverage(iso)
+}
+
+// ---- from C functions into the code
+
+/// The stub: (entry, isolate, address of the receiver, argc, function, new.target) -> result
+fn make_enter_stub(iso: Iso) -> u64 needs { Rt } {
+    let a = Asm.new()
+    for r in [RBX, RBP, R12, R13, R14, R15] { a.push(r) }
+    a.alu_imm(1, ALU_SUB, RSP, 8)
+    a.mov(R13, RSI)
+    a.mov(R10, RDI)
+    a.mov(RAX, RCX)
+    a.mov(RCX, R8)
+    a.mov(R8, R9)
+    a.load(RBX, iso_slot(ISO_FRAME))
+    a.call_reg(R10)
+    a.alu_imm(1, ALU_ADD, RSP, 8)
+    for r in [R15, R14, R13, R12, RBP, RBX] { a.pop(r) }
+    a.ret()
+    a.finish()
+    let bytes: Vec<u8> = Vec.filled<u8>(CODE_BLOCK_HEADER, 0)
+    for x in a.buf { bytes.push(x) }
+    let r: Result<u64, v8.codegen.CodeSpaceExhausted> = try code_range(iso).install(bytes)
+    let at = if r is .Ok(x) { x } else { 0 }
+    v8.base.check(at != 0, "there is room for the entry stub")
+    iso.s(ISO_ENTER_CODE, at + CODE_BLOCK_HEADER)
+    at + CODE_BLOCK_HEADER
+}
+/// Runs code. ISO_FRAME is the caller; the caller puts it, the top of the register stack and the context back.
+@inline(always)
+@overflow(wrap)
+fn enter_code(iso: Iso, entry: u64, args: u64, argc: u64, f: Val, new_target: Val) -> Val needs { Rt } {
+    st(args - 8, if new_target == iso.undefined() { 0 } else { FRAME_CONSTRUCT.to_u64() << 32 })
+    let stub = iso.g(ISO_ENTER_CODE)
+    if stub == 0 { stub = make_enter_stub(iso) }
+    Val { bits: Sys.call6(stub, entry, iso.addr, args, argc, f.bits, new_target.bits) }
+}
+/// Runs code that starts in a loop, on the interpreter's frame at `fp`.
+fn enter_loop(iso: Iso, entry: u64, fp: u64, f: Val) -> Val needs { Rt } {
+    let stub = iso.g(ISO_ENTER_CODE)
+    if stub == 0 { stub = make_enter_stub(iso) }
+    Val { bits: Sys.call6(stub, entry, iso.addr, fp, 0, f.bits, iso.undefined().bits) }
+}

@@ -1,0 +1,383 @@
+/// A small x64 encoder for the optimizing compiler: just the instructions it emits, on register numbers.
+/// Stands in for V8 src/maglev/x64/maglev-assembler-x64-inl.h. `v8.codegen.x64.Assembler` can encode everything V8 can, with an operand type for each form;
+/// this one has one path for registers and one for memory, because it runs while a program waits.
+namespace v8
+
+pub const RAX: u8 = 0
+pub const RCX: u8 = 1
+pub const RDX: u8 = 2
+pub const RBX: u8 = 3
+pub const RSP: u8 = 4
+pub const RBP: u8 = 5
+pub const RSI: u8 = 6
+pub const RDI: u8 = 7
+pub const R8: u8 = 8
+pub const R9: u8 = 9
+pub const R10: u8 = 10
+pub const R11: u8 = 11
+pub const R12: u8 = 12
+pub const R13: u8 = 13
+pub const R14: u8 = 14
+pub const R15: u8 = 15
+pub const NO_REG: u8 = 255
+/// Mem.base of an address relative to a label (Mem.disp is the label)
+const RIP: u8 = 254
+
+// Condition codes
+pub const CC_O: u8 = 0
+pub const CC_NO: u8 = 1
+pub const CC_B: u8 = 2
+pub const CC_AE: u8 = 3
+pub const CC_E: u8 = 4
+pub const CC_NE: u8 = 5
+pub const CC_BE: u8 = 6
+pub const CC_A: u8 = 7
+pub const CC_S: u8 = 8
+pub const CC_NS: u8 = 9
+pub const CC_P: u8 = 10
+pub const CC_NP: u8 = 11
+pub const CC_L: u8 = 12
+pub const CC_GE: u8 = 13
+pub const CC_LE: u8 = 14
+pub const CC_G: u8 = 15
+
+// The arithmetic group
+pub const ALU_ADD: u8 = 0
+pub const ALU_OR: u8 = 1
+pub const ALU_AND: u8 = 4
+pub const ALU_SUB: u8 = 5
+pub const ALU_XOR: u8 = 6
+pub const ALU_CMP: u8 = 7
+// The shift group
+pub const SH_SHL: u8 = 4
+pub const SH_SHR: u8 = 5
+pub const SH_SAR: u8 = 7
+// Scalar double operations: opcodes of the 0F map
+pub const FP_SQRT: u8 = 0x51
+pub const FP_ADD: u8 = 0x58
+pub const FP_MUL: u8 = 0x59
+pub const FP_SUB: u8 = 0x5c
+pub const FP_MIN: u8 = 0x5d
+pub const FP_DIV: u8 = 0x5e
+pub const FP_MAX: u8 = 0x5f
+pub const FP_AND: u8 = 0x54
+pub const FP_ANDN: u8 = 0x55
+pub const FP_OR: u8 = 0x56
+pub const FP_XOR: u8 = 0x57
+
+@derive(Copy, Eq)
+pub struct Mem { pub base: u8, pub index: u8, pub scale: u8, pub disp: i32 }
+@inline pub fn mem(base: u8, disp: i32) -> Mem { Mem { base, index: NO_REG, scale: 0, disp } }
+@inline pub fn mem_index(base: u8, index: u8, scale: u8, disp: i32) -> Mem { Mem { base, index, scale, disp } }
+/// The address of a label
+@inline pub fn mem_label(label: u32) -> Mem { Mem { base: RIP, index: NO_REG, scale: 0, disp: label.to_i32() } }
+
+pub struct Asm {
+    /// The section that is written to
+    pub buf: Vec<u8>
+    /// All sections but the current one, whose place is empty: the code, blocks that seldom run, and slow paths. They end up in this order.
+    parts: Vec<Vec<u8>>
+    /// Which one is current
+    section: u32
+    /// The one of the block that is made
+    main: u32
+    /// Position + 1 of each label with its section, 0 while it is not bound
+    pub labels: Vec<u32>
+    /// Places of rel32 fields, and their labels
+    fixups: Vec<(u32, u32)>
+}
+pub fn Asm.new() -> Asm { Asm { buf: Vec.with_capacity<u8>(8192), parts: [[], [], []], section: 0, main: 0, labels: [], fixups: [] } }
+const SECTION_SHIFT: u32 = 28
+const SLOW_SECTION: u32 = 2
+fn Asm.go_to_section(mut a: Asm, k: u32) {
+    if k == a.section { return }
+    std.mem.swap(mut a.buf, mut a.parts[a.section.to_u64()])
+    std.mem.swap(mut a.buf, mut a.parts[k.to_u64()])
+    a.section = k
+}
+/// Goes on in the section for slow paths, or back to where the block is.
+pub fn Asm.switch_section(mut a: Asm) { a.go_to_section(if a.section == SLOW_SECTION { a.main } else { SLOW_SECTION }) }
+/// Starts a block, `cold` if it seldom runs.
+pub fn Asm.start_block(mut a: Asm, cold: bool) {
+    a.main = if cold { 1 } else { 0 }
+    a.go_to_section(a.main)
+}
+@inline fn Asm.here(a: Asm) -> u32 { a.buf.len().to_u32() | a.section << SECTION_SHIFT }
+pub fn Asm.label(mut a: Asm) -> u32 {
+    a.labels.push(0)
+    (a.labels.len() - 1).to_u32()
+}
+pub fn Asm.bind(mut a: Asm, l: u32) { a.labels[l.to_u64()] = a.here() + 1 }
+pub fn Asm.pos(a: Asm) -> u32 { a.buf.len().to_u32() }
+@inline pub fn Asm.b(mut a: Asm, x: u8) { a.buf.push(x) }
+pub fn Asm.d(mut a: Asm, x: u32) {
+    a.buf.push(x.to_u8())
+    a.buf.push((x >> 8).to_u8())
+    a.buf.push((x >> 16).to_u8())
+    a.buf.push((x >> 24).to_u8())
+}
+pub fn Asm.q(mut a: Asm, x: u64) {
+    a.d(x.to_u32())
+    a.d((x >> 32).to_u32())
+}
+/// Fills in the distances to labels. All labels are bound by now.
+@overflow(wrap)
+pub fn Asm.finish(mut a: Asm) {
+    a.go_to_section(0)
+    let start: [u32; 3] = [0, 0, 0]
+    for k in 1..3u64 {
+        a.align(16)
+        start[k] = a.buf.len().to_u32()
+        for x in a.parts[k] { a.buf.push(x) }
+        a.parts[k].clear()
+    }
+    let low = (1u32 << SECTION_SHIFT) - 1
+    for l in 0..a.labels.len() {
+        let to = a.labels[l]
+        if to != 0 { a.labels[l] = (to & low) + start[(to >> SECTION_SHIFT).to_u64()] }
+    }
+    for i in 0..a.fixups.len() {
+        let (place0, label) = a.fixups[i]
+        let to = a.labels[label.to_u64()]
+        v8.base.check(to != 0, "a label without a place")
+        let place = (place0 & low) + start[(place0 >> SECTION_SHIFT).to_u64()]
+        let rel = to - 1 - (place + 4)
+        for k in 0..4u64 { a.buf[place.to_u64() + k] = (rel >> (k * 8).to_u32()).to_u8() }
+    }
+    a.fixups.clear()
+}
+
+/// ModRM, SIB and displacement of a memory operand. `tail`: bytes of the instruction behind them, for addresses relative to rip.
+fn Asm.operand(mut a: Asm, reg: u8, m: Mem, tail: u32) {
+    let r = (reg & 7) << 3
+    if m.base == RIP {
+        a.b(r | 5)
+        // The field counts from the end of the instruction.
+        v8.base.check(tail == 0, "an immediate behind an address relative to rip")
+        a.fixups.push((a.here(), m.disp.to_u32()))
+        a.d(0)
+        return
+    }
+    let small = m.disp >= -128 && m.disp <= 127
+    let mode: u8 = if m.disp == 0 && m.base & 7 != 5 { 0 } else if small { 0x40 } else { 0x80 }
+    if m.index != NO_REG {
+        a.b(mode | r | 4)
+        a.b((m.scale << 6) | ((m.index & 7) << 3) | (m.base & 7))
+    } else if m.base & 7 == 4 {
+        a.b(mode | r | 4)
+        a.b(0x24)
+    } else { a.b(mode | r | (m.base & 7)) }
+    if mode == 0x40 { a.b(m.disp.to_u8()) } else if mode == 0x80 { a.d(m.disp.to_u32()) }
+}
+/// Prefix, REX and opcode. `w`: 1 for 64 bits. `escape`: 0, 1 for 0F, 2 for 0F38. `force`: a REX prefix even if it is empty, for spl..dil.
+@inline
+fn Asm.head(mut a: Asm, prefix: u8, w: u8, escape: u8, op: u8, reg: u8, index: u8, base: u8, force: bool) {
+    if prefix != 0 { a.b(prefix) }
+    let rex = (w << 3) | ((reg >> 3) << 2) | ((index >> 3) << 1) | (base >> 3)
+    if rex != 0 || force { a.b(0x40 | rex) }
+    if escape != 0 {
+        a.b(0x0f)
+        if escape == 2 { a.b(0x38) }
+    }
+    a.b(op)
+}
+pub fn Asm.rr(mut a: Asm, prefix: u8, w: u8, escape: u8, op: u8, reg: u8, rm: u8, force: bool = false) {
+    a.head(prefix, w, escape, op, reg, 0, rm, force)
+    a.b(0xc0 | ((reg & 7) << 3) | (rm & 7))
+}
+pub fn Asm.rm(mut a: Asm, prefix: u8, w: u8, escape: u8, op: u8, reg: u8, m: Mem, tail: u32 = 0, force: bool = false) {
+    a.head(prefix, w, escape, op, reg, if m.index == NO_REG { 0 } else { m.index }, if m.base == RIP { 0 } else { m.base }, force)
+    a.operand(reg, m, tail)
+}
+
+// ---- integers. `w` is 1 for 64 bits and 0 for 32.
+
+pub fn Asm.mov(mut a: Asm, dst: u8, src: u8) { if dst != src { a.rr(0, 1, 0, 0x8b, dst, src) } }
+/// A 32-bit move, which clears the upper half.
+pub fn Asm.movl(mut a: Asm, dst: u8, src: u8) { a.rr(0, 0, 0, 0x8b, dst, src) }
+pub fn Asm.movsxd(mut a: Asm, dst: u8, src: u8) { a.rr(0, 1, 0, 0x63, dst, src) }
+/// Any constant, in the shortest form. Does not change the flags.
+pub fn Asm.mov_imm(mut a: Asm, dst: u8, x: u64) {
+    if x >> 32 == 0 {
+        a.head(0, 0, 0, 0xb8 | (dst & 7), 0, 0, dst, false)
+        a.d(x.to_u32())
+    } else if x >> 31 == 0x1_ffff_ffff {
+        a.rr(0, 1, 0, 0xc7, 0, dst)
+        a.d(x.to_u32())
+    } else {
+        a.head(0, 1, 0, 0xb8 | (dst & 7), 0, 0, dst, false)
+        a.q(x)
+    }
+}
+pub fn Asm.load(mut a: Asm, dst: u8, m: Mem) { a.rm(0, 1, 0, 0x8b, dst, m) }
+pub fn Asm.load32(mut a: Asm, dst: u8, m: Mem) { a.rm(0, 0, 0, 0x8b, dst, m) }
+pub fn Asm.load_s32(mut a: Asm, dst: u8, m: Mem) { a.rm(0, 1, 0, 0x63, dst, m) }
+pub fn Asm.load_u8(mut a: Asm, dst: u8, m: Mem) { a.rm(0, 0, 1, 0xb6, dst, m) }
+pub fn Asm.load_s8(mut a: Asm, dst: u8, m: Mem) { a.rm(0, 0, 1, 0xbe, dst, m) }
+pub fn Asm.load_u16(mut a: Asm, dst: u8, m: Mem) { a.rm(0, 0, 1, 0xb7, dst, m) }
+pub fn Asm.load_s16(mut a: Asm, dst: u8, m: Mem) { a.rm(0, 0, 1, 0xbf, dst, m) }
+pub fn Asm.store(mut a: Asm, m: Mem, src: u8) { a.rm(0, 1, 0, 0x89, src, m) }
+pub fn Asm.store32(mut a: Asm, m: Mem, src: u8) { a.rm(0, 0, 0, 0x89, src, m) }
+pub fn Asm.store16(mut a: Asm, m: Mem, src: u8) { a.rm(0x66, 0, 0, 0x89, src, m) }
+pub fn Asm.store8(mut a: Asm, m: Mem, src: u8) { a.rm(0, 0, 0, 0x88, src, m, 0, true) }
+/// Stores a constant that fits in 32 bits with its sign.
+pub fn Asm.store_imm(mut a: Asm, m: Mem, x: i32) {
+    a.rm(0, 1, 0, 0xc7, 0, m, 4)
+    a.d(x.to_u32())
+}
+pub fn Asm.store32_imm(mut a: Asm, m: Mem, x: u32) {
+    a.rm(0, 0, 0, 0xc7, 0, m, 4)
+    a.d(x)
+}
+pub fn Asm.lea(mut a: Asm, dst: u8, m: Mem) { a.rm(0, 1, 0, 0x8d, dst, m) }
+pub fn Asm.lea32(mut a: Asm, dst: u8, m: Mem) { a.rm(0, 0, 0, 0x8d, dst, m) }
+pub fn Asm.alu(mut a: Asm, w: u8, op: u8, dst: u8, src: u8) { a.rr(0, w, 0, (op << 3) | 3, dst, src) }
+pub fn Asm.alu_mem(mut a: Asm, w: u8, op: u8, dst: u8, m: Mem) { a.rm(0, w, 0, (op << 3) | 3, dst, m) }
+/// Memory is the left operand and the destination.
+pub fn Asm.alu_to_mem(mut a: Asm, w: u8, op: u8, m: Mem, src: u8) { a.rm(0, w, 0, (op << 3) | 1, src, m) }
+pub fn Asm.alu_imm(mut a: Asm, w: u8, op: u8, dst: u8, x: i32) {
+    if x >= -128 && x <= 127 {
+        a.rr(0, w, 0, 0x83, op, dst)
+        a.b(x.to_u8())
+    } else {
+        a.rr(0, w, 0, 0x81, op, dst)
+        a.d(x.to_u32())
+    }
+}
+pub fn Asm.alu_mem_imm(mut a: Asm, w: u8, op: u8, m: Mem, x: i32) {
+    if x >= -128 && x <= 127 {
+        a.rm(0, w, 0, 0x83, op, m, 1)
+        a.b(x.to_u8())
+    } else {
+        a.rm(0, w, 0, 0x81, op, m, 4)
+        a.d(x.to_u32())
+    }
+}
+pub fn Asm.cmp8_mem_imm(mut a: Asm, m: Mem, x: u8) {
+    a.rm(0, 0, 0, 0x80, 7, m, 1)
+    a.b(x)
+}
+pub fn Asm.cmp16_mem_imm(mut a: Asm, m: Mem, x: u16) {
+    a.rm(0x66, 0, 0, 0x81, 7, m, 2)
+    a.b(x.to_u8())
+    a.b((x >> 8).to_u8())
+}
+pub fn Asm.test8_mem_imm(mut a: Asm, m: Mem, x: u8) {
+    a.rm(0, 0, 0, 0xf6, 0, m, 1)
+    a.b(x)
+}
+pub fn Asm.test(mut a: Asm, w: u8, x: u8, y: u8) { a.rr(0, w, 0, 0x85, y, x) }
+/// Tests the lowest byte of a register.
+pub fn Asm.test8_imm(mut a: Asm, r: u8, x: u8) {
+    a.rr(0, 0, 0, 0xf6, 0, r, true)
+    a.b(x)
+}
+pub fn Asm.imul(mut a: Asm, w: u8, dst: u8, src: u8) { a.rr(0, w, 1, 0xaf, dst, src) }
+pub fn Asm.imul_imm(mut a: Asm, w: u8, dst: u8, src: u8, x: i32) {
+    a.rr(0, w, 0, 0x69, dst, src)
+    a.d(x.to_u32())
+}
+pub fn Asm.neg(mut a: Asm, w: u8, r: u8) { a.rr(0, w, 0, 0xf7, 3, r) }
+pub fn Asm.not(mut a: Asm, w: u8, r: u8) { a.rr(0, w, 0, 0xf7, 2, r) }
+/// Unsigned division of rdx:rax
+pub fn Asm.div(mut a: Asm, w: u8, r: u8) { a.rr(0, w, 0, 0xf7, 6, r) }
+/// Signed division of rdx:rax
+pub fn Asm.idiv(mut a: Asm, w: u8, r: u8) { a.rr(0, w, 0, 0xf7, 7, r) }
+pub fn Asm.cdq(mut a: Asm) { a.b(0x99) }
+pub fn Asm.shift_imm(mut a: Asm, w: u8, op: u8, r: u8, n: u8) {
+    a.rr(0, w, 0, 0xc1, op, r)
+    a.b(n)
+}
+/// shlx, shrx, sarx: 32-bit shifts by a register, without flags.
+pub fn Asm.shift(mut a: Asm, op: u8, dst: u8, src: u8, count: u8) { a.vex_rr(if op == SH_SHL { 1 } else if op == SH_SAR { 2 } else { 3 }, 2, 0, 0xf7, dst, count, src) }
+pub fn Asm.setcc(mut a: Asm, cc: u8, r: u8) { a.rr(0, 0, 1, 0x90 | cc, 0, r, true) }
+pub fn Asm.movzx8(mut a: Asm, dst: u8, src: u8) { a.rr(0, 0, 1, 0xb6, dst, src, true) }
+pub fn Asm.cmov(mut a: Asm, w: u8, cc: u8, dst: u8, src: u8) { a.rr(0, w, 1, 0x40 | cc, dst, src) }
+/// Sets the carry flag to a bit of a word in memory.
+pub fn Asm.bt_mem(mut a: Asm, m: Mem, bit: u8) { a.rm(0, 0, 1, 0xa3, bit, m) }
+
+/// The bit `bit` of `x` goes to the carry flag.
+pub fn Asm.bt(mut a: Asm, x: u8, bit: u8) { a.rr(0, 1, 1, 0xa3, bit, x) }
+
+// ---- control
+
+pub fn Asm.jmp(mut a: Asm, label: u32) {
+    a.b(0xe9)
+    a.fixups.push((a.here(), label))
+    a.d(0)
+}
+pub fn Asm.jcc(mut a: Asm, cc: u8, label: u32) {
+    a.b(0x0f)
+    a.b(0x80 | cc)
+    a.fixups.push((a.here(), label))
+    a.d(0)
+}
+pub fn Asm.call_label(mut a: Asm, label: u32) {
+    a.b(0xe8)
+    a.fixups.push((a.here(), label))
+    a.d(0)
+}
+pub fn Asm.jmp_reg(mut a: Asm, r: u8) { a.rr(0, 0, 0, 0xff, 4, r) }
+pub fn Asm.jmp_mem(mut a: Asm, m: Mem) { a.rm(0, 0, 0, 0xff, 4, m) }
+pub fn Asm.call_reg(mut a: Asm, r: u8) { a.rr(0, 0, 0, 0xff, 2, r) }
+pub fn Asm.push(mut a: Asm, r: u8) { a.head(0, 0, 0, 0x50 | (r & 7), 0, 0, r, false) }
+pub fn Asm.pop(mut a: Asm, r: u8) { a.head(0, 0, 0, 0x58 | (r & 7), 0, 0, r, false) }
+pub fn Asm.ret(mut a: Asm) { a.b(0xc3) }
+pub fn Asm.int3(mut a: Asm) { a.b(0xcc) }
+pub fn Asm.align(mut a: Asm, n: u32) { while a.pos() % n != 0 { a.b(0x90) } }
+
+// ---- doubles, with the three-operand forms of AVX
+
+/// `pp`: 0 none, 1 66, 2 F3, 3 F2. `map`: 1 0F, 2 0F38, 3 0F3A.
+fn Asm.vex(mut a: Asm, pp: u8, map: u8, w: u8, op: u8, reg: u8, v: u8, index: u8, base: u8) {
+    let r: u8 = if reg >> 3 == 0 { 0x80 } else { 0 }
+    let x: u8 = if index >> 3 == 0 { 0x40 } else { 0 }
+    let b: u8 = if base >> 3 == 0 { 0x20 } else { 0 }
+    let vvvv = ((v ^ 15) & 15) << 3
+    if x != 0 && b != 0 && w == 0 && map == 1 {
+        a.b(0xc5)
+        a.b(r | vvvv | pp)
+    } else {
+        a.b(0xc4)
+        a.b(r | x | b | map)
+        a.b((w << 7) | vvvv | pp)
+    }
+    a.b(op)
+}
+pub fn Asm.vex_rr(mut a: Asm, pp0: u8, map: u8, w: u8, op: u8, reg: u8, v: u8, rm: u8) {
+    // The shifts name their prefix by its number in VEX: 1 66, 2 F3, 3 F2.
+    a.vex(pp0, map, w, op, reg, v, 0, rm)
+    a.b(0xc0 | ((reg & 7) << 3) | (rm & 7))
+}
+pub fn Asm.vex_rm(mut a: Asm, pp: u8, map: u8, w: u8, op: u8, reg: u8, v: u8, m: Mem) {
+    a.vex(pp, map, w, op, reg, v, if m.index == NO_REG { 0 } else { m.index }, if m.base == RIP { 0 } else { m.base })
+    a.operand(reg, m, 0)
+}
+pub fn Asm.fmov(mut a: Asm, dst: u8, src: u8) { if dst != src { a.vex_rr(1, 1, 0, 0x28, dst, 0, src) } }
+pub fn Asm.fload(mut a: Asm, dst: u8, m: Mem) { a.vex_rm(3, 1, 0, 0x10, dst, 0, m) }
+pub fn Asm.fstore(mut a: Asm, m: Mem, src: u8) { a.vex_rm(3, 1, 0, 0x11, src, 0, m) }
+pub fn Asm.fload32(mut a: Asm, dst: u8, m: Mem) { a.vex_rm(2, 1, 0, 0x10, dst, 0, m) }
+pub fn Asm.fstore32(mut a: Asm, m: Mem, src: u8) { a.vex_rm(2, 1, 0, 0x11, src, 0, m) }
+/// dst = x op y
+pub fn Asm.fop(mut a: Asm, op: u8, dst: u8, x: u8, y: u8) { a.vex_rr(3, 1, 0, op, dst, x, y) }
+pub fn Asm.fop_mem(mut a: Asm, op: u8, dst: u8, x: u8, m: Mem) { a.vex_rm(3, 1, 0, op, dst, x, m) }
+/// The bitwise operations, on all 128 bits
+pub fn Asm.fbits(mut a: Asm, op: u8, dst: u8, x: u8, y: u8) { a.vex_rr(1, 1, 0, op, dst, x, y) }
+pub fn Asm.fcmp(mut a: Asm, x: u8, y: u8) { a.vex_rr(1, 1, 0, 0x2e, x, 0, y) }
+pub fn Asm.fcmp_mem(mut a: Asm, x: u8, m: Mem) { a.vex_rm(1, 1, 0, 0x2e, x, 0, m) }
+/// roundsd: `mode` 0 nearest even, 1 down, 2 up, 3 to zero; without the exception for inexact results.
+pub fn Asm.fround(mut a: Asm, mode: u8, dst: u8, src: u8) {
+    a.vex_rr(1, 3, 0, 0x0b, dst, src, src)
+    a.b(mode | 8)
+}
+/// Integer to double. The upper half and the old value of `dst` do not matter, so it is cleared first: no wait for whoever wrote it.
+pub fn Asm.int_to_f(mut a: Asm, w: u8, dst: u8, src: u8) {
+    a.fbits(FP_XOR, dst, dst, dst)
+    a.vex_rr(3, 1, w, 0x2a, dst, dst, src)
+}
+pub fn Asm.f_to_int(mut a: Asm, w: u8, dst: u8, src: u8) { a.vex_rr(3, 1, w, 0x2c, dst, 0, src) }
+pub fn Asm.f_to_f32(mut a: Asm, dst: u8, src: u8) { a.vex_rr(3, 1, 0, 0x5a, dst, src, src) }
+pub fn Asm.f32_to_f(mut a: Asm, dst: u8, src: u8) { a.vex_rr(2, 1, 0, 0x5a, dst, src, src) }
+/// The bits of a double to a general register, and back
+pub fn Asm.f_bits_to(mut a: Asm, dst: u8, src: u8) { a.vex_rr(1, 1, 1, 0x7e, src, 0, dst) }
+pub fn Asm.f_from_bits(mut a: Asm, dst: u8, src: u8) { a.vex_rr(1, 1, 1, 0x6e, dst, 0, src) }

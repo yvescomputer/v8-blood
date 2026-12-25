@@ -1,0 +1,140 @@
+/// Code objects: machine code of optimized functions, which the collector keeps alive and frees.
+/// Port of V8 src/objects/code.h, src/objects/code.cc and of Factory::CodeBuilder in src/heap/factory.cc
+///
+/// V8 has two objects: Code in the ordinary heap, and InstructionStream in executable memory, which moves. Here nothing moves, so the second
+/// one is a block of the isolate's CodeRange:
+///   [ the Code object (tagged) and 56 unused bytes | instructions ]
+/// The collector does not read it. What the instructions refer to is also in CODE_OBJECTS. A block is freed when its Code object dies, and a return
+/// address into the block that is on the native stack keeps the Code object.
+namespace v8
+
+/// The isolate's CodeRange, 0 until there is code
+pub const ISO_CODE_RANGE: u64 = ISO_CODEGEN
+/// All Code objects with a block: a vector of words
+const ISO_CODES: u64 = ISO_CODEGEN + 8
+/// The stub through which C functions enter optimized code
+pub const ISO_ENTER_CODE: u64 = ISO_CODEGEN + 32
+/// The accumulator for the interpreter when code that started in a loop hands its frame back
+pub const ISO_HANDED_BACK: u64 = ISO_CODEGEN + 40
+const CODE_BLOCK_HEADER: u64 = 64
+/// CodeKind::MAGLEV
+pub const CODE_KIND_MAGLEV: u32 = 11
+
+pub fn code_flags(code: Val) -> u32 needs { std.Unsafe } { code.u32_at(CODE_FLAGS) }
+
+/// The isolate's executable memory: made at the first use
+pub fn code_range(iso: Iso) -> v8.codegen.CodeRange needs { Rt } {
+    if iso.g(ISO_CODE_RANGE) == 0 {
+        let r: Result<v8.codegen.CodeRange, v8.codegen.CodeSpaceExhausted> = try v8.codegen.CodeRange.reserve(v8.codegen.DEFAULT_CODE_RANGE_SIZE, 0)
+        match r {
+            .Ok(range) => iso.s(ISO_CODE_RANGE, range.addr)
+            .Err(_) => fatal<()>("Fatal process out of memory: CodeRange setup: allocate virtual memory")
+        }
+    }
+    v8.codegen.CodeRange { addr: iso.g(ISO_CODE_RANGE) }
+}
+/// (start, size) of the memory that code can be in, for the scan of the native stack
+fn code_region(iso: Iso) -> (u64, u64) needs { std.Unsafe } {
+    if iso.g(ISO_CODE_RANGE) == 0 { return (0, 0) }
+    let r = v8.codegen.CodeRange { addr: iso.g(ISO_CODE_RANGE) }
+    (r.base(), r.size())
+}
+/// Heap::GcSafeFindCodeForInnerPointer: the Code whose block has `pc`, or NO_VAL
+pub fn code_at_pc(iso: Iso, pc: u64) -> Val needs { std.Unsafe } {
+    if iso.g(ISO_CODE_RANGE) == 0 { return NO_VAL }
+    let start = v8.codegen.CodeRange { addr: iso.g(ISO_CODE_RANGE) }.find_start(pc)
+    // A block has no owner while it is being filled, and neither has the stub.
+    if start == 0 || ld(start) & 1 == 0 { NO_VAL } else { Val { bits: ld(start) } }
+}
+/// Frees the machine code of dead Code objects.
+fn sweep_code(iso: Iso) needs { Rt } {
+    prune_code_of_cells(iso)
+    let list = iso.addr + ISO_CODES
+    let i: u64 = 0
+    while i < rv_len(list) {
+        let code = Val { bits: rv_get(list, i) }
+        if is_marked(iso, code) { i += 1 } else {
+            if code.u64_at(CODE_INSTRUCTION_START) != 0 { code_range(iso).free(code.u64_at(CODE_INSTRUCTION_START) - CODE_BLOCK_HEADER) }
+            let last = rv_pop(list)
+            if i < rv_len(list) { rv_set(list, i, last) }
+        }
+    }
+}
+fn free_code_range(iso: Iso) needs { Rt } {
+    rv_free(iso.addr + ISO_CODES)
+    rv_free(iso.addr + ISO_CODE_OF_CELLS)
+    if iso.g(ISO_CODE_RANGE) != 0 { v8.codegen.CodeRange { addr: iso.g(ISO_CODE_RANGE) }.release() }
+    iso.s(ISO_CODE_RANGE, 0)
+    iso.s(ISO_ENTER_CODE, 0)
+}
+
+/// A Code object without instructions
+pub fn new_code_object(iso: Iso, kind: u32) -> Val needs { Rt } {
+    let code = allocate_raw(iso, CODE_SIZE)
+    store_init(code, 0, iso.root(R_CODE_MAP))
+    fill_words(code.addr() + 8, 0, CODE_SIZE / 8 - 1)
+    code.set_u32(CODE_KIND, kind)
+    code
+}
+/// Gives the object its instructions. False if there is no room for them.
+pub fn install_instructions(iso: Iso, code: Val, bytes: [u8]) -> bool needs { Rt } {
+    let r: Result<u64, v8.codegen.CodeSpaceExhausted> = try code_range(iso).allocate(CODE_BLOCK_HEADER + bytes.len())
+    match r {
+        .Ok(block) => {
+            let all: Vec<u8> = Vec.with_capacity(CODE_BLOCK_HEADER + bytes.len())
+            for i in 0..CODE_BLOCK_HEADER { all.push(if i < 8 { (code.bits >> (i * 8)).to_u8() } else { 0 }) }
+            for x in bytes { all.push(x) }
+            code_range(iso).write(block, all)
+            code.set_u64(CODE_INSTRUCTION_START, block + CODE_BLOCK_HEADER)
+            code.set_u32(CODE_INSTRUCTION_SIZE, bytes.len().to_u32())
+            rv_push(iso.addr + ISO_CODES, code.bits)
+            true
+        }
+        .Err(_) => false
+    }
+}
+/// Code::SetMarkedForDeoptimization. Nobody enters the code again, and it leaves itself after the next call that it is in now.
+pub fn invalidate_code(iso: Iso, code: Val) needs { std.Unsafe } {
+    code.set_u32(CODE_FLAGS, code_flags(code) | CODE_MARKED_FOR_DEOPTIMIZATION)
+    let cell = code.f(CODE_FEEDBACK_CELL)
+    if !cell.is_heap() { return }
+    if cell.f(FEEDBACK_CELL_CODE) == code {
+        cell.set_u64(FEEDBACK_CELL_CODE, 0)
+        cell.set_u64(FEEDBACK_CELL_ENTRY, 0)
+    }
+    if cell.f(FEEDBACK_CELL_OSR_CODE) == code { cell.set_u64(FEEDBACK_CELL_OSR_CODE, 0) }
+}
+
+// ---- validity cells of prototype chains
+
+/// Pairs of a validity cell and code that relies on it. V8 has the maps of the prototypes in the dependencies instead; cells have no list of their own.
+const ISO_CODE_OF_CELLS: u64 = ISO_CODEGEN + 48
+
+pub fn depend_on_validity_cell(iso: Iso, cell: Val, code: Val) needs { Rt } {
+    rv_push(iso.addr + ISO_CODE_OF_CELLS, cell.bits)
+    rv_push(iso.addr + ISO_CODE_OF_CELLS, code.bits)
+}
+/// The cell becomes invalid.
+fn invalidate_code_of_cell(iso: Iso, cell: Val) needs { Rt } {
+    let list = iso.addr + ISO_CODE_OF_CELLS
+    let i: u64 = 0
+    while i < rv_len(list) {
+        if rv_get(list, i) == cell.bits {
+            invalidate_code(iso, Val { bits: rv_get(list, i + 1) })
+            drop_pair(list, i)
+        } else { i += 2 }
+    }
+}
+fn drop_pair(list: u64, i: u64) needs { Rt } {
+    let b = rv_pop(list)
+    let a = rv_pop(list)
+    if i < rv_len(list) {
+        rv_set(list, i, a)
+        rv_set(list, i + 1, b)
+    }
+}
+fn prune_code_of_cells(iso: Iso) needs { Rt } {
+    let list = iso.addr + ISO_CODE_OF_CELLS
+    let i: u64 = 0
+    while i < rv_len(list) { if is_marked(iso, Val { bits: rv_get(list, i) }) && is_marked(iso, Val { bits: rv_get(list, i + 1) }) { i += 2 } else { drop_pair(list, i) } }
+}

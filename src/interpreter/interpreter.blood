@@ -130,6 +130,8 @@ fn interpreter_entry(iso: Iso, args: u64, argc: u64) -> Val needs { Rt } {
             let lowest = args - INTERPRETER_FRAME_BYTES - bytecode.u32_at(BYTECODE_ARRAY_FRAME_SIZE).to_u64()
             if lowest < iso.g(ISO_REGISTERS_LIMIT) && failed(try entry_stack_guard(iso, lowest)) { return iso.root(R_EXCEPTION) }
             // A resumed generator is in the place of new.target.
+            let entry = code_entry(f)
+            if entry != 0 { return enter_code(iso, entry, args, argc, f, new_target) }
             let flags = if new_target == iso.undefined() || !is_callable(new_target) { 0 } else { FRAME_CONSTRUCT }
             push_interpreted_frame(iso, args, iso.g(ISO_FRAME), flags.to_u64(), f, bytecode, argc, new_target)
             interpret<SingleWidth>(iso, iso.undefined())
@@ -774,9 +776,15 @@ fn interpret<W: OperandWidth>(iso: Iso, acc0: Val) -> Val needs { Rt } {
                     let distance = uop<W>(pc + 1)
                     if budget_is_gone(fp, distance + 1 + 3 * n) {
                         save<W>(fp, ba, pc)
-                        interrupt_budget_used(iso, fp, true) catch { JsThrow => { break } }
-                    }
-                    pc -= distance
+                        let r = loop_budget_used(iso, fp, pc - distance - first_bytecode(ba)) catch { JsThrow => { break } }
+                        if r != NO_VAL {
+                            // The loop went on in optimized code, which has left the frame ready for this place, or for one further down.
+                            acc = r
+                            fp = iso.g(ISO_FRAME)
+                            ba = frame_bytecode_array(fp)
+                            pc = frame_pc(fp, ba)
+                        } else { pc -= distance }
+                    } else { pc -= distance }
                 }
                 BC_JUMP => { pc += uop<W>(pc + 1) }
                 BC_JUMP_CONSTANT => { pc += constant(ba, uop<W>(pc + 1)).usmi() }
@@ -831,7 +839,7 @@ fn interpret<W: OperandWidth>(iso: Iso, acc0: Val) -> Val needs { Rt } {
                     if suspended { suspended = false } else if ld8(pc) == BC_SUSPEND_GENERATOR { suspend_generator<W>(iso, fp, pc) }
                     if budget_is_gone(fp, pc - first_bytecode(ba) + 1) {
                         save<W>(fp, ba, pc)
-                        interrupt_budget_used(iso, fp, false) catch { JsThrow => { break } }
+                        return_budget_used(iso, fp)
                     }
                     let flags = ld(fp + FRAME_RETURN) >> 32
                     if flags & FRAME_FROM_JS.to_u64() == 0 { return acc }

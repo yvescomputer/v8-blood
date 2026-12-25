@@ -1,0 +1,669 @@
+/// Makes the graph of a function from its bytecode and its feedback.
+/// Port of V8 src/maglev/maglev-graph-builder.h and maglev-graph-builder.cc, in the shape that the graph here needs.
+///
+/// The builder goes through the bytecode once, in order. For every register it knows the node that is its value. What one bytecode does to the
+/// interpreter's frame is therefore free. Where the feedback says what a value has been so far, the node for the check of that comes first and then the
+/// short way; if the check fails, the interpreter goes on in front of the same bytecode, so all checks of a bytecode are in front of its effects.
+///
+/// - Innermost loops are peeled: the first round is in front of the loop. Checks and loads that don't depend on the round are then known in the loop.
+/// - Handlers of exceptions are not in the graph. An exception that one of them catches leaves the code.
+/// - Small functions that are called go into the graph of their caller.
+/// The files graph_builder_*.blood have the bytecodes, by their kind.
+namespace v8
+
+// What is known about a node on the way to the current place: Fact.kind
+/// Its TY_* bits
+const FACT_TYPE: u8 = 0
+/// Its map. x is the map; `stable` if only a call can change it, and the code is thrown away then
+const FACT_MAP: u8 = 1
+/// Nodes that are the same value in another representation
+const FACT_I32: u8 = 2
+const FACT_F64: u8 = 3
+const FACT_TAG: u8 = 4
+const FACT_TRUNCATED: u8 = 5
+@derive(Copy, Eq)
+struct Fact { node: u32, kind: u8, stable: bool, x: u64 }
+
+struct Env {
+    /// By Analysis.slot_of: the accumulator, the parameters, the registers
+    slots: Vec<u32>
+    context: u32
+    facts: Vec<Fact>
+}
+struct Edge { block: u32, env: Env }
+/// A loop whose end the builder has not reached
+struct OpenLoop { index: u64, header: u32, phis: Vec<u32>, slots: Vec<u64>, context_phi: u32 }
+
+/// One function's bytecode on its way into the graph
+struct Unit {
+    id: u32
+    bytecode: Val
+    vector: Val
+    shared: Val
+    a: Analysis
+    env: Env
+    /// Jumps to an instruction further down that are waiting for it
+    waiting: Vec<Vec<Edge>>
+    open: Vec<OpenLoop>
+    /// 0 for a loop as it is, 1 while its first round is made, 2 after that
+    peeled: Vec<u8>
+    returns: Vec<Edge>
+    /// The state of the caller at the call, NO_NODE for the outermost function
+    parent: u32
+    /// Whether an exception from a call here is caught in the code
+    parent_handles: bool
+    depth: u32
+    /// The object that a constructor makes, if it is inlined
+    insn: u64
+}
+
+pub struct Builder {
+    iso: Iso
+    pub g: Graph
+    units: Vec<Unit>
+    cur: u64
+    block: u32
+    /// The state in front of the current bytecode, once a node needed it
+    before: u32
+    pub failed: bool
+    pub reason: str
+    /// The bytes of bytecode that were inlined
+    inlined: u64
+    /// Loop phis whose representation is chosen later
+    pub loop_phis: Vec<u32>
+    /// Whether a frame of the interpreter has to exist for bytecodes that run there
+    pub needs_registers: bool
+    pub specialized: bool
+    /// The call whose state behind it is not made yet
+    pending: u32
+    /// Speculation that already failed: JIT_NO_* bits
+    pub avoid: u32
+}
+
+/// Loop phis are not taken for numbers because of their uses alone.
+pub const JIT_NO_PHI_SPECULATION: u32 = 1
+
+const MAX_PEELED_BYTES: u32 = 300
+const MAX_FACTS: u64 = 400
+
+fn new_env(slots: u64) -> Env { Env { slots: Vec.filled<u32>(slots, NO_NODE), context: NO_NODE, facts: [] } }
+
+pub fn Builder.new(iso: Iso) -> Builder {
+    Builder { iso, g: Graph.new(), units: [], cur: 0, block: NO_NODE, before: NO_NODE, failed: false, reason: "", inlined: 0, loop_phis: [], needs_registers: false, specialized: false, pending: NO_NODE, avoid: 0 }
+}
+fn Builder.fail_with(mut b: Builder, reason: str) {
+    if !b.failed { b.reason = reason.clone() }
+    b.failed = true
+}
+@inline fn Builder.reachable(b: Builder) -> bool { b.block != NO_NODE }
+
+// ---- nodes
+
+fn Builder.emit(mut b: Builder, n: Nd) -> u32 {
+    let x = n
+    x.block = b.block
+    let i = b.g.add_node(x)
+    if b.block != NO_NODE { b.g.blocks[b.block.to_u64()].nodes.push(i) }
+    i
+}
+/// Puts a node in front of the last one of a block that is complete.
+fn Builder.emit_at_end(mut b: Builder, block: u32, n: Nd) -> u32 {
+    let x = n
+    x.block = block
+    let i = b.g.add_node(x)
+    let len = b.g.blocks[block.to_u64()].nodes.len()
+    if len > 0 && b.g.nodes[b.g.blocks[block.to_u64()].nodes[len - 1].to_u64()].op >= J_JUMP { b.g.blocks[block.to_u64()].nodes.insert(len - 1, i) ?? () } else { b.g.blocks[block.to_u64()].nodes.push(i) }
+    i
+}
+fn Builder.link(mut b: Builder, from: u32, to: u32) {
+    b.g.blocks[from.to_u64()].succs.push(to)
+    b.g.blocks[to.to_u64()].preds.push(from)
+}
+/// Makes a block and continues in it.
+fn Builder.start_block(mut b: Builder) -> u32 {
+    let n = b.g.new_block()
+    b.block = n
+    n
+}
+fn Builder.jump(mut b: Builder, to: u32) {
+    let _ = b.emit(Nd { op: J_JUMP })
+    let from = b.block
+    b.link(from, to)
+    b.block = NO_NODE
+}
+/// Two blocks for the outcomes of a condition; the caller continues in one of them. Returns (true, false).
+fn Builder.branch(mut b: Builder, condition: u32) -> (u32, u32) {
+    let _ = b.emit(Nd { op: J_BRANCH, a: condition })
+    let from = b.block
+    let yes = b.g.new_block()
+    let no = b.g.new_block()
+    b.link(from, yes)
+    b.link(from, no)
+    b.block = NO_NODE
+    (yes, no)
+}
+
+// ---- constants
+
+fn Builder.const_smi(mut b: Builder, x: i32) -> u32 { b.g.const_i32(x) }
+fn Builder.const_bool(mut b: Builder, x: bool) -> u32 { b.g.constant_node((if x { 1 } else { 0 }) << 4 | 4, Nd { op: J_CONST_I32, rep: JR_BOOL, ty: TY_BOOLEAN, imm: if x { 1 } else { 0 } }) }
+/// The TY_* bits of a value
+fn type_bits(iso: Iso, v: Val) -> u16 needs { std.Unsafe } {
+    if v.is_smi() { return TY_SMI }
+    let t = instance_type(v)
+    if t < FIRST_NONSTRING_TYPE { return if is_internalized(v) { TY_STRING | TY_INTERNALIZED } else { TY_STRING } }
+    if t == HEAP_NUMBER_TYPE { return TY_HEAP_NUMBER }
+    if t >= FIRST_JS_RECEIVER_TYPE { return TY_RECEIVER }
+    if v == iso.undefined() { TY_UNDEFINED } else if v == iso.null() { TY_NULL } else if t == ODDBALL_TYPE && is_boolean(iso, v) { TY_BOOLEAN } else { TY_OTHER }
+}
+/// Any value as a node, in the representation that suits it
+fn Builder.const_value(mut b: Builder, v: Val) -> u32 needs { std.Unsafe } {
+    if v.is_smi() { return b.g.const_i32(v.smi()) }
+    let iso = b.iso
+    if v == iso.root(R_TRUE_VALUE) { return b.const_bool(true) }
+    if v == iso.root(R_FALSE_VALUE) { return b.const_bool(false) }
+    if is_heap_number(v) { return b.g.const_f64(v.f64_at(HEAP_NUMBER_VALUE)) }
+    b.g.const_object(v.bits, type_bits(iso, v))
+}
+/// The tagged form of a constant
+fn Builder.const_tagged(mut b: Builder, v: Val) -> u32 needs { std.Unsafe } {
+    if v.is_smi() { return b.g.constant_node(v.bits, Nd { op: J_CONST, rep: JR_TAG, ty: TY_SMI, imm: v.bits }) }
+    let t = type_bits(b.iso, v)
+    b.g.const_object(v.bits, t)
+}
+fn Builder.undefined(mut b: Builder) -> u32 needs { std.Unsafe } {
+    let v = b.iso.undefined()
+    b.const_tagged(v)
+}
+/// The value of a constant node, or NO_VAL. A double gives NO_VAL.
+fn Builder.constant_of(b: Builder, n: u32) -> Val needs { std.Unsafe } {
+    let x = b.g.n(n)
+    if x.op == J_CONST { return Val { bits: x.imm } }
+    if x.op == J_CONST_I32 { return if x.rep == JR_BOOL { b.iso.boolean(x.imm != 0) } else { smi(x.imm.to_u32().to_i32()) } }
+    NO_VAL
+}
+
+// ---- facts
+
+fn Builder.fact(b: Builder, node: u32, kind: u8) -> Option<Fact> {
+    let i = b.units[b.cur].env.facts.len()
+    while i > 0 {
+        i -= 1
+        let f = b.units[b.cur].env.facts[i]
+        if f.node == node && f.kind == kind { return .Some(f) }
+    }
+    .None
+}
+fn Builder.learn(mut b: Builder, node: u32, kind: u8, x: u64, stable: bool) {
+    if b.g.is_constant(node) && kind != FACT_MAP { return }
+    let c = b.cur
+    let n = b.units[c].env.facts.len()
+    for i in 0..n {
+        let f = b.units[c].env.facts[i]
+        if f.node == node && f.kind == kind {
+            b.units[c].env.facts[i] = Fact { node, kind, stable, x }
+            return
+        }
+    }
+    if n >= MAX_FACTS { let _ = b.units[c].env.facts.remove(0) ?? Fact { node: 0, kind: 0, stable: false, x: 0 } }
+    b.units[c].env.facts.push(Fact { node, kind, stable, x })
+}
+/// The TY_* bits that a node can have here
+fn Builder.type_of_node(b: Builder, node: u32) -> u16 {
+    let t = b.g.n(node).ty
+    match b.fact(node, FACT_TYPE) {
+        .Some(f) => t & f.x.to_u16() | (f.x.to_u16() & TY_INTERNALIZED)
+        .None => t
+    }
+}
+fn Builder.learn_type(mut b: Builder, node: u32, ty: u16) {
+    let t = b.type_of_node(node)
+    let both = t & ty & TY_ANY | ((t | ty) & TY_INTERNALIZED)
+    if both != t { b.learn(node, FACT_TYPE, both.to_u64(), true) }
+}
+/// The map of a node if it is known here, or NO_MAP
+fn Builder.known_map(b: Builder, node: u32) -> Val needs { std.Unsafe } {
+    match b.fact(node, FACT_MAP) {
+        .Some(f) => Val { bits: f.x }
+        .None => {
+            let n = b.g.n(node)
+            // The map of a constant object can change, unless it has a type whose objects never get another.
+            if n.op == J_CONST && n.ty & (TY_RECEIVER | TY_STRING) == 0 && n.imm & 1 != 0 { Val { bits: n.imm }.map() } else { NO_MAP }
+        }
+    }
+}
+/// After something that can run scripts: maps that are not stable may be others now.
+fn Builder.forget(mut b: Builder) {
+    let c = b.cur
+    b.units[c].env.facts.retain(|f| f.kind != FACT_MAP || f.stable)
+}
+/// The facts of the callers of an inlined function are kept with the unit; they lose the same.
+fn merge_facts(x: Vec<Fact>, y: Vec<Fact>) -> Vec<Fact> {
+    let r: Vec<Fact> = []
+    for f in x {
+        for h in y {
+            if h.node != f.node || h.kind != f.kind { continue }
+            if h.x == f.x { r.push(Fact { node: f.node, kind: f.kind, stable: f.stable && h.stable, x: f.x }) } else if f.kind == FACT_TYPE { r.push(Fact { node: f.node, kind: f.kind, stable: true, x: (f.x | h.x) & TY_ANY.to_u64() | (f.x & h.x & TY_INTERNALIZED.to_u64()) }) }
+            break
+        }
+    }
+    r
+}
+
+// ---- dependencies
+
+fn Builder.depend(mut b: Builder, object: Val, off: u64, groups: u32) {
+    for i in 0..b.g.deps.len() {
+        let d = b.g.deps[i]
+        if d.object == object.bits && d.off == off {
+            b.g.deps[i] = Dependency { object: d.object, off, groups: d.groups | groups }
+            return
+        }
+    }
+    b.g.deps.push(Dependency { object: object.bits, off, groups })
+}
+/// The code is thrown away when an object with this map gets another map.
+fn Builder.depend_on_stable_map(mut b: Builder, m: Val) -> bool needs { std.Unsafe } {
+    // Objects of types whose maps have no transitions, like strings, are left out by the callers.
+    if !map_is_stable(m) || map_is_dictionary(m) || !is_js_receiver_type(map_type(m)) { return false }
+    b.depend(m, MAP_DEPENDENT_CODE, DEP_PROTOTYPE_CHECK)
+    true
+}
+fn Builder.depend_on_protector(mut b: Builder, r: u64) -> bool needs { std.Unsafe } {
+    let iso = b.iso
+    if !is_protector_intact(iso, r) { return false }
+    b.depend(iso.root(r), PROPERTY_CELL_DEPENDENT_CODE, DEP_PROPERTY_CELL_CHANGED)
+    true
+}
+
+// ---- frame states
+
+/// What a state keeps for a value: the number itself instead of a box or a tag around it.
+fn Builder.plain(b: Builder, v: u32) -> u32 {
+    if v == NO_NODE { return v }
+    let n = b.g.n(v)
+    if n.op >= J_I32_TO_TAG && n.op <= J_BOOL_TO_TAG { n.a } else { v }
+}
+/// The current unit's frame in front of instruction `at`. `result`: a node that is in the accumulator then, or NO_NODE to take the current one.
+fn Builder.state_at(mut b: Builder, at: u64, result: u32, only_header: bool = false) -> u32 {
+    let c = b.cur
+    let list = b.g.lists.len().to_u32()
+    let p = b.units[c].a.parameters
+    for i in 0..p {
+        let v = b.units[c].env.slots[1 + i]
+        // The receiver is always in the frame: stack traces show what it is.
+        let keep = !only_header && b.units[c].a.is_live(at, 1 + i) || i == 0
+        let x = if keep { b.plain(v) } else { NO_NODE }
+        b.g.lists.push(x)
+    }
+    b.g.lists.push(b.units[c].env.context)
+    let accumulator = if result != NO_NODE { result } else { b.plain(b.units[c].env.slots[0]) }
+    b.g.lists.push(if !only_header && b.units[c].a.is_live(at, 0) { accumulator } else { NO_NODE })
+    for i in 0..b.units[c].a.registers {
+        let s = 1 + p + i
+        let x = if !only_header && b.units[c].a.is_live(at, s) { b.plain(b.units[c].env.slots[s]) } else { NO_NODE }
+        b.g.lists.push(x)
+    }
+    let offset = if at < b.units[c].a.code.len() { b.units[c].a.code[at].offset } else { 0 }
+    let count = (p + 2 + b.units[c].a.registers).to_u32()
+    b.g.states.push(FrameState { parent: b.units[c].parent, offset, unit: b.units[c].id, list, count })
+    (b.g.states.len() - 1).to_u32()
+}
+/// The state in front of the current bytecode, for checks.
+fn Builder.state(mut b: Builder) -> u32 {
+    if b.before == NO_NODE {
+        let at = b.units[b.cur].insn
+        b.before = b.state_at(at, NO_NODE)
+    }
+    b.before
+}
+/// Whether an exception here has a handler in the code: in this function or in one that it is inlined in
+fn Builder.is_caught(b: Builder) -> bool needs { Rt } {
+    let c = b.cur
+    if b.units[c].parent_handles { return true }
+    if !b.units[c].a.has_handlers { return false }
+    find_handler(bytecode_handlers(b.units[c].bytecode), b.units[c].a.code[b.units[c].insn].offset) is .Some(_)
+}
+/// The state in front of a call. If nobody here catches an exception, only what stack traces read has to be in it.
+fn Builder.call_state(mut b: Builder) -> u32 needs { Rt } {
+    if b.is_caught() { return b.state() }
+    let at = b.units[b.cur].insn
+    b.state_at(at, NO_NODE, true)
+}
+
+// ---- the values of registers
+
+fn Builder.get(b: Builder, slot: u64) -> u32 { b.units[b.cur].env.slots[slot] }
+fn Builder.set(mut b: Builder, slot: u64, v: u32) {
+    let c = b.cur
+    b.units[c].env.slots[slot] = v
+}
+fn Builder.acc(b: Builder) -> u32 { b.get(0) }
+fn Builder.set_acc(mut b: Builder, v: u32) { b.set(0, v) }
+fn Builder.reg(mut b: Builder, r: i32) -> u32 {
+    if is_special_register(r) {
+        if r == REGISTER_CONTEXT { return b.units[b.cur].env.context }
+        if r == REGISTER_FUNCTION { return b.closure() }
+        b.fail_with("a special register")
+        return b.acc()
+    }
+    b.get(b.units[b.cur].a.slot_of(r))
+}
+fn Builder.set_register(mut b: Builder, r: i32, v: u32) { b.set(b.units[b.cur].a.slot_of(r), v) }
+fn Builder.closure(b: Builder) -> u32 { b.g.units[b.units[b.cur].id.to_u64()].closure }
+
+// ---- control flow
+
+/// Control goes from the current block to instruction `target`, which is further down.
+fn Builder.go_to(mut b: Builder, target: u32) {
+    let c = b.cur
+    let env = b.units[c].env.clone()
+    b.units[c].waiting[target.to_u64()].push(Edge { block: b.block, env })
+    b.block = NO_NODE
+}
+/// Brings the edges that lead to an instruction together.
+fn Builder.join(mut b: Builder, at: u64) needs { Rt } {
+    let c = b.cur
+    if b.block != NO_NODE {
+        let env = b.units[c].env.clone()
+        b.units[c].waiting[at].push(Edge { block: b.block, env })
+    }
+    let edges: Vec<Edge> = []
+    std.mem.swap(mut edges, mut b.units[c].waiting[at])
+    b.join_edges(edges, at)
+}
+/// The accumulator and the registers that are live at `at` get phis where the edges differ. The result of a call that was inlined comes this way too.
+fn Builder.join_edges(mut b: Builder, edges: Vec<Edge>, at: u64) needs { Rt } {
+    let c = b.cur
+    let n = edges.len()
+    let block = b.start_block()
+    for e in edges {
+        b.g.nodes.push(Nd { op: J_JUMP, block: e.block })
+        let i = (b.g.nodes.len() - 1).to_u32()
+        b.g.blocks[e.block.to_u64()].nodes.push(i)
+        b.link(e.block, block)
+    }
+    let slots = edges[0].env.slots.clone()
+    for s in 0..slots.len() {
+        if at != NOT_FOUND && !b.units[c].a.is_live(at, s) {
+            // Nobody reads it, but the frame still has the parameters.
+            if s == 0 || s > b.units[c].a.parameters { slots[s] = NO_NODE }
+            continue
+        }
+        let inputs: Vec<u32> = []
+        for e in edges { inputs.push(e.env.slots[s]) }
+        slots[s] = b.merge_values(block, inputs)
+    }
+    let contexts: Vec<u32> = []
+    for e in edges { contexts.push(e.env.context) }
+    let context = b.merge_values(block, contexts)
+    let facts = edges[0].env.facts.clone()
+    for k in 1..n { facts = merge_facts(facts, edges[k].env.facts) }
+    b.units[c].env = Env { slots, context, facts }
+}
+/// The value of a place that has the values `inputs` at the ends of the predecessors of `block`
+fn Builder.merge_values(mut b: Builder, block: u32, inputs: Vec<u32>) -> u32 needs { Rt } {
+    let first = inputs[0]
+    let same = true
+    for v in inputs {
+        if v == NO_NODE { return NO_NODE }
+        if v != first { same = false }
+    }
+    if same { return first }
+    let ty: u16 = 0
+    let interned = true
+    // One representation for all, or tagged. Integers and doubles meet as doubles.
+    let rep = JR_NONE
+    for v in inputs {
+        let n = b.g.n(v)
+        let r = n.rep
+        ty = ty | (n.ty & TY_ANY)
+        if n.ty & TY_INTERNALIZED == 0 { interned = false }
+        if rep == JR_NONE { rep = r } else if rep != r {
+            let numbers = is_number_rep(rep) && is_number_rep(r)
+            rep = if numbers { JR_F64 } else { JR_TAG }
+            if !numbers { break }
+        }
+    }
+    if rep == JR_TAG { for v in inputs { ty = ty | (b.g.n(v).ty & TY_ANY) } }
+    let converted: Vec<u32> = []
+    for k in 0..inputs.len() {
+        let from = b.g.blocks[block.to_u64()].preds[k]
+        converted.push(b.convert_at_end(from, inputs[k], rep))
+    }
+    let list = b.g.add_list(converted)
+    let phi = b.g.add_node(Nd { op: J_PHI, rep, ty: if interned { ty | TY_INTERNALIZED } else { ty }, list, count: converted.len().to_u32(), block })
+    b.g.blocks[block.to_u64()].phis.push(phi)
+    phi
+}
+@inline fn is_number_rep(r: u8) -> bool { r == JR_I32 || r == JR_I64 || r == JR_F64 }
+/// Converts a value at the end of a block without any check.
+pub fn Builder.convert_at_end(mut b: Builder, block: u32, v: u32, rep: u8) -> u32 needs { Rt } {
+    let n = b.g.n(v)
+    if n.rep == rep { return v }
+    if b.g.is_constant(v) {
+        let k = b.convert_constant(v, rep)
+        if k != NO_NODE { return k }
+    }
+    let op = conversion(n.rep, rep)
+    b.emit_at_end(block, Nd { op, rep, ty: if rep == JR_TAG { n.ty } else { TY_NUMBER }, a: v })
+}
+/// The operation between two representations that cannot fail
+fn conversion(from: u8, to: u8) -> u16 {
+    if to == JR_TAG { return if from == JR_I32 { J_I32_TO_TAG } else if from == JR_I64 { J_I64_TO_TAG } else if from == JR_F64 { J_F64_TO_TAG } else { J_BOOL_TO_TAG } }
+    if to == JR_F64 { return if from == JR_I32 { J_I32_TO_F64 } else { J_I64_TO_F64 } }
+    if to == JR_I64 { return J_I32_TO_I64 }
+    if from == JR_BOOL && to == JR_I32 { return J_BOOL_TO_I32 }
+    v8.base.fatal<u16>("no conversion that cannot fail")
+}
+fn Builder.convert_constant(mut b: Builder, v: u32, rep: u8) -> u32 needs { Rt } {
+    let n = b.g.n(v)
+    if rep == JR_TAG {
+        if n.op == J_CONST_F64 {
+            let x = std.f64.from_bits(n.imm)
+            // The box lives as long as the code.
+            let box = new_heap_number(b.iso, x)
+            return b.g.const_object(box.bits, TY_HEAP_NUMBER)
+        }
+        let c = b.constant_of(v)
+        return if c == NO_VAL { NO_NODE } else { b.const_tagged(c) }
+    }
+    if rep == JR_F64 && n.op == J_CONST_I32 && n.rep == JR_I32 { return b.g.const_f64(n.imm.to_i64().to_f64()) }
+    if rep == JR_I32 && n.op == J_CONST && n.ty == TY_SMI { return b.g.const_i32(Val { bits: n.imm }.smi()) }
+    NO_NODE
+}
+
+/// The header of a loop: phis for everything that the loop writes.
+fn Builder.open_loop(mut b: Builder, l: u64, at: u64) needs { Rt } {
+    let c = b.cur
+    let entry = b.state_at(at, NO_NODE)
+    let from = b.block
+    b.g.blocks[from.to_u64()].fs = entry
+    let header = b.g.new_block()
+    b.jump(header)
+    b.block = header
+    b.g.blocks[header.to_u64()].header = header
+    let o = OpenLoop { index: l, header, phis: [], slots: [], context_phi: NO_NODE }
+    let words = b.units[c].a.words
+    for s in 0..b.units[c].env.slots.len() {
+        let written = (b.units[c].a.loop_writes[l * words + s / 64] >> (s & 63)) & 1 != 0
+        if !written { continue }
+        if s == 0 || !b.units[c].a.is_live(at, s) {
+            if s > b.units[c].a.parameters { b.units[c].env.slots[s] = NO_NODE }
+            continue
+        }
+        let v = b.units[c].env.slots[s]
+        let phi = b.loop_phi(header, v)
+        o.phis.push(phi)
+        o.slots.push(s)
+        b.units[c].env.slots[s] = phi
+    }
+    b.units[c].env.slots[0] = NO_NODE
+    let info = b.units[c].a.loops[l]
+    for i in info.header.to_u64()..info.end.to_u64() {
+        if b.units[c].a.code[i].op == BC_PUSH_CONTEXT || b.units[c].a.code[i].op == BC_POP_CONTEXT {
+            let v = b.units[c].env.context
+            o.context_phi = b.loop_phi(header, v)
+            b.units[c].env.context = o.context_phi
+            break
+        }
+    }
+    b.forget()
+    b.units[c].open.push(o)
+}
+fn Builder.loop_phi(mut b: Builder, header: u32, entry: u32) -> u32 {
+    let list = b.g.add_list([entry, NO_NODE])
+    let phi = b.g.add_node(Nd { op: J_PHI, rep: JR_TAG, ty: TY_ANY, list, count: 2, block: header })
+    b.g.blocks[header.to_u64()].phis.push(phi)
+    b.loop_phis.push(phi)
+    phi
+}
+fn Builder.close_loop(mut b: Builder, at: u64) needs { Rt } {
+    let c = b.cur
+    let o = b.units[c].open.pop() ?? OpenLoop { index: 0, header: 0, phis: [], slots: [], context_phi: NO_NODE }
+    // Interrupts are answered between two rounds: the frame is as at the header then.
+    let state = b.state_at(at, NO_NODE)
+    let _ = b.emit(Nd { op: J_LOOP_CHECK, fs: state })
+    let from = b.block
+    b.g.blocks[from.to_u64()].fs = state
+    for k in 0..o.phis.len() {
+        let v = b.units[c].env.slots[o.slots[k]]
+        let list = b.g.n(o.phis[k]).list.to_u64()
+        b.g.lists[list + 1] = v
+    }
+    if o.context_phi != NO_NODE {
+        let list = b.g.n(o.context_phi).list.to_u64()
+        b.g.lists[list + 1] = b.units[c].env.context
+    }
+    b.g.blocks[o.header.to_u64()].loop_end = from
+    b.jump(o.header)
+}
+
+/// Leaves the code here for good. `reason`: 1 if there was no feedback
+fn Builder.deopt(mut b: Builder, reason: i32) {
+    if b.block == NO_NODE { return }
+    let fs = b.state()
+    let _ = b.emit(Nd { op: J_DEOPT, x: reason, fs })
+    b.stop()
+}
+/// Ends the block after something that never goes on.
+fn Builder.stop(mut b: Builder) {
+    if b.block == NO_NODE { return }
+    let _ = b.emit(Nd { op: J_UNREACHABLE })
+    b.g.blocks[b.block.to_u64()].cold = true
+    b.block = NO_NODE
+}
+
+/// All instructions of the current unit, from `start` on.
+fn Builder.build_body(mut b: Builder, start: u64) needs { Rt } {
+    let c = b.cur
+    let n = b.units[c].a.code.len()
+    let i = start
+    while i < n && !b.failed {
+        b.units[c].insn = i
+        b.before = NO_NODE
+        if b.units[c].waiting[i].len() != 0 { b.join(i) }
+        if b.block == NO_NODE {
+            if b.units[c].a.code[i].op == BC_JUMP_LOOP { b.abandon_loop(b.units[c].a.loop_at[b.units[c].a.at[b.units[c].a.code[i].target.to_u64()].to_u64()].to_u64()) }
+            i += 1
+            continue
+        }
+        if b.g.nodes.len() > 60000 {
+            b.fail_with("too many nodes")
+            return
+        }
+        let l = b.units[c].a.loop_at[i]
+        if l != NO_NODE {
+            let info = b.units[c].a.loops[l.to_u64()]
+            let bytes = b.units[c].a.code[info.end.to_u64()].next - b.units[c].a.code[i].offset
+            if b.units[c].peeled[l.to_u64()] == 0 && info.innermost && bytes <= MAX_PEELED_BYTES { b.units[c].peeled[l.to_u64()] = 1 } else { b.open_loop(l.to_u64(), i) }
+        }
+        let x = b.units[c].a.code[i]
+        if x.op == BC_JUMP_LOOP {
+            let h = b.units[c].a.at[x.target.to_u64()].to_u64()
+            let k = b.units[c].a.loop_at[h].to_u64()
+            if b.units[c].peeled[k] == 1 {
+                b.units[c].peeled[k] = 2
+                i = h
+                continue
+            }
+            let open = b.units[c].open.len()
+            // Code that started in an inner loop does not know this one: the interpreter goes on.
+            if open == 0 || b.units[c].open[open - 1].index != k { b.deopt(EXIT_LOOP.to_i32()) } else { b.close_loop(h) }
+        } else {
+            b.visit(x)
+            if b.cur != c { v8.base.fatal<()>("the builder left its unit") }
+        }
+        i += 1
+    }
+}
+
+/// The end of a loop that is never reached: the header has one predecessor, and its phis one input.
+fn Builder.abandon_loop(mut b: Builder, index: u64) {
+    let c = b.cur
+    let n = b.units[c].open.len()
+    if n == 0 || b.units[c].open[n - 1].index != index { return }
+    let o = b.units[c].open.pop() ?? OpenLoop { index: 0, header: 0, phis: [], slots: [], context_phi: NO_NODE }
+    for p in o.phis { b.g.nodes[p.to_u64()].count = 1 }
+    if o.context_phi != NO_NODE { b.g.nodes[o.context_phi.to_u64()].count = 1 }
+}
+/// After the last block: which loop every block is in
+fn Builder.mark_loops(mut b: Builder) {
+    for h in 0..b.g.blocks.len() {
+        let end = b.g.blocks[h].loop_end
+        if b.g.blocks[h].header != NO_NODE && end == NO_NODE && b.g.blocks[h].header == h.to_u32() { b.g.blocks[h].header = NO_NODE }
+        if end == NO_NODE { continue }
+        for i in h..end.to_u64() + 1 {
+            b.g.blocks[i].header = h.to_u32()
+            b.g.blocks[i].depth += 1
+        }
+    }
+}
+/// The graph of a function, or why there is none. `osr`: the offset of the loop where the code starts, or NO_NODE
+pub fn build_graph(iso: Iso, f: Val, osr: u32, avoid: u32) -> Result<Builder, str> needs { Rt } {
+    let b = Builder.new(iso)
+    b.avoid = avoid
+    let shared = function_shared(f)
+    let bytecode = sfi_data(shared)
+    let vector = function_feedback_vector(f)
+    let a = analyze_bytecode(bytecode)
+    for i in a.code { if !can_be_compiled(i.op) { return .Err("the bytecode ${bc_name(i.op)}") } }
+    let entry = b.start_block()
+    // A cell that has only ever had one closure is as good as the closure.
+    b.specialized = function_feedback_cell(f).map() == iso.root(R_ONE_CLOSURE_CELL_MAP) && osr == NO_NODE || osr != NO_NODE
+    let closure = if b.specialized { b.const_tagged(f) } else { b.emit(Nd { op: J_FRAME_SLOT, rep: JR_TAG, ty: TY_RECEIVER, x: 0 - FRAME_FUNCTION.to_i32() }) }
+    let context = if b.specialized { b.const_tagged(function_context(f)) } else { b.emit(Nd { op: J_LOAD, rep: JR_TAG, ty: TY_OTHER, a: closure, x: (JS_FUNCTION_CONTEXT - 1).to_i32() }) }
+    b.g.units.push(UnitInfo { shared: shared.bits, closure, bytecode: bytecode.bits, vector: vector.bits, parameters: a.parameters.to_u32(), registers: a.registers.to_u32(), argc: 0, flags: 0, new_target: NO_NODE })
+    b.g.keep(bytecode.bits)
+    b.g.keep(vector.bits)
+    b.g.keep(shared.bits)
+    let env = new_env(1 + a.parameters + a.registers)
+    env.context = context
+    let start: u64 = 0
+    if osr != NO_NODE {
+        start = a.at[osr.to_u64()].to_u64()
+        env.context = b.emit(Nd { op: J_FRAME_SLOT, rep: JR_TAG, ty: TY_OTHER, x: 0 - FRAME_CONTEXT.to_i32() })
+    }
+    for i in 0..a.parameters { env.slots[1 + i] = b.emit(Nd { op: J_FRAME_SLOT, rep: JR_TAG, x: (FRAME_ARGUMENTS + i * 8).to_i32() }) }
+    let undefined = b.undefined()
+    for i in 0..a.registers { env.slots[1 + a.parameters + i] = if osr == NO_NODE { undefined } else { b.emit(Nd { op: J_FRAME_SLOT, rep: JR_TAG, x: 0 - (FRAME_REGISTERS + i * 8).to_i32() }) } }
+    env.slots[0] = undefined
+    let register = bytecode.u32_at(BYTECODE_ARRAY_INCOMING_NEW_TARGET_OR_GENERATOR_REGISTER)
+    if register != 0 && osr == NO_NODE { env.slots[a.slot_of(REGISTER_FILE_START - register.to_i32())] = b.emit(Nd { op: J_NEW_TARGET, rep: JR_TAG }) }
+    if sfi_flags(shared) & (SFI_NATIVE | SFI_STRICT) == 0 { b.g.nodes[env.slots[1].to_u64()].ty = TY_RECEIVER }
+    let n = a.code.len()
+    b.block = entry
+    b.units.push(Unit {
+        id: 0, bytecode, vector, shared, peeled: Vec.filled<u8>(a.loops.len(), 0), waiting: no_edges(n), a, env, open: [], returns: [], parent: NO_NODE, parent_handles: false, depth: 0, insn: start,
+    })
+    // On-stack replacement starts in a loop. The loops around it are entered from the middle: only what is behind this one's end is.
+    b.build_body(start)
+    if b.failed { return .Err(b.reason.clone()) }
+    b.mark_loops()
+    .Ok(b)
+}
+fn no_edges(n: u64) -> Vec<Vec<Edge>> {
+    let r: Vec<Vec<Edge>> = Vec.with_capacity(n)
+    for _ in 0..n { r.push([]) }
+    r
+}

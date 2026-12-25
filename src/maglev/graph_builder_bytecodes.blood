@@ -1,0 +1,500 @@
+/// What each bytecode puts into the graph.
+/// Port of the Visit functions of V8 src/maglev/maglev-graph-builder.cc
+namespace v8
+
+/// Where a call was made in the current bytecode and the state behind it is still wanted, or NO_NODE
+fn Builder.settle(mut b: Builder) {
+    let n = b.pending
+    b.pending = NO_NODE
+    if n == NO_NODE || b.block == NO_NODE { return }
+    let at = b.units[b.cur].insn + 1
+    let s = b.state_at(at, NO_NODE)
+    b.g.nodes[n.to_u64()].after = s
+}
+/// A call of one of the compiler's helpers (JH_*) that can run scripts or throw. It has to be the last effect of its bytecode.
+fn Builder.call_helper_typed(mut b: Builder, id: u16, args: [u32], ty: u16) -> u32 needs { Rt } {
+    let fs = b.call_state()
+    let list = b.g.add_list(args)
+    let n = b.emit(Nd { op: J_CALL_RUNTIME, rep: JR_TAG, ty, x: id.to_i32(), list, count: args.len().to_u32(), fs, reads: FX_ANY, writes: FX_ANY })
+    b.forget()
+    b.pending = n
+    n
+}
+fn Builder.call_helper(mut b: Builder, id: u16, args: [u32]) -> u32 needs { Rt } { b.call_helper_typed(id, args, TY_ANY) }
+/// A helper that neither throws nor runs scripts, and that nobody notices if its result is not used
+fn Builder.call_runtime_quiet(mut b: Builder, id: u16, args: [u32], ty: u16) -> u32 {
+    let list = b.g.add_list(args)
+    b.emit(Nd { op: J_CALL_RUNTIME, rep: JR_TAG, ty, x: id.to_i32(), list, count: args.len().to_u32() })
+}
+
+/// The distance of a register from the frame pointer
+fn Builder.frame_offset(b: Builder, r: i32) -> i32 { (REGISTER_FILE_START - r) * 8 }
+/// A bytecode that the interpreter's own code runs: its registers go through the frame.
+fn Builder.interpret_here(mut b: Builder, x: Insn) needs { Rt } {
+    if b.units[b.cur].parent != NO_NODE {
+        b.fail_with("${bc_name(x.op)} in an inlined function")
+        return
+    }
+    b.needs_registers = true
+    for s in read_slots(b.units[b.cur].a, x) {
+        let v = b.get(s)
+        if v == NO_NODE { continue }
+        let t = b.tagged(v)
+        let r = b.register_of_slot(s)
+        // The frame has the arguments. One that was assigned to would have to take the place of what may still be needed.
+        if s <= b.units[b.cur].a.parameters {
+            if b.g.n(t).op != J_FRAME_SLOT || b.g.n(t).x != b.frame_offset(r) { b.fail_with("an argument that has changed") }
+            continue
+        }
+        let _ = b.emit(Nd { op: J_STORE_FRAME, a: t, x: b.frame_offset(r), writes: FX_FRAME })
+    }
+    let fp = b.g.constant_node(7, Nd { op: J_FP, rep: JR_WORD })
+    let ba = b.const_tagged(b.units[b.cur].bytecode)
+    let pc = b.word(first_bytecode(b.units[b.cur].bytecode.bits) + x.offset.to_u64() + (if x.scale == 0 { 0 } else { 1 }))
+    let v = if bc_reads_accumulator(x.op) { b.acc() } else { b.undefined() }
+    let acc = b.tagged(v)
+    let r = b.call_helper(JH_RUN_BYTECODE + x.scale.to_u16(), [fp, ba, pc, acc])
+    for s in written_slots(b.units[b.cur].a, x) {
+        let d = b.frame_offset(b.register_of_slot(s))
+        let l = b.emit(Nd { op: J_LOAD_FRAME, rep: JR_TAG, x: d, reads: FX_FRAME })
+        b.set(s, l)
+    }
+    if bc_writes_or_clobbers_accumulator(x.op) { b.set_acc(r) }
+}
+fn Builder.register_of_slot(b: Builder, s: u64) -> i32 {
+    let p = b.units[b.cur].a.parameters
+    if s > p { (s - 1 - p).to_i32() } else { REGISTER_FIRST_PARAMETER - (s - 1).to_i32() }
+}
+/// Whether the bytecode can be in a function that is inlined
+fn can_be_inlined(op: u8) -> bool {
+    match op {
+        BC_LDA_LOOKUP_SLOT | BC_LDA_LOOKUP_CONTEXT_SLOT_NO_CELL | BC_LDA_LOOKUP_CONTEXT_SLOT | BC_LDA_LOOKUP_GLOBAL_SLOT | BC_LDA_LOOKUP_SLOT_INSIDE_TYPEOF | BC_LDA_LOOKUP_CONTEXT_SLOT_NO_CELL_INSIDE_TYPEOF |
+        BC_LDA_LOOKUP_CONTEXT_SLOT_INSIDE_TYPEOF | BC_LDA_LOOKUP_GLOBAL_SLOT_INSIDE_TYPEOF | BC_STA_LOOKUP_SLOT | BC_GET_NAMED_PROPERTY_FROM_SUPER | BC_GET_ENUMERATED_KEYED_PROPERTY |
+        BC_GET_PRIVATE_FIELD | BC_SET_PRIVATE_FIELD | BC_LDA_MODULE_VARIABLE | BC_STA_MODULE_VARIABLE | BC_DEFINE_NAMED_OWN_PROPERTY | BC_DEFINE_KEYED_OWN_PROPERTY |
+        BC_DEFINE_KEYED_OWN_PROPERTY_IN_LITERAL | BC_SET_PROTOTYPE_PROPERTIES | BC_ADD_STRING_CONSTANT_INTERNALIZE | BC_DELETE_PROPERTY_STRICT | BC_DELETE_PROPERTY_SLOPPY |
+        BC_GET_SUPER_CONSTRUCTOR | BC_FIND_NON_DEFAULT_CONSTRUCTOR_OR_CONSTRUCT | BC_CALL_RUNTIME | BC_CALL_RUNTIME_FOR_PAIR | BC_INVOKE_INTRINSIC | BC_TEST_IN | BC_TO_NAME | BC_TO_OBJECT |
+        BC_CREATE_ARRAY_FROM_ITERABLE | BC_CLONE_OBJECT | BC_GET_TEMPLATE_OBJECT | BC_CREATE_BLOCK_CONTEXT |
+        BC_CREATE_CATCH_CONTEXT | BC_CREATE_WITH_CONTEXT | BC_CREATE_EVAL_CONTEXT | BC_CREATE_MAPPED_ARGUMENTS | BC_CREATE_UNMAPPED_ARGUMENTS | BC_CREATE_REST_PARAMETER | BC_FOR_IN_ENUMERATE |
+        BC_FOR_IN_PREPARE | BC_FOR_IN_NEXT | BC_FOR_OF_NEXT | BC_SET_PENDING_MESSAGE | BC_RE_THROW | BC_THROW_SUPER_NOT_CALLED_IF_TDZ_HOLE |
+        BC_THROW_SUPER_ALREADY_CALLED_IF_NOT_TDZ_HOLE | BC_THROW_IF_NOT_SUPER_CONSTRUCTOR | BC_RESUME_GENERATOR | BC_SUSPEND_GENERATOR | BC_SWITCH_ON_GENERATOR_STATE | BC_GET_ITERATOR |
+        BC_ARRAY_DESTRUCTURE | BC_INC_BLOCK_COUNTER | BC_ABORT | BC_CALL_WITH_SPREAD | BC_CALL_JS_RUNTIME | BC_CONSTRUCT_WITH_SPREAD | BC_CONSTRUCT_FORWARD_ALL_ARGS => false,
+        _ => true,
+    }
+}
+fn can_be_compiled(op: u8) -> bool {
+    match op {
+        BC_RESUME_GENERATOR | BC_SUSPEND_GENERATOR | BC_SWITCH_ON_GENERATOR_STATE | BC_INC_BLOCK_COUNTER | BC_ABORT => false,
+        _ => true,
+    }
+}
+
+fn Builder.constant_at(b: Builder, i: i32) -> Val needs { std.Unsafe } { constant(b.units[b.cur].bytecode.bits, i.to_u32().to_u64()) }
+
+fn Builder.visit(mut b: Builder, x: Insn) needs { Rt } {
+    b.visit_one(x)
+    b.settle()
+}
+fn Builder.visit_one(mut b: Builder, x: Insn) needs { Rt } {
+    if bc_is_short_star(x.op) {
+        let v = b.acc()
+        b.set_register((BC_STAR0 - x.op).to_i32(), v)
+        return
+    }
+    match x.op {
+        BC_LDAR => {
+            let v = b.reg(x.a)
+            b.set_acc(v)
+        }
+        BC_LDA_ZERO => {
+            let v = b.g.const_i32(0)
+            b.set_acc(v)
+        }
+        BC_LDA_SMI => {
+            let v = b.g.const_i32(x.a)
+            b.set_acc(v)
+        }
+        BC_LDA_UNDEFINED => b.load_root(R_UNDEFINED_VALUE)
+        BC_LDA_NULL => b.load_root(R_NULL_VALUE)
+        BC_LDA_THE_HOLE => b.load_root(R_THE_HOLE_VALUE)
+        BC_LDA_TDZ_HOLE => b.load_root(R_TDZ_HOLE_VALUE)
+        BC_LDA_TRUE => b.load_root(R_TRUE_VALUE)
+        BC_LDA_FALSE => b.load_root(R_FALSE_VALUE)
+        BC_LDA_CONSTANT => {
+            let v = b.const_value(b.constant_at(x.a))
+            b.set_acc(v)
+        }
+        BC_STAR => {
+            let v = b.acc()
+            b.set_register(x.a, v)
+        }
+        BC_MOV => {
+            let v = b.reg(x.a)
+            b.set_register(x.b, v)
+        }
+        BC_PUSH_CONTEXT => {
+            let c = b.cur
+            let old = b.units[c].env.context
+            b.set_register(x.a, old)
+            b.units[c].env.context = b.acc()
+        }
+        BC_POP_CONTEXT => {
+            let v = b.reg(x.a)
+            let c = b.cur
+            b.units[c].env.context = v
+        }
+        BC_LDA_CONTEXT_SLOT | BC_LDA_CONTEXT_SLOT_NO_CELL | BC_LDA_IMMUTABLE_CONTEXT_SLOT => {
+            let from = b.reg(x.a)
+            let ctx = b.context_up(from, x.c.to_u32().to_u64())
+            let v = b.load_context_slot(ctx, x.b.to_u32().to_u64(), x.op == BC_LDA_IMMUTABLE_CONTEXT_SLOT, x.op == BC_LDA_CONTEXT_SLOT)
+            b.set_acc(v)
+        }
+        BC_LDA_CURRENT_CONTEXT_SLOT | BC_LDA_CURRENT_CONTEXT_SLOT_NO_CELL | BC_LDA_IMMUTABLE_CURRENT_CONTEXT_SLOT => {
+            let ctx = b.units[b.cur].env.context
+            let v = b.load_context_slot(ctx, x.a.to_u32().to_u64(), x.op == BC_LDA_IMMUTABLE_CURRENT_CONTEXT_SLOT, x.op == BC_LDA_CURRENT_CONTEXT_SLOT)
+            b.set_acc(v)
+        }
+        BC_STA_CONTEXT_SLOT | BC_STA_CONTEXT_SLOT_NO_CELL => {
+            let from = b.reg(x.a)
+            let ctx = b.context_up(from, x.c.to_u32().to_u64())
+            let v = b.acc()
+            b.store_context_slot(ctx, x.b.to_u32().to_u64(), v, x.op == BC_STA_CONTEXT_SLOT)
+        }
+        BC_STA_CURRENT_CONTEXT_SLOT | BC_STA_CURRENT_CONTEXT_SLOT_NO_CELL => {
+            let ctx = b.units[b.cur].env.context
+            let v = b.acc()
+            b.store_context_slot(ctx, x.a.to_u32().to_u64(), v, x.op == BC_STA_CURRENT_CONTEXT_SLOT)
+        }
+        BC_TEST_REFERENCE_EQUAL => {
+            let l = b.reg(x.a)
+            let r = b.acc()
+            let v = b.same_word(l, r)
+            b.set_acc(v)
+        }
+        BC_TEST_UNDETECTABLE => {
+            let v = b.acc()
+            let r = b.is_undetectable(v)
+            b.set_acc(r)
+        }
+        BC_TEST_NULL => b.test_root(R_NULL_VALUE)
+        BC_TEST_UNDEFINED => b.test_root(R_UNDEFINED_VALUE)
+        BC_TEST_TYPE_OF => {
+            let v = b.acc()
+            let r = b.test_type_of(v, x.a.to_u8())
+            b.set_acc(r)
+        }
+        BC_ADD | BC_SUB | BC_MUL | BC_DIV | BC_MOD | BC_EXP | BC_BITWISE_OR | BC_BITWISE_XOR | BC_BITWISE_AND | BC_SHIFT_LEFT | BC_SHIFT_RIGHT | BC_SHIFT_RIGHT_LOGICAL => {
+            let l = b.reg(x.a)
+            let r = b.acc()
+            b.binary(x, binary_op_of(x.op), l, r, x.b.to_u8(), 1)
+        }
+        BC_ADD_SMI | BC_SUB_SMI | BC_MUL_SMI | BC_DIV_SMI | BC_MOD_SMI | BC_EXP_SMI | BC_BITWISE_OR_SMI | BC_BITWISE_XOR_SMI | BC_BITWISE_AND_SMI | BC_SHIFT_LEFT_SMI | BC_SHIFT_RIGHT_SMI |
+        BC_SHIFT_RIGHT_LOGICAL_SMI => {
+            let l = b.acc()
+            let r = b.g.const_i32(x.a)
+            b.binary(x, binary_op_of(x.op), l, r, x.b.to_u8(), 1)
+        }
+        BC_INC => b.unary(x, OP_INCREMENT)
+        BC_DEC => b.unary(x, OP_DECREMENT)
+        BC_NEGATE => b.unary(x, OP_NEGATE)
+        BC_BITWISE_NOT => b.unary(x, OP_BITWISE_NOT)
+        BC_TO_NUMBER | BC_TO_NUMERIC => b.to_number(x)
+        BC_TO_STRING => {
+            let v = b.acc()
+            if b.kind_of(v) & TY_ANY != TY_STRING {
+                let t = b.tagged(v)
+                let r = b.call_helper_typed(JH_TO_STRING, [t], TY_STRING)
+                b.set_acc(r)
+            }
+        }
+        BC_TO_BOOLEAN => {
+            let v = b.acc()
+            let r = b.truth(v)
+            b.set_acc(r)
+        }
+        BC_TO_BOOLEAN_LOGICAL_NOT | BC_LOGICAL_NOT => {
+            let v = b.acc()
+            let c = b.truth(v)
+            let r = b.invert(c)
+            b.set_acc(r)
+        }
+        BC_TYPE_OF => {
+            let v = b.acc()
+            let t = b.tagged(v)
+            let r = b.call_runtime_quiet(JH_TYPE_OF, [t], TY_STRING | TY_INTERNALIZED)
+            b.set_acc(r)
+        }
+        BC_TEST_EQUAL => b.compare(x, OP_EQUAL)
+        BC_TEST_EQUAL_STRICT => b.compare(x, OP_STRICT_EQUAL)
+        BC_TEST_LESS_THAN => b.compare(x, OP_LESS_THAN)
+        BC_TEST_GREATER_THAN => b.compare(x, OP_GREATER_THAN)
+        BC_TEST_LESS_THAN_OR_EQUAL => b.compare(x, OP_LESS_THAN_OR_EQUAL)
+        BC_TEST_GREATER_THAN_OR_EQUAL => b.compare(x, OP_GREATER_THAN_OR_EQUAL)
+        BC_TEST_INSTANCE_OF => b.instance_of(x)
+        BC_LDA_GLOBAL | BC_LDA_GLOBAL_INSIDE_TYPEOF => b.load_global(x)
+        BC_STA_GLOBAL => b.store_global(x)
+        BC_GET_NAMED_PROPERTY => b.get_named(x)
+        BC_SET_NAMED_PROPERTY => b.set_named(x, false)
+        BC_DEFINE_NAMED_OWN_PROPERTY_IN_LITERAL => b.set_named(x, true)
+        BC_GET_KEYED_PROPERTY => b.get_keyed(x)
+        BC_SET_KEYED_PROPERTY => b.set_keyed(x, false)
+        BC_STA_IN_ARRAY_LITERAL => b.set_keyed(x, true)
+        BC_CALL_ANY_RECEIVER | BC_CALL_PROPERTY | BC_CALL_PROPERTY0 | BC_CALL_PROPERTY1 | BC_CALL_PROPERTY2 | BC_CALL_UNDEFINED_RECEIVER | BC_CALL_UNDEFINED_RECEIVER0 | BC_CALL_UNDEFINED_RECEIVER1 |
+        BC_CALL_UNDEFINED_RECEIVER2 => b.visit_call(x)
+        BC_CONSTRUCT => b.visit_construct(x)
+        BC_CREATE_CLOSURE => b.create_closure_here(x)
+        BC_CREATE_FUNCTION_CONTEXT | BC_CREATE_FUNCTION_CONTEXT_WITH_CELLS => b.create_function_context(x)
+        BC_CREATE_EMPTY_OBJECT_LITERAL | BC_CREATE_EMPTY_ARRAY_LITERAL | BC_CREATE_OBJECT_LITERAL | BC_CREATE_ARRAY_LITERAL | BC_CREATE_REG_EXP_LITERAL => b.create_literal(x)
+        BC_THROW_REFERENCE_ERROR_IF_TDZ_HOLE => {
+            let v = b.acc()
+            let n = b.g.n(v)
+            if n.rep == JR_TAG && (n.op != J_CONST || n.imm == b.iso.root(R_TDZ_HOLE_VALUE).bits) && b.type_of_node(v) & TY_OTHER != 0 {
+                let fs = b.state()
+                let _ = b.emit(Nd { op: J_CHECK_NOT_VALUE, a: v, imm: b.iso.root(R_TDZ_HOLE_VALUE).bits, fs })
+            }
+        }
+        BC_THROW => {
+            let v = b.acc()
+            let t = b.tagged(v)
+            let _ = b.call_helper(JH_THROW, [t])
+            b.pending = NO_NODE
+            b.stop()
+        }
+        BC_RE_THROW => {
+            b.interpret_here(x)
+            b.pending = NO_NODE
+            b.stop()
+        }
+        BC_RETURN => {
+            let c = b.cur
+            if b.units[c].parent != NO_NODE {
+                let env = b.units[c].env.clone()
+                b.units[c].returns.push(Edge { block: b.block, env })
+            } else {
+                let v = b.acc()
+                let t = b.tagged(v)
+                let _ = b.emit(Nd { op: J_RETURN, a: t, x: x.offset.to_i32() })
+            }
+            b.block = NO_NODE
+        }
+        BC_DEBUGGER => ()
+        BC_JUMP | BC_JUMP_CONSTANT => {
+            let t = b.units[b.cur].a.at[x.target.to_u64()]
+            b.go_to(t)
+        }
+        BC_FOR_IN_STEP => {
+            let v = b.reg(x.a)
+            let i = b.int32(v)
+            let one = b.g.const_i32(1)
+            let r = b.op2(J_ADD_WRAP, JR_I32, i, one)
+            b.set_register(x.a, r)
+        }
+        BC_JUMP_IF_FOR_IN_DONE | BC_JUMP_IF_FOR_IN_DONE_CONSTANT => {
+            let i0 = b.reg(x.b)
+            let n0 = b.reg(x.c)
+            let i = b.int32(i0)
+            let n = b.int32(n0)
+            let c = b.compare_ints(CC_E, i, n)
+            b.jump_if(x, c)
+        }
+        BC_SWITCH_ON_SMI_NO_FEEDBACK => b.switch_on_smi(x)
+        BC_CALL_WITH_SPREAD | BC_CALL_JS_RUNTIME | BC_CONSTRUCT_WITH_SPREAD | BC_CONSTRUCT_FORWARD_ALL_ARGS => b.interpret_call(x)
+        _ => if bc_is_conditional_jump(x.op) { b.conditional_jump(x) } else if can_be_compiled(x.op) { b.interpret_here(x) } else { b.fail_with(bc_name(x.op)) }
+    }
+}
+fn binary_op_of(b: u8) -> u64 {
+    match b {
+        BC_ADD | BC_ADD_SMI => OP_ADD,
+        BC_SUB | BC_SUB_SMI => OP_SUBTRACT,
+        BC_MUL | BC_MUL_SMI => OP_MULTIPLY,
+        BC_DIV | BC_DIV_SMI => OP_DIVIDE,
+        BC_MOD | BC_MOD_SMI => OP_MODULUS,
+        BC_EXP | BC_EXP_SMI => OP_EXPONENTIATE,
+        BC_BITWISE_OR | BC_BITWISE_OR_SMI => OP_BITWISE_OR,
+        BC_BITWISE_XOR | BC_BITWISE_XOR_SMI => OP_BITWISE_XOR,
+        BC_BITWISE_AND | BC_BITWISE_AND_SMI => OP_BITWISE_AND,
+        BC_SHIFT_LEFT | BC_SHIFT_LEFT_SMI => OP_SHIFT_LEFT,
+        BC_SHIFT_RIGHT | BC_SHIFT_RIGHT_SMI => OP_SHIFT_RIGHT,
+        _ => OP_SHIFT_RIGHT_LOGICAL,
+    }
+}
+fn Builder.load_root(mut b: Builder, r: u64) needs { Rt } {
+    let v = b.const_value(b.iso.root(r))
+    b.set_acc(v)
+}
+fn Builder.test_root(mut b: Builder, r: u64) needs { Rt } {
+    let v = b.acc()
+    let t = b.tagged(v)
+    let c = b.is_word(t, b.iso.root(r).bits)
+    b.set_acc(c)
+}
+fn Builder.test_type_of(mut b: Builder, v: u32, flag: u8) -> u32 needs { Rt } {
+    let ty = b.kind_of(v) & TY_ANY
+    if flag == TYPEOF_NUMBER || flag == TYPEOF_STRING || flag == TYPEOF_BOOLEAN {
+        let want = if flag == TYPEOF_NUMBER { TY_NUMBER } else if flag == TYPEOF_STRING { TY_STRING } else { TY_BOOLEAN }
+        if ty & want == 0 { return b.const_bool(false) }
+        if ty & ~want == 0 { return b.const_bool(true) }
+    }
+    let t = b.tagged(v)
+    if flag == TYPEOF_STRING { return b.emit(Nd { op: J_HAS_TYPE, rep: JR_BOOL, ty: TY_BOOLEAN, a: t, x: 0, imm: (FIRST_NONSTRING_TYPE - 1).to_u64(), reads: FX_MAP }) }
+    if flag == TYPEOF_FUNCTION { return b.emit(Nd { op: J_HAS_MAP_BITS, rep: JR_BOOL, ty: TY_BOOLEAN, a: t, x: (MAP_IS_UNDETECTABLE | MAP_IS_CALLABLE).to_i32(), imm: MAP_IS_CALLABLE.to_u64(), reads: FX_MAP }) }
+    let f = b.word(flag.to_u64())
+    let r = b.call_runtime_quiet(JH_TEST_TYPE_OF, [t, f], TY_BOOLEAN)
+    b.is_word(r, b.iso.root(R_TRUE_VALUE).bits)
+}
+
+// ---- jumps
+
+/// Goes to the target of `x` if `c` is true.
+fn Builder.jump_if(mut b: Builder, x: Insn, c: u32) {
+    let t = b.units[b.cur].a.at[x.target.to_u64()]
+    let n = b.g.n(c)
+    if n.op == J_CONST_I32 {
+        if n.imm != 0 { b.go_to(t) }
+        return
+    }
+    let (yes, no) = b.branch(c)
+    b.block = yes
+    b.go_to(t)
+    b.block = no
+}
+/// The same where the accumulator is known on both ways
+fn Builder.jump_with(mut b: Builder, x: Insn, c: u32, there: u32, here: u32) {
+    let old = b.acc()
+    b.set_acc(if there == NO_NODE { old } else { there })
+    let n = b.g.n(c)
+    if n.op == J_CONST_I32 && n.imm == 0 { b.set_acc(old) }
+    b.jump_if(x, c)
+    if b.reachable() { b.set_acc(if here == NO_NODE { old } else { here }) }
+}
+fn Builder.conditional_jump(mut b: Builder, x: Insn) needs { Rt } {
+    let v = b.acc()
+    match x.op {
+        BC_JUMP_IF_TO_BOOLEAN_TRUE | BC_JUMP_IF_TO_BOOLEAN_TRUE_CONSTANT | BC_JUMP_IF_TRUE | BC_JUMP_IF_TRUE_CONSTANT => {
+            let c = b.truth(v)
+            if b.g.n(v).rep == JR_BOOL {
+                let yes = b.const_bool(true)
+                let no = b.const_bool(false)
+                b.jump_with(x, c, yes, no)
+            } else { b.jump_if(x, c) }
+        }
+        BC_JUMP_IF_TO_BOOLEAN_FALSE | BC_JUMP_IF_TO_BOOLEAN_FALSE_CONSTANT | BC_JUMP_IF_FALSE | BC_JUMP_IF_FALSE_CONSTANT => {
+            let c = b.truth(v)
+            let i = b.invert(c)
+            if b.g.n(v).rep == JR_BOOL {
+                let yes = b.const_bool(true)
+                let no = b.const_bool(false)
+                b.jump_with(x, i, no, yes)
+            } else { b.jump_if(x, i) }
+        }
+        BC_JUMP_IF_NULL | BC_JUMP_IF_NULL_CONSTANT | BC_JUMP_IF_NOT_NULL | BC_JUMP_IF_NOT_NULL_CONSTANT | BC_JUMP_IF_UNDEFINED | BC_JUMP_IF_UNDEFINED_CONSTANT | BC_JUMP_IF_NOT_UNDEFINED |
+        BC_JUMP_IF_NOT_UNDEFINED_CONSTANT => {
+            let null = x.op == BC_JUMP_IF_NULL || x.op == BC_JUMP_IF_NULL_CONSTANT || x.op == BC_JUMP_IF_NOT_NULL || x.op == BC_JUMP_IF_NOT_NULL_CONSTANT
+            let t = b.tagged(v)
+            let c = b.is_word(t, b.iso.root(if null { R_NULL_VALUE } else { R_UNDEFINED_VALUE }).bits)
+            if x.op == BC_JUMP_IF_NOT_NULL || x.op == BC_JUMP_IF_NOT_NULL_CONSTANT || x.op == BC_JUMP_IF_NOT_UNDEFINED || x.op == BC_JUMP_IF_NOT_UNDEFINED_CONSTANT { c = b.invert(c) }
+            b.jump_if(x, c)
+        }
+        BC_JUMP_IF_UNDEFINED_OR_NULL | BC_JUMP_IF_UNDEFINED_OR_NULL_CONSTANT => {
+            // One comparison after the other
+            let t = b.tagged(v)
+            let c = b.is_word(t, b.iso.undefined().bits)
+            b.jump_if(x, c)
+            if b.reachable() {
+                let d = b.is_word(t, b.iso.null().bits)
+                b.jump_if(x, d)
+            }
+        }
+        _ => {
+            let t = b.tagged(v)
+            let c = if b.type_of_node(t) & TY_RECEIVER == 0 { b.const_bool(false) } else if b.type_of_node(t) & TY_ANY == TY_RECEIVER { b.const_bool(true) } else {
+                b.emit(Nd { op: J_HAS_TYPE, rep: JR_BOOL, ty: TY_BOOLEAN, a: t, x: FIRST_JS_RECEIVER_TYPE.to_i32(), imm: 0xffff, reads: FX_MAP })
+            }
+            b.jump_if(x, c)
+        }
+    }
+}
+fn Builder.switch_on_smi(mut b: Builder, x: Insn) needs { Rt } {
+    let v = b.acc()
+    let i = b.int32(v)
+    let targets = switch_targets(b.units[b.cur].bytecode, x)
+    for k in 0..targets.len() {
+        if !b.reachable() { return }
+        let want = b.g.const_i32(x.c + k.to_i32())
+        let c = b.compare_ints(CC_E, i, want)
+        b.jump_if(Insn { target: targets[k], ..x }, c)
+    }
+}
+
+// ---- contexts
+
+fn Builder.context_up(mut b: Builder, from: u32, depth: u64) -> u32 needs { Rt } {
+    let c = from
+    for _ in 0..depth {
+        let n = b.g.n(c)
+        // The enclosing context never changes.
+        c = if n.op == J_CONST { b.const_tagged(ctx_previous(Val { bits: n.imm })) } else { b.emit(Nd { op: J_LOAD, rep: JR_TAG, ty: TY_OTHER, a: c, x: context_offset(PREVIOUS_INDEX) }) }
+    }
+    c
+}
+fn context_offset(slot: u64) -> i32 { (CONTEXT_SIZE + slot * 8 - 1).to_i32() }
+fn Builder.load_context_slot(mut b: Builder, ctx: u32, slot: u64, immutable: bool, cells: bool) -> u32 needs { Rt } {
+    let n = b.g.n(ctx)
+    if n.op == J_CONST { return b.load_known_context(Val { bits: n.imm }, slot, immutable, cells) }
+    if cells { return b.emit(Nd { op: J_LOAD_CONTEXT, rep: JR_TAG, a: ctx, x: slot.to_i32(), reads: FX_CONTEXT | FX_CELL }) }
+    b.emit(Nd { op: J_LOAD, rep: JR_TAG, a: ctx, x: context_offset(slot), reads: if immutable { 0 } else { FX_CONTEXT } })
+}
+/// A slot of a context that is known, for closures that are made once
+fn Builder.load_known_context(mut b: Builder, c: Val, slot: u64, immutable: bool, cells: bool) -> u32 needs { Rt } {
+    let v = ctx_get(c, slot)
+    let node = b.const_tagged(c)
+    if is_context_cell(v) {
+        let cell = b.const_tagged(v)
+        let state = v.u32_at(CONTEXT_CELL_STATE)
+        if state != CONTEXT_CELL_DETACHED && v.f(CONTEXT_CELL_TAGGED_VALUE) != b.iso.root(R_TDZ_HOLE_VALUE) {
+            b.depend(v, CONTEXT_CELL_DEPENDENT_CODE, DEP_CONTEXT_CELL_CHANGED)
+            return match state {
+                CONTEXT_CELL_CONST => b.const_value(v.f(CONTEXT_CELL_TAGGED_VALUE))
+                CONTEXT_CELL_SMI => b.emit(Nd { op: J_LOAD, rep: JR_TAG, ty: TY_SMI, a: cell, x: (CONTEXT_CELL_TAGGED_VALUE - 1).to_i32(), reads: FX_CELL })
+                CONTEXT_CELL_INT32 => b.emit(Nd { op: J_LOAD_I32, rep: JR_I32, ty: TY_SMI, a: cell, x: (CONTEXT_CELL_DOUBLE_VALUE - 1).to_i32(), reads: FX_CELL })
+                _ => b.emit(Nd { op: J_LOAD_F64, rep: JR_F64, ty: TY_NUMBER, a: cell, x: (CONTEXT_CELL_DOUBLE_VALUE - 1).to_i32(), reads: FX_CELL })
+            }
+        }
+    }
+    if immutable && v != b.iso.root(R_TDZ_HOLE_VALUE) && v != b.iso.undefined() && !is_context_cell(v) { return b.const_value(v) }
+    if cells { return b.emit(Nd { op: J_LOAD_CONTEXT, rep: JR_TAG, a: node, x: slot.to_i32(), reads: FX_CONTEXT | FX_CELL }) }
+    b.emit(Nd { op: J_LOAD, rep: JR_TAG, a: node, x: context_offset(slot), reads: FX_CONTEXT })
+}
+fn Builder.store_context_slot(mut b: Builder, ctx: u32, slot: u64, v: u32, cells: bool) needs { Rt } {
+    if !cells {
+        let t = b.tagged(v)
+        let _ = b.emit(Nd { op: J_STORE, a: ctx, b: t, x: context_offset(slot), imm: 1, writes: FX_CONTEXT })
+        return
+    }
+    let n = b.g.n(ctx)
+    if n.op == J_CONST {
+        let cell = ctx_get(Val { bits: n.imm }, slot)
+        if is_context_cell(cell) {
+            let state = cell.u32_at(CONTEXT_CELL_STATE)
+            let at = b.const_tagged(cell)
+            if state == CONTEXT_CELL_SMI || state == CONTEXT_CELL_INT32 {
+                b.depend(cell, CONTEXT_CELL_DEPENDENT_CODE, DEP_CONTEXT_CELL_CHANGED)
+                let i = b.int32(v)
+                if state == CONTEXT_CELL_SMI {
+                    let t = b.tagged(i)
+                    let _ = b.emit(Nd { op: J_STORE, a: at, b: t, x: (CONTEXT_CELL_TAGGED_VALUE - 1).to_i32(), imm: 0, writes: FX_CELL })
+                } else { let _ = b.emit(Nd { op: J_STORE_I32, a: at, b: i, x: (CONTEXT_CELL_DOUBLE_VALUE - 1).to_i32(), writes: FX_CELL }) }
+                return
+            }
+            if state == CONTEXT_CELL_FLOAT64 {
+                b.depend(cell, CONTEXT_CELL_DEPENDENT_CODE, DEP_CONTEXT_CELL_CHANGED)
+                let d = b.float64(v)
+                let _ = b.emit(Nd { op: J_STORE_F64, a: at, b: d, x: (CONTEXT_CELL_DOUBLE_VALUE - 1).to_i32(), writes: FX_CELL })
+                return
+            }
+        }
+    }
+    let t = b.tagged(v)
+    let s = b.word(slot)
+    // It can throw away this very code.
+    let _ = b.call_helper(JH_CONTEXT_STORE, [ctx, s, t])
+}

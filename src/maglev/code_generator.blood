@@ -1,0 +1,641 @@
+/// Machine code from a graph whose values have their places.
+/// Stands in for V8 src/maglev/maglev-code-generator.cc and src/maglev/x64/maglev-assembler-x64.cc
+///
+/// Registers in compiled code: RBX is the frame pointer of the register stack, R13 the isolate. RAX, R10, R11, XMM14 and XMM15 are only used within
+/// one instruction of the graph. The native frame holds the callee-saved registers that are used and the slots of the register allocator.
+///
+/// A call between compiled functions has the address of the receiver in RDX, the number of arguments in RAX, the function in RCX and new.target in R8.
+/// The callee makes its frame on the register stack under the arguments, as the interpreter would. ISO_FRAME, ISO_REGISTERS_TOP and the current context
+/// are only right while a C function runs: they are stored in front of each call of one.
+namespace v8
+
+// Kinds of exits, for the deoptimizer
+/// In front of a bytecode, which the interpreter runs again
+pub const EXIT_EAGER: u32 = 0
+/// Behind a call, in code that is no longer valid
+pub const EXIT_LAZY: u32 = 1
+/// After a call that threw, with a handler in one of the functions that the code stands for
+pub const EXIT_EXCEPTION: u32 = 2
+
+// How a value of an exit is described: the kind in the upper 4 bits, then 4 bits with its JR_*, then a number
+pub const AT_NOTHING: u32 = 0
+pub const AT_REGISTER: u32 = 1
+pub const AT_XMM: u32 = 2
+pub const AT_SLOT: u32 = 3
+/// The number is the distance from fp + 0x8000
+pub const AT_FRAME: u32 = 4
+/// The number is an index in the objects of the code
+pub const AT_OBJECT: u32 = 5
+/// The value follows, in one word or two
+pub const AT_INT: u32 = 6
+pub const AT_DOUBLE: u32 = 7
+/// The interpreter's register has it already
+pub const AT_HOME: u32 = 8
+/// The result of the call
+pub const AT_RESULT: u32 = 9
+
+/// Marks of the builder on nodes: Nd.mark
+/// A handler in the code catches what this call throws.
+pub const MARK_CAUGHT: u8 = 1
+
+struct Exit { label: u32, id: u32 }
+
+struct Gen {
+    iso: Iso
+    a: Asm
+    l: Allocation
+    /// Labels of blocks
+    blocks: Vec<u32>
+    exits: Vec<Exit>
+    /// What the deoptimizer reads: see `describe`
+    meta: Vec<u32>
+    exit_at: Vec<u32>
+    /// Objects that the code or its exits refer to
+    objects: Vec<u64>
+    doubles: Vec<(u64, u32)>
+    /// The Code object, which exists already
+    code: Val
+    helpers: Vec<u64>
+    /// Bytes under fp that belong to the frame of the outermost function
+    low: u64
+    frame_bytes: u32
+    epilogue: u32
+    leave: u32
+    /// The instruction that is generated, as its number
+    at: u32
+    next_move: u64
+    osr: bool
+    /// How far the native stack pointer is under its usual place
+    shift: i32
+}
+
+const CALLEE_SAVED: [u8; 4] = [RBP, R12, R14, R15]
+
+@inline fn root_slot(r: u64) -> Mem { mem(R13, (ISO_ROOTS + r * 8).to_i32()) }
+@inline fn iso_slot(off: u64) -> Mem { mem(R13, off.to_i32()) }
+
+/// Which callee-saved registers the allocation uses
+fn used_callee_saved(l: Allocation) -> u32 {
+    let used: u32 = 0
+    for p in l.pieces { if p.start < p.end && p.place < 16 { used |= 1u32 << p.place } }
+    used & 0xd020
+}
+
+/// The machine code of a graph. `code`: the Code object that it will belong to
+fn generate_code(iso: Iso, g: Graph, move l: Allocation, code: Val, needs_registers: bool, osr: bool) -> Gen needs { Rt } {
+    let registers = g.units[0].registers.to_u64()
+    let c = Gen {
+        iso, a: Asm.new(), l, blocks: [], exits: [], meta: [], exit_at: [], objects: [], doubles: [], code, helpers: [], low: if needs_registers || osr { FRAME_FEEDBACK_VECTOR + registers * 8 } else { FRAME_NEW_TARGET_SAVED },
+        frame_bytes: 0, epilogue: 0, leave: 0, at: 0, next_move: 0, osr, shift: 0,
+    }
+    let addresses = helper_addresses()
+    for x in addresses { c.helpers.push(x) }
+    for _ in g.blocks { c.blocks.push(c.a.label()) }
+    c.epilogue = c.a.label()
+    c.leave = c.a.label()
+    c.prologue(g, needs_registers)
+    for b in 0..g.blocks.len() { c.block(g, b.to_u32()) }
+    c.finish_code(g)
+    c
+}
+/// Where new.target is kept, and the last word of the header of a frame that has no register file
+const FRAME_NEW_TARGET_SAVED: u64 = 48
+
+fn Gen.prologue(mut c: Gen, g: Graph, needs_registers: bool) needs { Rt } {
+    let saved = used_callee_saved(c.l)
+    let pushed: u32 = 0
+    for r in CALLEE_SAVED {
+        if (saved >> r.to_u32()) & 1 != 0 {
+            c.a.push(r)
+            pushed += 1
+        }
+    }
+    // The return address is on the stack too; calls want a multiple of 16.
+    let slots = c.l.slots + ((pushed + 1 + c.l.slots) & 1)
+    c.frame_bytes = slots * 8
+    if slots != 0 { c.a.alu_imm(1, ALU_SUB, RSP, c.frame_bytes.to_i32()) }
+    if c.osr {
+        // The interpreter's frame is used as it is.
+        c.a.mov(RBX, RDX)
+        return
+    }
+    c.a.store(mem(RDX, -16), RBX)
+    c.a.lea(RBX, mem(RDX, -16))
+    c.a.load(R10, mem(RCX, (JS_FUNCTION_CONTEXT - 1).to_i32()))
+    c.a.store(mem(RBX, 0 - FRAME_CONTEXT.to_i32()), R10)
+    c.a.store(mem(RBX, 0 - FRAME_FUNCTION.to_i32()), RCX)
+    c.a.shift_imm(1, SH_SHL, RAX, 32)
+    c.a.store(mem(RBX, 0 - FRAME_ARGC.to_i32()), RAX)
+    c.load_object(R10, g.units[0].bytecode)
+    c.a.store(mem(RBX, 0 - FRAME_BYTECODE_ARRAY.to_i32()), R10)
+    c.a.store_imm(mem(RBX, 0 - FRAME_BYTECODE_OFFSET.to_i32()), 0)
+    if needs_registers {
+        c.load_object(R10, g.units[0].vector)
+        c.a.store(mem(RBX, 0 - FRAME_FEEDBACK_VECTOR.to_i32()), R10)
+        c.a.load(R10, root_slot(R_UNDEFINED_VALUE))
+        for i in 0..g.units[0].registers { c.a.store(mem(RBX, 0 - (FRAME_REGISTERS + i.to_u64() * 8).to_i32()), R10) }
+        let register = Val { bits: g.units[0].bytecode }.u32_at(BYTECODE_ARRAY_INCOMING_NEW_TARGET_OR_GENERATOR_REGISTER)
+        if register != 0 { c.a.store(mem(RBX, register.to_i32() * 8), R8) }
+    } else { c.a.store(mem(RBX, 0 - FRAME_NEW_TARGET_SAVED.to_i32()), R8) }
+    // Both stacks have a limit. An interrupt that was asked for makes the second test fail.
+    let slow = c.a.label()
+    let back = c.a.label()
+    c.a.alu_mem(1, ALU_CMP, RSP, iso_slot(ISO_STACK_LIMIT))
+    c.a.jcc(CC_B, slow)
+    c.a.lea(R10, mem(RBX, 0 - (c.low + INTERPRETER_FRAME_BYTES).to_i32()))
+    c.a.alu_mem(1, ALU_CMP, R10, iso_slot(ISO_REGISTERS_LIMIT))
+    c.a.jcc(CC_B, slow)
+    c.a.bind(back)
+    c.a.switch_section()
+    c.a.bind(slow)
+    c.set_frame()
+    c.a.lea(RSI, mem(RBX, 0 - (c.low + INTERPRETER_FRAME_BYTES + g.units[0].registers.to_u64() * 8).to_i32()))
+    c.a.mov(RDX, RSP)
+    c.call_helper(JH_STACK_GUARD)
+    c.a.alu_mem(1, ALU_CMP, RAX, root_slot(R_EXCEPTION))
+    c.a.jcc(CC_E, c.epilogue)
+    c.a.jmp(back)
+    c.a.switch_section()
+    let shared = Val { bits: g.units[0].shared }
+    if sfi_flags(shared) & (SFI_NATIVE | SFI_STRICT) == 0 { c.convert_receiver_of_frame() }
+}
+/// A sloppy function has an object for its receiver.
+fn Gen.convert_receiver_of_frame(mut c: Gen) {
+    let slow = c.a.label()
+    let back = c.a.label()
+    c.a.load(R10, mem(RBX, FRAME_ARGUMENTS.to_i32()))
+    c.a.test8_imm(R10, 1)
+    c.a.jcc(CC_E, slow)
+    c.a.load(R10, mem(R10, -1))
+    c.a.cmp16_mem_imm(mem(R10, (MAP_INSTANCE_TYPE - 1).to_i32()), FIRST_JS_RECEIVER_TYPE)
+    c.a.jcc(CC_B, slow)
+    c.a.bind(back)
+    c.a.switch_section()
+    c.a.bind(slow)
+    c.set_frame()
+    c.a.load(RSI, mem(RBX, 0 - FRAME_FUNCTION.to_i32()))
+    c.a.lea(RDX, mem(RBX, FRAME_ARGUMENTS.to_i32()))
+    c.call_helper(JH_CONVERT_RECEIVER)
+    c.a.alu_mem(1, ALU_CMP, RAX, root_slot(R_EXCEPTION))
+    c.a.jcc(CC_E, c.epilogue)
+    c.a.jmp(back)
+    c.a.switch_section()
+}
+/// ISO_FRAME, the top of the register stack and the function's own context, for a C function that neither throws nor runs scripts.
+fn Gen.set_frame(mut c: Gen) {
+    c.a.store(iso_slot(ISO_FRAME), RBX)
+    c.a.lea(R10, mem(RBX, 0 - c.low.to_i32()))
+    c.a.store(iso_slot(ISO_REGISTERS_TOP), R10)
+    c.a.load(R10, mem(RBX, 0 - FRAME_CONTEXT.to_i32()))
+    c.a.store(root_slot(R_CURRENT_CONTEXT), R10)
+}
+fn Gen.call_helper(mut c: Gen, id: u16) {
+    c.a.mov(RDI, R13)
+    c.a.mov_imm(RAX, c.helpers[id.to_u64()])
+    c.a.call_reg(RAX)
+}
+/// Remembers an object that the code or an exit refers to. Returns its index.
+fn Gen.object_index(mut c: Gen, bits: u64) -> u32 {
+    for i in 0..c.objects.len() { if c.objects[i] == bits { return i.to_u32() } }
+    c.objects.push(bits)
+    (c.objects.len() - 1).to_u32()
+}
+fn Gen.load_object(mut c: Gen, r: u8, bits: u64) {
+    if bits & 1 != 0 { let _ = c.object_index(bits) }
+    c.a.mov_imm(r, bits)
+}
+
+/// The end of the code: the result is in RAX.
+fn Gen.way_out(mut c: Gen) {
+    if c.frame_bytes != 0 { c.a.alu_imm(1, ALU_ADD, RSP, c.frame_bytes.to_i32()) }
+    let saved = used_callee_saved(c.l)
+    for k in 0..4u64 {
+        let r = CALLEE_SAVED[3 - k]
+        if (saved >> r.to_u32()) & 1 != 0 { c.a.pop(r) }
+    }
+    if !c.osr { c.a.load(RBX, mem(RBX, 0)) }
+    c.a.ret()
+}
+fn Gen.finish_code(mut c: Gen, g: Graph) {
+    c.a.start_block(true)
+    c.a.bind(c.epilogue)
+    // An exception: the interpreter looks for a handler from the frame that it knows.
+    if c.osr { c.set_frame() }
+    c.way_out()
+    // Exits come with their number in R11. All registers go to the native stack, where the deoptimizer finds them.
+    c.a.switch_section()
+    for i in 0..c.exits.len() {
+        let e = c.exits[i]
+        c.a.bind(e.label)
+        c.a.mov_imm(R11, e.id.to_u64())
+        c.a.jmp(c.leave)
+    }
+    c.a.bind(c.leave)
+    c.a.alu_imm(1, ALU_SUB, RSP, 256)
+    for r in 0..16u8 {
+        c.a.store(mem(RSP, r.to_i32() * 8), r)
+        c.a.fstore(mem(RSP, 128 + r.to_i32() * 8), r)
+    }
+    c.a.mov(RSI, RSP)
+    c.a.mov(RDX, R11)
+    c.a.mov_imm(RCX, c.code.bits)
+    c.a.mov(R8, RBX)
+    c.call_helper(JH_DEOPTIMIZE)
+    c.a.alu_imm(1, ALU_ADD, RSP, 256)
+    c.way_out()
+    c.a.align(8)
+    for i in 0..c.doubles.len() {
+        let (bits, label) = c.doubles[i]
+        c.a.bind(label)
+        c.a.q(bits)
+    }
+    c.a.switch_section()
+    c.a.finish()
+}
+
+// ---- places
+
+@inline fn Gen.slot_mem(c: Gen, place: u32) -> Mem {
+    if place >> 16 == 1 { mem(RSP, ((place & 0xffff) * 8).to_i32() + c.shift) } else { mem(RBX, (place & 0xffff).to_i32() - 0x8000) }
+}
+fn Gen.place(c: Gen, v: u32) -> u32 { c.l.place_at(v, c.at * 2) }
+/// The general register that has the value of `v`; `scratch` gets it if it is in none.
+fn Gen.gp(mut c: Gen, g: Graph, v: u32, scratch: u8) -> u8 {
+    let n = g.n(v)
+    if is_constant_op(n.op) {
+        c.load_constant(scratch, n)
+        return scratch
+    }
+    let p = c.place(v)
+    if is_gp_place(p) { return p.to_u8() }
+    c.a.load(scratch, c.slot_mem(p))
+    scratch
+}
+fn Gen.load_constant(mut c: Gen, r: u8, n: Nd) {
+    if n.op == J_FP { return c.a.mov(r, RBX) }
+    if n.op == J_CONST { return c.load_object(r, n.imm) }
+    c.a.mov_imm(r, if n.op == J_CONST_I32 { n.imm & 0xffff_ffff } else { n.imm })
+}
+/// The label of a double in memory
+fn Gen.double_label(mut c: Gen, bits: u64) -> u32 {
+    for (b, l) in c.doubles { if b == bits { return l } }
+    let l = c.a.label()
+    c.doubles.push((bits, l))
+    l
+}
+fn Gen.xm(mut c: Gen, g: Graph, v: u32, scratch: u8) -> u8 {
+    let n = g.n(v)
+    if n.op == J_CONST_F64 {
+        c.load_double(scratch, n.imm)
+        return scratch
+    }
+    let p = c.place(v)
+    if is_xmm_place(p) { return (p & 0xff).to_u8() }
+    c.a.fload(scratch, c.slot_mem(p))
+    scratch
+}
+fn Gen.load_double(mut c: Gen, r: u8, bits: u64) {
+    if bits == 0 { return c.a.fbits(FP_XOR, r, r, r) }
+    let l = c.double_label(bits)
+    c.a.fload(r, mem_label(l))
+}
+/// The register for the result of `v`: `scratch` if that goes to memory
+fn Gen.dst(c: Gen, g: Graph, v: u32, scratch: u8) -> u8 {
+    let p = c.l.result_place(g, v)
+    if is_register_place(p) { (p & 0xff).to_u8() } else { scratch }
+}
+/// Puts the result of `v` where it has to be. It is in `r` now.
+fn Gen.done(mut c: Gen, g: Graph, v: u32, r: u8) {
+    let p = c.l.result_place(g, v)
+    let double = g.n(v).rep == JR_F64
+    if is_register_place(p) {
+        if double { c.a.fmov((p & 0xff).to_u8(), r) } else { c.a.mov((p & 0xff).to_u8(), r) }
+    } else if double { c.a.fstore(c.slot_mem(p), r) } else { c.a.store(c.slot_mem(p), r) }
+    let home = c.l.home[v.to_u64()]
+    if home != NO_PLACE && home != p && home >> 16 == 1 { if double { c.a.fstore(c.slot_mem(home), r) } else { c.a.store(c.slot_mem(home), r) } }
+}
+/// The constant as an immediate of 32 bits with a sign
+fn small_constant(g: Graph, v: u32) -> Option<i32> {
+    let n = g.n(v)
+    if n.op == J_CONST_I32 { return .Some(n.imm.to_u32().to_i32()) }
+    if (n.op == J_CONST || n.op == J_CONST_WORD) && n.imm < 0x8000_0000 && n.imm & 1 == 0 { return .Some(n.imm.to_i32()) }
+    .None
+}
+
+// ---- moves
+
+/// Moves that all happen at once: (from, to) places; bit 31 of `from` is for a constant's node.
+fn Gen.parallel_moves(mut c: Gen, g: Graph, given: Vec<(u32, u32)>) {
+    let todo: Vec<(u32, u32)> = []
+    let constants: Vec<(u32, u32)> = []
+    for (from, to) in given { if from & 0x8000_0000 != 0 { constants.push((from & 0x7fff_ffff, to)) } else if from != to { todo.push((from, to)) } }
+    while todo.len() > 0 {
+        let moved = false
+        let i: u64 = 0
+        while i < todo.len() {
+            let (from, to) = todo[i]
+            let blocked = false
+            for k in 0..todo.len() { if k != i && todo[k].0 == to { blocked = true } }
+            if blocked {
+                i += 1
+                continue
+            }
+            c.one_move(from, to)
+            let last = todo.pop() ?? (0, 0)
+            if i < todo.len() { todo[i] = last }
+            moved = true
+        }
+        if !moved {
+            // Only circles are left: one value waits in a scratch register.
+            let (from, _) = todo[0]
+            let wait = if is_xmm_place(from) { PLACE_XMM | 14 } else { R11.to_u32() }
+            c.one_move(from, wait)
+            for k in 0..todo.len() { if todo[k].0 == from { todo[k] = (wait, todo[k].1) } }
+        }
+    }
+    for (v, to) in constants {
+        let n = g.n(v)
+        if is_gp_place(to) { c.load_constant(to.to_u8(), n) } else if is_xmm_place(to) { c.load_double((to & 0xff).to_u8(), n.imm) } else {
+            c.load_constant(RAX, n)
+            c.a.store(c.slot_mem(to), RAX)
+        }
+    }
+}
+fn Gen.one_move(mut c: Gen, from: u32, to: u32) {
+    if is_gp_place(from) {
+        if is_gp_place(to) { c.a.mov(to.to_u8(), from.to_u8()) } else if is_xmm_place(to) { c.a.f_from_bits((to & 0xff).to_u8(), from.to_u8()) } else { c.a.store(c.slot_mem(to), from.to_u8()) }
+    } else if is_xmm_place(from) {
+        let x = (from & 0xff).to_u8()
+        if is_xmm_place(to) { c.a.fmov((to & 0xff).to_u8(), x) } else if is_gp_place(to) { c.a.f_bits_to(to.to_u8(), x) } else { c.a.fstore(c.slot_mem(to), x) }
+    } else if is_gp_place(to) { c.a.load(to.to_u8(), c.slot_mem(from)) } else if is_xmm_place(to) { c.a.fload((to & 0xff).to_u8(), c.slot_mem(from)) } else {
+        c.a.load(RAX, c.slot_mem(from))
+        c.a.store(c.slot_mem(to), RAX)
+    }
+}
+/// The source of a move for the value `v`, as `parallel_moves` wants it
+fn Gen.source(c: Gen, g: Graph, v: u32) -> u32 { if is_constant_op(g.n(v).op) { 0x8000_0000 | v } else { c.place(v) } }
+
+// ---- blocks
+
+fn Gen.block(mut c: Gen, g: Graph, b: u32) needs { Rt } {
+    c.a.start_block(g.blocks[b.to_u64()].cold)
+    c.a.bind(c.blocks[b.to_u64()])
+    c.at = c.l.block_from[b.to_u64()] / 2
+    // Moves for the edge from a block that has more ends than one
+    if g.blocks[b.to_u64()].preds.len() == 1 {
+        let p = g.blocks[b.to_u64()].preds[0]
+        if g.blocks[p.to_u64()].succs.len() > 1 { c.parallel_moves(g, c.l.edge_moves(g, p, b)) }
+    }
+    for phi in g.blocks[b.to_u64()].phis {
+        let p = c.l.place_at(phi, c.l.block_from[b.to_u64()])
+        let home = c.l.home[phi.to_u64()]
+        if home != NO_PLACE && home != p { c.one_move(p, home) }
+    }
+    let count = g.blocks[b.to_u64()].nodes.len()
+    let i: u64 = 0
+    while i < count {
+        let v = g.blocks[b.to_u64()].nodes[i]
+        c.at = c.l.position[v.to_u64()] / 2
+        c.moves_here(g)
+        let n = g.n(v)
+        // A condition that only the branch behind it reads becomes jumps at once.
+        if n.rep == JR_BOOL && n.uses == 1 && i + 2 == count && n.op >= J_CMP_I32 && n.op <= J_CMP_U32 {
+            let last = g.n(g.blocks[b.to_u64()].nodes[i + 1])
+            if last.op == J_BRANCH && last.a == v && !c.has_moves_at(c.at + 1) {
+                c.branch(g, b, v, true)
+                break
+            }
+        }
+        c.node(g, b, v, n)
+        i += 1
+    }
+}
+fn Gen.has_moves_at(c: Gen, at: u32) -> bool { c.next_move < c.l.moves.len() && c.l.moves[c.next_move].at == at * 2 }
+/// The moves of the register allocator in front of an instruction
+fn Gen.moves_here(mut c: Gen, g: Graph) {
+    while c.next_move < c.l.moves.len() && c.l.moves[c.next_move].at < c.at * 2 { c.next_move += 1 }
+    if !c.has_moves_at(c.at) { return }
+    let list: Vec<(u32, u32)> = []
+    while c.next_move < c.l.moves.len() && c.l.moves[c.next_move].at == c.at * 2 {
+        let m = c.l.moves[c.next_move]
+        list.push((m.from, m.to))
+        c.next_move += 1
+    }
+    c.parallel_moves(g, list)
+}
+/// Goes on in block `to`, which may be next.
+fn Gen.go(mut c: Gen, g: Graph, from: u32, to: u32) { if !c.follows(g, from, to) { c.a.jmp(c.blocks[to.to_u64()]) } }
+fn Gen.follows(c: Gen, g: Graph, from: u32, to: u32) -> bool {
+    let cold = g.blocks[from.to_u64()].cold
+    let next = from + 1
+    while next.to_u64() < g.blocks.len() && g.blocks[next.to_u64()].cold != cold { next += 1 }
+    next == to
+}
+/// The end of a block with two ends, on the condition `v`. `fused`: a comparison that has not been made yet
+fn Gen.branch(mut c: Gen, g: Graph, b: u32, v: u32, fused: bool) {
+    let yes = g.blocks[b.to_u64()].succs[0]
+    let no = g.blocks[b.to_u64()].succs[1]
+    let fall = c.follows(g, b, yes)
+    let to_yes = c.blocks[yes.to_u64()]
+    let to_no = c.blocks[no.to_u64()]
+    c.condition(g, v, fused, to_yes, to_no, fall)
+    if !fall { c.go(g, b, no) }
+}
+
+// ---- exits
+
+/// A label that leaves the code. `at`: the position where the values have their places
+fn Gen.exit_at_position(mut c: Gen, g: Graph, fs: u32, kind: u32, at: u32, call: u32) -> u32 {
+    let label = c.a.label()
+    c.exit_at.push(c.meta.len().to_u32())
+    c.exits.push(Exit { label, id: (c.exit_at.len() - 1).to_u32() })
+    c.describe(g, fs, kind, at, call)
+    label
+}
+/// One for a check: the interpreter runs the bytecode again.
+fn Gen.exit(mut c: Gen, g: Graph, n: Nd) -> u32 {
+    v8.base.check(n.fs != NO_NODE, "a check without a state")
+    let at = c.at * 2
+    c.exit_at_position(g, n.fs, if n.op == J_DEOPT && n.x == EXIT_LOOP.to_i32() { EXIT_LOOP } else { EXIT_EAGER }, at, NO_NODE)
+}
+/// What the deoptimizer has to know: the kind and the number of frames, then for each frame from the innermost one its unit, the offset, the closure,
+/// new.target, the object that a constructor made, and the values as FrameState has them.
+fn Gen.describe(mut c: Gen, g: Graph, fs: u32, kind: u32, at: u32, call: u32) {
+    let first = c.meta.len()
+    c.meta.push(kind)
+    c.meta.push(0)
+    let frames: u32 = 0
+    let s = fs
+    while s != NO_NODE {
+        let state = g.states[s.to_u64()]
+        let u = g.units[state.unit.to_u64()]
+        c.meta.push(state.unit)
+        c.meta.push(state.offset)
+        c.describe_value(g, if state.parent == NO_NODE { NO_NODE } else { u.closure }, at, call)
+        c.describe_value(g, if state.parent == NO_NODE { NO_NODE } else { u.new_target }, at, call)
+        c.describe_value(g, state.receiver, at, call)
+        c.meta.push(state.count)
+        for k in state.list..state.list + state.count { c.describe_value(g, g.lists[k.to_u64()], at, call) }
+        frames += 1
+        s = state.parent
+    }
+    c.meta[first + 1] = frames
+}
+fn Gen.describe_value(mut c: Gen, g: Graph, v: u32, at: u32, call: u32) {
+    if v == NO_NODE { return c.meta.push(AT_NOTHING) }
+    let n = g.n(v)
+    let rep = n.rep.to_u32() << 24
+    if v == call { return c.meta.push((AT_RESULT << 28) | rep) }
+    if n.op == J_LOAD_FRAME && call != NO_NODE && v > call { return c.meta.push(AT_HOME << 28) }
+    match n.op {
+        J_CONST => {
+            if n.imm & 1 == 0 {
+                c.meta.push((AT_INT << 28) | (JR_I32.to_u32() << 24))
+                c.meta.push((n.imm >> 32).to_u32())
+            } else { c.meta.push((AT_OBJECT << 28) | c.object_index(n.imm)) }
+            return
+        }
+        J_CONST_I32 => {
+            c.meta.push((AT_INT << 28) | rep)
+            c.meta.push(n.imm.to_u32())
+            return
+        }
+        J_CONST_F64 => {
+            c.meta.push((AT_DOUBLE << 28) | rep)
+            c.meta.push(n.imm.to_u32())
+            c.meta.push((n.imm >> 32).to_u32())
+            return
+        }
+        _ => ()
+    }
+    let p = c.l.place_at(v, at)
+    let kind = if is_gp_place(p) { AT_REGISTER } else if is_xmm_place(p) { AT_XMM } else if p >> 16 == 1 { AT_SLOT } else { AT_FRAME }
+    c.meta.push((kind << 28) | rep | (if is_register_place(p) { p & 0xff } else { p & 0xffff }))
+}
+
+// ---- calls of C functions
+
+/// Moves the arguments of a helper to the registers of the calling convention. `first`: how many are taken already, with the isolate
+fn Gen.load_arguments(mut c: Gen, g: Graph, args: [u32], first: u64) {
+    let to: [u8; 6] = [RDI, RSI, RDX, RCX, R8, R9]
+    let moves: Vec<(u32, u32)> = []
+    for i in 0..args.len() { moves.push((c.source(g, args[i]), to[first + i].to_u32())) }
+    c.parallel_moves(g, moves)
+}
+/// The state that stack traces, exceptions and the collector read, in front of a call. Frames of inlined functions are made for it.
+/// Returns the distance of the end of the innermost frame from fp.
+fn Gen.publish(mut c: Gen, g: Graph, fs: u32) -> u64 needs { Rt } {
+    if fs == NO_NODE {
+        c.set_frame()
+        return c.low
+    }
+    let (at, end) = c.write_frames(g, fs)
+    if at == 0 { c.a.store(iso_slot(ISO_FRAME), RBX) } else {
+        c.a.lea(R10, mem(RBX, 0 - at.to_i32()))
+        c.a.store(iso_slot(ISO_FRAME), R10)
+    }
+    c.a.lea(R10, mem(RBX, 0 - end.to_i32()))
+    c.a.store(iso_slot(ISO_REGISTERS_TOP), R10)
+    let state = g.states[fs.to_u64()]
+    let u = g.units[state.unit.to_u64()]
+    let context = c.gp(g, g.lists[(state.list + u.parameters).to_u64()], R10)
+    c.a.store(root_slot(R_CURRENT_CONTEXT), context)
+    end
+}
+/// Writes the offset of the outermost frame, and the frames of inlined functions under it. Returns where the innermost one is, and its end, both as
+/// distances from fp.
+fn Gen.write_frames(mut c: Gen, g: Graph, fs: u32) -> (u64, u64) needs { Rt } {
+    let state = g.states[fs.to_u64()]
+    if state.parent == NO_NODE {
+        c.a.store32_imm(mem(RBX, 4 - FRAME_BYTECODE_OFFSET.to_i32()), state.offset)
+        return (0, c.low)
+    }
+    let (outer, end) = c.write_frames(g, state.parent)
+    let u = g.units[state.unit.to_u64()]
+    let slots = std.num.max(u.argc + 1, u.parameters).to_u64()
+    let fp = end + slots * 8 + FRAME_ARGUMENTS
+    let base = 0 - fp.to_i32()
+    for i in 0..slots {
+        let v = if i < u.parameters.to_u64() { g.lists[state.list.to_u64() + i] } else { NO_NODE }
+        let r = if v == NO_NODE {
+            c.a.load(R10, root_slot(R_UNDEFINED_VALUE))
+            R10
+        } else { c.tagged_value(g, v) }
+        c.a.store(mem(RBX, base + (FRAME_ARGUMENTS + i * 8).to_i32()), r)
+    }
+    c.a.mov_imm(R10, u.flags << 32)
+    c.a.store(mem(RBX, base + FRAME_RETURN.to_i32()), R10)
+    c.a.lea(R10, mem(RBX, 0 - outer.to_i32()))
+    c.a.store(mem(RBX, base), R10)
+    let context = c.gp(g, g.lists[(state.list + u.parameters).to_u64()], R10)
+    c.a.store(mem(RBX, base - FRAME_CONTEXT.to_i32()), context)
+    let f = c.gp(g, u.closure, R10)
+    c.a.store(mem(RBX, base - FRAME_FUNCTION.to_i32()), f)
+    c.a.mov_imm(R10, u.argc.to_u64() << 32)
+    c.a.store(mem(RBX, base - FRAME_ARGC.to_i32()), R10)
+    c.load_object(R10, u.bytecode)
+    c.a.store(mem(RBX, base - FRAME_BYTECODE_ARRAY.to_i32()), R10)
+    c.a.mov_imm(R10, state.offset.to_u64() << 32)
+    c.a.store(mem(RBX, base - FRAME_BYTECODE_OFFSET.to_i32()), R10)
+    (fp, fp + FRAME_BYTECODE_OFFSET)
+}
+/// A value of a frame state as a tagged one, without an allocation: only the receiver of an inlined function comes here. RAX or R10 or its own register
+fn Gen.tagged_value(mut c: Gen, g: Graph, v: u32) -> u8 {
+    let n = g.n(v)
+    if n.rep == JR_TAG { return c.gp(g, v, R10) }
+    if n.rep == JR_I32 {
+        let r = c.gp(g, v, R10)
+        c.a.mov(R10, r)
+        c.a.shift_imm(1, SH_SHL, R10, 32)
+        return R10
+    }
+    c.a.load(R10, root_slot(R_UNDEFINED_VALUE))
+    R10
+}
+/// Behind a call that can throw: the exception goes to the caller, or to the interpreter if there is a handler. Then the code may be no longer valid.
+fn Gen.after_call(mut c: Gen, g: Graph, v: u32, n: Nd) {
+    if n.fs != NO_NODE {
+        c.a.alu_mem(1, ALU_CMP, RAX, root_slot(R_EXCEPTION))
+        if n.mark & MARK_CAUGHT != 0 {
+            let at = c.at * 2 + 1
+            let l = c.exit_at_position(g, n.fs, EXIT_EXCEPTION, at, NO_NODE)
+            c.a.jcc(CC_E, l)
+        } else { c.a.jcc(CC_E, c.epilogue) }
+    }
+    if n.after != NO_NODE {
+        c.a.mov_imm(R10, c.code.bits - 1 + CODE_FLAGS)
+        c.a.test8_mem_imm(mem(R10, 0), CODE_MARKED_FOR_DEOPTIMIZATION.to_u8())
+        let at = c.at * 2 + 1
+        let l = c.exit_at_position(g, n.after, EXIT_LAZY, at, v)
+        c.a.jcc(CC_NE, l)
+    }
+}
+/// The result of a call, which is in RAX
+fn Gen.take_result(mut c: Gen, g: Graph, v: u32) { if g.n(v).uses != 0 || c.l.home[v.to_u64()] != NO_PLACE { c.done(g, v, RAX) } }
+
+/// The registers that a slow path has to keep, on the native stack while it calls. Returns the bytes. Only R10 and R11 are free to use.
+fn Gen.save_live(mut c: Gen) -> i32 {
+    let live = c.l.live_across[c.at.to_u64()] & 0xffff_03c6
+    if live == 0 { return 0 }
+    let n = live.popcount().to_i32()
+    let bytes = (n + (n & 1)) * 8
+    c.a.alu_imm(1, ALU_SUB, RSP, bytes)
+    let at: i32 = 0
+    for r in 0..32u32 {
+        if (live >> r) & 1 == 0 { continue }
+        if r < 16 { c.a.store(mem(RSP, at), r.to_u8()) } else { c.a.fstore(mem(RSP, at), (r - 16).to_u8()) }
+        at += 8
+    }
+    bytes
+}
+fn Gen.restore_live(mut c: Gen, bytes: i32) {
+    if bytes == 0 { return }
+    let live = c.l.live_across[c.at.to_u64()] & 0xffff_03c6
+    let at: i32 = 0
+    for r in 0..32u32 {
+        if (live >> r) & 1 == 0 { continue }
+        if r < 16 { c.a.load(r.to_u8(), mem(RSP, at)) } else { c.a.fload((r - 16).to_u8(), mem(RSP, at)) }
+        at += 8
+    }
+    c.a.alu_imm(1, ALU_ADD, RSP, bytes)
+}

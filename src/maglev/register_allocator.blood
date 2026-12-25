@@ -1,0 +1,501 @@
+/// Linear scan over the values of a graph.
+/// Stands in for V8 src/maglev/maglev-regalloc.cc and src/compiler/backend/register-allocator.cc.
+///
+/// - Instructions are numbered in the order of the blocks. Instruction i reads its inputs at position 2i and writes its result at 2i + 1; the start of a
+///   block has a number of its own. A value lives from its definition to its last use, without holes, and is cut into pieces with one place each.
+/// - Every instruction can take an input from memory, so nothing has to be in a register. A value that is ever in memory is stored once, where it is
+///   defined. Moving one back to its slot later costs nothing.
+/// - A call clobbers the registers that C functions may change, at position 2i + 1. Values that live on are in memory from there until it pays to load them
+///   again: in front of the outermost loop that uses them, if there is one.
+/// - RAX, R10 and R11, XMM14 and XMM15 are never given out: the code generator works with them. RBX is the frame pointer and R13 the isolate.
+namespace v8
+
+pub const NO_PLACE: u32 = 0xffff_ffff
+/// Places: a general register, 0x100 | a double register, 0x1_0000 | a slot on the native stack, 0x2_0000 | a slot of the frame on the register stack
+const PLACE_XMM: u32 = 0x100
+const PLACE_SLOT: u32 = 0x1_0000
+const PLACE_FRAME: u32 = 0x2_0000
+@inline fn is_gp_place(p: u32) -> bool { p < 16 }
+@inline fn is_xmm_place(p: u32) -> bool { p >> 8 == 1 }
+@inline fn is_register_place(p: u32) -> bool { p < 0x200 }
+
+const NEVER: u32 = 0xffff_fff0
+/// The general registers in the order in which they are taken: those that calls clobber first
+const GP_ORDER: [u8; 10] = [1, 2, 6, 7, 8, 9, 15, 14, 12, 5]
+const GP_CLOBBERED: u32 = 0x3c6
+const XMM_COUNT: u32 = 14
+
+@derive(Copy)
+struct Piece { node: u32, start: u32, end: u32, place: u32, next: u32 }
+
+@derive(Copy)
+pub struct PlaceMove { pub at: u32, pub from: u32, pub to: u32 }
+
+pub struct Allocation {
+    /// 2i of the instruction that a node is
+    pub position: Vec<u32>
+    pub block_from: Vec<u32>
+    /// 2i + 1 of a block's last instruction
+    pub block_to: Vec<u32>
+    pieces: Vec<Piece>
+    /// The first piece of each node
+    first: Vec<u32>
+    /// Where a node is in memory, or NO_PLACE
+    pub home: Vec<u32>
+    pub slots: u32
+    live_in: Vec<u64>
+    words: u64
+    use_from: Vec<u32>
+    uses: Vec<u32>
+    calls: Vec<u32>
+    /// Loop depth of each instruction's block, by instruction
+    block_of: Vec<u32>
+    queue: Vec<u32>
+    /// The piece in each register, 0..16 general, 16..32 double; NO_PLACE if it is free
+    owner: Vec<u32>
+    hint: Vec<u32>
+    /// Moves inside of blocks, by position
+    pub moves: Vec<PlaceMove>
+    /// The registers that hold a value across an instruction, as bits, for the instructions with slow paths that call. By instruction.
+    pub live_across: Vec<u32>
+}
+
+fn gets_place(n: Nd) -> bool { n.rep != JR_NONE && !is_constant_op(n.op) }
+@inline fn Allocation.is_live_in(l: Allocation, block: u32, v: u32) -> bool { (l.live_in[block.to_u64() * l.words + (v >> 6).to_u64()] >> (v & 63).to_u64()) & 1 != 0 }
+@inline fn set_live(mut bits: Vec<u64>, base: u64, v: u32) { bits[base + (v >> 6).to_u64()] |= 1u64 << (v & 63).to_u64() }
+
+pub fn allocate_registers(g: Graph) -> Allocation {
+    let n = g.nodes.len()
+    let blocks = g.blocks.len()
+    let words = (n + 63) / 64
+    let l = Allocation {
+        position: Vec.filled<u32>(n, 0), block_from: Vec.filled<u32>(blocks, 0), block_to: Vec.filled<u32>(blocks, 0), pieces: Vec.with_capacity<Piece>(n),
+        first: Vec.filled<u32>(n, NO_PLACE), home: Vec.filled<u32>(n, NO_PLACE), slots: 0, live_in: Vec.filled<u64>(blocks * words, 0), words,
+        use_from: Vec.filled<u32>(n + 1, 0), uses: [], calls: [], block_of: [], queue: [], owner: Vec.filled<u32>(32, NO_PLACE), hint: Vec.filled<u32>(n, NO_NODE),
+        moves: [], live_across: [],
+    }
+    l.number(g)
+    l.find_lives(g)
+    l.scan(g)
+    l.find_moves(g)
+    l
+}
+fn Allocation.number(mut l: Allocation, g: Graph) {
+    let i: u32 = 0
+    for b in 0..g.blocks.len() {
+        l.block_from[b] = i * 2
+        l.block_of.push(b.to_u32())
+        i += 1
+        for v in g.blocks[b].phis { l.position[v.to_u64()] = l.block_from[b] }
+        for v in g.blocks[b].nodes {
+            l.position[v.to_u64()] = i * 2
+            if clobbers_registers(g.nodes[v.to_u64()].op) { l.calls.push(i * 2 + 1) }
+            l.block_of.push(b.to_u32())
+            i += 1
+        }
+        l.block_to[b] = i * 2 - 1
+    }
+    l.live_across = Vec.filled<u32>(i.to_u64(), 0)
+}
+/// Where a node's value appears
+fn defined_at(l: Allocation, g: Graph, v: u32) -> u32 { if g.nodes[v.to_u64()].op == J_PHI { l.position[v.to_u64()] } else { l.position[v.to_u64()] + 1 } }
+
+fn Allocation.find_lives(mut l: Allocation, g: Graph) {
+    let n = g.nodes.len()
+    let end = Vec.filled<u32>(n, 0)
+    let counts = Vec.filled<u32>(n + 1, 0)
+    let seen: Vec<(u32, u32)> = Vec.with_capacity(n * 2)
+    let b = g.blocks.len()
+    while b > 0 {
+        b -= 1
+        let base = b * l.words
+        let to = l.block_to[b]
+        for s in g.blocks[b].succs {
+            for w in 0..l.words {
+                let x = l.live_in[s.to_u64() * l.words + w]
+                l.live_in[base + w] |= x
+            }
+            // A back edge: what is live at the loop's header lives through the whole loop. That is done below, at the header.
+            for p in 0..g.blocks[s.to_u64()].preds.len() {
+                if g.blocks[s.to_u64()].preds[p] != b.to_u32() { continue }
+                for phi in g.blocks[s.to_u64()].phis {
+                    let v = g.lists[g.nodes[phi.to_u64()].list.to_u64() + p]
+                    if !gets_place(g.nodes[v.to_u64()]) { continue }
+                    set_live(mut l.live_in, base, v)
+                    end[v.to_u64()] = std.num.max(end[v.to_u64()], to + 1)
+                    seen.push((v, to))
+                    if l.hint[phi.to_u64()] == NO_NODE { l.hint[phi.to_u64()] = v }
+                    if l.hint[v.to_u64()] == NO_NODE { l.hint[v.to_u64()] = phi }
+                }
+            }
+        }
+        for w in 0..l.words {
+            let x = l.live_in[base + w]
+            while x != 0 {
+                let v = w * 64 + x.trailing_zeros()
+                x = x & (x - 1)
+                end[v] = std.num.max(end[v], to + 1)
+            }
+        }
+        let k = g.blocks[b].nodes.len()
+        while k > 0 {
+            k -= 1
+            let v = g.blocks[b].nodes[k]
+            let at = l.position[v.to_u64()]
+            l.live_in[base + (v >> 6).to_u64()] &= ~(1u64 << (v & 63).to_u64())
+            let node = g.nodes[v.to_u64()]
+            if gets_place(node) { end[v.to_u64()] = std.num.max(end[v.to_u64()], at + 2) }
+            // The inputs stay until the result is written, unless the instruction reads them first.
+            let stay = if reads_inputs_first(node.op) { at + 1 } else { at + 2 }
+            g.each_input(v, false, |x| {
+                if gets_place(g.nodes[x.to_u64()]) {
+                    set_live(mut l.live_in, base, x)
+                    end[x.to_u64()] = std.num.max(end[x.to_u64()], stay)
+                    seen.push((x, at))
+                }
+            })
+            for state in [node.fs, node.after] {
+                each_state_value(g, state, |x| {
+                    if x != v && gets_place(g.nodes[x.to_u64()]) {
+                        set_live(mut l.live_in, base, x)
+                        end[x.to_u64()] = std.num.max(end[x.to_u64()], at + 2)
+                    }
+                })
+            }
+        }
+        for phi in g.blocks[b].phis {
+            l.live_in[base + (phi >> 6).to_u64()] &= ~(1u64 << (phi & 63).to_u64())
+            end[phi.to_u64()] = std.num.max(end[phi.to_u64()], l.block_from[b] + 1)
+        }
+        if g.blocks[b].loop_end != NO_NODE {
+            let last = g.blocks[b].loop_end.to_u64()
+            for w in 0..l.words {
+                let x = l.live_in[base + w]
+                if x == 0 { continue }
+                for inner in b + 1..last + 1 { l.live_in[inner * l.words + w] |= x }
+                while x != 0 {
+                    let v = w * 64 + x.trailing_zeros()
+                    x = x & (x - 1)
+                    end[v] = std.num.max(end[v], l.block_to[last] + 1)
+                }
+            }
+        }
+    }
+    for (v, _) in seen { counts[v.to_u64()] += 1 }
+    let sum: u32 = 0
+    for v in 0..n {
+        l.use_from[v] = sum
+        sum += counts[v]
+        counts[v] = sum
+    }
+    l.use_from[n] = sum
+    l.uses = Vec.filled<u32>(sum.to_u64(), 0)
+    // `seen` goes backwards within blocks and over blocks, so filling from the end sorts the uses.
+    for (v, at) in seen {
+        counts[v.to_u64()] -= 1
+        l.uses[counts[v.to_u64()].to_u64()] = at
+    }
+    for b in g.blocks {
+        for v in b.phis { l.add_first(g, v, end[v.to_u64()]) }
+        for v in b.nodes { if gets_place(g.nodes[v.to_u64()]) { l.add_first(g, v, end[v.to_u64()]) } }
+    }
+}
+fn Allocation.add_first(mut l: Allocation, g: Graph, v: u32, end: u32) {
+    let p = l.pieces.len().to_u32()
+    l.pieces.push(Piece { node: v, start: defined_at(l, g, v), end, place: NO_PLACE, next: NO_PLACE })
+    l.first[v.to_u64()] = p
+    let n = g.nodes[v.to_u64()]
+    // Registers of the interpreter's frame are used for other things while the code runs, arguments are not.
+    if n.op == J_FRAME_SLOT && n.x > 0 { l.home[v.to_u64()] = PLACE_FRAME | (n.x + 0x8000).to_u32() }
+    if l.hint[v.to_u64()] == NO_NODE && n.a != NO_NODE && n.op != J_PHI && gets_place(g.nodes[n.a.to_u64()]) { l.hint[v.to_u64()] = n.a }
+    l.enqueue(p)
+}
+// The queue is a heap by the start of the pieces, and by their number where that is the same.
+fn Allocation.is_before(l: Allocation, x: u32, y: u32) -> bool {
+    let a = l.pieces[x.to_u64()].start
+    let b = l.pieces[y.to_u64()].start
+    a < b || a == b && x < y
+}
+fn Allocation.enqueue(mut l: Allocation, p: u32) {
+    let i = l.queue.len()
+    l.queue.push(p)
+    while i > 0 {
+        let up = (i - 1) / 2
+        if !l.is_before(p, l.queue[up]) { break }
+        l.queue[i] = l.queue[up]
+        i = up
+    }
+    l.queue[i] = p
+}
+fn Allocation.dequeue(mut l: Allocation) -> u32 {
+    let top = l.queue[0]
+    let last = l.queue.pop() ?? 0
+    let n = l.queue.len()
+    if n == 0 { return top }
+    let i: u64 = 0
+    while true {
+        let c = i * 2 + 1
+        if c >= n { break }
+        if c + 1 < n && l.is_before(l.queue[c + 1], l.queue[c]) { c += 1 }
+        if !l.is_before(l.queue[c], last) { break }
+        l.queue[i] = l.queue[c]
+        i = c
+    }
+    l.queue[i] = last
+    top
+}
+
+/// The first call that clobbers behind `at`
+fn Allocation.next_call(l: Allocation, at: u32) -> u32 {
+    let lo: u64 = 0
+    let hi = l.calls.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if l.calls[mid] > at { hi = mid } else { lo = mid + 1 }
+    }
+    if lo < l.calls.len() { l.calls[lo] } else { NEVER }
+}
+/// Index in `uses` of the first use of `v` at `at` or behind it; the end of its uses if there is none
+fn Allocation.next_use(l: Allocation, v: u32, at: u32) -> u64 {
+    let i = l.use_from[v.to_u64()].to_u64()
+    let end = l.use_from[v.to_u64() + 1].to_u64()
+    while i < end && l.uses[i] < at { i += 1 }
+    i
+}
+fn Allocation.depth_at(l: Allocation, g: Graph, at: u32) -> u32 { g.blocks[l.block_of[(at / 2).to_u64()].to_u64()].depth }
+
+fn Allocation.insert_piece(mut l: Allocation, behind: u32, start: u32, end: u32, place: u32) -> u32 {
+    let p = l.pieces.len().to_u32()
+    let old = l.pieces[behind.to_u64()]
+    l.pieces.push(Piece { node: old.node, start, end, place, next: old.next })
+    l.pieces[behind.to_u64()].next = p
+    p
+}
+fn Allocation.home_of(mut l: Allocation, v: u32) -> u32 {
+    if l.home[v.to_u64()] == NO_PLACE {
+        l.home[v.to_u64()] = PLACE_SLOT | l.slots
+        l.slots += 1
+    }
+    l.home[v.to_u64()]
+}
+/// The value of the piece `behind` is in memory from `from` on. If more uses than one follow without a call between, or one in a loop, it comes back to a
+/// register. Uses before `after` don't count.
+fn Allocation.park(mut l: Allocation, g: Graph, behind: u32, from: u32, end: u32, after: u32) {
+    if from >= end { return }
+    let v = l.pieces[behind.to_u64()].node
+    let home = l.home_of(v)
+    let i = l.next_use(v, after)
+    let stop = l.use_from[v.to_u64() + 1].to_u64()
+    let depth = l.depth_at(g, from)
+    while i < stop && l.uses[i] < end {
+        let u = l.uses[i]
+        let call = l.next_call(u - 1)
+        let k = i + 1
+        while k < stop && l.uses[k] <= call && l.uses[k] < end { k += 1 }
+        let deeper = l.depth_at(g, u) > depth
+        if k - i >= 2 || deeper {
+            // In front of the outermost loop that the use is in and `from` is not
+            let start = u
+            if deeper {
+                let h = g.blocks[l.block_of[(u / 2).to_u64()].to_u64()].header
+                while h != NO_NODE && l.block_from[h.to_u64()] >= from {
+                    // A loop with a call in it takes the value out of the register each time.
+                    if l.next_call(l.block_from[h.to_u64()]) < l.block_to[g.blocks[h.to_u64()].loop_end.to_u64()] && h != g.blocks[l.block_of[(u / 2).to_u64()].to_u64()].header { break }
+                    start = l.block_from[h.to_u64()]
+                    h = outer_loop(g, h)
+                }
+            }
+            if start < after { start = u }
+            let p = l.insert_piece(behind, from, start, home)
+            let q = l.insert_piece(p, start, end, NO_PLACE)
+            l.enqueue(q)
+            return
+        }
+        i = k
+    }
+    let _ = l.insert_piece(behind, from, end, home)
+}
+/// The header of the loop around the loop of `h`
+fn outer_loop(g: Graph, h: u32) -> u32 {
+    let b = h.to_u64()
+    if b == 0 { return NO_NODE }
+    // The block in front of the header is in the loop around it, if it is in the same one: look for a header whose loop contains this one.
+    let k = b
+    while k > 0 {
+        k -= 1
+        if g.blocks[k].loop_end != NO_NODE && g.blocks[k].loop_end >= g.blocks[b].loop_end { return k.to_u32() }
+    }
+    NO_NODE
+}
+/// How far away the next use of `v` is, seen from `at`. Uses outside of the loop that `at` is in are further away.
+fn Allocation.distance(l: Allocation, g: Graph, v: u32, at: u32, end: u32) -> u32 {
+    let i = l.next_use(v, at)
+    if i >= l.use_from[v.to_u64() + 1].to_u64() || l.uses[i] >= end { return NEVER }
+    let u = l.uses[i]
+    let here = l.depth_at(g, at)
+    let there = l.depth_at(g, u)
+    if there < here { u + 0x1000_0000 * (here - there) } else { u }
+}
+
+fn Allocation.scan(mut l: Allocation, g: Graph) {
+    while l.queue.len() > 0 {
+        let p = l.dequeue()
+        let cur = l.pieces[p.to_u64()]
+        if cur.start >= cur.end { continue }
+        for r in 0..32u64 { if l.owner[r] != NO_PLACE && l.pieces[l.owner[r].to_u64()].end <= cur.start { l.owner[r] = NO_PLACE } }
+        let double = g.nodes[cur.node.to_u64()].rep == JR_F64
+        let call = l.next_call(cur.start)
+        // A value that only calls and states read has nothing from a register.
+        let first_use = l.next_use(cur.node, cur.start)
+        if first_use >= l.use_from[cur.node.to_u64() + 1].to_u64() && l.home[cur.node.to_u64()] != NO_PLACE {
+            l.pieces[p.to_u64()].place = l.home[cur.node.to_u64()]
+            continue
+        }
+        let best = NO_PLACE
+        let best_until: u32 = 0
+        let hinted = l.hinted_register(cur, double)
+        for k in 0..(if double { XMM_COUNT.to_u64() } else { GP_ORDER.len() }) {
+            let r = if double { 16 + k } else { GP_ORDER[k].to_u64() }
+            if l.owner[r] != NO_PLACE { continue }
+            let until = if double || (GP_CLOBBERED >> r.to_u32()) & 1 != 0 { call } else { NEVER }
+            let fits = until >= cur.end
+            let better = if best == NO_PLACE { true } else if fits && best_until >= cur.end { r.to_u32() == hinted } else { until > best_until }
+            if better {
+                best = r.to_u32()
+                best_until = until
+            }
+        }
+        if best == NO_PLACE || best_until <= cur.start + 1 {
+            // Whoever is needed last gives up its register.
+            let farthest = l.distance(g, cur.node, cur.start, cur.end)
+            let victim = NO_PLACE
+            for k in 0..(if double { XMM_COUNT.to_u64() } else { GP_ORDER.len() }) {
+                let r = if double { 16 + k } else { GP_ORDER[k].to_u64() }
+                if l.owner[r] == NO_PLACE { continue }
+                if (double || (GP_CLOBBERED >> r.to_u32()) & 1 != 0) && call <= cur.start + 1 { continue }
+                let o = l.pieces[l.owner[r].to_u64()]
+                let d = l.distance(g, o.node, cur.start, o.end)
+                if d > farthest {
+                    farthest = d
+                    victim = r.to_u32()
+                }
+            }
+            if victim == NO_PLACE {
+                l.pieces[p.to_u64()].place = l.home_of(cur.node)
+                l.pieces[p.to_u64()].end = cur.start
+                l.park(g, p, cur.start, cur.end, cur.start + 1)
+                continue
+            }
+            let o = l.owner[victim.to_u64()]
+            let old = l.pieces[o.to_u64()]
+            l.pieces[o.to_u64()].end = cur.start
+            l.park(g, o, cur.start, old.end, cur.start)
+            best = victim
+            best_until = if double || (GP_CLOBBERED >> victim) & 1 != 0 { call } else { NEVER }
+        }
+        l.pieces[p.to_u64()].place = if double { PLACE_XMM | (best - 16) } else { best }
+        l.owner[best.to_u64()] = p
+        if best_until < cur.end {
+            l.pieces[p.to_u64()].end = best_until
+            l.park(g, p, best_until, cur.end, best_until)
+        }
+    }
+}
+/// The register of the value that this one should share it with, as an index of `owner`
+fn Allocation.hinted_register(l: Allocation, cur: Piece, double: bool) -> u32 {
+    let h = l.hint[cur.node.to_u64()]
+    if h == NO_NODE { return NO_PLACE }
+    let p = l.first[h.to_u64()]
+    let found = NO_PLACE
+    while p != NO_PLACE {
+        let x = l.pieces[p.to_u64()]
+        if x.place != NO_PLACE && is_register_place(x.place) && x.start <= cur.start || found == NO_PLACE && x.place != NO_PLACE && is_register_place(x.place) { found = x.place }
+        p = x.next
+    }
+    if found == NO_PLACE || is_xmm_place(found) != double { NO_PLACE } else if double { found - PLACE_XMM + 16 } else { found }
+}
+
+/// Where the value of `v` is at a position
+pub fn Allocation.place_at(l: Allocation, v: u32, at: u32) -> u32 {
+    let p = l.first[v.to_u64()]
+    let last = NO_PLACE
+    while p != NO_PLACE {
+        let x = l.pieces[p.to_u64()]
+        if x.start <= at && at < x.end { return x.place }
+        if x.start < x.end { last = x.place }
+        p = x.next
+    }
+    // An instruction that reads its inputs first can find the last one ended.
+    if last != NO_PLACE { last } else { v8.base.fatal<u32>("a value without a place") }
+}
+/// Where the result of `v` goes
+pub fn Allocation.result_place(l: Allocation, g: Graph, v: u32) -> u32 { l.place_at(v, defined_at(l, g, v)) }
+
+fn Allocation.find_moves(mut l: Allocation, g: Graph) {
+    for i in 0..l.pieces.len() {
+        let x = l.pieces[i]
+        if x.start >= x.end { continue }
+        // The next piece that is not empty
+        let k = x.next
+        while k != NO_PLACE && l.pieces[k.to_u64()].start >= l.pieces[k.to_u64()].end { k = l.pieces[k.to_u64()].next }
+        if k == NO_PLACE { continue }
+        let y = l.pieces[k.to_u64()]
+        if !is_register_place(y.place) || y.place == x.place { continue }
+        // At the start of a block the moves are on its edges.
+        if l.block_from[l.block_of[(y.start / 2).to_u64()].to_u64()] == y.start { continue }
+        l.moves.push(PlaceMove { at: y.start, from: x.place, to: y.place })
+    }
+    l.moves.sort_by(|x, y| x.at.cmp(y.at))
+    // Which registers slow paths have to save
+    for x in l.pieces {
+        if x.start >= x.end || !is_register_place(x.place) { continue }
+        let bit = 1u32 << (if is_xmm_place(x.place) { x.place - PLACE_XMM + 16 } else { x.place })
+        // Across instruction i: there before it, and still there behind it
+        let i = (x.start + 1) / 2
+        while i * 2 + 2 < x.end || i * 2 + 1 < x.end && false {
+            l.live_across[i.to_u64()] |= bit
+            i += 1
+        }
+    }
+}
+/// The moves for the edge from block `from` to its successor `to`, as pairs of the source and the destination. A source with the bit 31 is a constant's node.
+pub fn Allocation.edge_moves(l: Allocation, g: Graph, from: u32, to: u32) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    let end = l.block_to[from.to_u64()]
+    let start = l.block_from[to.to_u64()]
+    let base = to.to_u64() * l.words
+    for w in 0..l.words {
+        let x = l.live_in[base + w]
+        while x != 0 {
+            let v = (w * 64 + x.trailing_zeros()).to_u32()
+            x = x & (x - 1)
+            let b = l.place_at(v, start)
+            if !is_register_place(b) { continue }
+            let a = l.place_at(v, end)
+            if a != b { out.push((a, b)) }
+        }
+    }
+    let t = to.to_u64()
+    if g.blocks[t].phis.len() == 0 { return out }
+    let p = g.blocks[t].preds.index_of(from) ?? 0
+    for phi in g.blocks[t].phis {
+        let v = g.lists[g.nodes[phi.to_u64()].list.to_u64() + p]
+        let b = l.place_at(phi, start)
+        if is_constant_op(g.nodes[v.to_u64()].op) { out.push((0x8000_0000 | v, b)) } else {
+            let a = l.place_at(v, end)
+            if a != b { out.push((a, b)) }
+        }
+    }
+    out
+}
+/// Whether the instruction has read all of its inputs before it writes its result, so that both can be in one register.
+pub fn reads_inputs_first(op: u16) -> bool {
+    match op {
+        J_CHECK_SMI | J_CHECK_HEAP | J_CHECK_MAP | J_CHECK_VALUE | J_CHECK_NOT_VALUE | J_TAG_TO_I32 | J_I32_TO_I64 | J_I64_TO_I32 | J_I64_TRUNCATE | J_I32_TO_TAG | J_BOOL_TO_TAG |
+        J_TAG_TO_BOOL | J_UNTAG | J_BOOL_TO_I32 | J_ADD_I32 | J_SUB_I32 | J_AND_I32 | J_OR_I32 | J_XOR_I32 | J_SHL_I32 | J_SAR_I32 | J_SHR_I32 | J_NOT_I32 | J_ADD_WRAP | J_SUB_WRAP |
+        J_MUL_WRAP | J_ADD_I64 | J_SUB_I64 | J_ADD_F64 | J_SUB_F64 | J_MUL_F64 | J_DIV_F64 | J_NEG_F64 | J_ABS_F64 | J_SQRT_F64 | J_ROUND_F64 | J_CMP_I32 | J_CMP_I64 | J_CMP_F64 | J_CMP_TAG |
+        J_CMP_IMM | J_CMP_U32 | J_NOT | J_IS_SMI | J_LOAD | J_LOAD_F64 | J_LOAD_I32 | J_LOAD_WORD | J_LOAD_ELEMENT | J_STRING_LENGTH | J_CALL_RUNTIME | J_CALL | J_CONSTRUCT |
+        J_CALL_F64 | J_I32_TO_F64 | J_I64_TO_F64 | J_NEG_I32 => true,
+        _ => false,
+    }
+}

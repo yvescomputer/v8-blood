@@ -1,0 +1,516 @@
+/// Values in the graph: their conversions, arithmetic and comparisons.
+/// Port of the parts of V8 src/maglev/maglev-graph-builder.cc about GetInt32, GetFloat64, GetTaggedValue, BuildBinaryOperation and BuildCompare
+namespace v8
+
+/// The node without a tag or a box that was only put around it here
+fn Builder.convert(mut b: Builder, op: u16, rep: u8, v: u32) -> u32 { b.emit(Nd { op, rep, ty: if rep == JR_TAG { b.g.n(v).ty } else if rep == JR_BOOL { TY_BOOLEAN } else { TY_NUMBER }, a: v }) }
+/// One that leaves the code if the value does not fit
+fn Builder.convert_checked(mut b: Builder, op: u16, rep: u8, v: u32) -> u32 {
+    let fs = b.state()
+    b.emit(Nd { op, rep, ty: TY_NUMBER, a: v, fs })
+}
+fn Builder.fact_node(b: Builder, v: u32, kind: u8) -> u32 {
+    match b.fact(v, kind) {
+        .Some(f) => f.x.to_u32()
+        .None => NO_NODE
+    }
+}
+/// GetInt32: the value as an int32; leaves the code if it is none.
+fn Builder.int32(mut b: Builder, v0: u32) -> u32 needs { Rt } {
+    let v = b.plain(v0)
+    let n = b.g.n(v)
+    if n.rep == JR_I32 { return v }
+    if n.op == J_CONST && n.imm & 1 == 0 { return b.g.const_i32(Val { bits: n.imm }.smi()) }
+    if n.op == J_CONST_F64 {
+        let x = std.f64.from_bits(n.imm)
+        if x.to_i32().to_f64().to_bits() == n.imm { return b.g.const_i32(x.to_i32()) }
+    }
+    let known = b.fact_node(v, FACT_I32)
+    if known != NO_NODE { return known }
+    let r = if n.rep == JR_F64 { b.convert_checked(J_F64_TO_I32, JR_I32, v) } else if n.rep == JR_I64 { b.convert_checked(J_I64_TO_I32, JR_I32, v) } else {
+        let t = b.tagged(v)
+        if b.type_of_node(t) & TY_ANY == TY_SMI { b.convert(J_UNTAG, JR_I32, t) } else {
+            let x = b.convert_checked(J_TAG_TO_I32, JR_I32, t)
+            b.learn_type(t, TY_SMI)
+            x
+        }
+    }
+    b.learn(v, FACT_I32, r.to_u64(), true)
+    r
+}
+/// GetFloat64: the number as a double; leaves the code if it is none.
+fn Builder.float64(mut b: Builder, v0: u32) -> u32 needs { Rt } {
+    let v = b.plain(v0)
+    let n = b.g.n(v)
+    if n.rep == JR_F64 { return v }
+    if n.op == J_CONST_I32 && n.rep == JR_I32 { return b.g.const_f64(n.imm.to_i64().to_f64()) }
+    if n.op == J_CONST {
+        let c = Val { bits: n.imm }
+        if c.is_smi() { return b.g.const_f64(c.smi().to_f64()) }
+        if is_heap_number(c) { return b.g.const_f64(number_value(c)) }
+    }
+    let known = b.fact_node(v, FACT_F64)
+    if known != NO_NODE { return known }
+    let r = if n.rep == JR_I32 { b.convert(J_I32_TO_F64, JR_F64, v) } else if n.rep == JR_I64 { b.convert(J_I64_TO_F64, JR_F64, v) } else if n.rep == JR_TAG && b.fact_node(v, FACT_I32) != NO_NODE {
+        let i = b.fact_node(v, FACT_I32)
+        b.convert(J_I32_TO_F64, JR_F64, i)
+    } else {
+        let t = b.tagged(v)
+        if b.type_of_node(t) & ~TY_NUMBER & TY_ANY == 0 { b.convert(J_NUMBER_TO_F64, JR_F64, t) } else {
+            let x = b.convert_checked(J_TAG_TO_F64, JR_F64, t)
+            b.learn_type(t, TY_NUMBER)
+            x
+        }
+    }
+    b.learn(v, FACT_F64, r.to_u64(), true)
+    r
+}
+/// The same where undefined, null and booleans have been seen, which count as what ToNumber makes of them.
+fn Builder.float64_of_oddball(mut b: Builder, v0: u32) -> u32 needs { Rt } {
+    let v = b.plain(v0)
+    let n = b.g.n(v)
+    if n.rep == JR_BOOL {
+        let i = b.convert(J_BOOL_TO_I32, JR_I32, v)
+        return b.convert(J_I32_TO_F64, JR_F64, i)
+    }
+    if n.rep != JR_TAG || b.type_of_node(v) & ~TY_NUMBER & TY_ANY == 0 { return b.float64(v) }
+    if n.op == J_CONST && n.imm == b.iso.undefined().bits { return b.g.const_f64(std.f64.from_bits(0x7ff8_0000_0000_0000)) }
+    b.convert_checked(J_CHECKED_ODDBALL_TO_F64, JR_F64, v)
+}
+/// GetTruncatedInt32ForToNumber: ToInt32 of a number
+fn Builder.truncated(mut b: Builder, v0: u32, oddballs: bool) -> u32 needs { Rt } {
+    let v = b.plain(v0)
+    let n = b.g.n(v)
+    if n.rep == JR_I32 { return v }
+    if n.op == J_CONST_F64 { return b.g.const_i32(v8.numbers.double_to_int32(std.f64.from_bits(n.imm))) }
+    if n.op == J_CONST && n.imm & 1 == 0 { return b.g.const_i32(Val { bits: n.imm }.smi()) }
+    if n.rep == JR_BOOL { return b.convert(J_BOOL_TO_I32, JR_I32, v) }
+    let whole = b.fact_node(v, FACT_I32)
+    if whole != NO_NODE { return whole }
+    let known = b.fact_node(v, FACT_TRUNCATED)
+    if known != NO_NODE { return known }
+    let r = if n.rep == JR_F64 { b.convert(J_F64_TRUNCATE, JR_I32, v) } else if n.rep == JR_I64 { b.convert(J_I64_TRUNCATE, JR_I32, v) } else {
+        let ty = b.type_of_node(v) & TY_ANY
+        if ty == TY_SMI { return b.int32(v) }
+        if oddballs && ty & ~TY_NUMBER != 0 {
+            let x = b.float64_of_oddball(v)
+            b.convert(J_F64_TRUNCATE, JR_I32, x)
+        } else {
+            let x = b.convert_checked(J_TAG_TRUNCATE, JR_I32, v)
+            b.learn_type(v, TY_NUMBER)
+            x
+        }
+    }
+    b.learn(v, FACT_TRUNCATED, r.to_u64(), true)
+    r
+}
+/// GetTaggedValue
+fn Builder.tagged(mut b: Builder, v: u32) -> u32 needs { Rt } {
+    let n = b.g.n(v)
+    if n.rep == JR_TAG { return v }
+    if b.g.is_constant(v) { return b.convert_constant(v, JR_TAG) }
+    let known = b.fact_node(v, FACT_TAG)
+    if known != NO_NODE { return known }
+    let r = b.convert(conversion(n.rep, JR_TAG), JR_TAG, v)
+    let ty = if n.rep == JR_I32 { TY_SMI } else if n.rep == JR_BOOL { TY_BOOLEAN } else { TY_NUMBER }
+    b.g.nodes[r.to_u64()].ty = ty
+    b.learn(v, FACT_TAG, r.to_u64(), true)
+    r
+}
+/// What a value can be, whatever it is in
+fn Builder.kind_of(b: Builder, v: u32) -> u16 {
+    let n = b.g.n(v)
+    if n.rep == JR_TAG { b.type_of_node(v) } else if n.rep == JR_BOOL { TY_BOOLEAN } else if n.rep == JR_I32 { TY_SMI } else { TY_NUMBER }
+}
+
+/// Leaves the code unless the value is a string, and if `internalized` an internalized one.
+fn Builder.check_string(mut b: Builder, v: u32, internalized: bool) needs { Rt } {
+    let ty = b.kind_of(v)
+    if ty & TY_ANY == TY_STRING && (!internalized || ty & TY_INTERNALIZED != 0) { return }
+    let t = b.tagged(v)
+    let fs = b.state()
+    if ty & TY_SMI != 0 { let _ = b.emit(Nd { op: J_CHECK_HEAP, a: t, fs }) }
+    let mask: i32 = if internalized { 0xffc0 } else { 0xff80 }
+    let _ = b.emit(Nd { op: J_CHECK_TYPE_BITS, a: t, x: mask, imm: 0, fs, reads: FX_MAP })
+    b.learn_type(t, if internalized { TY_STRING | TY_INTERNALIZED } else { TY_STRING })
+}
+fn Builder.check_heap(mut b: Builder, t: u32) needs { Rt } {
+    if b.type_of_node(t) & TY_SMI == 0 { return }
+    let fs = b.state()
+    let _ = b.emit(Nd { op: J_CHECK_HEAP, a: t, fs })
+    b.learn_type(t, TY_ANY & ~TY_SMI)
+}
+fn Builder.check_receiver(mut b: Builder, v: u32) needs { Rt } {
+    if b.kind_of(v) & TY_ANY == TY_RECEIVER { return }
+    let t = b.tagged(v)
+    b.check_heap(t)
+    let fs = b.state()
+    let _ = b.emit(Nd { op: J_CHECK_TYPE, a: t, x: FIRST_JS_RECEIVER_TYPE.to_i32(), imm: 0xffff, fs, reads: FX_MAP })
+    b.learn_type(t, TY_RECEIVER)
+}
+fn Builder.check_symbol(mut b: Builder, v: u32) needs { Rt } {
+    let t = b.tagged(v)
+    b.check_heap(t)
+    let fs = b.state()
+    let _ = b.emit(Nd { op: J_CHECK_TYPE, a: t, x: SYMBOL_TYPE.to_i32(), imm: SYMBOL_TYPE.to_u64(), fs, reads: FX_MAP })
+    b.learn_type(t, TY_OTHER)
+}
+
+// ---- int32 and double operations, on constants at once
+
+fn Builder.op2(mut b: Builder, op: u16, rep: u8, x: u32, y: u32) -> u32 { b.emit(Nd { op, rep, ty: if rep == JR_BOOL { TY_BOOLEAN } else if rep == JR_I32 { TY_SMI } else { TY_NUMBER }, a: x, b: y }) }
+fn Builder.op1(mut b: Builder, op: u16, rep: u8, x: u32) -> u32 { b.emit(Nd { op, rep, ty: if rep == JR_BOOL { TY_BOOLEAN } else if rep == JR_I32 { TY_SMI } else { TY_NUMBER }, a: x }) }
+/// The value of an int32 constant
+fn Builder.int_constant(b: Builder, v: u32) -> Option<i32> {
+    let n = b.g.n(v)
+    if n.op == J_CONST_I32 && n.rep == JR_I32 { return .Some(n.imm.to_u32().to_i32()) }
+    .None
+}
+/// The result of an int32 operation, or None if it is none
+@overflow(wrap)
+fn fold_int32(op: u16, x: i32, y: i32) -> Option<i32> {
+    let a = x.to_i64()
+    let c = y.to_i64()
+    let r = match op {
+        J_ADD_I32 => a + c,
+        J_SUB_I32 => a - c,
+        J_MUL_I32 => {
+            if a * c == 0 && (a < 0 || c < 0) { return .None }
+            a * c
+        }
+        J_AND_I32 => a & c,
+        J_OR_I32 => a | c,
+        J_XOR_I32 => a ^ c,
+        J_SHL_I32 => (x << (y & 31)).to_i64(),
+        J_SAR_I32 => (x >> (y & 31)).to_i64(),
+        _ => return .None,
+    }
+    if r.to_i32().to_i64() == r { .Some(r.to_i32()) } else { .None }
+}
+fn Builder.int32_op(mut b: Builder, op: u16, x: u32, y: u32) -> u32 {
+    match b.int_constant(y) {
+        .Some(c) => {
+            match b.int_constant(x) {
+                .Some(a) => match fold_int32(op, a, c) {
+                    .Some(r) => return b.g.const_i32(r)
+                    .None => ()
+                }
+                .None => ()
+            }
+            if c == 0 && (op == J_ADD_I32 || op == J_SUB_I32 || op == J_OR_I32 || op == J_XOR_I32 || op == J_SHL_I32 || op == J_SAR_I32) { return x }
+            if c == 1 && op == J_MUL_I32 { return x }
+            if c == 0 && op == J_AND_I32 { return y }
+        }
+        .None => if b.int_constant(x) is .Some(0) && (op == J_ADD_I32 || op == J_OR_I32 || op == J_XOR_I32) { return y }
+    }
+    let r = if can_deopt(op) {
+        let fs = b.state()
+        b.emit(Nd { op, rep: JR_I32, ty: TY_SMI, a: x, b: y, fs })
+    } else { b.op2(op, JR_I32, x, y) }
+    r
+}
+fn fold_float64(op: u16, x: f64, y: f64) -> f64 { match op { J_ADD_F64 => x + y, J_SUB_F64 => x - y, J_MUL_F64 => x * y, _ => x / y } }
+fn Builder.float64_op(mut b: Builder, op: u16, x: u32, y: u32) -> u32 {
+    let m = b.g.n(x)
+    let n = b.g.n(y)
+    if m.op == J_CONST_F64 && n.op == J_CONST_F64 { return b.g.const_f64(fold_float64(op, std.f64.from_bits(m.imm), std.f64.from_bits(n.imm))) }
+    b.op2(op, JR_F64, x, y)
+}
+
+// ---- binary and unary operations
+
+/// The address of a byte of feedback in the bytecode
+fn Builder.feedback_address(mut b: Builder, x: Insn, operand: u64) -> u32 needs { std.Unsafe } {
+    let at = first_bytecode(b.units[b.cur].bytecode.bits) + x.offset.to_u64() + (if x.scale == 0 { 0 } else { 1 }) + bc_operand_offset(x.op, operand, operand_scale_of(x.scale))
+    b.word(at)
+}
+fn operand_scale_of(s: u8) -> OperandScale { if s == 0 { .Single } else if s == 1 { .Double } else { .Quadruple } }
+fn Builder.word(mut b: Builder, x: u64) -> u32 { b.g.constant_node(x << 3 | 6, Nd { op: J_CONST_WORD, rep: JR_WORD, imm: x }) }
+
+/// BuildBinaryOperation. `at`: which operand the feedback is
+fn Builder.binary(mut b: Builder, x: Insn, op: u64, left: u32, right: u32, feedback: u8, at: u64) needs { Rt } {
+    if feedback == BINARY_NONE { return b.deopt(1) }
+    let bitwise = op >= OP_BITWISE_AND && op <= OP_SHIFT_RIGHT_LOGICAL
+    if feedback <= BINARY_NUMBER_OR_ODDBALL && op != OP_EXPONENTIATE {
+        let r = if bitwise { b.bitwise(op, left, right, feedback == BINARY_NUMBER_OR_ODDBALL) } else { b.arithmetic(op, left, right, feedback) }
+        return b.set_acc(r)
+    }
+    if feedback == BINARY_NUMBER || feedback == BINARY_SIGNED_SMALL || feedback == BINARY_SIGNED_SMALL_INPUTS {
+        let l = b.float64(left)
+        let r = b.float64(right)
+        let p = b.emit(Nd { op: J_CALL_F64, rep: JR_F64, ty: TY_NUMBER, a: l, b: r, x: FLOAT_POW })
+        return b.set_acc(p)
+    }
+    if feedback == BINARY_STRING && op == OP_ADD {
+        b.check_string(left, false)
+        b.check_string(right, false)
+        let l = b.tagged(left)
+        let r = b.tagged(right)
+        let s = b.call_helper_typed(JH_ADD_STRINGS, [l, r], TY_STRING)
+        return b.set_acc(s)
+    }
+    let l = b.tagged(left)
+    let r = b.tagged(right)
+    let f = b.feedback_address(x, at)
+    let o = b.word(op)
+    let v = b.call_helper(JH_BINARY, [l, r, f, o])
+    b.set_acc(v)
+}
+fn Builder.bitwise(mut b: Builder, op: u64, left: u32, right: u32, oddballs: bool) -> u32 needs { Rt } {
+    let l = b.truncated(left, oddballs)
+    let r = b.truncated(right, oddballs)
+    if op == OP_SHIFT_RIGHT_LOGICAL {
+        match b.int_constant(r) {
+            .Some(c) => {
+                if c & 31 != 0 {
+                    // The highest bit is clear then.
+                    return b.emit(Nd { op: J_SHR_I32, rep: JR_I32, ty: TY_SMI, a: l, b: r })
+                }
+            }
+            .None => ()
+        }
+        return b.emit(Nd { op: J_SHR_I32, rep: JR_I64, ty: TY_NUMBER, a: l, b: r })
+    }
+    let k = if op == OP_BITWISE_AND { J_AND_I32 } else if op == OP_BITWISE_OR { J_OR_I32 } else if op == OP_BITWISE_XOR { J_XOR_I32 } else if op == OP_SHIFT_LEFT { J_SHL_I32 } else { J_SAR_I32 }
+    b.int32_op(k, l, r)
+}
+fn Builder.arithmetic(mut b: Builder, op: u64, left: u32, right: u32, feedback: u8) -> u32 needs { Rt } {
+    if feedback == BINARY_SIGNED_SMALL {
+        let l = b.int32(left)
+        let r = b.int32(right)
+        return match op {
+            OP_ADD => b.int32_op(J_ADD_I32, l, r)
+            OP_SUBTRACT => b.int32_op(J_SUB_I32, l, r)
+            OP_MULTIPLY => b.int32_op(J_MUL_I32, l, r)
+            OP_DIVIDE => b.int32_op(J_DIV_I32, l, r)
+            _ => b.int32_op(J_MOD_I32, l, r)
+        }
+    }
+    let odd = feedback == BINARY_NUMBER_OR_ODDBALL
+    if feedback == BINARY_SIGNED_SMALL_INPUTS {
+        // What is left of the check that the feedback would allow; the double is right for all numbers.
+        let _ = b.int32(left)
+        let _ = b.int32(right)
+    }
+    let l = if odd { b.float64_of_oddball(left) } else { b.float64(left) }
+    let r = if odd { b.float64_of_oddball(right) } else { b.float64(right) }
+    match op {
+        OP_ADD => b.float64_op(J_ADD_F64, l, r)
+        OP_SUBTRACT => b.float64_op(J_SUB_F64, l, r)
+        OP_MULTIPLY => b.float64_op(J_MUL_F64, l, r)
+        OP_DIVIDE => b.float64_op(J_DIV_F64, l, r)
+        _ => b.emit(Nd { op: J_CALL_F64, rep: JR_F64, ty: TY_NUMBER, a: l, b: r, x: FLOAT_MOD })
+    }
+}
+fn Builder.unary(mut b: Builder, x: Insn, op: u64) needs { Rt } {
+    let feedback = x.a.to_u8()
+    let v = b.acc()
+    if feedback == BINARY_NONE { return b.deopt(1) }
+    if feedback > BINARY_NUMBER_OR_ODDBALL {
+        let t = b.tagged(v)
+        let f = b.feedback_address(x, 0)
+        let o = b.word(op)
+        let r = b.call_helper(JH_UNARY, [t, f, o])
+        return b.set_acc(r)
+    }
+    let odd = feedback == BINARY_NUMBER_OR_ODDBALL
+    let r = if op == OP_BITWISE_NOT {
+        let t = b.truncated(v, odd)
+        let ones = b.g.const_i32(-1)
+        b.int32_op(J_XOR_I32, t, ones)
+    } else if op == OP_NEGATE {
+        if feedback == BINARY_SIGNED_SMALL {
+            let i = b.int32(v)
+            let fs = b.state()
+            b.emit(Nd { op: J_NEG_I32, rep: JR_I32, ty: TY_SMI, a: i, fs })
+        } else {
+            let d = if odd { b.float64_of_oddball(v) } else { b.float64(v) }
+            b.op1(J_NEG_F64, JR_F64, d)
+        }
+    } else {
+        let one = b.g.const_i32(1)
+        b.arithmetic(if op == OP_INCREMENT { OP_ADD } else { OP_SUBTRACT }, v, one, feedback)
+    }
+    b.set_acc(r)
+}
+/// ToNumber and ToNumeric
+fn Builder.to_number(mut b: Builder, x: Insn) needs { Rt } {
+    let feedback = x.a.to_u8()
+    let v = b.acc()
+    if b.kind_of(v) & ~TY_NUMBER & TY_ANY == 0 { return }
+    if feedback == BINARY_NONE { return b.deopt(1) }
+    if feedback <= BINARY_SIGNED_SMALL_INPUTS {
+        let r = b.int32(v)
+        return b.set_acc(r)
+    }
+    if feedback <= BINARY_NUMBER_OR_ODDBALL {
+        let r = if feedback == BINARY_NUMBER_OR_ODDBALL { b.float64_of_oddball(v) } else { b.float64(v) }
+        return b.set_acc(r)
+    }
+    let t = b.tagged(v)
+    let f = b.feedback_address(x, 0)
+    let o = b.word(if x.op == BC_TO_NUMERIC { 1 } else { 0 })
+    let r = b.call_helper(JH_TO_NUMBER, [t, f, o])
+    b.set_acc(r)
+}
+
+// ---- comparisons
+
+fn cc_of(op: u64) -> u8 { match op { OP_LESS_THAN => CC_L, OP_LESS_THAN_OR_EQUAL => CC_LE, OP_GREATER_THAN => CC_G, OP_GREATER_THAN_OR_EQUAL => CC_GE, _ => CC_E } }
+fn holds(cc: u8, x: f64, y: f64) -> bool { match cc { CC_L => x < y, CC_LE => x <= y, CC_G => x > y, CC_GE => x >= y, _ => x == y } }
+fn Builder.compare_ints(mut b: Builder, cc: u8, l: u32, r: u32) -> u32 {
+    match b.int_constant(l) {
+        .Some(x) => match b.int_constant(r) {
+            .Some(y) => return b.const_bool(holds(cc, x.to_f64(), y.to_f64()))
+            .None => ()
+        }
+        .None => ()
+    }
+    b.emit(Nd { op: J_CMP_I32, rep: JR_BOOL, ty: TY_BOOLEAN, a: l, b: r, x: cc.to_i32() })
+}
+/// Whether two tagged values are the same word
+fn Builder.same_word(mut b: Builder, l: u32, r: u32) -> u32 needs { Rt } {
+    let x = b.tagged(l)
+    let y = b.tagged(r)
+    if x == y { return b.const_bool(true) }
+    let m = b.g.n(x)
+    let n = b.g.n(y)
+    if m.op == J_CONST && n.op == J_CONST { return b.const_bool(m.imm == n.imm) }
+    if n.op == J_CONST { return b.is_word(x, n.imm) }
+    if m.op == J_CONST { return b.is_word(y, m.imm) }
+    b.emit(Nd { op: J_CMP_TAG, rep: JR_BOOL, ty: TY_BOOLEAN, a: x, b: y })
+}
+/// Whether a value is a certain object; the types may tell.
+fn Builder.is_word(mut b: Builder, v: u32, bits: u64) -> u32 needs { Rt } {
+    let n = b.g.n(v)
+    let own = type_bits(b.iso, Val { bits })
+    if n.op == J_BOOL_TO_TAG && own == TY_BOOLEAN {
+        if bits == b.iso.root(R_TRUE_VALUE).bits { return n.a }
+        return b.invert(n.a)
+    }
+    if b.type_of_node(v) & own & TY_ANY == 0 { return b.const_bool(false) }
+    if (own == TY_UNDEFINED || own == TY_NULL) && b.type_of_node(v) & TY_ANY == own { return b.const_bool(true) }
+    b.emit(Nd { op: J_CMP_IMM, rep: JR_BOOL, ty: TY_BOOLEAN, a: v, imm: bits })
+}
+fn Builder.invert(mut b: Builder, c: u32) -> u32 {
+    let n = b.g.n(c)
+    if n.op == J_CONST_I32 { return b.const_bool(n.imm == 0) }
+    if n.op == J_NOT { return n.a }
+    b.op1(J_NOT, JR_BOOL, c)
+}
+/// BuildCompare
+fn Builder.compare(mut b: Builder, x: Insn, op: u64) needs { Rt } {
+    let left = b.reg(x.a)
+    let right = b.acc()
+    let r = b.compare_values(x, op, left, right, x.b.to_u8())
+    if r != NO_NODE { b.set_acc(r) }
+}
+fn Builder.compare_values(mut b: Builder, x: Insn, op: u64, left: u32, right: u32, feedback: u8) -> u32 needs { Rt } {
+    let equality = op == OP_EQUAL || op == OP_STRICT_EQUAL
+    let lt = b.kind_of(left) & TY_ANY
+    let rt = b.kind_of(right) & TY_ANY
+    if op == OP_STRICT_EQUAL {
+        // Everything but numbers, strings and bigints is equal only to itself.
+        let single = TY_BOOLEAN | TY_NULL | TY_UNDEFINED | TY_RECEIVER
+        if lt & ~single == 0 || rt & ~single == 0 { return b.same_word(left, right) }
+        if lt & rt == 0 && (lt | rt) & TY_OTHER == 0 && (lt & TY_NUMBER == 0 || rt & TY_NUMBER == 0) { return b.const_bool(false) }
+    }
+    if lt == TY_SMI && rt == TY_SMI {
+        let l = b.int32(left)
+        let r = b.int32(right)
+        return b.compare_ints(cc_of(op), l, r)
+    }
+    match feedback {
+        COMPARE_NONE => {
+            b.deopt(1)
+            return NO_NODE
+        }
+        COMPARE_SIGNED_SMALL => {
+            let l = b.int32(left)
+            let r = b.int32(right)
+            return b.compare_ints(cc_of(op), l, r)
+        }
+        COMPARE_NUMBER | COMPARE_NUMBER_OR_BOOLEAN | COMPARE_NUMBER_OR_ODDBALL => {
+            // For equality a boolean or undefined is not what ToNumber makes of it, or not always.
+            if feedback == COMPARE_NUMBER || !equality {
+                let l = if feedback == COMPARE_NUMBER { b.float64(left) } else { b.float64_of_oddball(left) }
+                let r = if feedback == COMPARE_NUMBER { b.float64(right) } else { b.float64_of_oddball(right) }
+                return b.emit(Nd { op: J_CMP_F64, rep: JR_BOOL, ty: TY_BOOLEAN, a: l, b: r, x: cc_of(op).to_i32() })
+            }
+        }
+        COMPARE_INTERNALIZED_STRING => if equality {
+            b.check_string(left, true)
+            b.check_string(right, true)
+            return b.same_word(left, right)
+        }
+        COMPARE_STRING => {
+            b.check_string(left, false)
+            b.check_string(right, false)
+            let l = b.tagged(left)
+            let r = b.tagged(right)
+            if equality {
+                let v = b.call_runtime_quiet(JH_STRING_EQUAL, [l, r], TY_BOOLEAN)
+                return b.is_word(v, b.iso.root(R_TRUE_VALUE).bits)
+            }
+        }
+        COMPARE_RECEIVER => if equality {
+            b.check_receiver(left)
+            b.check_receiver(right)
+            return b.same_word(left, right)
+        }
+        COMPARE_SYMBOL => if equality {
+            b.check_symbol(left)
+            b.check_symbol(right)
+            return b.same_word(left, right)
+        }
+        _ => ()
+    }
+    if op == OP_EQUAL && (lt == TY_NULL || lt == TY_UNDEFINED || rt == TY_NULL || rt == TY_UNDEFINED) {
+        let other = if lt == TY_NULL || lt == TY_UNDEFINED { right } else { left }
+        return b.is_undetectable(other)
+    }
+    let l = b.tagged(left)
+    let r = b.tagged(right)
+    let f = b.feedback_address(x, 1)
+    let o = b.word(op)
+    let v = b.call_helper_typed(JH_COMPARE, [l, r, f, o], TY_BOOLEAN)
+    v
+}
+/// null, undefined or document.all
+fn Builder.is_undetectable(mut b: Builder, v: u32) -> u32 needs { Rt } {
+    let ty = b.kind_of(v) & TY_ANY
+    if ty & (TY_NULL | TY_UNDEFINED | TY_RECEIVER) == 0 { return b.const_bool(false) }
+    if ty & ~(TY_NULL | TY_UNDEFINED) == 0 { return b.const_bool(true) }
+    let t = b.tagged(v)
+    b.emit(Nd { op: J_HAS_MAP_BITS, rep: JR_BOOL, ty: TY_BOOLEAN, a: t, x: MAP_IS_UNDETECTABLE.to_i32(), imm: MAP_IS_UNDETECTABLE.to_u64(), reads: FX_MAP })
+}
+/// ToBoolean
+fn Builder.truth(mut b: Builder, v0: u32) -> u32 needs { Rt } {
+    let v = b.plain(v0)
+    let n = b.g.n(v)
+    if n.rep == JR_BOOL { return v }
+    if n.op == J_CONST { return b.const_bool(boolean_value(b.iso, Val { bits: n.imm })) }
+    if n.op == J_CONST_I32 { return b.const_bool(n.imm != 0) }
+    if n.op == J_CONST_F64 {
+        let x = std.f64.from_bits(n.imm)
+        return b.const_bool(x != 0.0 && x == x)
+    }
+    if n.rep == JR_I32 {
+        let zero = b.g.const_i32(0)
+        return b.compare_not_equal(v, zero)
+    }
+    if n.rep == JR_F64 { return b.op1(J_CMP_F64_ZERO, JR_BOOL, v) }
+    if n.rep == JR_I64 {
+        let d = b.float64(v)
+        return b.op1(J_CMP_F64_ZERO, JR_BOOL, d)
+    }
+    let ty = b.type_of_node(v) & TY_ANY
+    if ty == TY_BOOLEAN { return b.is_word(v, b.iso.root(R_TRUE_VALUE).bits) }
+    if ty & ~(TY_NULL | TY_UNDEFINED) == 0 { return b.const_bool(false) }
+    if ty == TY_SMI {
+        let c = b.is_word(v, 0)
+        return b.invert(c)
+    }
+    b.emit(Nd { op: J_TRUTH, rep: JR_BOOL, ty: TY_BOOLEAN, a: v, reads: FX_MAP })
+}
+fn Builder.compare_not_equal(mut b: Builder, l: u32, r: u32) -> u32 { b.emit(Nd { op: J_CMP_I32, rep: JR_BOOL, ty: TY_BOOLEAN, a: l, b: r, x: CC_NE.to_i32() }) }

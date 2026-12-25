@@ -1,0 +1,147 @@
+/// Properties, elements and globals in the graph.
+/// Port of the parts of V8 src/maglev/maglev-graph-builder.cc about TryBuildNamedAccess, TryBuildElementAccess and TryBuildPropertyCellLoad
+namespace v8
+
+fn Builder.vector_node(mut b: Builder) -> u32 needs { std.Unsafe } { b.const_tagged(b.units[b.cur].vector) }
+fn Builder.instance_of(mut b: Builder, x: Insn) needs { Rt } {
+    let l = b.reg(x.a)
+    let o = b.tagged(l)
+    let r = b.acc()
+    let c = b.tagged(r)
+    let fv = b.vector_node()
+    let s = b.word(x.b.to_u32().to_u64())
+    let v = b.call_helper_typed(JH_INSTANCE_OF, [fv, s, o, c], TY_BOOLEAN)
+    b.set_acc(v)
+}
+fn Builder.load_global(mut b: Builder, x: Insn) needs { Rt } {
+    let slot = x.b.to_u32().to_u64()
+    let v = b.units[b.cur].vector
+    let iso = b.iso
+    let f = feedback_get(v, slot)
+    if f.is_smi() {
+        let bits = f.val().usmi()
+        let c = lexical_context(iso, bits)
+        let r = b.load_known_context(c, lexical_slot(bits), (bits >> 30) & 1 != 0, true)
+        let n = b.g.n(r)
+        if n.rep == JR_TAG && n.op != J_CONST && n.ty & TY_OTHER != 0 {
+            let fs = b.state()
+            let _ = b.emit(Nd { op: J_CHECK_NOT_VALUE, a: r, imm: iso.root(R_TDZ_HOLE_VALUE).bits, fs })
+        }
+        return b.set_acc(r)
+    }
+    if f.is_weak() && has_type(f.val(), PROPERTY_CELL_TYPE) {
+        let cell = f.val()
+        let value = cell.f(PROPERTY_CELL_VALUE)
+        if value != iso.root(R_PROPERTY_CELL_HOLE_VALUE) {
+            let d = details_of(cell.f(PROPERTY_CELL_PROPERTY_DETAILS))
+            if !d.is_accessor() {
+                b.depend(cell, PROPERTY_CELL_DEPENDENT_CODE, DEP_PROPERTY_CELL_CHANGED)
+                let t = d.cell_type()
+                if t == CELL_CONSTANT || t == CELL_UNDEFINED || d.is_read_only() && !d.is_configurable() {
+                    let c = b.const_value(value)
+                    return b.set_acc(c)
+                }
+                let at = b.const_tagged(cell)
+                // The cell of a constant type changes it only by throwing this code away.
+                let ty = if t == CELL_CONSTANT_TYPE { type_bits(iso, value) & TY_ANY } else { TY_ANY }
+                let r = b.emit(Nd { op: J_LOAD, rep: JR_TAG, ty, a: at, x: (PROPERTY_CELL_VALUE - 1).to_i32(), reads: FX_CELL })
+                if t == CELL_CONSTANT_TYPE && value.is_heap() && map_is_stable(value.map()) && b.depend_on_stable_map(value.map()) { b.learn(r, FACT_MAP, value.map().bits, true) }
+                return b.set_acc(r)
+            }
+        }
+    }
+    if f.is_cleared() && feedback_get(v, slot + 1) == iso.root(R_UNINITIALIZED_SYMBOL).strong() { return b.deopt(1) }
+    let fv = b.vector_node()
+    let s = b.word(slot)
+    let name = b.const_tagged(b.constant_at(x.a))
+    let inside = b.word(if x.op == BC_LDA_GLOBAL_INSIDE_TYPEOF { 1 } else { 0 })
+    let r = b.call_helper(JH_LOAD_GLOBAL, [fv, s, name, inside])
+    b.set_acc(r)
+}
+fn Builder.store_global(mut b: Builder, x: Insn) needs { Rt } {
+    let slot = x.b.to_u32().to_u64()
+    let v = b.units[b.cur].vector
+    let iso = b.iso
+    let f = feedback_get(v, slot)
+    let value = b.acc()
+    if f.is_smi() {
+        let bits = f.val().usmi()
+        let c = lexical_context(iso, bits)
+        let cell = ctx_get(c, lexical_slot(bits))
+        // A variable that is still in its dead zone, or a constant one, is not for the short way.
+        if (bits >> 30) & 1 == 0 && is_context_cell(cell) && cell.u32_at(CONTEXT_CELL_STATE) != CONTEXT_CELL_CONST && cell.u32_at(CONTEXT_CELL_STATE) != CONTEXT_CELL_DETACHED {
+            let ctx = b.const_tagged(c)
+            return b.store_context_slot(ctx, lexical_slot(bits), value, true)
+        }
+    }
+    if f.is_weak() && has_type(f.val(), PROPERTY_CELL_TYPE) {
+        let cell = f.val()
+        let old = cell.f(PROPERTY_CELL_VALUE)
+        let d = details_of(cell.f(PROPERTY_CELL_PROPERTY_DETAILS))
+        let t = d.cell_type()
+        if old != iso.root(R_PROPERTY_CELL_HOLE_VALUE) && !d.is_accessor() && !d.is_read_only() && (t == CELL_MUTABLE || t == CELL_CONSTANT_TYPE && old.is_smi()) {
+            b.depend(cell, PROPERTY_CELL_DEPENDENT_CODE, DEP_PROPERTY_CELL_CHANGED)
+            let i = if t == CELL_MUTABLE { value } else { b.int32(value) }
+            let tagged = b.tagged(i)
+            let at = b.const_tagged(cell)
+            let _ = b.emit(Nd { op: J_STORE, a: at, b: tagged, x: (PROPERTY_CELL_VALUE - 1).to_i32(), imm: if b.kind_of(value) & TY_ANY == TY_SMI { 0 } else { 1 }, writes: FX_CELL })
+            return
+        }
+    }
+    if f.is_cleared() && feedback_get(v, slot + 1) == iso.root(R_UNINITIALIZED_SYMBOL).strong() { return b.deopt(1) }
+    let fv = b.vector_node()
+    let s = b.word(slot)
+    let name = b.const_tagged(b.constant_at(x.a))
+    let tagged = b.tagged(value)
+    let _ = b.call_helper(JH_STORE_GLOBAL, [fv, s, name, tagged])
+}
+/// Whether the access has not run yet
+fn Builder.never_ran(b: Builder, slot: u64) -> bool needs { std.Unsafe } { feedback_get(b.units[b.cur].vector, slot) == b.iso.root(R_UNINITIALIZED_SYMBOL).strong() }
+fn Builder.get_named(mut b: Builder, x: Insn) needs { Rt } {
+    let slot = x.c.to_u32().to_u64()
+    if b.never_ran(slot) { return b.deopt(1) }
+    let o0 = b.reg(x.a)
+    let o = b.tagged(o0)
+    let fv = b.vector_node()
+    let s = b.word(slot)
+    let name = b.const_tagged(b.constant_at(x.b))
+    let r = b.call_helper(JH_LOAD, [fv, s, o, name])
+    b.set_acc(r)
+}
+fn Builder.set_named(mut b: Builder, x: Insn, own: bool) needs { Rt } {
+    let slot = x.c.to_u32().to_u64()
+    if b.never_ran(slot) { return b.deopt(1) }
+    let o0 = b.reg(x.a)
+    let o = b.tagged(o0)
+    let v0 = b.acc()
+    let v = b.tagged(v0)
+    let fv = b.vector_node()
+    let s = b.word(slot)
+    let name = b.const_tagged(b.constant_at(x.b))
+    let _ = b.call_helper(if own { JH_DEFINE_OWN } else { JH_STORE }, [fv, s, o, name, v])
+}
+fn Builder.get_keyed(mut b: Builder, x: Insn) needs { Rt } {
+    let slot = x.b.to_u32().to_u64()
+    if b.never_ran(slot) { return b.deopt(1) }
+    let o0 = b.reg(x.a)
+    let o = b.tagged(o0)
+    let k0 = b.acc()
+    let k = b.tagged(k0)
+    let fv = b.vector_node()
+    let s = b.word(slot)
+    let r = b.call_helper(JH_KEYED_LOAD, [fv, s, o, k])
+    b.set_acc(r)
+}
+fn Builder.set_keyed(mut b: Builder, x: Insn, literal: bool) needs { Rt } {
+    let slot = x.c.to_u32().to_u64()
+    if b.never_ran(slot) { return b.deopt(1) }
+    let o0 = b.reg(x.a)
+    let o = b.tagged(o0)
+    let k0 = b.reg(x.b)
+    let k = b.tagged(k0)
+    let v0 = b.acc()
+    let v = b.tagged(v0)
+    let fv = b.vector_node()
+    let s = b.word(slot)
+    let _ = b.call_helper(if literal { JH_STORE_IN_LITERAL } else { JH_KEYED_STORE }, [fv, s, o, k, v])
+}

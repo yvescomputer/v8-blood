@@ -487,15 +487,51 @@ fn unwind(iso: Iso) -> bool needs { Rt } {
     false
 }
 
-/// Runtime_BytecodeBudgetInterrupt_Ignition and TieringManager::OnInterruptTick: the function gets a feedback vector the first time.
+/// Runtime_BytecodeBudgetInterrupt_Ignition and TieringManager::OnInterruptTick: the function gets a feedback vector the first time, then optimized code.
 @cold
-fn interrupt_budget_used(iso: Iso, fp: u64, check_stack: bool) needs { Rt } fails { JsThrow } {
-    if check_stack { handle_interrupts(iso)? }
+fn return_budget_used(iso: Iso, fp: u64) needs { Rt } {
     let f = frame_function(fp)
-    if !has_feedback_vector(f) {
+    if !gets_feedback_vector(iso, f, fp) { let _ = optimize_function(iso, f) }
+    set_interrupt_budget(iso, f)
+}
+fn gets_feedback_vector(iso: Iso, f: Val, fp: u64) -> bool needs { Rt } {
+    let first = !has_feedback_vector(f)
+    if first {
         let v = ensure_feedback_vector(iso, f)
         v.set_u32(FEEDBACK_VECTOR_INVOCATION_COUNT, 1)
     }
     st(fp - FRAME_FEEDBACK_VECTOR, function_feedback_vector(f).bits)
+    first
+}
+/// The same at the end of a round of the loop at offset `target`. NO_VAL: the interpreter goes on. Otherwise the loop ran in optimized code, the frame says
+/// where to go on, and the result is the accumulator.
+@cold
+fn loop_budget_used(iso: Iso, fp: u64, target: u64) -> Val needs { Rt } fails { JsThrow } {
+    handle_interrupts(iso)?
+    let f = frame_function(fp)
+    let first = gets_feedback_vector(iso, f, fp)
+    if first || !can_optimize(iso, f) {
+        set_interrupt_budget(iso, f)
+        return NO_VAL
+    }
+    let cell = function_feedback_cell(f)
+    // A function that is called often gets code that the next call starts in. If this call still runs after that, its loop goes on in code too.
+    if cell.u64_at(FEEDBACK_CELL_ENTRY) == 0 && function_feedback_vector(f).u32_at(FEEDBACK_VECTOR_INVOCATION_COUNT) > 1 {
+        let _ = optimize_function(iso, f)
+        set_interrupt_budget(iso, f)
+        return NO_VAL
+    }
     set_interrupt_budget(iso, f)
+    let code = cell.f(FEEDBACK_CELL_OSR_CODE)
+    if code.is_smi() || code.u32_at(CODE_BUILTIN_ID) != target.to_u32() {
+        code = compile_optimized(iso, f, target.to_u32())
+        if code == NO_VAL {
+            cell.set_u32(FEEDBACK_CELL_DEOPTS, NEVER_OPTIMIZE)
+            return NO_VAL
+        }
+        store_field(iso, cell, FEEDBACK_CELL_OSR_CODE, code)
+    }
+    let r = enter_loop(iso, code.u64_at(CODE_INSTRUCTION_START), fp, f)
+    if r == iso.root(R_EXCEPTION) { fail JsThrow {} }
+    Val { bits: iso.g(ISO_HANDED_BACK) }
 }

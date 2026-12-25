@@ -1,0 +1,148 @@
+/// From optimized code back to the interpreter: the frames of the functions that the code stands for are written, and the interpreter goes on in them.
+/// Stands in for V8 src/deoptimizer/deoptimizer.cc and src/deoptimizer/translated-state.cc
+///
+/// The frame of the outermost function is where the interpreter would have it, but only its header and its arguments are filled in while optimized code
+/// runs. So nothing moves: the registers are written under the header, and the frames of inlined functions under those.
+namespace v8
+
+/// Hands the frame at ISO_FRAME back to the interpreter, for code that started in a loop. The accumulator is in ISO_HANDED_BACK.
+const EXIT_LOOP: u32 = 3
+/// The result of code that handed its frame back
+pub const HANDED_BACK: u64 = 0xffff_ffff_0000_0003
+
+struct FrameValues { unit: u64, offset: u32, closure: Val, new_target: Val, receiver: Val, values: Vec<Val> }
+/// A value that nobody reads any more, and one that the interpreter's register has already
+const DEAD_VALUE: Val = Val { bits: 0xffff_ffff_0000_0013 }
+const VALUE_IN_PLACE: Val = Val { bits: 0xffff_ffff_0000_0023 }
+
+struct ExitReader { iso: Iso, table: u64, at: u64, registers: u64, fp: u64, objects: Val }
+fn ExitReader.word(mut r: ExitReader) -> u32 needs { std.Unsafe } {
+    let x = ld32(r.table + r.at * 4)
+    r.at += 1
+    x
+}
+fn ExitReader.value(mut r: ExitReader) -> Val needs { Rt } {
+    let w = r.word()
+    let rep = ((w >> 24) & 15).to_u8()
+    let n = (w & 0xffff).to_u64()
+    let bits = match w >> 28 {
+        AT_NOTHING => { return DEAD_VALUE }
+        AT_HOME => { return VALUE_IN_PLACE }
+        AT_OBJECT => { return fa_get(r.objects, (w & 0xff_ffff).to_u64()) }
+        AT_REGISTER => ld(r.registers + n * 8)
+        AT_XMM => ld(r.registers + 128 + n * 8)
+        AT_SLOT => ld(r.registers + 256 + n * 8)
+        AT_FRAME => ld(r.fp + n - 0x8000)
+        AT_INT => r.word().to_u64()
+        AT_RESULT => ld(r.registers)
+        _ => {
+            let low = r.word().to_u64()
+            low | r.word().to_u64() << 32
+        }
+    }
+    match rep {
+        JR_I32 => smi(bits.to_u32().to_i32())
+        JR_I64 => new_number(r.iso, bits.to_i64().to_f64())
+        JR_F64 => new_number(r.iso, std.f64.from_bits(bits))
+        JR_BOOL => if bits & 1 != 0 { r.iso.root(R_TRUE_VALUE) } else { r.iso.root(R_FALSE_VALUE) }
+        _ => Val { bits }
+    }
+}
+
+/// Everything that leaves optimized code comes here. `registers`: the general registers, the double registers, then the spill slots. `fp`: the frame of the
+/// outermost function. The result is the one of the optimized code.
+@overflow(wrap)
+fn deoptimize(iso: Iso, registers: u64, id: u64, code: Val, fp: u64) -> Val needs { Rt } {
+    let table = code.f(CODE_DEOPTIMIZATION_DATA)
+    let at = table.addr() + FIXED_ARRAY_BASE_SIZE
+    let units = ld32(at).to_u64()
+    let r = ExitReader { iso, table: at, at: ld32(at + (1 + units * 6 + id) * 4).to_u64(), registers, fp, objects: code.f(CODE_OBJECTS) }
+    let kind = r.word()
+    let count = r.word()
+    // The values are read before a frame is written, since some of them are where the frames go. Boxes for doubles are made meanwhile.
+    let frames = without_gc(iso, || {
+        let all: Vec<FrameValues> = []
+        for _ in 0..count {
+            let unit = r.word().to_u64()
+            let offset = r.word()
+            let closure = r.value()
+            let new_target = r.value()
+            let receiver = r.value()
+            let n = r.word()
+            let values: Vec<Val> = Vec.with_capacity(n.to_u64())
+            for _ in 0..n { values.push(r.value()) }
+            all.push(FrameValues { unit, offset, closure, new_target, receiver, values })
+        }
+        all
+    })
+    let osr = code.u32_at(CODE_BUILTIN_ID) != NO_NODE
+    if flag(iso, FLAG_TRACE_DEOPT) {
+        let f = Val { bits: ld(fp - FRAME_FUNCTION) }
+        trace_line("[leaving ${string_text(iso, sfi_name(iso, function_shared(f)))} at ${frames[0].offset}, kind $kind, ${bc_name(ld8(first_bytecode(r.objects_bytecode(units, frames[0].unit)) + frames[0].offset.to_u64()))}]")
+    }
+    let undefined = iso.undefined()
+    let end = fp
+    let frame = fp
+    let acc = undefined
+    let k = frames.len()
+    while k > 0 {
+        k -= 1
+        let u = at + (1 + frames[k].unit * 6) * 4
+        let bytecode = fa_get(r.objects, ld32(u).to_u64())
+        let vector = fa_get(r.objects, ld32(u + 4).to_u64())
+        let parameters = ld32(u + 8).to_u64()
+        let register_count = ld32(u + 12).to_u64()
+        let inlined = k + 1 < frames.len()
+        if inlined {
+            let argc = ld32(u + 16).to_u64()
+            let slots = std.num.max(argc + 1, parameters)
+            let args = end - slots * 8
+            for i in parameters..slots { st(args + i * 8, undefined.bits) }
+            let new = args - FRAME_ARGUMENTS
+            st(new + FRAME_RETURN, ld32(u + 20).to_u64() << 32)
+            st(new, frame)
+            st(new - FRAME_FUNCTION, frames[k].closure.bits)
+            st(new - FRAME_ARGC, argc << 32)
+            st(new - FRAME_BYTECODE_ARRAY, bytecode.bits)
+            frame = new
+        }
+        for i in 0..parameters {
+            let v = frames[k].values[i]
+            if v == DEAD_VALUE { if inlined { st(frame + FRAME_ARGUMENTS + i * 8, undefined.bits) } } else if v != VALUE_IN_PLACE { st(frame + FRAME_ARGUMENTS + i * 8, v.bits) }
+        }
+        let context = frames[k].values[parameters]
+        st(frame - FRAME_CONTEXT, context.bits)
+        st(frame - FRAME_BYTECODE_OFFSET, frames[k].offset.to_u64() << 32)
+        st(frame - FRAME_FEEDBACK_VECTOR, vector.bits)
+        for i in 0..register_count {
+            let v = frames[k].values[parameters + 2 + i]
+            if v != VALUE_IN_PLACE { st(frame - FRAME_REGISTERS - i * 8, if v == DEAD_VALUE { undefined.bits } else { v.bits }) }
+        }
+        end = frame - FRAME_FEEDBACK_VECTOR - register_count * 8
+        iso.set_root(R_CURRENT_CONTEXT, context)
+        acc = frames[k].values[parameters + 1]
+        if frames[k].receiver != DEAD_VALUE && !is_js_receiver(acc) { acc = frames[k].receiver }
+    }
+    if acc == DEAD_VALUE { acc = undefined }
+    iso.s(ISO_FRAME, frame)
+    iso.s(ISO_REGISTERS_TOP, end)
+    if kind == EXIT_EAGER {
+        // An assumption was wrong. The interpreter collects better feedback for the next time.
+        let cell = code.f(CODE_FEEDBACK_CELL)
+        invalidate_code(iso, code)
+        cell.set_u32(FEEDBACK_CELL_DEOPTS, cell.u32_at(FEEDBACK_CELL_DEOPTS) + 1)
+        set_interrupt_budget(iso, Val { bits: ld(fp - FRAME_FUNCTION) })
+    }
+    if osr {
+        if kind == EXIT_EXCEPTION { return iso.root(R_EXCEPTION) }
+        iso.s(ISO_HANDED_BACK, acc.bits)
+        return Val { bits: HANDED_BACK }
+    }
+    if kind == EXIT_EXCEPTION {
+        if !unwind(iso) { return iso.root(R_EXCEPTION) }
+        acc = iso.root(R_PENDING_EXCEPTION)
+        iso.set_root(R_PENDING_EXCEPTION, iso.the_hole())
+    }
+    interpret<SingleWidth>(iso, acc)
+}
+fn ExitReader.objects_bytecode(r: ExitReader, units: u64, unit: u64) -> u64 needs { std.Unsafe } { fa_get(r.objects, ld32(r.table + (1 + unit * 6) * 4).to_u64()).bits }

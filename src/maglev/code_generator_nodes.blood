@@ -1,0 +1,1336 @@
+/// The machine code of each kind of node.
+/// Stands in for V8 src/maglev/x64/maglev-ir-x64.cc and the GenerateCode functions of src/maglev/maglev-ir.cc
+namespace v8
+
+/// The constant of a comparison or a test, compared with a register
+fn Gen.cmp_word(mut c: Gen, r: u8, bits: u64) {
+    if bits < 0x8000_0000 && bits & 1 == 0 { return if bits == 0 { c.a.test(1, r, r) } else { c.a.alu_imm(1, ALU_CMP, r, bits.to_i32()) } }
+    c.load_object(R11, bits)
+    c.a.alu(1, ALU_CMP, r, R11)
+}
+/// The map of a heap object, compared
+fn Gen.cmp_map(mut c: Gen, r: u8, map: u64) {
+    c.load_object(R11, map)
+    c.a.alu_to_mem(1, ALU_CMP, mem(r, -1), R11)
+}
+fn Gen.exit_if(mut c: Gen, g: Graph, n: Nd, cc: u8) {
+    let l = c.exit(g, n)
+    c.a.jcc(cc, l)
+}
+
+/// d = a op b, for integers. Overflow leaves the code if `checked`.
+@overflow(wrap)
+fn Gen.int_op(mut c: Gen, g: Graph, v: u32, n: Nd, w: u8, op: u8, commutes: bool, checked: bool) {
+    let a = n.a
+    let b = n.b
+    let d = c.dst(g, v, RAX)
+    if commutes && !g.is_constant(b) && c.place(b) == d.to_u32() {
+        a = n.b
+        b = n.a
+    }
+    let work = if !g.is_constant(b) && c.place(b) == d.to_u32() { RAX } else { d }
+    let from = c.gp(g, a, work)
+    match small_constant(g, b) {
+        .Some(k) => {
+            if !checked && (op == ALU_ADD || op == ALU_SUB) && from != work {
+                let m = mem(from, if op == ALU_ADD { k } else { 0 - k })
+                if w == 1 { c.a.lea(work, m) } else { c.a.lea32(work, m) }
+            } else {
+                if w == 1 { c.a.mov(work, from) } else if work != from { c.a.movl(work, from) }
+                c.a.alu_imm(w, op, work, k)
+            }
+        }
+        .None => {
+            if work != from { c.a.mov(work, from) }
+            let p = c.place(b)
+            if is_gp_place(p) { c.a.alu(w, op, work, p.to_u8()) } else { c.a.alu_mem(w, op, work, c.slot_mem(p)) }
+        }
+    }
+    if checked { c.exit_if(g, n, CC_O) }
+    c.done(g, v, work)
+}
+fn Gen.multiply(mut c: Gen, g: Graph, v: u32, n: Nd, checked: bool) {
+    let a = if g.is_constant(n.a) { n.b } else { n.a }
+    let b = if g.is_constant(n.a) { n.a } else { n.b }
+    let x = c.gp(g, a, R10)
+    let k = small_constant(g, b)
+    match k {
+        .Some(i) => c.a.imul_imm(0, RAX, x, i)
+        .None => {
+            let y = c.gp(g, b, R11)
+            c.a.movl(RAX, x)
+            c.a.imul(0, RAX, y)
+        }
+    }
+    if checked {
+        c.exit_if(g, n, CC_O)
+        // A zero is -0 if one of the factors has a sign.
+        let factor = k ?? 0
+        if factor <= 0 {
+            let out = c.exit(g, n)
+            let zero = c.a.label()
+            let back = c.a.label()
+            c.a.test(0, RAX, RAX)
+            c.a.jcc(CC_E, zero)
+            c.a.bind(back)
+            c.a.switch_section()
+            c.a.bind(zero)
+            if k is .Some(_) && factor < 0 { c.a.jmp(out) } else {
+                c.a.movl(R10, x)
+                if k is .None {
+                    let y = c.gp(g, b, R11)
+                    c.a.alu(0, ALU_OR, R10, y)
+                }
+                c.a.test(0, R10, R10)
+                c.a.jcc(CC_S, out)
+                c.a.jmp(back)
+            }
+            c.a.switch_section()
+        }
+    }
+    c.done(g, v, RAX)
+}
+/// a / b and a % b, whose results must be integers. RDX gets its value back at the end and in front of exits.
+@overflow(wrap)
+fn Gen.divide(mut c: Gen, g: Graph, v: u32, n: Nd, remainder: bool) {
+    let k = small_constant(g, n.b) ?? 0
+    let x = c.gp(g, n.a, RAX)
+    let out = c.exit(g, n)
+    if remainder && k > 0 && k & (k - 1) == 0 {
+        // A power of two
+        let negative = c.a.label()
+        let end = c.a.label()
+        c.a.movl(RAX, x)
+        c.a.test(0, RAX, RAX)
+        c.a.jcc(CC_S, negative)
+        c.a.alu_imm(0, ALU_AND, RAX, k - 1)
+        c.a.bind(end)
+        c.a.switch_section()
+        c.a.bind(negative)
+        c.a.neg(0, RAX)
+        c.a.alu_imm(0, ALU_AND, RAX, k - 1)
+        c.a.jcc(CC_E, out)
+        c.a.neg(0, RAX)
+        c.a.jmp(end)
+        c.a.switch_section()
+        return c.done(g, v, RAX)
+    }
+    let y = c.gp(g, n.b, R10)
+    c.a.movl(R10, y)
+    c.a.movl(RAX, x)
+    c.a.mov(R11, RDX)
+    let leave = c.a.label()
+    let special = c.a.label()
+    let end = c.a.label()
+    if remainder {
+        // The sign of the divisor does not matter, and the one of the dividend is the one of the result.
+        let positive = c.a.label()
+        if k <= 0 {
+            c.a.test(0, R10, R10)
+            c.a.jcc(CC_LE, special)
+            c.a.bind(positive)
+        }
+        let negative = c.a.label()
+        c.a.test(0, RAX, RAX)
+        c.a.jcc(CC_S, negative)
+        c.a.alu(0, ALU_XOR, RDX, RDX)
+        c.a.div(0, R10)
+        c.a.bind(end)
+        c.a.movl(RAX, RDX)
+        c.a.switch_section()
+        c.a.bind(negative)
+        c.a.neg(0, RAX)
+        c.a.alu(0, ALU_XOR, RDX, RDX)
+        c.a.div(0, R10)
+        c.a.test(0, RDX, RDX)
+        c.a.jcc(CC_E, leave)
+        c.a.neg(0, RDX)
+        c.a.jmp(end)
+        if k <= 0 {
+            c.a.bind(special)
+            c.a.jcc(CC_E, leave)
+            c.a.neg(0, R10)
+            c.a.jmp(positive)
+        }
+    } else {
+        if k <= 0 {
+            c.a.test(0, R10, R10)
+            c.a.jcc(CC_LE, special)
+            c.a.bind(end)
+        }
+        c.a.cdq()
+        c.a.idiv(0, R10)
+        c.a.test(0, RDX, RDX)
+        c.a.jcc(CC_NE, leave)
+        c.a.switch_section()
+        if k <= 0 {
+            // 0 / -x is -0, and -2^31 / -1 is no int32.
+            c.a.bind(special)
+            c.a.jcc(CC_E, leave)
+            c.a.test(0, RAX, RAX)
+            c.a.jcc(CC_E, leave)
+            c.a.alu_imm(0, ALU_CMP, RAX, -2147483648)
+            c.a.jcc(CC_E, leave)
+            c.a.jmp(end)
+        }
+    }
+    c.a.bind(leave)
+    c.a.mov(RDX, R11)
+    c.a.jmp(out)
+    c.a.switch_section()
+    c.a.mov(RDX, R11)
+    c.done(g, v, RAX)
+}
+fn Gen.shift_op(mut c: Gen, g: Graph, v: u32, n: Nd, op: u8) {
+    let d = c.dst(g, v, RAX)
+    match small_constant(g, n.b) {
+        .Some(k) => {
+            let x = c.gp(g, n.a, d)
+            // Also for a distance of 0 the upper half has to be cleared.
+            if x != d || k & 31 == 0 { c.a.movl(d, x) }
+            if k & 31 != 0 { c.a.shift_imm(0, op, d, (k & 31).to_u8()) }
+        }
+        .None => {
+            let x = c.gp(g, n.a, R10)
+            let k = c.gp(g, n.b, R11)
+            c.a.shift(op, d, x, k)
+        }
+    }
+    c.done(g, v, d)
+}
+fn Gen.float_op(mut c: Gen, g: Graph, v: u32, n: Nd, op: u8) {
+    let d = c.dst(g, v, 14)
+    let x = c.xm(g, n.a, 14)
+    let p = if g.n(n.b).op == J_CONST_F64 { NO_PLACE } else { c.place(n.b) }
+    if p == NO_PLACE {
+        let bits = g.n(n.b).imm
+        let l = c.double_label(bits)
+        c.a.fop_mem(op, d, x, mem_label(l))
+    } else if is_xmm_place(p) { c.a.fop(op, d, x, (p & 0xff).to_u8()) } else { c.a.fop_mem(op, d, x, c.slot_mem(p)) }
+    c.done(g, v, d)
+}
+/// Math.min and Math.max: NaN wins, and -0 is less than 0.
+fn Gen.float_extreme(mut c: Gen, g: Graph, v: u32, n: Nd, max: bool) {
+    let x = c.xm(g, n.a, 14)
+    let y = c.xm(g, n.b, 15)
+    let special = c.a.label()
+    let end = c.a.label()
+    c.a.fcmp(x, y)
+    // Set for equal and for unordered
+    c.a.jcc(CC_E, special)
+    c.a.fop(if max { FP_MAX } else { FP_MIN }, 14, x, y)
+    c.a.bind(end)
+    c.a.switch_section()
+    c.a.bind(special)
+    let nan = c.a.label()
+    c.a.jcc(CC_P, nan)
+    c.a.fbits(if max { FP_AND } else { FP_OR }, 14, x, y)
+    c.a.jmp(end)
+    c.a.bind(nan)
+    c.a.fop(FP_ADD, 14, x, y)
+    c.a.jmp(end)
+    c.a.switch_section()
+    c.done(g, v, 14)
+}
+
+// ---- slow paths
+
+/// Calls a helper that neither throws nor runs scripts, from the middle of an instruction. All registers but RAX, R10, R11, XMM14 and XMM15 keep their
+/// values, except those that hold nothing any more behind the instruction. `args`: nodes, whose places are read.
+fn Gen.slow_call(mut c: Gen, g: Graph, id: u16, args: [u32]) {
+    let bytes = c.save_live()
+    c.shift = bytes
+    c.load_arguments(g, args, 1)
+    c.shift = 0
+    c.finish_slow_call(id, bytes)
+}
+/// The same with one argument that is in RAX
+fn Gen.slow_call_word(mut c: Gen, id: u16) {
+    let bytes = c.save_live()
+    c.a.mov(RSI, RAX)
+    c.finish_slow_call(id, bytes)
+}
+fn Gen.finish_slow_call(mut c: Gen, id: u16, bytes: i32) {
+    c.set_frame()
+    c.call_helper(id)
+    c.restore_live(bytes)
+}
+/// RAX gets the address of new memory with its tag. R10 is changed. The slow path can collect garbage.
+fn Gen.allocate(mut c: Gen, bytes: u64) {
+    let slow = c.a.label()
+    let end = c.a.label()
+    c.a.load(RAX, iso_slot(ISO_TOP))
+    c.a.lea(R10, mem(RAX, bytes.to_i32()))
+    c.a.alu_mem(1, ALU_CMP, R10, iso_slot(ISO_LIMIT))
+    c.a.jcc(CC_A, slow)
+    c.a.store(iso_slot(ISO_TOP), R10)
+    c.a.alu_imm(1, ALU_ADD, RAX, 1)
+    c.a.bind(end)
+    c.a.switch_section()
+    c.a.bind(slow)
+    c.a.mov_imm(RAX, bytes)
+    c.slow_call_word(JH_ALLOCATE)
+    c.a.jmp(end)
+    c.a.switch_section()
+}
+/// RAX gets a new HeapNumber with the value of `x`, which isn't changed.
+fn Gen.box(mut c: Gen, x: u8) {
+    let slow = c.a.label()
+    let end = c.a.label()
+    c.a.load(RAX, iso_slot(ISO_TOP))
+    c.a.lea(R10, mem(RAX, HEAP_NUMBER_SIZE.to_i32()))
+    c.a.alu_mem(1, ALU_CMP, R10, iso_slot(ISO_LIMIT))
+    c.a.jcc(CC_A, slow)
+    c.a.store(iso_slot(ISO_TOP), R10)
+    c.a.load(R10, root_slot(R_HEAP_NUMBER_MAP))
+    c.a.store(mem(RAX, 0), R10)
+    c.a.fstore(mem(RAX, 8), x)
+    c.a.alu_imm(1, ALU_ADD, RAX, 1)
+    c.a.bind(end)
+    c.a.switch_section()
+    c.a.bind(slow)
+    c.a.f_bits_to(RAX, x)
+    c.slow_call_word(JH_NEW_NUMBER)
+    c.a.jmp(end)
+    c.a.switch_section()
+}
+fn Gen.float_to_tagged(mut c: Gen, g: Graph, v: u32, n: Nd) {
+    let x = c.xm(g, n.a, 14)
+    let not_int = c.a.label()
+    let zero = c.a.label()
+    let small = c.a.label()
+    let end = c.a.label()
+    c.a.f_to_int(0, RAX, x)
+    c.a.int_to_f(0, 15, RAX)
+    c.a.fcmp(15, x)
+    c.a.jcc(CC_NE, not_int)
+    c.a.jcc(CC_P, not_int)
+    c.a.test(0, RAX, RAX)
+    c.a.jcc(CC_E, zero)
+    c.a.bind(small)
+    c.a.shift_imm(1, SH_SHL, RAX, 32)
+    c.a.jmp(end)
+    c.a.bind(zero)
+    // Not -0
+    c.a.f_bits_to(R10, x)
+    c.a.test(1, R10, R10)
+    c.a.jcc(CC_E, small)
+    c.a.bind(not_int)
+    c.box(x)
+    c.a.bind(end)
+    c.done(g, v, RAX)
+}
+/// The barrier for a store of the value in RAX into the object in `host`: nothing to do for a Smi, or if the object is young. Changes R10 and R11,
+/// of which one can be `host`.
+fn Gen.barrier(mut c: Gen, host: u8, may_be_smi: bool) {
+    let end = c.a.label()
+    let slow = c.a.label()
+    if may_be_smi {
+        c.a.test8_imm(RAX, 1)
+        c.a.jcc(CC_E, end)
+    }
+    // R11: the number of the mark bit
+    c.a.mov(R11, host)
+    c.a.alu_mem(1, ALU_SUB, R11, iso_slot(ISO_REGION))
+    c.a.shift_imm(1, SH_SHR, R11, 3)
+    c.a.mov(R10, R11)
+    c.a.shift_imm(1, SH_SHR, R10, 6)
+    c.a.shift_imm(1, SH_SHL, R10, 3)
+    c.a.alu_mem(1, ALU_ADD, R10, iso_slot(ISO_MARK_BITS))
+    c.a.load(R10, mem(R10, 0))
+    c.a.bt(R10, R11)
+    c.a.jcc(CC_B, slow)
+    c.a.bind(end)
+    c.a.switch_section()
+    c.a.bind(slow)
+    // Back from the number of the bit to the object
+    c.a.shift_imm(1, SH_SHL, R11, 3)
+    c.a.alu_mem(1, ALU_ADD, R11, iso_slot(ISO_REGION))
+    c.a.alu_imm(1, ALU_ADD, R11, 1)
+    let bytes = c.save_live()
+    c.a.mov(RSI, R11)
+    c.a.mov(RDX, RAX)
+    c.finish_slow_call(JH_RECORD_WRITE, bytes)
+    c.a.jmp(end)
+    c.a.switch_section()
+}
+/// Stores the tagged value `b` at `m`, which is in the object in register `host`.
+fn Gen.store_tagged(mut c: Gen, g: Graph, m: Mem, host: u8, b: u32, barrier: bool) {
+    let small = small_constant(g, b)
+    if small is .Some(k) { return c.a.store_imm(m, k) }
+    if !barrier {
+        let x = c.gp(g, b, RAX)
+        return c.a.store(m, x)
+    }
+    let n = g.n(b)
+    if n.op == J_CONST { c.load_constant(RAX, n) } else {
+        let x = c.gp(g, b, RAX)
+        c.a.mov(RAX, x)
+    }
+    c.a.store(m, RAX)
+    c.barrier(host, n.op != J_CONST && n.ty & TY_SMI != 0)
+}
+
+// ---- conditions
+
+/// Jumps to `yes` or `no` on the condition that the node `v` stands for. `fall`: `yes` follows, so only `no` needs a jump; else `no` follows.
+/// `fused`: the comparison is made here; otherwise its result is there already.
+fn Gen.condition(mut c: Gen, g: Graph, v: u32, fused: bool, yes: u32, no: u32, fall: bool) {
+    let n = g.n(v)
+    if !fused {
+        if n.op == J_CONST_I32 {
+            if n.imm != 0 && !fall { c.a.jmp(yes) } else if n.imm == 0 && fall { c.a.jmp(no) }
+            return
+        }
+        let r = c.gp(g, v, RAX)
+        c.a.test(0, r, r)
+        return c.jump(CC_NE, yes, no, fall)
+    }
+    match n.op {
+        J_CMP_I32 | J_CMP_I64 | J_CMP_U32 | J_CMP_TAG => {
+            let cc = c.compare_ints(g, n)
+            c.jump(cc, yes, no, fall)
+        }
+        J_CMP_F64 => {
+            let cc = n.x.to_u8()
+            let less = cc == CC_L || cc == CC_LE
+            let x = c.xm(g, if less { n.b } else { n.a }, 14)
+            let y = c.xm(g, if less { n.a } else { n.b }, 15)
+            c.a.fcmp(x, y)
+            match cc {
+                CC_L | CC_G => c.jump(CC_A, yes, no, fall)
+                CC_LE | CC_GE => c.jump(CC_AE, yes, no, fall)
+                CC_E => {
+                    c.a.jcc(CC_P, no)
+                    c.jump(CC_E, yes, no, fall)
+                }
+                _ => {
+                    c.a.jcc(CC_P, yes)
+                    c.jump(CC_NE, yes, no, fall)
+                }
+            }
+        }
+        J_CMP_F64_ZERO => {
+            // Neither 0 nor NaN
+            let x = c.xm(g, n.a, 14)
+            c.a.fbits(FP_XOR, 15, 15, 15)
+            c.a.fcmp(x, 15)
+            c.jump(CC_NE, yes, no, fall)
+        }
+        J_CMP_IMM => {
+            let r = c.gp(g, n.a, RAX)
+            c.cmp_word(r, n.imm)
+            c.jump(CC_E, yes, no, fall)
+        }
+        J_NOT => c.condition(g, n.a, false, no, yes, !fall)
+        J_IS_SMI => {
+            let r = c.gp(g, n.a, RAX)
+            c.a.test8_imm(r, 1)
+            c.jump(CC_E, yes, no, fall)
+        }
+        J_HAS_MAP => {
+            let r = c.gp(g, n.a, RAX)
+            if g.n(n.a).ty & TY_SMI != 0 {
+                c.a.test8_imm(r, 1)
+                c.a.jcc(CC_E, no)
+            }
+            c.cmp_map(r, n.imm)
+            c.jump(CC_E, yes, no, fall)
+        }
+        J_HAS_TYPE => {
+            let r = c.gp(g, n.a, RAX)
+            if g.n(n.a).ty & TY_SMI != 0 {
+                c.a.test8_imm(r, 1)
+                c.a.jcc(CC_E, no)
+            }
+            c.a.load(R10, mem(r, -1))
+            c.type_range(n, no)
+            c.jump(CC_BE, yes, no, fall)
+        }
+        J_HAS_MAP_BITS => {
+            let r = c.gp(g, n.a, RAX)
+            if g.n(n.a).ty & TY_SMI != 0 {
+                c.a.test8_imm(r, 1)
+                c.a.jcc(CC_E, no)
+            }
+            c.a.load(R10, mem(r, -1))
+            c.a.load_u8(R10, mem(R10, (MAP_BIT_FIELD - 1).to_i32()))
+            c.a.alu_imm(0, ALU_AND, R10, n.x)
+            c.a.alu_imm(0, ALU_CMP, R10, n.imm.to_i32())
+            c.jump(CC_E, yes, no, fall)
+        }
+        J_TRUTH => {
+            let r = c.gp(g, n.a, RAX)
+            c.a.alu_mem(1, ALU_CMP, r, root_slot(R_TRUE_VALUE))
+            c.a.jcc(CC_E, yes)
+            c.a.alu_mem(1, ALU_CMP, r, root_slot(R_FALSE_VALUE))
+            c.a.jcc(CC_E, no)
+            let object = c.a.label()
+            c.a.test8_imm(r, 1)
+            c.a.jcc(CC_NE, object)
+            c.a.test(1, r, r)
+            c.jump(CC_NE, yes, no, fall)
+            c.a.switch_section()
+            c.a.bind(object)
+            c.a.alu_mem(1, ALU_CMP, r, root_slot(R_UNDEFINED_VALUE))
+            c.a.jcc(CC_E, no)
+            c.slow_call(g, JH_TRUTH, [n.a])
+            c.a.test(0, RAX, RAX)
+            c.a.jcc(CC_NE, yes)
+            c.a.jmp(no)
+            c.a.switch_section()
+        }
+        _ => v8.base.fatal<()>("a condition of an unknown kind")
+    }
+}
+fn Gen.jump(mut c: Gen, cc: u8, yes: u32, no: u32, fall: bool) { if fall { c.a.jcc(cc ^ 1, no) } else { c.a.jcc(cc, yes) } }
+/// CC_BE if the instance type of the map in R10 is in the range of the node
+fn Gen.type_range(mut c: Gen, n: Nd, no: u32) {
+    let first = n.x
+    let last = n.imm.to_i32()
+    c.a.load_u16(R10, mem(R10, (MAP_INSTANCE_TYPE - 1).to_i32()))
+    if first != 0 { c.a.alu_imm(0, ALU_SUB, R10, first) }
+    c.a.alu_imm(0, ALU_CMP, R10, last - first)
+}
+/// The flags of a comparison of integers or words, and the condition code that goes with them
+fn Gen.compare_ints(mut c: Gen, g: Graph, n: Nd) -> u8 {
+    let w: u8 = if n.op == J_CMP_I32 || n.op == J_CMP_U32 { 0 } else { 1 }
+    let cc = if n.op == J_CMP_TAG { CC_E } else { n.x.to_u8() }
+    let a = n.a
+    let b = n.b
+    if g.is_constant(a) && !g.is_constant(b) {
+        a = n.b
+        b = n.a
+        cc = match cc {
+            CC_L => CC_G
+            CC_G => CC_L
+            CC_LE => CC_GE
+            CC_GE => CC_LE
+            CC_B => CC_A
+            CC_A => CC_B
+            CC_BE => CC_AE
+            CC_AE => CC_BE
+            _ => cc
+        }
+    }
+    let x = c.gp(g, a, RAX)
+    match small_constant(g, b) {
+        .Some(k) => if k == 0 && cc < CC_L && cc >= CC_E && cc <= CC_NE { c.a.test(w, x, x) } else { c.a.alu_imm(w, ALU_CMP, x, k) }
+        .None => {
+            let p = if g.is_constant(b) { NO_PLACE } else { c.place(b) }
+            if p == NO_PLACE || is_gp_place(p) {
+                let y = c.gp(g, b, R10)
+                c.a.alu(w, ALU_CMP, x, y)
+            } else { c.a.alu_mem(w, ALU_CMP, x, c.slot_mem(p)) }
+        }
+    }
+    cc
+}
+/// The result of a condition as 0 or 1
+fn Gen.condition_value(mut c: Gen, g: Graph, v: u32, n: Nd) {
+    if n.op == J_CMP_I32 || n.op == J_CMP_I64 || n.op == J_CMP_U32 || n.op == J_CMP_TAG {
+        let cc = c.compare_ints(g, n)
+        c.a.setcc(cc, RAX)
+        c.a.movzx8(RAX, RAX)
+        return c.done(g, v, RAX)
+    }
+    if n.op == J_NOT {
+        let r = c.gp(g, n.a, RAX)
+        c.a.mov(RAX, r)
+        c.a.alu_imm(0, ALU_XOR, RAX, 1)
+        return c.done(g, v, RAX)
+    }
+    let yes = c.a.label()
+    let no = c.a.label()
+    let end = c.a.label()
+    c.condition(g, v, true, yes, no, true)
+    c.a.bind(yes)
+    c.a.mov_imm(RAX, 1)
+    c.a.jmp(end)
+    c.a.bind(no)
+    c.a.mov_imm(RAX, 0)
+    c.a.bind(end)
+    c.done(g, v, RAX)
+}
+
+// ---- nodes
+
+fn Gen.node(mut c: Gen, g: Graph, b: u32, v: u32, n: Nd) needs { Rt } {
+    if n.op >= J_CMP_I32 && n.op <= J_CMP_U32 { return c.condition_value(g, v, n) }
+    if n.op < J_TAG_TO_I32 { return c.check_node(g, v, n) }
+    if n.op < J_ADD_I32 { return c.conversion_node(g, v, n) }
+    if n.op < J_CMP_I32 { return c.arithmetic_node(g, v, n) }
+    if n.op < J_CALL_RUNTIME { return c.memory_node(g, v, n) }
+    match n.op {
+        J_CALL_RUNTIME => {
+            let _ = c.publish(g, n.fs)
+            let args: Vec<u32> = []
+            for k in n.list..n.list + n.count { args.push(g.lists[k.to_u64()]) }
+            c.load_arguments(g, args, 1)
+            c.call_helper(n.x.to_u16())
+            c.after_call(g, v, n)
+            c.take_result(g, v)
+        }
+        J_CALL => c.call_node(g, v, n)
+        J_CONSTRUCT => c.construct_node(g, v, n)
+        J_LOOP_CHECK => {
+            let slow = c.a.label()
+            let back = c.a.label()
+            c.a.alu_mem_imm(1, ALU_CMP, iso_slot(ISO_INTERRUPT_REQUESTS), 0)
+            c.a.jcc(CC_NE, slow)
+            c.a.bind(back)
+            c.a.switch_section()
+            c.a.bind(slow)
+            let _ = c.publish(g, n.fs)
+            let bytes = c.save_live()
+            c.call_helper(JH_INTERRUPT)
+            c.restore_live(bytes)
+            c.after_call(g, v, n)
+            c.a.jmp(back)
+            c.a.switch_section()
+        }
+        J_JUMP => {
+            let to = g.blocks[b.to_u64()].succs[0]
+            c.parallel_moves(g, c.l.edge_moves(g, b, to))
+            c.go(g, b, to)
+        }
+        J_BRANCH => c.branch(g, b, n.a, false)
+        J_RETURN => {
+            let r = c.gp(g, n.a, RAX)
+            c.a.mov(RAX, r)
+            if c.osr {
+                // The interpreter runs the Return itself.
+                c.a.store(iso_slot(ISO_HANDED_BACK), RAX)
+                c.a.mov_imm(R10, n.x.to_u32().to_u64() << 32)
+                c.a.store(mem(RBX, 0 - FRAME_BYTECODE_OFFSET.to_i32()), R10)
+                c.set_frame()
+                c.a.mov_imm(RAX, HANDED_BACK)
+            }
+            c.way_out()
+        }
+        J_SWITCH => c.switch_node(g, b, n)
+        J_UNREACHABLE => c.a.int3()
+        _ => v8.base.fatal<()>("no machine code for the operation ${n.op}")
+    }
+}
+fn Gen.switch_node(mut c: Gen, g: Graph, b: u32, n: Nd) {
+    let count = g.blocks[b.to_u64()].succs.len() - 1
+    let other = g.blocks[b.to_u64()].succs[count]
+    let r = c.gp(g, n.a, RAX)
+    c.a.movl(RAX, r)
+    let first = n.imm.to_u32().to_i32()
+    if first != 0 { c.a.alu_imm(0, ALU_SUB, RAX, first) }
+    c.a.alu_imm(0, ALU_CMP, RAX, count.to_i32())
+    c.a.jcc(CC_AE, c.blocks[other.to_u64()])
+    // A table of jumps of 8 bytes each
+    let table = c.a.label()
+    c.a.lea(R11, mem_label(table))
+    c.a.lea(R11, mem_index(R11, RAX, 3, 0))
+    c.a.jmp_reg(R11)
+    c.a.align(8)
+    c.a.bind(table)
+    for i in 0..count {
+        c.a.jmp(c.blocks[g.blocks[b.to_u64()].succs[i].to_u64()])
+        c.a.align(8)
+    }
+}
+
+fn Gen.check_node(mut c: Gen, g: Graph, v: u32, n: Nd) needs { Rt } {
+    match n.op {
+        J_FRAME_SLOT => {
+            let p = c.l.result_place(g, v)
+            if p >> 16 != 2 {
+                let d = if is_register_place(p) { p.to_u8() } else { RAX }
+                c.a.load(d, mem(RBX, n.x))
+                c.done(g, v, d)
+            }
+        }
+        J_NEW_TARGET => {
+            let d = c.dst(g, v, RAX)
+            let register = Val { bits: g.units[0].bytecode }.u32_at(BYTECODE_ARRAY_INCOMING_NEW_TARGET_OR_GENERATOR_REGISTER)
+            c.a.load(d, mem(RBX, if c.low == FRAME_NEW_TARGET_SAVED { 0 - FRAME_NEW_TARGET_SAVED.to_i32() } else { register.to_i32() * 8 }))
+            c.done(g, v, d)
+        }
+        J_CHECK_SMI => {
+            let r = c.gp(g, n.a, RAX)
+            c.a.test8_imm(r, 1)
+            c.exit_if(g, n, CC_NE)
+        }
+        J_CHECK_HEAP => {
+            let r = c.gp(g, n.a, RAX)
+            c.a.test8_imm(r, 1)
+            c.exit_if(g, n, CC_E)
+        }
+        J_CHECK_MAP => {
+            let r = c.gp(g, n.a, RAX)
+            c.cmp_map(r, n.imm)
+            c.exit_if(g, n, CC_NE)
+        }
+        J_CHECK_VALUE | J_CHECK_NOT_VALUE => {
+            let r = c.gp(g, n.a, RAX)
+            c.cmp_word(r, n.imm)
+            c.exit_if(g, n, if n.op == J_CHECK_VALUE { CC_NE } else { CC_E })
+        }
+        J_CHECK_BOUNDS => {
+            let cc = c.compare_ints(g, Nd { op: J_CMP_U32, a: n.a, b: n.b, x: CC_AE.to_i32() })
+            c.exit_if(g, n, cc)
+        }
+        J_CHECK_MEMORY => {
+            c.a.mov_imm(R10, n.imm)
+            c.load_object(R11, n.imm2)
+            c.a.alu_to_mem(1, ALU_CMP, mem(R10, 0), R11)
+            c.exit_if(g, n, CC_NE)
+        }
+        J_CHECK_BOOL => {
+            let r = c.gp(g, n.a, RAX)
+            c.a.test(0, r, r)
+            c.exit_if(g, n, if n.x == 1 { CC_E } else { CC_NE })
+        }
+        J_CHECK_TYPE => {
+            let r = c.gp(g, n.a, RAX)
+            c.a.load(R10, mem(r, -1))
+            c.type_range(n, 0)
+            c.exit_if(g, n, CC_A)
+        }
+        J_CHECK_TYPE_BITS => {
+            let r = c.gp(g, n.a, RAX)
+            c.a.load(R10, mem(r, -1))
+            c.a.load_u16(R10, mem(R10, (MAP_INSTANCE_TYPE - 1).to_i32()))
+            c.a.alu_imm(0, ALU_AND, R10, n.x)
+            c.a.alu_imm(0, ALU_CMP, R10, n.imm.to_i32())
+            c.exit_if(g, n, CC_NE)
+        }
+        J_CHECK_NOT_HOLE_F64 => {
+            let x = c.xm(g, n.a, 14)
+            c.a.f_bits_to(R10, x)
+            c.a.mov_imm(R11, HOLE_NAN_BITS)
+            c.a.alu(1, ALU_CMP, R10, R11)
+            c.exit_if(g, n, CC_E)
+        }
+        J_DEOPT => {
+            let l = c.exit(g, n)
+            c.a.jmp(l)
+        }
+        J_CHECKED_ODDBALL_TO_F64 => {
+            // The number of an oddball is where the value of a HeapNumber is.
+            let r = c.gp(g, n.a, RAX)
+            let small = c.a.label()
+            let ok = c.a.label()
+            let end = c.a.label()
+            c.a.test8_imm(r, 1)
+            c.a.jcc(CC_E, small)
+            c.a.load(R10, mem(r, -1))
+            c.a.alu_mem(1, ALU_CMP, R10, root_slot(R_HEAP_NUMBER_MAP))
+            c.a.jcc(CC_E, ok)
+            c.a.cmp16_mem_imm(mem(R10, (MAP_INSTANCE_TYPE - 1).to_i32()), ODDBALL_TYPE)
+            c.exit_if(g, n, CC_NE)
+            c.a.bind(ok)
+            c.a.fload(14, mem(r, (HEAP_NUMBER_VALUE - 1).to_i32()))
+            c.a.jmp(end)
+            c.a.bind(small)
+            c.a.mov(R10, r)
+            c.a.shift_imm(1, SH_SHR, R10, 32)
+            c.a.int_to_f(0, 14, R10)
+            c.a.bind(end)
+            c.done(g, v, 14)
+        }
+        _ => v8.base.fatal<()>("no machine code for the check ${n.op}")
+    }
+}
+/// The low 32 bits of the integer part of `x` in RAX
+fn Gen.truncate(mut c: Gen, x: u8) {
+    let slow = c.a.label()
+    let end = c.a.label()
+    c.a.f_to_int(1, RAX, x)
+    c.a.alu_imm(1, ALU_CMP, RAX, 1)
+    c.a.jcc(CC_O, slow)
+    c.a.bind(end)
+    c.a.movl(RAX, RAX)
+    c.a.switch_section()
+    c.a.bind(slow)
+    c.a.f_bits_to(RAX, x)
+    c.slow_call_word(JH_TRUNCATE)
+    c.a.jmp(end)
+    c.a.switch_section()
+}
+fn Gen.conversion_node(mut c: Gen, g: Graph, v: u32, n: Nd) {
+    match n.op {
+        J_TAG_TO_I32 | J_UNTAG => {
+            let d = c.dst(g, v, RAX)
+            let r = c.gp(g, n.a, d)
+            if n.op == J_TAG_TO_I32 {
+                c.a.test8_imm(r, 1)
+                c.exit_if(g, n, CC_NE)
+            }
+            c.a.mov(d, r)
+            c.a.shift_imm(1, SH_SHR, d, 32)
+            c.done(g, v, d)
+        }
+        J_TAG_TO_F64 | J_NUMBER_TO_F64 | J_TAG_TRUNCATE => {
+            let r = c.gp(g, n.a, RAX)
+            let small = c.a.label()
+            let end = c.a.label()
+            let to_int = n.op == J_TAG_TRUNCATE
+            let d = if to_int { RAX } else { c.dst(g, v, 14) }
+            c.a.test8_imm(r, 1)
+            c.a.jcc(CC_E, small)
+            if n.op != J_NUMBER_TO_F64 {
+                c.a.load(R10, mem(r, -1))
+                c.a.alu_mem(1, ALU_CMP, R10, root_slot(R_HEAP_NUMBER_MAP))
+                c.exit_if(g, n, CC_NE)
+            }
+            c.a.fload(if to_int { 14 } else { d }, mem(r, (HEAP_NUMBER_VALUE - 1).to_i32()))
+            if to_int { c.truncate(14) }
+            c.a.jmp(end)
+            c.a.bind(small)
+            c.a.mov(R10, r)
+            c.a.shift_imm(1, SH_SHR, R10, 32)
+            if to_int { c.a.mov(RAX, R10) } else { c.a.int_to_f(0, d, R10) }
+            c.a.bind(end)
+            c.done(g, v, d)
+        }
+        J_I32_TO_F64 | J_I64_TO_F64 => {
+            let r = c.gp(g, n.a, RAX)
+            let d = c.dst(g, v, 14)
+            c.a.int_to_f(if n.op == J_I64_TO_F64 { 1 } else { 0 }, d, r)
+            c.done(g, v, d)
+        }
+        J_I32_TO_I64 => {
+            let r = c.gp(g, n.a, RAX)
+            let d = c.dst(g, v, RAX)
+            c.a.movsxd(d, r)
+            c.done(g, v, d)
+        }
+        J_F64_TO_I32 => {
+            let x = c.xm(g, n.a, 14)
+            let zero = c.a.label()
+            let end = c.a.label()
+            let out = c.exit(g, n)
+            c.a.f_to_int(0, RAX, x)
+            c.a.int_to_f(0, 15, RAX)
+            c.a.fcmp(15, x)
+            c.a.jcc(CC_NE, out)
+            c.a.jcc(CC_P, out)
+            c.a.test(0, RAX, RAX)
+            c.a.jcc(CC_E, zero)
+            c.a.bind(end)
+            c.a.switch_section()
+            c.a.bind(zero)
+            c.a.f_bits_to(R10, x)
+            c.a.test(1, R10, R10)
+            c.a.jcc(CC_E, end)
+            c.a.jmp(out)
+            c.a.switch_section()
+            c.done(g, v, RAX)
+        }
+        J_I64_TO_I32 => {
+            let r = c.gp(g, n.a, RAX)
+            c.a.movsxd(R10, r)
+            c.a.alu(1, ALU_CMP, R10, r)
+            c.exit_if(g, n, CC_NE)
+            let d = c.dst(g, v, RAX)
+            c.a.movl(d, r)
+            c.done(g, v, d)
+        }
+        J_F64_TRUNCATE => {
+            let x = c.xm(g, n.a, 14)
+            c.truncate(x)
+            c.done(g, v, RAX)
+        }
+        J_I64_TRUNCATE => {
+            let r = c.gp(g, n.a, RAX)
+            let d = c.dst(g, v, RAX)
+            c.a.movl(d, r)
+            c.done(g, v, d)
+        }
+        J_I32_TO_TAG => {
+            let d = c.dst(g, v, RAX)
+            let r = c.gp(g, n.a, d)
+            c.a.mov(d, r)
+            c.a.shift_imm(1, SH_SHL, d, 32)
+            c.done(g, v, d)
+        }
+        J_I64_TO_TAG => {
+            let r = c.gp(g, n.a, RAX)
+            let big = c.a.label()
+            let end = c.a.label()
+            c.a.movsxd(R10, r)
+            c.a.alu(1, ALU_CMP, R10, r)
+            c.a.jcc(CC_NE, big)
+            c.a.mov(RAX, r)
+            c.a.shift_imm(1, SH_SHL, RAX, 32)
+            c.a.jmp(end)
+            c.a.bind(big)
+            c.a.int_to_f(1, 14, r)
+            c.box(14)
+            c.a.bind(end)
+            c.done(g, v, RAX)
+        }
+        J_F64_TO_TAG => c.float_to_tagged(g, v, n)
+        J_BOOL_TO_TAG => {
+            let r = c.gp(g, n.a, RAX)
+            c.a.test(0, r, r)
+            c.a.load(RAX, root_slot(R_FALSE_VALUE))
+            c.a.load(R10, root_slot(R_TRUE_VALUE))
+            c.a.cmov(1, CC_NE, RAX, R10)
+            c.done(g, v, RAX)
+        }
+        J_TAG_TO_BOOL => {
+            let r = c.gp(g, n.a, RAX)
+            c.a.alu_mem(1, ALU_CMP, r, root_slot(R_TRUE_VALUE))
+            c.a.setcc(CC_E, RAX)
+            c.a.movzx8(RAX, RAX)
+            c.done(g, v, RAX)
+        }
+        J_BOOL_TO_I32 => {
+            let r = c.gp(g, n.a, RAX)
+            c.done(g, v, r)
+        }
+        _ => v8.base.fatal<()>("no machine code for the conversion ${n.op}")
+    }
+}
+fn Gen.arithmetic_node(mut c: Gen, g: Graph, v: u32, n: Nd) {
+    match n.op {
+        J_ADD_I32 => c.int_op(g, v, n, 0, ALU_ADD, true, true)
+        J_SUB_I32 => c.int_op(g, v, n, 0, ALU_SUB, false, true)
+        J_ADD_WRAP => c.int_op(g, v, n, 0, ALU_ADD, true, false)
+        J_SUB_WRAP => c.int_op(g, v, n, 0, ALU_SUB, false, false)
+        J_AND_I32 => c.int_op(g, v, n, 0, ALU_AND, true, false)
+        J_OR_I32 => c.int_op(g, v, n, 0, ALU_OR, true, false)
+        J_XOR_I32 => c.int_op(g, v, n, 0, ALU_XOR, true, false)
+        J_ADD_I64 => c.int_op(g, v, n, 1, ALU_ADD, true, false)
+        J_SUB_I64 => c.int_op(g, v, n, 1, ALU_SUB, false, false)
+        J_MUL_I32 => c.multiply(g, v, n, true)
+        J_MUL_WRAP => c.multiply(g, v, n, false)
+        J_DIV_I32 => c.divide(g, v, n, false)
+        J_MOD_I32 => c.divide(g, v, n, true)
+        J_SHL_I32 => c.shift_op(g, v, n, SH_SHL)
+        J_SAR_I32 => c.shift_op(g, v, n, SH_SAR)
+        J_SHR_I32 => c.shift_op(g, v, n, SH_SHR)
+        J_NEG_I32 => {
+            // Neither 0 nor -2^31
+            let r = c.gp(g, n.a, RAX)
+            c.a.movl(R10, r)
+            c.a.alu(0, ALU_ADD, R10, R10)
+            c.exit_if(g, n, CC_E)
+            let d = c.dst(g, v, RAX)
+            c.a.movl(d, r)
+            c.a.neg(0, d)
+            c.done(g, v, d)
+        }
+        J_NOT_I32 => {
+            let r = c.gp(g, n.a, RAX)
+            let d = c.dst(g, v, RAX)
+            c.a.movl(d, r)
+            c.a.not(0, d)
+            c.done(g, v, d)
+        }
+        J_ABS_I32 => {
+            let r = c.gp(g, n.a, RAX)
+            c.a.movl(R10, r)
+            c.a.movl(RAX, r)
+            c.a.neg(0, RAX)
+            c.exit_if(g, n, CC_O)
+            c.a.cmov(0, CC_S, RAX, R10)
+            c.done(g, v, RAX)
+        }
+        J_MIN_I32 | J_MAX_I32 => {
+            let x = c.gp(g, n.a, RAX)
+            let y = c.gp(g, n.b, R10)
+            c.a.movl(RAX, x)
+            c.a.alu(0, ALU_CMP, RAX, y)
+            c.a.cmov(0, if n.op == J_MIN_I32 { CC_G } else { CC_L }, RAX, y)
+            c.done(g, v, RAX)
+        }
+        J_CLAMP_U8 => {
+            let r = c.gp(g, n.a, RAX)
+            c.a.movl(RAX, r)
+            c.a.mov_imm(R10, 0)
+            c.a.test(0, RAX, RAX)
+            c.a.cmov(0, CC_S, RAX, R10)
+            c.a.mov_imm(R10, 255)
+            c.a.alu(0, ALU_CMP, RAX, R10)
+            c.a.cmov(0, CC_G, RAX, R10)
+            c.done(g, v, RAX)
+        }
+        J_CLAMP_F64 => {
+            let x = c.xm(g, n.a, 14)
+            c.a.fbits(FP_XOR, 15, 15, 15)
+            c.a.fop(FP_MAX, 14, x, 15)
+            let l = c.double_label((255.0f64).to_bits())
+            c.a.fop_mem(FP_MIN, 14, 14, mem_label(l))
+            c.a.fround(8, 14, 14)
+            c.a.f_to_int(0, RAX, 14)
+            c.done(g, v, RAX)
+        }
+        J_ADD_F64 => c.float_op(g, v, n, FP_ADD)
+        J_SUB_F64 => c.float_op(g, v, n, FP_SUB)
+        J_MUL_F64 => c.float_op(g, v, n, FP_MUL)
+        J_DIV_F64 => c.float_op(g, v, n, FP_DIV)
+        J_NEG_F64 | J_ABS_F64 => {
+            let x = c.xm(g, n.a, 14)
+            let d = c.dst(g, v, 14)
+            c.a.mov_imm(R10, if n.op == J_NEG_F64 { 0x8000_0000_0000_0000 } else { 0x7fff_ffff_ffff_ffff })
+            c.a.f_from_bits(15, R10)
+            c.a.fbits(if n.op == J_NEG_F64 { FP_XOR } else { FP_AND }, d, x, 15)
+            c.done(g, v, d)
+        }
+        J_SQRT_F64 => {
+            let x = c.xm(g, n.a, 14)
+            let d = c.dst(g, v, 14)
+            c.a.fop(FP_SQRT, d, x, x)
+            c.done(g, v, d)
+        }
+        J_ROUND_F64 => {
+            let x = c.xm(g, n.a, 14)
+            let d = c.dst(g, v, 14)
+            c.a.fround(n.x.to_u8(), d, x)
+            c.done(g, v, d)
+        }
+        J_ROUND_HALF_UP => {
+            // The next integer above, or one less if that is more than a half away
+            let x = c.xm(g, n.a, 14)
+            let end = c.a.label()
+            let half = c.double_label((0.5f64).to_bits())
+            let one = c.double_label((1.0f64).to_bits())
+            c.a.f_bits_to(RAX, x)
+            c.a.fround(10, 14, x)
+            c.a.fload(15, mem_label(half))
+            c.a.fop(FP_SUB, 15, 14, 15)
+            c.a.f_from_bits(14, RAX)
+            c.a.fcmp(15, 14)
+            c.a.fround(10, 14, 14)
+            c.a.jcc(CC_BE, end)
+            c.a.fop_mem(FP_SUB, 14, 14, mem_label(one))
+            c.a.bind(end)
+            c.done(g, v, 14)
+        }
+        J_MIN_F64 => c.float_extreme(g, v, n, false)
+        J_MAX_F64 => c.float_extreme(g, v, n, true)
+        J_CALL_F64 => {
+            // A function of one number does not look at the other one.
+            c.load_arguments(g, [n.a, if n.b == NO_NODE { n.a } else { n.b }], 2)
+            c.a.mov_imm(RSI, n.x.to_u32().to_u64())
+            c.call_helper(JH_FLOAT)
+            c.a.f_from_bits(14, RAX)
+            c.done(g, v, 14)
+        }
+        _ => v8.base.fatal<()>("no machine code for the arithmetic ${n.op}")
+    }
+}
+
+/// The address of an element: tagged base, index and the offset from the tagged pointer
+fn Gen.element_mem(mut c: Gen, g: Graph, n: Nd, scale: u8) -> Mem {
+    let base = c.gp(g, n.a, R10)
+    match small_constant(g, n.b) {
+        .Some(k) => if k >= 0 && k < 0x800_0000 { return mem(base, n.x + (k << scale.to_i32())) }
+        .None => ()
+    }
+    let i = c.gp(g, n.b, R11)
+    mem_index(base, i, scale, n.x)
+}
+fn element_scale(kind: u64) -> u8 {
+    match kind {
+        MEM_TAG | MEM_F64 => 3
+        MEM_I32 | MEM_U32 | MEM_F32 => 2
+        MEM_I16 | MEM_U16 => 1
+        _ => 0
+    }
+}
+fn Gen.memory_node(mut c: Gen, g: Graph, v: u32, n: Nd) {
+    match n.op {
+        J_LOAD | J_LOAD_WORD | J_LOAD_FRAME => {
+            let d = c.dst(g, v, RAX)
+            let r = if n.op == J_LOAD_FRAME { RBX } else { c.gp(g, n.a, R10) }
+            c.a.load(d, mem(r, n.x))
+            c.done(g, v, d)
+        }
+        J_LOAD_I32 | J_STRING_LENGTH => {
+            let d = c.dst(g, v, RAX)
+            let r = c.gp(g, n.a, R10)
+            c.a.load32(d, mem(r, if n.op == J_STRING_LENGTH { (STRING_LENGTH - 1).to_i32() } else { n.x }))
+            c.done(g, v, d)
+        }
+        J_LOAD_F64 => {
+            let r = c.gp(g, n.a, R10)
+            let d = c.dst(g, v, 14)
+            c.a.fload(d, mem(r, n.x))
+            c.done(g, v, d)
+        }
+        J_LOAD_ABSOLUTE => {
+            let d = c.dst(g, v, RAX)
+            c.a.mov_imm(R10, n.imm)
+            c.a.load(d, mem(R10, 0))
+            c.done(g, v, d)
+        }
+        J_LOAD_ELEMENT => {
+            let m = c.element_mem(g, n, element_scale(n.imm))
+            if n.rep == JR_F64 {
+                let d = c.dst(g, v, 14)
+                if n.imm == MEM_F32 {
+                    c.a.fload32(d, m)
+                    c.a.f32_to_f(d, d)
+                } else { c.a.fload(d, m) }
+                return c.done(g, v, d)
+            }
+            let d = c.dst(g, v, RAX)
+            match n.imm {
+                MEM_TAG => c.a.load(d, m)
+                MEM_I8 => c.a.load_s8(d, m)
+                MEM_U8 | MEM_U8_CLAMPED => c.a.load_u8(d, m)
+                MEM_I16 => c.a.load_s16(d, m)
+                MEM_U16 => c.a.load_u16(d, m)
+                _ => c.a.load32(d, m)
+            }
+            c.done(g, v, d)
+        }
+        J_STORE => {
+            let host = c.gp(g, n.a, R10)
+            c.store_tagged(g, mem(host, n.x), host, n.b, n.imm == 1)
+        }
+        J_STORE_F64 => {
+            let host = c.gp(g, n.a, R10)
+            let x = c.xm(g, n.b, 14)
+            c.a.fstore(mem(host, n.x), x)
+        }
+        J_STORE_I32 => {
+            let host = c.gp(g, n.a, R10)
+            let x = c.gp(g, n.b, RAX)
+            c.a.store32(mem(host, n.x), x)
+        }
+        J_STORE_FRAME => match small_constant(g, n.a) {
+            .Some(k) => c.a.store_imm(mem(RBX, n.x), k)
+            .None => {
+                let x = c.gp(g, n.a, RAX)
+                c.a.store(mem(RBX, n.x), x)
+            }
+        }
+        J_STORE_ELEMENT => c.store_element(g, n)
+        J_STORE_MAP => {
+            let host = c.gp(g, n.a, R10)
+            c.load_object(RAX, n.imm)
+            c.a.store(mem(host, -1), RAX)
+            c.barrier(host, false)
+        }
+        J_STORE_ABSOLUTE => {
+            let x = c.gp(g, n.a, RAX)
+            c.a.mov(RAX, x)
+            c.a.mov_imm(R10, n.imm)
+            c.a.store(mem(R10, 0), RAX)
+            if n.imm2 != 0 {
+                c.load_object(R10, n.imm2)
+                c.barrier(R10, true)
+            }
+        }
+        J_ALLOCATE => {
+            c.allocate(n.x.to_u64())
+            c.load_object(R10, n.imm)
+            c.a.store(mem(RAX, -1), R10)
+            c.done(g, v, RAX)
+        }
+        J_NEW_BOX => {
+            let x = c.xm(g, n.a, 14)
+            c.box(x)
+            c.done(g, v, RAX)
+        }
+        J_CHAR_CODE_AT => c.char_code_at(g, v, n)
+        J_LOAD_CONTEXT => {
+            // Slots that hold cells of their own are rare in code that is optimized without knowing the context.
+            let r = c.gp(g, n.a, R10)
+            let slow = c.a.label()
+            let end = c.a.label()
+            c.a.load(RAX, mem(r, context_offset(n.x.to_u64())))
+            c.a.test8_imm(RAX, 1)
+            c.a.jcc(CC_E, end)
+            c.a.load(R11, root_slot(R_CONTEXT_CELL_MAP))
+            c.a.alu_to_mem(1, ALU_CMP, mem(RAX, -1), R11)
+            c.a.jcc(CC_E, slow)
+            c.a.bind(end)
+            c.a.switch_section()
+            c.a.bind(slow)
+            c.a.mov(RAX, r)
+            let bytes = c.save_live()
+            c.a.mov(RSI, RAX)
+            c.a.mov_imm(RDX, n.x.to_u64())
+            c.finish_slow_call(JH_CONTEXT_LOAD, bytes)
+            c.a.jmp(end)
+            c.a.switch_section()
+            c.done(g, v, RAX)
+        }
+        _ => v8.base.fatal<()>("no machine code for the memory operation ${n.op}")
+    }
+}
+fn Gen.store_element(mut c: Gen, g: Graph, n: Nd) {
+    let kind = n.imm & 15
+    let m = c.element_mem(g, n, element_scale(kind))
+    match kind {
+        MEM_TAG => c.store_tagged(g, m, m.base, n.c, n.imm & MEM_BARRIER != 0)
+        MEM_F64 => {
+            // No NaN but the canonical one gets into an array, since another one stands for holes.
+            let x = c.xm(g, n.c, 14)
+            let nan = c.a.label()
+            let end = c.a.label()
+            c.a.fcmp(x, x)
+            c.a.jcc(CC_P, nan)
+            c.a.fstore(m, x)
+            c.a.bind(end)
+            c.a.switch_section()
+            c.a.bind(nan)
+            c.a.mov_imm(RAX, 0x7ff8_0000_0000_0000)
+            c.a.store(m, RAX)
+            c.a.jmp(end)
+            c.a.switch_section()
+        }
+        MEM_F32 => {
+            let x = c.xm(g, n.c, 14)
+            c.a.f_to_f32(14, x)
+            c.a.fstore32(m, 14)
+        }
+        _ => {
+            let x = c.gp(g, n.c, RAX)
+            match kind {
+                MEM_I32 | MEM_U32 => c.a.store32(m, x)
+                MEM_I16 | MEM_U16 => c.a.store16(m, x)
+                _ => c.a.store8(m, x)
+            }
+        }
+    }
+}
+/// String::charCodeAt for flat strings; the helper does the others.
+fn Gen.char_code_at(mut c: Gen, g: Graph, v: u32, n: Nd) {
+    let s = c.gp(g, n.a, RAX)
+    let i = c.gp(g, n.b, R11)
+    let slow = c.a.label()
+    let wide = c.a.label()
+    let end = c.a.label()
+    c.a.load(R10, mem(s, -1))
+    c.a.load_u16(R10, mem(R10, (MAP_INSTANCE_TYPE - 1).to_i32()))
+    c.a.test8_imm(R10, STRING_REPRESENTATION_MASK.to_u8())
+    c.a.jcc(CC_NE, slow)
+    c.a.test8_imm(R10, ONE_BYTE_STRING_TAG.to_u8())
+    c.a.jcc(CC_E, wide)
+    c.a.load_u8(RAX, mem_index(s, i, 0, (SEQ_STRING_SIZE - 1).to_i32()))
+    c.a.bind(end)
+    c.a.switch_section()
+    c.a.bind(wide)
+    c.a.load_u16(RAX, mem_index(s, i, 1, (SEQ_STRING_SIZE - 1).to_i32()))
+    c.a.jmp(end)
+    c.a.bind(slow)
+    c.slow_call(g, JH_CHAR_CODE_AT, [n.a, n.b])
+    c.a.jmp(end)
+    c.a.switch_section()
+    c.done(g, v, RAX)
+}
+
+// ---- calls of JavaScript functions
+
+/// Puts the arguments of a call on the register stack: `list` has the receiver first. Returns the distance of the receiver's place from fp.
+fn Gen.push_arguments(mut c: Gen, g: Graph, end: u64, args: [u32], slots: u64) -> u64 {
+    let at = end + slots * 8
+    let to = 0 - at.to_i32()
+    for i in 0..args.len() {
+        if small_constant(g, args[i]) is .Some(k) {
+            c.a.store_imm(mem(RBX, to + (i * 8).to_i32()), k)
+            continue
+        }
+        let x = c.gp(g, args[i], R10)
+        c.a.store(mem(RBX, to + (i * 8).to_i32()), x)
+    }
+    if slots > args.len() {
+        c.a.load(R10, root_slot(R_UNDEFINED_VALUE))
+        for i in args.len()..slots { c.a.store(mem(RBX, to + (i * 8).to_i32()), R10) }
+    }
+    at
+}
+fn Gen.call_node(mut c: Gen, g: Graph, v: u32, n: Nd) needs { Rt } {
+    let known = Val { bits: n.imm }
+    let argc = (n.count - 2).to_u64()
+    let args: Vec<u32> = []
+    for k in n.list + 1..n.list + n.count { args.push(g.lists[k.to_u64()]) }
+    let slots = argc + 1
+    if n.imm != 0 {
+        let formal = function_shared(known).u16_at(SHARED_FUNCTION_INFO_FORMAL_PARAMETER_COUNT)
+        if formal != DONT_ADAPT_ARGUMENTS && formal.to_u64() > slots { slots = formal.to_u64() }
+    }
+    let (frame, end) = c.write_frames(g, n.fs)
+    let at = c.push_arguments(g, end, args, slots)
+    let slow = c.a.label()
+    let back = c.a.label()
+    c.store_context(g, n.fs)
+    let f = c.gp(g, g.lists[n.list.to_u64()], RCX)
+    c.a.mov(RCX, f)
+    c.a.lea(RDX, mem(RBX, 0 - at.to_i32()))
+    if n.imm != 0 && is_callable_js_function(known) && !sfi_has_builtin_id(function_shared(known)) {
+        // The feedback cell of the function says where its code is, if it has any.
+        c.load_object(R10, function_feedback_cell(known).bits)
+        c.a.load(R10, mem(R10, (FEEDBACK_CELL_ENTRY - 1).to_i32()))
+        c.a.test(1, R10, R10)
+        c.a.jcc(CC_E, slow)
+        c.enter_compiled(argc, frame)
+    } else if n.imm == 0 {
+        c.a.test8_imm(RCX, 1)
+        c.a.jcc(CC_E, slow)
+        c.a.load(R10, mem(RCX, -1))
+        c.a.load_u16(R10, mem(R10, (MAP_INSTANCE_TYPE - 1).to_i32()))
+        c.a.alu_imm(0, ALU_SUB, R10, FIRST_CALLABLE_JS_FUNCTION_TYPE.to_i32())
+        c.a.alu_imm(0, ALU_CMP, R10, (LAST_CALLABLE_JS_FUNCTION_TYPE - FIRST_CALLABLE_JS_FUNCTION_TYPE).to_i32())
+        c.a.jcc(CC_A, slow)
+        c.a.load(R11, mem(RCX, (JS_FUNCTION_FEEDBACK_CELL - 1).to_i32()))
+        c.a.load(R10, mem(R11, (FEEDBACK_CELL_ENTRY - 1).to_i32()))
+        c.a.test(1, R10, R10)
+        c.a.jcc(CC_E, slow)
+        // Functions with more parameters than there are arguments want undefined for the rest.
+        c.a.load(R11, mem(R11, (FEEDBACK_CELL_CODE - 1).to_i32()))
+        c.a.alu_mem_imm(0, ALU_CMP, mem(R11, (CODE_PARAMETER_COUNT - 1).to_i32()), slots.to_i32())
+        c.a.jcc(CC_A, slow)
+        c.enter_compiled(argc, frame)
+    } else { c.a.jmp(slow) }
+    c.a.bind(back)
+    c.a.switch_section()
+    c.a.bind(slow)
+    c.set_frame_at(frame, at)
+    c.a.mov(RSI, RDX)
+    c.a.mov_imm(RDX, argc)
+    c.call_helper(JH_CALL)
+    c.a.jmp(back)
+    c.a.switch_section()
+    c.after_call(g, v, n)
+    c.take_result(g, v)
+}
+/// ISO_FRAME and the top of the register stack; the context is in its place already.
+fn Gen.set_frame_at(mut c: Gen, frame: u64, top: u64) {
+    c.a.lea(R10, mem(RBX, 0 - frame.to_i32()))
+    c.a.store(iso_slot(ISO_FRAME), R10)
+    c.a.lea(R10, mem(RBX, 0 - top.to_i32()))
+    c.a.store(iso_slot(ISO_REGISTERS_TOP), R10)
+}
+/// The slow path of a call reads the context when the registers are gone, so it is stored in front of the fork.
+fn Gen.store_context(mut c: Gen, g: Graph, fs: u32) {
+    let state = g.states[fs.to_u64()]
+    let u = g.units[state.unit.to_u64()]
+    let context = c.gp(g, g.lists[(state.list + u.parameters).to_u64()], R10)
+    c.a.store(root_slot(R_CURRENT_CONTEXT), context)
+}
+/// Calls the code at R10, with the function in RCX and the address of the receiver in RDX. `frame`: where the calling frame is, if it is inlined
+fn Gen.enter_compiled(mut c: Gen, argc: u64, frame: u64) {
+    c.a.mov_imm(RAX, argc)
+    c.a.load(R8, root_slot(R_UNDEFINED_VALUE))
+    if frame != 0 { c.a.lea(RBX, mem(RBX, 0 - frame.to_i32())) }
+    c.a.call_reg(R10)
+    if frame != 0 { c.a.lea(RBX, mem(RBX, frame.to_i32())) }
+}
+fn Gen.construct_node(mut c: Gen, g: Graph, v: u32, n: Nd) needs { Rt } {
+    let argc = (n.count - 2).to_u64()
+    let args: Vec<u32> = [g.lists[n.list.to_u64()]]
+    for k in n.list + 2..n.list + n.count { args.push(g.lists[k.to_u64()]) }
+    let (frame, end) = c.write_frames(g, n.fs)
+    let at = c.push_arguments(g, end, args, argc + 1)
+    c.store_context(g, n.fs)
+    c.load_arguments(g, [g.lists[n.list.to_u64()], g.lists[n.list.to_u64() + 1]], 3)
+    c.set_frame_at(frame, at)
+    c.a.lea(RSI, mem(RBX, 0 - at.to_i32()))
+    c.a.mov_imm(RDX, argc)
+    c.call_helper(JH_CONSTRUCT)
+    c.after_call(g, v, n)
+    c.take_result(g, v)
+}

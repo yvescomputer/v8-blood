@@ -1,0 +1,230 @@
+/// What the compiler has to know about a function's bytecode before it makes a graph: the instructions, which registers are read later, and the loops.
+/// Port of V8 src/compiler/bytecode-analysis.cc (liveness and loop information)
+namespace v8
+
+@derive(Copy)
+pub struct Insn {
+    pub offset: u32
+    /// Behind the instruction
+    pub next: u32
+    pub op: u8
+    pub scale: u8
+    /// The operands. Registers are register indices, not operands.
+    pub a: i32
+    pub b: i32
+    pub c: i32
+    pub d: i32
+    pub e: i32
+    /// Where it jumps to, or NO_NODE
+    pub target: u32
+}
+/// One bytecode loop: the header's instruction and that of its JumpLoop
+@derive(Copy)
+pub struct LoopInfo { pub header: u32, pub end: u32, pub parent: u32, pub innermost: bool }
+
+pub struct Analysis {
+    pub code: Vec<Insn>
+    /// The instruction at a bytecode offset, or NO_NODE
+    pub at: Vec<u32>
+    /// How many words the set of live registers has. Bit 0 is the accumulator, then the parameters with the receiver, then the registers.
+    pub words: u64
+    pub parameters: u64
+    pub registers: u64
+    /// In front of each instruction
+    pub live: Vec<u64>
+    pub loops: Vec<LoopInfo>
+    /// The loop that starts at an instruction, or NO_NODE
+    pub loop_at: Vec<u32>
+    /// What a loop writes: the same sets
+    pub loop_writes: Vec<u64>
+    /// Whether anything jumps to an instruction from further up
+    pub is_target: Vec<bool>
+    pub has_handlers: bool
+}
+
+@inline pub fn Analysis.slot_of(a: Analysis, r: i32) -> u64 { if r >= 0 { 1 + a.parameters + r.to_u64() } else { 1 + (REGISTER_FIRST_PARAMETER - r).to_u64() } }
+/// Whether the register is the context, the closure or another part of the frame
+@inline pub fn is_special_register(r: i32) -> bool { r < 0 && r > REGISTER_FIRST_PARAMETER }
+@inline pub fn Analysis.is_live(a: Analysis, insn: u64, slot: u64) -> bool { insn < a.code.len() && (a.live[insn * a.words + slot / 64] >> (slot & 63)) & 1 != 0 }
+
+pub fn analyze_bytecode(ba: Val) -> Analysis needs { Rt } {
+    let parameters = std.num.max(bytecode_parameters(ba).to_u64(), 1)
+    let registers = ba.u32_at(BYTECODE_ARRAY_FRAME_SIZE).to_u64() / 8
+    let words = (1 + parameters + registers + 63) / 64
+    let a = Analysis { code: [], at: Vec.filled<u32>(bytecode_len(ba) + 1, NO_NODE), words, parameters, registers, live: [], loops: [], loop_at: [], loop_writes: [], is_target: [], has_handlers: byte_array_len(bytecode_handlers(ba)) != 0 }
+    a.decode(ba)
+    a.find_loops()
+    a.find_liveness(ba)
+    a
+}
+fn Analysis.decode(mut a: Analysis, ba: Val) needs { Rt } {
+    let start = first_bytecode(ba.bits)
+    let len = bytecode_len(ba)
+    let pc: u64 = 0
+    while pc < len {
+        let from = pc
+        let op = ld8(start + pc)
+        let scale = OperandScale.Single
+        if bc_is_prefix(op) {
+            scale = bc_scale_of_prefix(op)
+            pc += 1
+            op = ld8(start + pc)
+        }
+        let x: [i32; 5] = [0, 0, 0, 0, 0]
+        for i in 0..bc_operand_count(op) {
+            let t = bc_operand_type(op, i)
+            let p = start + pc + bc_operand_offset(op, i, scale)
+            let size = t.size(scale)
+            let v = if t.is_register() {
+                let s = if size == 1 { ld8(p).to_i8().to_i32() } else if size == 2 { ld16(p).to_i16().to_i32() } else { ld32(p).to_i32() }
+                REGISTER_FILE_START - s
+            } else if t == .Imm { if size == 1 { ld8(p).to_i8().to_i32() } else if size == 2 { ld16(p).to_i16().to_i32() } else { ld32(p).to_i32() } } else { if size == 1 { ld8(p).to_i32() } else if size == 2 { ld16(p).to_i32() } else { ld32(p).to_i32() } }
+            x[i] = v
+        }
+        let next = pc + bc_size(op, scale)
+        let target = NO_NODE
+        if bc_is_jump(op) {
+            // Jumps count from the bytecode itself, behind its prefix.
+            target = if op == BC_JUMP_LOOP { (pc - x[0].to_u32().to_u64()).to_u32() } else if bc_is_jump_constant(op) { (pc + constant(ba.bits, x[0].to_u32().to_u64()).usmi()).to_u32() } else { (pc + x[0].to_u32().to_u64()).to_u32() }
+        }
+        a.at[from] = a.code.len().to_u32()
+        a.code.push(Insn { offset: from.to_u32(), next: next.to_u32(), op, scale: scale.index().to_u8(), a: x[0], b: x[1], c: x[2], d: x[3], e: x[4], target })
+        pc = next
+    }
+    a.is_target = Vec.filled<bool>(a.code.len(), false)
+    for i in a.code {
+        if i.target != NO_NODE && i.op != BC_JUMP_LOOP { a.is_target[a.at[i.target.to_u64()].to_u64()] = true }
+        if i.op == BC_SWITCH_ON_SMI_NO_FEEDBACK { for t in switch_targets(ba, i) { a.is_target[a.at[t.to_u64()].to_u64()] = true } }
+    }
+}
+/// The offsets a SwitchOnSmiNoFeedback goes to
+pub fn switch_targets(ba: Val, i: Insn) -> Vec<u32> needs { std.Unsafe } {
+    let r: Vec<u32> = []
+    let base = i.offset + (if i.scale == 0 { 0 } else { 1 })
+    for k in 0..i.b.to_u64() { r.push(base + constant(ba.bits, i.a.to_u64() + k).usmi().to_u32()) }
+    r
+}
+fn Analysis.find_loops(mut a: Analysis) {
+    a.loop_at = Vec.filled<u32>(a.code.len(), NO_NODE)
+    // The last JumpLoop to a header is the end of the loop; the generator makes only one for each.
+    for i in 0..a.code.len() {
+        if a.code[i].op != BC_JUMP_LOOP { continue }
+        let h = a.at[a.code[i].target.to_u64()]
+        a.loops.push(LoopInfo { header: h, end: i.to_u32(), parent: NO_NODE, innermost: true })
+    }
+    a.loops.sort_by(|x, y| if x.header == y.header { y.end.cmp(x.end) } else { x.header.cmp(y.header) })
+    for i in 0..a.loops.len() {
+        let l = a.loops[i]
+        a.loop_at[l.header.to_u64()] = i.to_u32()
+        let k = i
+        while k > 0 {
+            k -= 1
+            if a.loops[k].header <= l.header && a.loops[k].end > l.end {
+                a.loops[i].parent = k.to_u32()
+                a.loops[k].innermost = false
+                break
+            }
+        }
+    }
+    let words = a.words
+    a.loop_writes = Vec.filled<u64>(a.loops.len() * words, 0)
+    for l in 0..a.loops.len() {
+        for i in a.loops[l].header.to_u64()..a.loops[l].end.to_u64() + 1 {
+            let insn = a.code[i]
+            let slots = written_slots(a, insn)
+            for s in slots { a.loop_writes[l * words + s / 64] |= 1u64 << (s & 63) }
+        }
+    }
+}
+fn operand(i: Insn, k: u64) -> i32 { if k == 0 { i.a } else if k == 1 { i.b } else if k == 2 { i.c } else if k == 3 { i.d } else { i.e } }
+/// The slots an instruction writes, without the accumulator
+fn written_slots(a: Analysis, i: Insn) -> Vec<u64> {
+    let r: Vec<u64> = []
+    if bc_is_short_star(i.op) {
+        r.push(a.slot_of((BC_STAR0 - i.op).to_i32()))
+        return r
+    }
+    for k in 0..bc_operand_count(i.op) {
+        let x = operand(i, k)
+        match bc_operand_type(i.op, k) {
+            .RegOut | .RegInOut => if !is_special_register(x) { r.push(a.slot_of(x)) },
+            .RegOutPair => for j in 0..2i32 { r.push(a.slot_of(x + j)) },
+            .RegOutTriple => for j in 0..3i32 { r.push(a.slot_of(x + j)) },
+            .RegOutList => for j in 0..operand(i, k + 1) { r.push(a.slot_of(x + j)) },
+            _ => (),
+        }
+    }
+    r
+}
+fn read_slots(a: Analysis, i: Insn) -> Vec<u64> {
+    let r: Vec<u64> = []
+    for k in 0..bc_operand_count(i.op) {
+        let x = operand(i, k)
+        match bc_operand_type(i.op, k) {
+            .Reg | .RegInOut => if !is_special_register(x) { r.push(a.slot_of(x)) },
+            .RegPair => for j in 0..2i32 { r.push(a.slot_of(x + j)) },
+            .RegList => for j in 0..operand(i, k + 1) { r.push(a.slot_of(x + j)) },
+            _ => (),
+        }
+    }
+    r
+}
+/// BytecodeAnalysis::Analyze: goes backwards until nothing changes. A loop needs a second round at most, since only its header brings something new.
+fn Analysis.find_liveness(mut a: Analysis, ba: Val) needs { Rt } {
+    let n = a.code.len()
+    let words = a.words
+    a.live = Vec.filled<u64>(n * words, 0)
+    let handlers = bytecode_handlers(ba)
+    let set = Vec.filled<u64>(words, 0)
+    let writes: Vec<Vec<u64>> = []
+    let reads: Vec<Vec<u64>> = []
+    let handler: Vec<u32> = []
+    let handler_context: Vec<u64> = []
+    for i in a.code {
+        writes.push(written_slots(a, i))
+        reads.push(read_slots(a, i))
+        let h = if a.has_handlers { find_handler(handlers, i.offset) } else { Option<HandlerRange>.None }
+        match h {
+            .Some(x) => {
+                handler.push(a.at[x.offset.to_u64()])
+                handler_context.push(a.slot_of(x.data))
+            }
+            .None => {
+                handler.push(NO_NODE)
+                handler_context.push(0)
+            }
+        }
+    }
+    let changed = true
+    while changed {
+        changed = false
+        let k = n
+        while k > 0 {
+            k -= 1
+            let i = a.code[k]
+            for w in 0..words { set[w] = 0 }
+            if !(i.op == BC_JUMP || i.op == BC_JUMP_CONSTANT || i.op == BC_JUMP_LOOP || bc_returns(i.op) || bc_unconditionally_throws(i.op) || i.op == BC_ABORT) && k + 1 < n { for w in 0..words { set[w] = a.live[(k + 1) * words + w] } }
+            if i.target != NO_NODE {
+                let t = a.at[i.target.to_u64()].to_u64()
+                for w in 0..words { set[w] |= a.live[t * words + w] }
+            }
+            if i.op == BC_SWITCH_ON_SMI_NO_FEEDBACK { for t0 in switch_targets(ba, i) { for w in 0..words { set[w] |= a.live[a.at[t0.to_u64()].to_u64() * words + w] } } }
+            if bc_writes_or_clobbers_accumulator(i.op) { set[0] = set[0] & ~1u64 }
+            for s in writes[k] { set[s / 64] = set[s / 64] & ~(1u64 << (s & 63)) }
+            if bc_reads_accumulator(i.op) { set[0] |= 1u64 }
+            for s in reads[k] { set[s / 64] |= 1u64 << (s & 63) }
+            if handler[k] != NO_NODE {
+                // The handler finds the exception in the accumulator.
+                let t = handler[k].to_u64()
+                for w in 0..words { set[w] |= a.live[t * words + w] & (if w == 0 { ~1u64 } else { std.u64.MAX }) }
+                set[handler_context[k] / 64] |= 1u64 << (handler_context[k] & 63)
+            }
+            for w in 0..words {
+                if a.live[k * words + w] != set[w] {
+                    a.live[k * words + w] = set[w]
+                    changed = true
+                }
+            }
+        }
+    }
+}
