@@ -1,0 +1,270 @@
+/// The array methods that call a function for each element, in place of their calls. Stands in for TryReduceArrayForEach, TryReduceArrayMap and
+/// their relatives in V8 src/maglev/maglev-graph-builder.cc and src/compiler/js-call-reducer.cc.
+/// V8 builds these loops by hand and has a continuation builtin for every place where such code can be left. Here each method has a second body
+/// in JavaScript whose bytecode the graph builder inlines. When the code is left inside of it, the interpreter goes on with that bytecode, in a frame
+/// that belongs to the builtin, so stack traces and f.caller show what they always do.
+namespace v8
+
+/// The bodies: pairs of a SharedFunctionInfo and its bytecode, made when the first one is needed
+const ISO_ARRAY_BODIES: u64 = ISO_BUILTINS_MORE + 40
+
+const AB_FOR_EACH: u64 = 0
+const AB_MAP: u64 = 1
+const AB_FILTER: u64 = 2
+const AB_SOME: u64 = 3
+const AB_EVERY: u64 = 4
+const AB_FIND: u64 = 5
+const AB_FIND_INDEX: u64 = 6
+const AB_REDUCE: u64 = 7
+/// reduce with an initial value
+const AB_REDUCE_FROM: u64 = 8
+
+/// They run with a fast array as their receiver and a function that can be called: the code in front of them has checked that.
+/// %Call and %CreateDataProperty are built in special ways below.
+fn array_body_source(id: u64) -> str {
+    match id {
+        AB_FOR_EACH => "(function(f,t){'use strict';const n=this.length;for(let i=0;i<n;i++)if(i in this)%Call(f,t,this[i],i,this)})",
+        AB_MAP => "(function(f,t){'use strict';const n=this.length,r=[];for(let i=0;i<n;i++)if(i in this){const x=%Call(f,t,this[i],i,this);%CreateDataProperty(r,i,x)}r.length=n;return r})",
+        AB_FILTER => "(function(f,t){'use strict';const n=this.length,r=[];let k=0;for(let i=0;i<n;i++)if(i in this){const x=this[i];if(%Call(f,t,x,i,this)){%CreateDataProperty(r,k,x);k++}}return r})",
+        AB_SOME => "(function(f,t){'use strict';const n=this.length;for(let i=0;i<n;i++)if(i in this)if(%Call(f,t,this[i],i,this))return true;return false})",
+        AB_EVERY => "(function(f,t){'use strict';const n=this.length;for(let i=0;i<n;i++)if(i in this)if(!%Call(f,t,this[i],i,this))return false;return true})",
+        AB_FIND => "(function(f,t){'use strict';const n=this.length;for(let i=0;i<n;i++){const x=this[i];if(%Call(f,t,x,i,this))return x}})",
+        AB_FIND_INDEX => "(function(f,t){'use strict';const n=this.length;for(let i=0;i<n;i++)if(%Call(f,t,this[i],i,this))return i;return -1})",
+        AB_REDUCE => "(function(f){'use strict';const n=this.length;let a=this[0];for(let i=1;i<n;i++)if(i in this)a=%Call(f,undefined,a,this[i],i,this);return a})",
+        _ => "(function(f,a){'use strict';const n=this.length;for(let i=0;i<n;i++)if(i in this)a=%Call(f,undefined,a,this[i],i,this);return a})",
+    }
+}
+/// Behind the bodies: the SharedFunctionInfo of Array.prototype.push
+const PUSH_SHARED: u64 = (AB_REDUCE_FROM + 1) * 2
+fn array_bodies(iso: Iso) -> RootList needs { Rt } {
+    if iso.g(ISO_ARRAY_BODIES) == 0 {
+        let l = RootList.new(iso)
+        for _ in 0..PUSH_SHARED + 1 { let _ = l.push(iso.undefined()) }
+        iso.s(ISO_ARRAY_BODIES, l.address())
+    }
+    root_list_at(iso.g(ISO_ARRAY_BODIES))
+}
+/// Runs once for each native context, when its builtins are in place.
+fn mark_array_callbacks(iso: Iso, a: Val) needs { Rt } {
+    for (name, id) in [
+        ("forEach", AB_FOR_EACH), ("map", AB_MAP), ("filter", AB_FILTER), ("some", AB_SOME), ("every", AB_EVERY), ("find", AB_FIND), ("findIndex", AB_FIND_INDEX), ("reduce", AB_REDUCE),
+    ] { mark_builtin(iso, a, name, KB_ARRAY_CALLBACK + id.to_u32()) }
+    array_bodies(iso).set(PUSH_SHARED, function_shared(get_data_property(iso, a, intern(iso, "push"))))
+}
+/// The SharedFunctionInfo and the bytecode of a body
+fn array_body(iso: Iso, id: u64) -> (Val, Val) needs { Rt } {
+    let l = array_bodies(iso)
+    if l.get(id * 2) == iso.undefined() {
+        let shared = compile_internal_function(iso, array_body_source(id))
+        l.set(id * 2, shared)
+        l.set(id * 2 + 1, sfi_data(shared))
+    }
+    (l.get(id * 2), l.get(id * 2 + 1))
+}
+
+/// A body that is being built: the maps that the array had, and the array for the results if there is one
+struct ArrayBody { id: u64, maps: Vec<Val>, holey: bool, element: u32, result: u32, decided: bool }
+const NO_BODY: u64 = 255
+fn no_array_body() -> ArrayBody { ArrayBody { id: NO_BODY, maps: [], holey: false, element: NO_NODE, result: NO_NODE, decided: false } }
+
+/// Whether a node is a function
+fn Builder.is_function(b: Builder, f: u32) -> bool needs { Rt } {
+    let n = b.g.n(f)
+    if n.op == J_CONST { return is_callable_js_function(Val { bits: n.imm }) }
+    if n.op == J_CALL_RUNTIME { return n.x == JH_NEW_CLOSURE.to_i32() }
+    n.op == J_NEW && is_js_function_type(map_type(b.constant_of(b.g.lists[n.list.to_u64()])))
+}
+/// `f` is the builtin, `args` has the array first.
+fn Builder.reduce_array_callback(mut b: Builder, f: Val, id0: u64, args0: Vec<u32>) -> bool needs { Rt } {
+    let iso = b.iso
+    let args = args0.clone()
+    let id = if id0 == AB_REDUCE && args.len() > 2 { AB_REDUCE_FROM } else { id0 }
+    if args.len() < 2 || b.units.len() > 12 { return false }
+    let o = args[0]
+    let maps = b.known_maps(o)
+    if maps.len() == 0 || !b.are_plain_arrays(maps) { return false }
+    let kind = common_kind(maps) ?? 255
+    let holey = false
+    for m in maps { if is_holey_kind(map_elements_kind(m)) { holey = true } }
+    // The result has no holes, and the elements of arrays with holes are looked at one by one.
+    if holey && (kind == MEM_F64 || id == AB_MAP || id == AB_REDUCE) { return false }
+    if id == AB_MAP || id == AB_FILTER {
+        for m in maps { if m.f(MAP_PROTOTYPE) != nc(iso, NC_INITIAL_ARRAY_PROTOTYPE) { return false } }
+        if !b.depend_on_protector(R_ARRAY_SPECIES_PROTECTOR) { return false }
+    }
+    if !b.is_function(args[1]) {
+        if b.type_of_node(args[1]) & TY_RECEIVER == 0 { return false }
+        b.speculate_on_builtin()
+        let c = b.tagged(args[1])
+        b.check_heap(c)
+        let fs = b.state()
+        let _ = b.emit(Nd { op: J_CHECK_TYPE, a: c, x: FIRST_JS_FUNCTION_TYPE.to_i32(), imm: LAST_JS_FUNCTION_TYPE.to_u64(), fs, reads: FX_MAP })
+        args[1] = c
+    }
+    if id == AB_REDUCE {
+        // Without an element there is nothing to start with, and the builtin throws.
+        b.speculate_on_builtin()
+        let n = b.array_length(o)
+        let zero = b.g.const_i32(0)
+        b.check_bounds(zero, n)
+    }
+    b.body = ArrayBody { id, maps, holey, element: NO_NODE, result: NO_NODE, decided: false }
+    b.inline_call(f, args, NO_NODE)
+    true
+}
+/// The element at `i` of the array that a body goes through, which is known to be inside
+fn Builder.body_element(mut b: Builder, o: u32, i: u32) -> u32 needs { Rt } {
+    let u = b.cur
+    let maps = b.units[u].body.maps.clone()
+    let holey = b.units[u].body.holey
+    b.check_maps(o, maps)
+    let n = b.array_length(o)
+    b.check_bounds(i, n)
+    let e = b.elements_of(o)
+    let smis = !holey
+    for m in maps { if map_elements_kind(m) != PACKED_SMI_ELEMENTS { smis = false } }
+    if smis { return b.emit(Nd { op: J_LOAD_ELEMENT, rep: JR_TAG, ty: TY_SMI, a: e, b: i, x: (FIXED_ARRAY_BASE_SIZE - 1).to_i32(), imm: MEM_TAG, reads: FX_TAGGED_ELEMENTS }) }
+    b.fast_load(e, i, common_kind(maps) ?? 255, holey, true)
+}
+/// The bytecodes of a body that mean something special there. Whether `x` was one
+fn Builder.visit_in_body(mut b: Builder, x: Insn) -> bool needs { Rt } {
+    let u = b.cur
+    match x.op {
+        BC_GET_NAMED_PROPERTY => {
+            let o = b.reg(x.a)
+            let n = b.array_length(o)
+            b.set_acc(n)
+        }
+        BC_SET_NAMED_PROPERTY => {
+            // r.length = n, which it is: arrays with holes have no such code.
+        }
+        BC_TEST_LESS_THAN => {
+            let i0 = b.reg(x.a)
+            let n0 = b.acc()
+            let i = b.int32(i0)
+            let n = b.int32(n0)
+            let c = b.compare_ints(CC_L, i, n)
+            b.set_acc(c)
+        }
+        BC_INC => {
+            let i0 = b.acc()
+            let i = b.int32(i0)
+            let one = b.g.const_i32(1)
+            let r = b.op2(J_ADD_WRAP, JR_I32, i, one)
+            b.set_acc(r)
+        }
+        BC_TEST_IN => {
+            let i0 = b.reg(x.a)
+            let o = b.acc()
+            let i = b.int32(i0)
+            let holey = b.units[u].body.holey
+            if !holey {
+                let v = b.body_element(o, i)
+                b.remember_element(v)
+                let yes = b.const_bool(true)
+                b.set_acc(yes)
+                return true
+            }
+            let maps = b.units[u].body.maps.clone()
+            b.check_maps(o, maps)
+            let n = b.array_length(o)
+            b.check_bounds(i, n)
+            let e = b.elements_of(o)
+            let v = b.emit(Nd { op: J_LOAD_ELEMENT, rep: JR_TAG, ty: TY_ANY | TY_OTHER, a: e, b: i, x: (FIXED_ARRAY_BASE_SIZE - 1).to_i32(), imm: MEM_TAG, reads: FX_TAGGED_ELEMENTS })
+            let hole = b.const_tagged(b.iso.the_hole())
+            let same = b.same_word(v, hole)
+            b.remember_element(v)
+            let there = b.op1(J_NOT, JR_BOOL, same)
+            b.set_acc(there)
+        }
+        BC_GET_KEYED_PROPERTY => {
+            let o = b.reg(x.a)
+            let i0 = b.acc()
+            let i = b.int32(i0)
+            let e = b.units[u].body.element
+            let v = if e != NO_NODE { e } else { b.body_element(o, i) }
+            b.remember_element(NO_NODE)
+            b.set_acc(v)
+        }
+        BC_CREATE_EMPTY_ARRAY_LITERAL => b.new_body_result()
+        BC_CALL_RUNTIME => {
+            let list: Vec<u32> = []
+            for k in 0..x.c { list.push(b.reg(x.b + k)) }
+            if x.a.to_u32().to_u64() == RT_CALL {
+                let f = b.tagged(list[0])
+                let args: Vec<u32> = []
+                for k in 1..list.len() { args.push(list[k]) }
+                let c = b.constant_of(f)
+                let target = if c != NO_VAL && is_callable_js_function(c) { c } else { NO_VAL }
+                if target == NO_VAL && b.inline_closure(f, MaybeVal { bits: 0 }, args) { return true }
+                b.call_known(f, target, args)
+            } else { b.add_to_result(list[0], list[2]) }
+        }
+        _ => return false
+    }
+    true
+}
+fn Builder.remember_element(mut b: Builder, v: u32) {
+    let u = b.cur
+    b.units[u].body.element = v
+}
+/// The array for the results. What map() puts in shows its kind, so the first of them decides.
+fn Builder.new_body_result(mut b: Builder) needs { Rt } {
+    let u = b.cur
+    let iso = b.iso
+    let id = b.units[u].body.id
+    let empty = b.const_tagged(iso.empty_fixed_array())
+    let elements = empty
+    let m = nc(iso, js_array_map_slot(PACKED_SMI_ELEMENTS))
+    if id == AB_MAP {
+        let o = b.units[u].env.slots[1]
+        let n = b.array_length(o)
+        let doubles = b.g.const_i32(0)
+        elements = b.call_runtime_quiet(JH_NEW_ELEMENTS, [n, doubles], TY_OTHER)
+    } else {
+        let kind = PACKED_SMI_ELEMENTS
+        for x in b.units[u].body.maps { if map_elements_kind(x) > kind { kind = map_elements_kind(x) } }
+        m = nc(iso, js_array_map_slot(if kind <= HOLEY_SMI_ELEMENTS { PACKED_SMI_ELEMENTS } else if is_double_kind(kind) { PACKED_DOUBLE_ELEMENTS } else { PACKED_ELEMENTS }))
+    }
+    let r = b.new_js_object(m, [b.const_tagged(m), empty, elements, b.const_tagged(SMI_ZERO)])
+    b.units[u].body.result = r
+    b.units[u].body.decided = id != AB_MAP
+    b.set_acc(r)
+}
+/// The value goes behind the others.
+fn Builder.add_to_result(mut b: Builder, r: u32, x: u32) needs { Rt } {
+    let iso = b.iso
+    let u = b.cur
+    let result = b.units[u].body.result
+    let smis = nc(iso, js_array_map_slot(PACKED_SMI_ELEMENTS))
+    let doubles = nc(iso, js_array_map_slot(PACKED_DOUBLE_ELEMENTS))
+    let any = nc(iso, js_array_map_slot(PACKED_ELEMENTS))
+    let ty = b.kind_of(x) & TY_ANY
+    if !b.units[u].body.decided {
+        b.units[u].body.decided = true
+        let m = if b.is_int(x) { smis } else if ty & ~TY_NUMBER == 0 { doubles } else if ty & TY_NUMBER == 0 { any } else { smis }
+        if m != smis {
+            let n = b.g.n(result)
+            b.g.lists[n.list.to_u64()] = b.const_tagged(m)
+            if m == doubles {
+                let e = b.g.n(b.g.lists[n.list.to_u64() + 2])
+                b.g.lists[e.list.to_u64() + 1] = b.g.const_i32(1)
+            }
+            b.learn(result, FACT_MAP, m.bits, false)
+        }
+    }
+    let maps: Vec<Val> = []
+    if b.units[u].body.id == AB_FILTER {
+        let known = b.g.n(result)
+        maps.push(b.constant_of(b.g.lists[known.list.to_u64()]))
+    } else if b.is_int(x) { maps.push(smis) } else if ty & ~TY_NUMBER == 0 { maps.push(doubles) } else if ty & TY_NUMBER == 0 { maps.push(any) } else {
+        maps.push(smis)
+        maps.push(any)
+    }
+    let known = b.known_map(r)
+    if known != NO_MAP { maps = [known] }
+    // Scripts can have put another function in the place of the builtin.
+    let push = new_js_function(iso, array_bodies(iso).get(PUSH_SHARED), native_context(iso))
+    b.check_maps(r, maps)
+    if !b.push_to(push, [r, x], maps) { b.push_slowly(push, [r, x]) }
+}

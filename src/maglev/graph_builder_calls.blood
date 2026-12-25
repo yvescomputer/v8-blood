@@ -68,7 +68,8 @@ fn Builder.inline_closure(mut b: Builder, f: u32, seen: MaybeVal, args: Vec<u32>
     let iso = b.iso
     let n = b.g.n(f)
     let made_here = n.op == J_NEW && n.count.to_u64() * 8 >= JS_FUNCTION_SIZE && is_js_function_type(map_type(b.constant_of(b.g.lists[n.list.to_u64()])))
-    let cell = if made_here { b.constant_of(b.g.lists[n.list.to_u64() + JS_FUNCTION_FEEDBACK_CELL / 8]) } else if seen.is_weak() && has_type(seen.val(), FEEDBACK_CELL_TYPE) { seen.val() } else { return false }
+    let from_runtime = n.op == J_CALL_RUNTIME && n.x == JH_NEW_CLOSURE.to_i32()
+    let cell = if from_runtime { b.constant_of(b.g.lists[n.list.to_u64() + 2]) } else if made_here { b.constant_of(b.g.lists[n.list.to_u64() + JS_FUNCTION_FEEDBACK_CELL / 8]) } else if seen.is_weak() && has_type(seen.val(), FEEDBACK_CELL_TYPE) { seen.val() } else { return false }
     let vector = cell.f(FEEDBACK_CELL_VALUE)
     if !has_type(vector, FEEDBACK_VECTOR_TYPE) { return false }
     let shared = vector.f(FEEDBACK_VECTOR_SHARED_FUNCTION_INFO)
@@ -78,7 +79,7 @@ fn Builder.inline_closure(mut b: Builder, f: u32, seen: MaybeVal, args: Vec<u32>
     store_init(any, JS_FUNCTION_FEEDBACK_CELL, cell)
     if !b.can_inline(any, args, NO_VAL) { return false }
     let context = NO_NODE
-    if made_here { context = b.g.lists[n.list.to_u64() + JS_FUNCTION_CONTEXT / 8] } else {
+    if from_runtime { context = b.g.lists[n.list.to_u64() + 1] } else if made_here { context = b.g.lists[n.list.to_u64() + JS_FUNCTION_CONTEXT / 8] } else {
         let o = b.tagged(f)
         b.check_maps(o, [m])
         let c = b.emit(Nd { op: J_LOAD, rep: JR_TAG, ty: TY_OTHER, a: o, x: (JS_FUNCTION_FEEDBACK_CELL - 1).to_i32(), reads: FX_ANY })
@@ -114,8 +115,6 @@ fn Builder.can_inline(mut b: Builder, f: Val, args: Vec<u32>, new_target: Val) -
     // Sloppy functions want an object as their receiver.
     let n = b.g.n(args[0])
     if wants_object_receiver(shared) && b.type_of_node(args[0]) & TY_ANY != TY_RECEIVER && (n.op != J_CONST || n.imm != b.iso.undefined().bits) { return false }
-    // f.arguments has all of them.
-    if sfi_flags(shared) & (SFI_NATIVE | SFI_STRICT) == 0 && args.len() > bytecode_parameters(bytecode).to_u64() { return false }
     // A function that calls itself is taken twice at most.
     let same = 0u64
     for u in b.units { if u.shared == shared { same += 1 } }
@@ -132,7 +131,14 @@ fn Builder.inline_call(mut b: Builder, f: Val, args0: Vec<u32>, new_target: u32,
     let iso = b.iso
     let shared = function_shared(f)
     let bytecode = sfi_data(shared)
-    let vector = function_feedback_vector(f)
+    let vector = iso.undefined()
+    let body = ArrayBody { id: b.body.id, maps: b.body.maps.clone(), holey: b.body.holey, element: NO_NODE, result: NO_NODE, decided: false }
+    b.body.id = NO_BODY
+    if body.id != NO_BODY {
+        let (s, code) = array_body(iso, body.id)
+        shared = s
+        bytecode = code
+    } else { vector = function_feedback_vector(f) }
     let a = analyze_bytecode(bytecode)
     let parent = b.state()
     let handles = b.is_caught()
@@ -140,12 +146,16 @@ fn Builder.inline_call(mut b: Builder, f: Val, args0: Vec<u32>, new_target: u32,
     if wants_object_receiver(shared) && b.g.n(args[0]).op == J_CONST && b.g.n(args[0]).imm == iso.undefined().bits { args[0] = b.const_tagged(ctx_get(context_native_context(function_context(f)), NC_GLOBAL_PROXY)) }
     let constant = if closure == NO_NODE { b.const_tagged(f) } else { NO_NODE }
     let context = if closure == NO_NODE { b.const_tagged(function_context(f)) } else { context0 }
-    let sloppy = sfi_flags(shared) & (SFI_NATIVE | SFI_STRICT) == 0
+    // f.arguments has all of them.
+    let sloppy = sfi_flags(shared) & (SFI_NATIVE | SFI_STRICT) == 0 && sfi_kind(shared) == FK_NORMAL
+    let extra: Vec<u32> = []
+    if sloppy { for i in a.parameters..args.len() { extra.push(b.plain(args[i])) } }
+    let extra_at = b.g.add_list(extra)
     let caller = b.cur
     let at = b.units[caller].a.code[b.units[caller].insn]
     // The interpreter returns behind this bytecode, if it has to finish the function.
     let flags = (if new_target == NO_NODE { FRAME_FROM_JS } else { FRAME_FROM_JS | FRAME_CONSTRUCT }).to_u64() | (at.next - at.offset).to_u64() << FRAME_RETURN_SIZE_SHIFT
-    b.g.units.push(UnitInfo { shared: shared.bits, closure: constant, sloppy, bytecode: bytecode.bits, vector: vector.bits, parameters: a.parameters.to_u32(), registers: a.registers.to_u32(), argc: (args.len() - 1).to_u32(), flags, new_target })
+    b.g.units.push(UnitInfo { shared: shared.bits, closure: constant, sloppy, extra: extra_at, extra_count: extra.len().to_u32(), bytecode: bytecode.bits, vector: vector.bits, parameters: a.parameters.to_u32(), registers: a.registers.to_u32(), argc: (args.len() - 1).to_u32(), flags, new_target })
     b.g.keep(bytecode.bits)
     b.g.keep(vector.bits)
     b.g.keep(shared.bits)
@@ -161,7 +171,7 @@ fn Builder.inline_call(mut b: Builder, f: Val, args0: Vec<u32>, new_target: u32,
     for i in 1..args.len() { all.push(args[i]) }
     let n = a.code.len()
     let id = (b.g.units.len() - 1).to_u32()
-    b.units.push(Unit { id, bytecode, vector, shared, peeled: Vec.filled<u8>(a.loops.len(), 0), waiting: no_edges(n), a, env, open: [], returns: [], parent, parent_handles: handles, closure, depth, sloppy: sfi_flags(shared) & (SFI_NATIVE | SFI_STRICT) == 0, insn: 0, args: all })
+    b.units.push(Unit { id, bytecode, vector, shared, peeled: Vec.filled<u8>(a.loops.len(), 0), waiting: no_edges(n), a, env, open: [], returns: [], parent, parent_handles: handles, closure, body: move body, depth, sloppy, insn: 0, args: all })
     let unit = b.units.len() - 1
     b.cur = unit
     b.build_body(0)
