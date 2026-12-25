@@ -39,10 +39,21 @@ fn replace_with_string(iso: Iso, rx: Val, s0: Val, replacement: Val) -> Val need
     let r = RegExpRunner.new(data, s)
     let b = StringBuilder.new()
     let end: u64 = 0
+    let template = flatten(iso, replacement)
+    let parts = if dollar < 0 { Option<Vec<ReplacementPart>>.None } else { compile_replacement(iso, template, regexp_capture_count(data) + 1, regexp_capture_names(data) != SMI_ZERO) }
     while r.next(iso)? {
         b.push_part(iso, s, end, r.at(0).to_u64())?
         if dollar < 0 {
             b.push_string(iso, replacement)?
+        } else if parts is .Some(list) {
+            for p in list {
+                match p.capture {
+                    PART_OF_TEMPLATE => b.push_part(iso, template, p.from, p.to)?,
+                    PART_PREFIX => b.push_part(iso, s, 0, r.at(0).to_u64())?,
+                    PART_SUFFIX => b.push_part(iso, s, r.at(1).to_u64(), str_len(s))?,
+                    k => if r.at(k * 2) >= 0 && r.at(k * 2 + 1) >= 0 { b.push_part(iso, s, r.at(k * 2).to_u64(), r.at(k * 2 + 1).to_u64())? }
+                }
+            }
         } else {
             b.push_string(iso, expand_replacement(iso, data, s, [r.at(i) for i in 0..r.per_match], replacement, dollar.to_u64())?)?
         }
@@ -52,6 +63,56 @@ fn replace_with_string(iso: Iso, rx: Val, s0: Val, replacement: Val) -> Val need
     let _ = set_last_match_info(iso, s0, r.last_match())
     b.push_part(iso, s, end, str_len(s))?
     b.finish(iso)
+}
+/// One piece of a replacement with $: characters `from` to `to` of it, or a capture (0 for the match), or what is in front of the match or behind it
+@derive(Copy)
+struct ReplacementPart { capture: u64, from: u64, to: u64 }
+const PART_OF_TEMPLATE: u64 = 0xffff_ffff
+const PART_PREFIX: u64 = 0xffff_fffe
+const PART_SUFFIX: u64 = 0xffff_fffd
+/// CompiledReplacement::ParseReplacementPattern. None if the replacement asks for named groups. `count`: how many captures there are, with the match
+fn compile_replacement(iso: Iso, t: Val, count: u64, has_names: bool) -> Option<Vec<ReplacementPart>> needs { Rt } {
+    let r: Vec<ReplacementPart> = []
+    let n = str_len(t)
+    let last: u64 = 0
+    let i: u64 = 0
+    while i + 1 < n {
+        if char_at(t, i) != '$' {
+            i += 1
+            continue
+        }
+        let c = char_at(t, i + 1)
+        let next = i + 2
+        let what = PART_OF_TEMPLATE
+        if c == '$' {
+            // The first of the two is a character of the text.
+            r.push(ReplacementPart { capture: PART_OF_TEMPLATE, from: last, to: i + 1 })
+            last = next
+            i = next
+            continue
+        }
+        if c == '&' { what = 0 } else if c == '`' { what = PART_PREFIX } else if c == '\'' { what = PART_SUFFIX } else if c == '<' && has_names { return .None } else if c >= '0' && c <= '9' {
+            let k = (c - '0').to_u64()
+            if next < n && char_at(t, next) >= '0' && char_at(t, next) <= '9' {
+                let longer = k * 10 + (char_at(t, next) - '0').to_u64()
+                if longer < count {
+                    k = longer
+                    next += 1
+                }
+            }
+            if k != 0 && k < count { what = k }
+        }
+        if what == PART_OF_TEMPLATE {
+            i += 1
+            continue
+        }
+        r.push(ReplacementPart { capture: PART_OF_TEMPLATE, from: last, to: i })
+        r.push(ReplacementPart { capture: what, from: 0, to: 0 })
+        last = next
+        i = next
+    }
+    r.push(ReplacementPart { capture: PART_OF_TEMPLATE, from: last, to: n })
+    .Some(r)
 }
 fn smi_registers(m: Val) -> Vec<i32> needs { std.Unsafe } { [match_register(m, i) for i in 0..match_register_count(m)] }
 /// The texts of the captures of a match with these registers; undefined for those that didn't take part.

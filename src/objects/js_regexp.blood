@@ -350,12 +350,85 @@ fn regexp_exec_linear(iso: Iso, data: Val, subject: Val, from: i32, mut out: [i3
     }
 }
 
+/// What `quick_match` says: 2 if it can't tell
+const QUICK_MATCHED: u8 = 1
+const QUICK_UNKNOWN: u8 = 2
+/// One match from `index` on in a flat subject, for a regexp that has machine code. Its registers are in the regexp memory then, see `matched_register`.
+fn quick_match(iso: Iso, data: Val, subject: Val, index: u64) -> u8 needs { Rt } {
+    let c = flat_chars(subject)
+    let code = data.f(if c.one_byte { REG_EXP_DATA_CODE } else { REG_EXP_DATA_UC16_CODE })
+    if data.f(REG_EXP_DATA_TYPE_TAG).usmi() != REGEXP_IRREGEXP || !code.is_heap() || index > c.len { return QUICK_UNKNOWN }
+    if c.one_byte && index < c.len {
+        // RegExpData::QuickCheckRejects
+        let q = byte_array_data(data.f(REG_EXP_DATA_BYTECODE))
+        if ld32(q) != 0 {
+            if ld32(q + 4) != 0 && c.len - index >= 4 && ld32(c.addr + index) & ld32(q + 4) != ld32(q + 8) { return 0 }
+            let first = ld8(c.addr + index).to_u32()
+            if (ld32(q + 12 + (first >> 5).to_u64() * 4) >> (first & 31)) & 1 != 0 { return 0 }
+        }
+    }
+    let registers = code.u32_at(CODE_STACK_SLOTS).to_u64()
+    let at = regexp_memory(iso, v8.regexp.native_stack_start(registers) + 4096)
+    st(at + v8.regexp.NM_SUBJECT, c.addr)
+    st(at + v8.regexp.NM_LENGTH, c.len)
+    st(at + v8.regexp.NM_START, index)
+    st(at + v8.regexp.NM_PREVIOUS, if index == 0 { 10 } else if c.one_byte { ld8(c.addr + index - 1).to_u64() } else { ld16(c.addr + (index - 1) * 2).to_u64() })
+    st(at + v8.regexp.NM_STACK_END, at + iso.g(ISO_REGEXP_MEMORY + 8) - 16)
+    let k = 0u64
+    while k < registers {
+        st(at + v8.regexp.NM_REGISTERS + k * 4, 0xffff_ffff_ffff_ffff)
+        k += 2
+    }
+    let r = Sys.call3(code.u64_at(CODE_INSTRUCTION_START), at, 0, 0)
+    keep_alive(subject)
+    keep_alive(code)
+    if r == v8.regexp.NATIVE_FAILURE { 0 } else if r == v8.regexp.NATIVE_SUCCESS { QUICK_MATCHED } else { QUICK_UNKNOWN }
+}
+fn matched_register(iso: Iso, i: u64) -> i32 needs { std.Unsafe } { ld32(iso.g(ISO_REGEXP_MEMORY) + v8.regexp.NM_REGISTERS + i * 4).to_i32() }
+/// SetLastMatchInfo with the registers of `quick_match`
+fn set_last_quick_match(iso: Iso, subject: Val, count: u64) -> Val needs { Rt } {
+    let m = nc(iso, NC_REGEXP_LAST_MATCH_INFO)
+    if fa_len(m) < MATCH_REGISTERS + count {
+        m = new_match_info(iso, count)
+        ctx_set(iso, native_context(iso), NC_REGEXP_LAST_MATCH_INFO, m)
+    }
+    fa_init(m, MATCH_REGISTER_COUNT, smi_u(count))
+    if fa_get(m, MATCH_LAST_SUBJECT) != subject || fa_get(m, MATCH_LAST_INPUT) != subject {
+        fa_set(iso, m, MATCH_LAST_SUBJECT, subject)
+        fa_set(iso, m, MATCH_LAST_INPUT, subject)
+    }
+    for i in 0..count { fa_init(m, MATCH_REGISTERS + i, smi(matched_register(iso, i))) }
+    m
+}
+/// RegExpPrototypeExecBodyWithoutResult for a regexp that `is_fast_regexp`, without scripts or exceptions: the last match info, SMI_ZERO if there is no match,
+/// NO_VAL if this can't tell. `last_index` is the new one.
+pub fn quick_exec(iso: Iso, rx: Val, s0: Val, mut last_index: u64) -> Val needs { Rt } {
+    let data = regexp_data(rx)
+    let moves = data.f(REG_EXP_DATA_FLAGS).usmi().to_u32() & (v8.regexp.FLAG_GLOBAL | v8.regexp.FLAG_STICKY) != 0
+    let from = if moves { rx.f(JS_REG_EXP_LAST_INDEX).usmi() } else { 0 }
+    if data.f(REG_EXP_DATA_TYPE_TAG).usmi() != REGEXP_IRREGEXP { return NO_VAL }
+    let r = quick_match(iso, data, if str_rep(s0) == SEQ_STRING_TAG { s0 } else { flatten(iso, s0) }, from)
+    if r == QUICK_UNKNOWN { return NO_VAL }
+    if r == 0 {
+        if moves { store_init(rx, JS_REG_EXP_LAST_INDEX, SMI_ZERO) }
+        last_index = 0
+        return SMI_ZERO
+    }
+    if moves {
+        last_index = matched_register(iso, 1).to_u64()
+        store_init(rx, JS_REG_EXP_LAST_INDEX, smi_u(last_index))
+    } else { last_index = 0 }
+    set_last_quick_match(iso, s0, (regexp_capture_count(data) + 1) * 2)
+}
 /// RegExp::Exec_Single: one match from `index` on, whose registers go to the last match info, which is the result. None without a match.
 pub fn regexp_exec_single(iso: Iso, data: Val, subject0: Val, index: u64) -> Option<Val> needs { Rt } fails { JsThrow } {
     if index > str_len(subject0) { return .None }
     let subject = flatten(iso, subject0)
-    let scratch = v8.regexp.MatchScratch {}
+    let quick = quick_match(iso, data, subject, index)
+    if quick == 0 { return .None }
     let count = (regexp_capture_count(data) + 1) * 2
+    if quick == QUICK_MATCHED { return .Some(set_last_quick_match(iso, subject0, count)) }
+    let scratch = v8.regexp.MatchScratch {}
     if count <= 16 {
         let few: [i32; 16] = [0; 16]
         if regexp_exec_raw(iso, data, subject, index, mut few[0..count], mut scratch)? == 0 { return .None }
@@ -510,12 +583,12 @@ pub fn new_regexp_result(iso: Iso, data: Val, m: Val, subject: Val, last_index: 
     for i in 0..n { match match_capture(iso, m, i) { .Some(s) => fa_set(iso, elements, i, s), .None => {} } }
     let has_indices = data.f(REG_EXP_DATA_FLAGS).usmi().to_u32() & v8.regexp.FLAG_HAS_INDICES != 0
     let r = new_js_object_from_map(iso, nc(iso, if has_indices { NC_REGEXP_RESULT_WITH_INDICES_MAP } else { NC_REGEXP_RESULT_MAP }))
-    store_field(iso, r, JS_OBJECT_ELEMENTS, elements)
-    store_field(iso, r, JS_ARRAY_LENGTH, smi_u(n))
-    store_field(iso, r, REGEXP_RESULT_INDEX, smi(match_register(m, 0)))
-    store_field(iso, r, REGEXP_RESULT_INPUT, subject)
-    store_field(iso, r, REGEXP_RESULT_REGEXP_INPUT, subject)
-    store_field(iso, r, REGEXP_RESULT_REGEXP_LAST_INDEX, last_index)
+    store_init(r, JS_OBJECT_ELEMENTS, elements)
+    store_init(r, JS_ARRAY_LENGTH, smi_u(n))
+    store_init(r, REGEXP_RESULT_INDEX, smi(match_register(m, 0)))
+    store_init(r, REGEXP_RESULT_INPUT, subject)
+    store_init(r, REGEXP_RESULT_REGEXP_INPUT, subject)
+    store_init(r, REGEXP_RESULT_REGEXP_LAST_INDEX, last_index)
     if regexp_capture_names(data) != SMI_ZERO { store_field(iso, r, REGEXP_RESULT_GROUPS, new_groups_object(iso, regexp_capture_names(data), elements)) }
     if has_indices { store_field(iso, r, REGEXP_RESULT_INDICES, new_result_indices(iso, data, m)) }
     r
