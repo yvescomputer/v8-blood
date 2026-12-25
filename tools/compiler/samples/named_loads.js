@@ -48,3 +48,22 @@ for (let i = 0; i < 16; i++) { const p = proto(fs[i % fs.length]); seen += typeo
 log.push(seen);
 for (const bad of [null, undefined]) try { get(bad); } catch (e) { log.push(e.constructor.name + ': ' + e.message); }
 console.log(log.join('\n'));
+// Methods of primitives of all kinds, objects with dictionaries that get the property themselves, and another realm
+function valueOf(x) { return x.valueOf; }
+function later(o) { return o.later; }
+const mixed = ['s', 'st\u1234', 1, 1.5, true, Symbol.iterator, 3n, {}, [], () => 0];
+let which = '';
+for (let i = 0; i < 6000; i++) { const f = valueOf(mixed[i % (i < 3000 ? 3 : 10)]); if (i > 5980) which += [String, Number, Boolean, Symbol, BigInt, Object].findIndex(c => c.prototype.valueOf === f); }
+const dictionaries = [];
+for (let i = 0; i < 4; i++) { const d = { gone: 1, ['e' + i]: 1 }; delete d.gone; dictionaries.push(d); }
+for (let i = 0; i < 6000; i++) { which += later(dictionaries[i & 3]) === undefined ? '' : '!'; }
+dictionaries[1].later = 'now';
+Object.defineProperty(dictionaries[2], 'later', { get() { return 'got'; }, configurable: true });
+which += later(dictionaries[0]) + later(dictionaries[1]) + later(dictionaries[2]);
+Object.prototype.later = 'everywhere';
+which += later(dictionaries[0]) + later(dictionaries[1]) + later(dictionaries[2]);
+delete Object.prototype.later;
+which += later(dictionaries[0]) + later(dictionaries[1]) + later(dictionaries[3]);
+String.prototype.valueOf = 'replaced';
+which += valueOf('s') + (valueOf(1) === Number.prototype.valueOf);
+console.log(which);

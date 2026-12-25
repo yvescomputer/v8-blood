@@ -14,7 +14,8 @@ const STUB_STRING_ADD: u64 = 6
 const STUB_STRING_PART: u64 = 7
 const STUB_STRING_STARTS: u64 = 9
 const STUB_INT_TO_STRING: u64 = 10
-const STUB_COUNT: u64 = 11
+const STUB_STRICT_EQUAL: u64 = 11
+const STUB_COUNT: u64 = 12
 
 fn Gen.call_stub(mut c: Gen, id: u64) { c.a.call_mem(iso_slot(ISO_COMPILER_STUBS + id * 8)) }
 
@@ -28,7 +29,8 @@ fn Gen.stub_code(mut c: Gen, id: u64) {
         STUB_STRING_ADD => c.string_add_code()
         7 | 8 => c.string_part_code(id - STUB_STRING_PART)
         STUB_STRING_STARTS => c.string_starts_code()
-        _ => c.int_to_string_code()
+        STUB_INT_TO_STRING => c.int_to_string_code()
+        _ => c.strict_equal_code()
     }
 }
 fn make_stubs(iso: Iso) needs { Rt } {
@@ -48,4 +50,106 @@ fn make_stubs(iso: Iso) needs { Rt } {
     let at = if r is .Ok(x) { x } else { 0 }
     v8.base.check(at != 0, "there is room for the stubs")
     for id in 0..STUB_COUNT { iso.s(ISO_COMPILER_STUBS + id * 8, at + CODE_BLOCK_HEADER + c.a.place_of(starts[id])) }
+}
+
+/// StrictEqual: RAX and R10 are any values, the result is a boolean in RAX. The zero flag is set if this takes a call: for numbers and BigInts that are
+/// not the same object, NaN, and strings that aren't both internalized.
+fn Gen.strict_equal_code(mut c: Gen) {
+    let different = c.a.label()
+    let first_smi = c.a.label()
+    let yes = c.a.label()
+    let no = c.a.label()
+    let slow = c.a.label()
+    let string = c.a.label()
+    c.a.align(16)
+    c.a.bind(c.stub)
+    c.a.alu(1, ALU_CMP, RAX, R10)
+    c.a.jcc(CC_NE, different)
+    c.a.test8_imm(RAX, 1)
+    c.a.jcc(CC_E, yes)
+    c.a.load(R11, mem(RAX, -1))
+    c.a.alu_mem(1, ALU_CMP, R11, root_slot(R_HEAP_NUMBER_MAP))
+    c.a.jcc(CC_E, slow)
+    c.a.bind(yes)
+    c.a.load(RAX, root_slot(R_TRUE_VALUE))
+    c.a.test(1, RSP, RSP)
+    c.a.ret()
+    c.a.bind(different)
+    c.a.test8_imm(RAX, 1)
+    c.a.jcc(CC_E, first_smi)
+    c.a.load(R11, mem(RAX, -1))
+    c.a.load_u16(R11, mem(R11, (MAP_INSTANCE_TYPE - 1).to_i32()))
+    c.a.alu_imm(0, ALU_CMP, R11, HEAP_NUMBER_TYPE.to_i32())
+    c.a.jcc(CC_E, slow)
+    c.a.alu_imm(0, ALU_CMP, R11, BIG_INT_TYPE.to_i32())
+    c.a.jcc(CC_E, slow)
+    c.a.alu_imm(0, ALU_CMP, R11, FIRST_NONSTRING_TYPE.to_i32())
+    c.a.jcc(CC_B, string)
+    c.a.bind(no)
+    c.a.load(RAX, root_slot(R_FALSE_VALUE))
+    c.a.test(1, RSP, RSP)
+    c.a.ret()
+    c.a.bind(first_smi)
+    c.a.test8_imm(R10, 1)
+    c.a.jcc(CC_E, no)
+    c.a.load(R11, mem(R10, -1))
+    c.a.alu_mem(1, ALU_CMP, R11, root_slot(R_HEAP_NUMBER_MAP))
+    c.a.jcc(CC_NE, no)
+    c.a.bind(slow)
+    c.a.alu(0, ALU_XOR, R11, R11)
+    c.a.ret()
+    c.a.bind(string)
+    c.a.test8_imm(R10, 1)
+    c.a.jcc(CC_E, no)
+    c.a.load(RAX, mem(R10, -1))
+    c.a.load_u16(RAX, mem(RAX, (MAP_INSTANCE_TYPE - 1).to_i32()))
+    c.a.alu_imm(0, ALU_CMP, RAX, FIRST_NONSTRING_TYPE.to_i32())
+    c.a.jcc(CC_AE, no)
+    c.a.alu(0, ALU_OR, RAX, R11)
+    c.a.alu_imm(0, ALU_AND, RAX, NOT_INTERNALIZED_TAG.to_i32())
+    c.a.jcc(CC_E, no)
+    c.a.jmp(slow)
+}
+/// TestTypeOf for the types that no single check decides. The boolean goes to RAX.
+fn Gen.test_type_of(mut c: Gen, g: Graph, n: Nd) {
+    let flag = g.n(g.lists[n.list.to_u64() + 1]).imm.to_u8()
+    let yes = c.a.label()
+    let no = c.a.label()
+    let end = c.a.label()
+    let x = c.gp(g, g.lists[n.list.to_u64()], RAX)
+    c.a.mov(RAX, x)
+    if flag == TYPEOF_BOOLEAN {
+        for r in [R_TRUE_VALUE, R_FALSE_VALUE] {
+            c.a.alu_mem(1, ALU_CMP, RAX, root_slot(r))
+            c.a.jcc(CC_E, yes)
+        }
+    } else {
+        if flag == TYPEOF_OBJECT || flag == TYPEOF_UNDEFINED {
+            c.a.alu_mem(1, ALU_CMP, RAX, root_slot(R_NULL_VALUE))
+            c.a.jcc(CC_E, if flag == TYPEOF_OBJECT { yes } else { no })
+        }
+        c.a.test8_imm(RAX, 1)
+        c.a.jcc(CC_E, if flag == TYPEOF_NUMBER { yes } else { no })
+        c.a.load(R10, mem(RAX, -1))
+        let of_type = mem(R10, (MAP_INSTANCE_TYPE - 1).to_i32())
+        let bits = mem(R10, (MAP_BIT_FIELD - 1).to_i32())
+        if flag == TYPEOF_OBJECT {
+            c.a.cmp16_mem_imm(of_type, FIRST_JS_RECEIVER_TYPE)
+            c.a.jcc(CC_B, no)
+            c.a.test8_mem_imm(bits, MAP_IS_UNDETECTABLE | MAP_IS_CALLABLE)
+            c.a.jcc(CC_E, yes)
+        } else if flag == TYPEOF_UNDEFINED {
+            c.a.test8_mem_imm(bits, MAP_IS_UNDETECTABLE)
+            c.a.jcc(CC_NE, yes)
+        } else if flag == TYPEOF_SYMBOL || flag == TYPEOF_BIGINT || flag == TYPEOF_NUMBER {
+            c.a.cmp16_mem_imm(of_type, if flag == TYPEOF_SYMBOL { SYMBOL_TYPE } else if flag == TYPEOF_BIGINT { BIG_INT_TYPE } else { HEAP_NUMBER_TYPE })
+            c.a.jcc(CC_E, yes)
+        }
+    }
+    c.a.bind(no)
+    c.a.load(RAX, root_slot(R_FALSE_VALUE))
+    c.a.jmp(end)
+    c.a.bind(yes)
+    c.a.load(RAX, root_slot(R_TRUE_VALUE))
+    c.a.bind(end)
 }
