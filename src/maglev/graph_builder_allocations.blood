@@ -127,6 +127,68 @@ fn Builder.fast_literal(mut b: Builder, x: Insn) -> bool needs { Rt } {
     b.set_acc(o)
     true
 }
+/// `[...x`: if something follows, its length is read next.
+fn Builder.spread_array(mut b: Builder, x: Insn) needs { Rt } {
+    let v = b.acc()
+    let o = b.tagged(v)
+    // Star, GetNamedProperty
+    let more = false
+    let at = x.next
+    for y in b.units[b.cur].a.code {
+        if y.offset != at { continue }
+        if y.op == BC_GET_NAMED_PROPERTY { more = true }
+        if !bc_is_short_star(y.op) && y.op != BC_STAR { break }
+        at = y.next
+    }
+    let room = b.word(if more { 4 } else { 0 })
+    let r = b.call_helper_typed(JH_SPREAD_ARRAY, [o, room], TY_RECEIVER)
+    b.set_acc(r)
+}
+/// `{...x`. BuildLoadField for each field of a source whose map has been seen, and a new object with the same map
+fn Builder.clone_object(mut b: Builder, x: Insn) needs { Rt } {
+    let v = b.reg(x.a)
+    let o = b.tagged(v)
+    let flags = literal_runtime_flags(x.b.to_u32().to_u8())
+    let slot = x.c.to_u32().to_u64()
+    let seen = feedback_get(b.units[b.cur].vector, slot)
+    if seen.is_weak() && flags.to_u64() & LITERAL_FLAG_NULL_PROTOTYPE == 0 && b.avoid & JIT_NO_BUILTINS == 0 && b.clone_with_map(o, seen.val()) { return }
+    let fv = b.vector_node()
+    let s = b.word(slot)
+    let f = b.word(flags.to_u64())
+    let r = b.call_helper_typed(JH_CLONE_OBJECT, [fv, s, o, f], TY_RECEIVER)
+    b.set_acc(r)
+}
+fn Builder.clone_with_map(mut b: Builder, o: u32, m: Val) -> bool needs { Rt } {
+    let iso = b.iso
+    if !is_map(m) || !clone_has_identical_map(iso, m) || map_instance_size(m) > 256 || map_number_of_fields(m) > map_inobject_properties(m) { return false }
+    b.check_maps(o, [m])
+    b.depend(m, MAP_DEPENDENT_CODE, DEP_TRANSITION)
+    let elements = b.elements_of(o)
+    let empty = b.const_tagged(iso.empty_fixed_array())
+    if elements != empty {
+        b.speculate_on_builtin()
+        let fs = b.state()
+        let _ = b.emit(Nd { op: J_CHECK_VALUE, a: elements, imm: iso.empty_fixed_array().bits, fs })
+    }
+    let words = b.plain_object_words(m)
+    words[JS_OBJECT_ELEMENTS / 8] = empty
+    let d = map_descriptors(m)
+    for i in 0..map_own_descriptors(m) {
+        let p = da_details(d, i)
+        if p.location() != LOCATION_FIELD { continue }
+        let k = p.offset_in_words()
+        let double = p.representation() == REP_DOUBLE
+        let w = b.load_field(o, Access { kind: AC_FIELD, holder: NO_VAL, field_map: NO_MAP, offset: k * 8, rep: if double { REP_DOUBLE } else { REP_TAGGED } })
+        if double {
+            let map = b.const_tagged(iso.root(R_HEAP_NUMBER_MAP))
+            w = b.new_object([map, w], NEW_RAW, TY_OTHER)
+        }
+        words[k] = w
+    }
+    let r = b.new_js_object(m, words)
+    b.set_acc(r)
+    true
+}
 /// A context whose slots hold undefined. Whether it is in the graph
 fn Builder.fast_function_context(mut b: Builder, x: Insn) -> bool needs { Rt } {
     let n = x.b.to_u32().to_u64() + MIN_CONTEXT_SLOTS
