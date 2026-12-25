@@ -6,6 +6,8 @@ namespace v8
 pub const ISO_DATE_CACHE: u64 = 1008
 /// Changes when the time zone does.
 pub const ISO_DATE_CACHE_STAMP: u64 = 1016
+/// The tables of `offset_at`, 0 until they are needed
+pub const ISO_DATE_OFFSETS: u64 = 1448
 
 /// Runs `body` with the date cache, which must not run JavaScript.
 fn with_date_cache<R>(iso: Iso, body: |mut v8.date.DateCache| -> R from {}) -> R needs { Rt } {
@@ -15,6 +17,32 @@ fn with_date_cache<R>(iso: Iso, body: |mut v8.date.DateCache| -> R from {}) -> R
     }
     std.hot.with_box_mut<v8.date.DateCache, R>(ld(iso.addr + ISO_DATE_CACHE), body)
 }
+/// Two tables of offsets from UTC in front of the date cache, one for times in UTC and one for local times. An entry is for a quarter of an hour that has
+/// the same offset at both ends: the quarter's number (which is never 0) in the upper bits, the offset in seconds in the lower ones.
+const OFFSET_TABLE_SIZE: u64 = 1024
+const QUARTER_MS: i64 = 900_000
+const QUARTER_BIAS: i64 = 1 << 40
+const OFFSET_BIAS: i64 = 1 << 19
+fn offset_at(iso: Iso, ms: i64, local: bool) -> i64 needs { Rt } {
+    let table = ld(iso.addr + ISO_DATE_OFFSETS)
+    if table == 0 {
+        table = page_map(OFFSET_TABLE_SIZE * 16)
+        st(iso.addr + ISO_DATE_OFFSETS, table)
+    }
+    let quarter = ms.div_floor(QUARTER_MS)
+    let key = (quarter + QUARTER_BIAS).to_u64()
+    let at = table + ((key & (OFFSET_TABLE_SIZE - 1)) * 2 + if local { 1 } else { 0 }) * 8
+    let known = ld(at)
+    if known >> 20 == key { return ((known & 0xf_ffff).to_i64() - OFFSET_BIAS) * 1000 }
+    let first = quarter * QUARTER_MS
+    let (offset, same) = with_date_cache(iso, |mut c| {
+        let r = c.local_offset_in_ms(ms, !local)
+        (r, c.local_offset_in_ms(first, !local) == r && c.local_offset_in_ms(first + QUARTER_MS - 1, !local) == r)
+    })
+    if same && offset % 1000 == 0 { st(at, (key << 20) | (offset.to_i64() / 1000 + OFFSET_BIAS).to_u64()) }
+    offset.to_i64()
+}
+fn utc_to_local(iso: Iso, ms: i64) -> i64 needs { Rt } { ms + offset_at(iso, ms, false) }
 /// The same as [[v8.date.host_time_zone_name]], with the effects of the runtime core
 fn host_time_zone_name() -> str needs { Rt } {
     if environment_variable("TZ") is .Some(tz) && tz.len() > 0 { return v8.date.time_zone_of_variable(tz) }
@@ -32,6 +60,7 @@ fn load_time_zone(name: str) -> Option<v8.date.TimeZone> needs { Rt } {
 /// False if there is no such zone.
 pub fn set_time_zone(iso: Iso, name: str) -> bool needs { Rt } {
     if load_time_zone(name) is .Some(z) {
+        if ld(iso.addr + ISO_DATE_OFFSETS) != 0 { fill_words(ld(iso.addr + ISO_DATE_OFFSETS), OFFSET_TABLE_SIZE * 2, 0) }
         let old = ld(iso.addr + ISO_DATE_CACHE)
         if old != 0 { let _ = std.hot.box_take<v8.date.DateCache>(old) }
         st(iso.addr + ISO_DATE_CACHE, std.hot.box_new(move v8.date.DateCache.new(move z)))
@@ -74,15 +103,15 @@ pub fn js_date_set_local(iso: Iso, d: Val, time: f64) -> Val needs { Rt } { js_d
 /// A time value for a local time, NaN if that is out of range.
 fn local_to_utc(iso: Iso, time: f64) -> f64 needs { Rt } {
     let max = v8.date.MAX_TIME_BEFORE_UTC_IN_MS.to_f64()
-    if time >= -max && time <= max { with_date_cache(iso, |mut c| c.to_utc(time.to_i64())).to_f64() } else { std.f64.NAN }
+    if time >= -max && time <= max { (time.to_i64() - offset_at(iso, time.to_i64(), true)).to_f64() } else { std.f64.NAN }
 }
 /// SetCachedFields
 fn js_date_fill(iso: Iso, d: Val) needs { Rt } {
     let ms = js_date_value(d).to_i64()
-    let t = with_date_cache(iso, |mut c| c.break_down_time(c.to_local(ms)))
+    let t = v8.date.break_down(utc_to_local(iso, ms))
     let fields = [t.year, t.month, t.day, t.weekday, t.hour, t.min, t.sec]
-    for i in 0..7u64 { store_field(iso, d, JS_DATE_YEAR + 8 * i, smi(fields[i])) }
-    store_field(iso, d, JS_DATE_CACHE_STAMP, smi_u(ld(iso.addr + ISO_DATE_CACHE_STAMP)))
+    for i in 0..7u64 { store_init(d, JS_DATE_YEAR + 8 * i, smi(fields[i])) }
+    store_init(d, JS_DATE_CACHE_STAMP, smi_u(ld(iso.addr + ISO_DATE_CACHE_STAMP)))
 }
 
 /// The fields that a Date has, in local time. JSDate::FieldIndex
@@ -94,7 +123,7 @@ fn js_date_field(iso: Iso, d: Val, field: DateField) -> Val needs { Rt } {
     if field == .Millisecond {
         let v = js_date_value(d)
         if v.is_nan() { return iso.root(R_NAN_VALUE) }
-        return js_date_utc_field(iso, with_date_cache(iso, |mut c| c.to_local(v.to_i64())), field)
+        return js_date_utc_field(iso, utc_to_local(iso, v.to_i64()), field)
     }
     let stamp = d.f(JS_DATE_CACHE_STAMP)
     if stamp.is_smi() && stamp != smi_u(ld(iso.addr + ISO_DATE_CACHE_STAMP)) { js_date_fill(iso, d) }
@@ -110,7 +139,7 @@ fn js_date_field(iso: Iso, d: Val, field: DateField) -> Val needs { Rt } {
 }
 /// JSDate::GetUTCField
 fn js_date_utc_field(iso: Iso, ms: i64, field: DateField) -> Val needs { Rt } {
-    let t = with_date_cache(iso, |mut c| c.break_down_time(ms))
+    let t = v8.date.break_down(ms)
     smi(match field {
         .Year => t.year,
         .Month => t.month,
