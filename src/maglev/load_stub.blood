@@ -2,7 +2,7 @@
 /// Port of what AccessorAssembler::LoadIC_BytecodeHandler, HandleLoadICHandlerCase and TryProbeStubCache of V8 src/ic/accessor-assembler.cc do without a call.
 namespace v8
 
-/// The load of the named property in front of the call of JH_LOAD. Jumps to `done` with the value in RAX if no call was necessary.
+/// The load of the property in front of the call of JH_LOAD or JH_KEYED_LOAD. Jumps to `done` with the value in RAX if no call was necessary.
 fn Gen.quick_load(mut c: Gen, g: Graph, n: Nd, done: u32) {
     let slot = g.n(g.lists[n.list.to_u64() + 1])
     let vector = g.n(g.lists[n.list.to_u64()])
@@ -13,14 +13,15 @@ fn Gen.quick_load(mut c: Gen, g: Graph, n: Nd, done: u32) {
     c.a.mov(R10, name)
     let _ = c.object_index(vector.imm)
     c.a.mov_imm(R11, vector.imm - 1 + FEEDBACK_VECTOR_SIZE + slot.imm * 8)
-    if c.named_load == 0 { c.named_load = c.a.label() + 1 }
-    c.a.call_label(c.named_load - 1)
+    c.call_stub(if n.x == JH_LOAD.to_i32() { STUB_LOAD } else { STUB_KEYED_LOAD })
     c.a.jcc(CC_NE, done)
 }
 
-/// RAX: the object, R10: the name, R11: where the feedback is. The value comes back in RAX. The zero flag is set if this takes a call. R10 and R11 are changed.
-fn Gen.named_load_code(mut c: Gen) {
+/// RAX: the object, R10: the name, or any key if `keyed`, R11: where the feedback is. The value comes back in RAX. The zero flag is set if this takes a call. R10 and R11 are changed.
+fn Gen.load_code(mut c: Gen, keyed: bool) {
     let number = c.a.label()
+    let list = c.a.label()
+    let look_in = c.a.label()
     let have_map = c.a.label()
     let several = c.a.label()
     let megamorphic = c.a.label()
@@ -37,7 +38,7 @@ fn Gen.named_load_code(mut c: Gen) {
     let out = c.a.label()
     let properties = mem(RSI, (JS_RECEIVER_PROPERTIES_OR_HASH - 1).to_i32())
     c.a.align(16)
-    c.a.bind(c.named_load - 1)
+    c.a.bind(c.stub)
     for r in [RCX, RDX, RSI, RDI] { c.a.push(r) }
     c.a.mov(RSI, RAX)
     c.a.test8_imm(RAX, 1)
@@ -45,11 +46,13 @@ fn Gen.named_load_code(mut c: Gen) {
     c.a.load(RCX, mem(RAX, -1))
     c.a.bind(have_map)
     c.a.load(RDX, mem(R11, 0))
+    if keyed { c.keyed_load_code(list, look_in, megamorphic, value, slow) } else {
     // The one map of a monomorphic slot is a weak reference.
     c.a.lea(RAX, mem(RCX, 2))
     c.a.alu(1, ALU_CMP, RDX, RAX)
     c.a.jcc(CC_NE, several)
     c.a.load(R11, mem(R11, 8))
+    }
 
     c.a.bind(handler)
     c.a.test8_imm(R11, 1)
@@ -115,6 +118,7 @@ fn Gen.named_load_code(mut c: Gen) {
     c.a.bind(dictionary)
     c.a.alu_imm(0, ALU_CMP, RDX, LH_NORMAL.to_i32())
     c.a.jcc(CC_NE, code)
+    c.a.bind(look_in)
     c.a.load(RSI, properties)
     c.a.load32(RCX, mem(RSI, (FIXED_ARRAY_BASE_SIZE + 2 * 8 + 3).to_i32()))
     c.a.alu_imm(0, ALU_SUB, RCX, 1)
@@ -171,6 +175,7 @@ fn Gen.named_load_code(mut c: Gen) {
     c.a.bind(several)
     c.a.alu_mem(1, ALU_CMP, RDX, root_slot(R_MEGAMORPHIC_SYMBOL))
     c.a.jcc(CC_E, megamorphic)
+    c.a.bind(list)
     c.a.movl(RDI, RDX)
     c.a.alu_imm(0, ALU_AND, RDI, 3)
     c.a.alu_imm(0, ALU_CMP, RDI, 1)
@@ -232,4 +237,58 @@ fn Gen.named_load_code(mut c: Gen) {
     c.a.bind(slow)
     c.a.alu(0, ALU_XOR, RAX, RAX)
     c.a.jmp(out)
+}
+/// KeyedLoadICGeneric for names and for elements of ordinary objects, and KeyedLoadICPolymorphicName. RSI: the object, RCX: its map, RDX: the feedback
+fn Gen.keyed_load_code(mut c: Gen, list: u32, look_in: u32, megamorphic: u32, value: u32, slow: u32) {
+    let other = c.a.label()
+    let name = c.a.label()
+    c.a.alu(1, ALU_CMP, RDX, R10)
+    c.a.jcc(CC_NE, other)
+    // Always the same name: the list of maps is in the second word.
+    c.a.test8_imm(R10, 1)
+    c.a.jcc(CC_E, slow)
+    c.a.load(RDX, mem(R11, 8))
+    c.a.lea(RAX, mem(RCX, 2))
+    c.a.jmp(list)
+    c.a.bind(other)
+    c.a.alu_mem(1, ALU_CMP, RDX, root_slot(R_MEGAMORPHIC_SYMBOL))
+    c.a.jcc(CC_NE, slow)
+    c.a.load_u16(RDI, mem(RCX, (MAP_INSTANCE_TYPE - 1).to_i32()))
+    c.a.test8_imm(R10, 1)
+    c.a.jcc(CC_NE, name)
+    // Behind the length of an array there are holes, so the length of the store is the only one to compare.
+    let ordinary = c.a.label()
+    c.a.alu_imm(0, ALU_CMP, RDI, JS_ARRAY_TYPE.to_i32())
+    c.a.jcc(CC_E, ordinary)
+    c.a.alu_imm(0, ALU_CMP, RDI, JS_OBJECT_TYPE.to_i32())
+    c.a.jcc(CC_NE, slow)
+    c.a.bind(ordinary)
+    c.a.load_u8(RDX, mem(RCX, (MAP_BIT_FIELD2 - 1).to_i32()))
+    c.a.shift_imm(0, SH_SHR, RDX, 2)
+    c.a.alu_imm(0, ALU_CMP, RDX, HOLEY_ELEMENTS.to_i32())
+    c.a.jcc(CC_A, slow)
+    c.a.load(RSI, mem(RSI, (JS_OBJECT_ELEMENTS - 1).to_i32()))
+    c.a.mov(RDX, R10)
+    c.a.shift_imm(1, SH_SHR, RDX, 32)
+    c.a.alu_mem(0, ALU_CMP, RDX, mem(RSI, (FIXED_ARRAY_BASE_LENGTH - 1).to_i32()))
+    c.a.jcc(CC_AE, slow)
+    c.a.load(RAX, mem_index(RSI, RDX, 3, (FIXED_ARRAY_BASE_SIZE - 1).to_i32()))
+    c.a.alu_mem(1, ALU_CMP, RAX, root_slot(R_THE_HOLE_VALUE))
+    c.a.jcc(CC_NE, value)
+    c.a.jmp(slow)
+    // An internalized string that isn't an index. Symbols, which can be private, are left to the runtime.
+    c.a.bind(name)
+    c.a.load(RAX, mem(R10, -1))
+    c.a.cmp16_mem_imm(mem(RAX, (MAP_INSTANCE_TYPE - 1).to_i32()), NOT_INTERNALIZED_TAG)
+    c.a.jcc(CC_AE, slow)
+    c.a.load32(RAX, mem(R10, (NAME_RAW_HASH_FIELD - 1).to_i32()))
+    c.a.alu_imm(0, ALU_AND, RAX, ((1u32 << v8.strings.HASH_FIELD_TYPE_BITS) - 1).to_i32())
+    c.a.alu_imm(0, ALU_CMP, RAX, v8.strings.HASH_FIELD_TYPE_HASH.to_i32())
+    c.a.jcc(CC_NE, slow)
+    c.a.alu_imm(0, ALU_CMP, RDI, LAST_SPECIAL_RECEIVER_TYPE.to_i32())
+    c.a.jcc(CC_BE, slow)
+    c.a.load32(RAX, mem(RCX, (MAP_BIT_FIELD3 - 1).to_i32()))
+    c.a.alu_imm(0, ALU_AND, RAX, MAP3_IS_DICTIONARY_MAP.to_i32())
+    c.a.jcc(CC_NE, look_in)
+    c.a.jmp(megamorphic)
 }
