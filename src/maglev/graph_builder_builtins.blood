@@ -1,0 +1,297 @@
+/// Builtins that the compiler has its own code for: Math, and the common ones of arrays and strings.
+/// Port of V8 src/maglev/maglev-reducer.cc and the MaglevGraphBuilder::TryReduce* functions of src/maglev/maglev-graph-builder.cc
+///
+/// A builtin function has its number here in place of the literal ID, which only functions with source text need. What these reductions expect of
+/// their arguments has no feedback: if it is wrong once, the function is compiled without them (JIT_NO_BUILTINS).
+namespace v8
+
+const KB_ABS: u32 = 1
+const KB_SQRT: u32 = 2
+const KB_FLOOR: u32 = 3
+const KB_CEIL: u32 = 4
+const KB_TRUNC: u32 = 5
+const KB_ROUND: u32 = 6
+const KB_MIN: u32 = 7
+const KB_MAX: u32 = 8
+const KB_IMUL: u32 = 9
+const KB_POW: u32 = 10
+/// The functions of one number that a C function computes: KB_FLOAT + FLOAT_*
+const KB_FLOAT: u32 = 16
+const KB_CHAR_CODE_AT: u32 = 40
+const KB_CHAR_AT: u32 = 41
+const KB_FROM_CHAR_CODE: u32 = 42
+const KB_PUSH: u32 = 43
+const KB_POP: u32 = 44
+const KB_CALL: u32 = 45
+const KB_TYPED_ARRAY_LENGTH: u32 = 46
+/// Above the number in the field of the literal ID
+const KNOWN_BUILTIN: u32 = 0x4b42_0000
+
+/// Runs once for each native context, when its builtins are in place.
+pub fn mark_known_builtins(iso: Iso, native: Val, global: Val) needs { Rt } {
+    let math = get_data_property(iso, global, intern(iso, "Math"))
+    for (name, id) in [
+        ("abs", KB_ABS), ("sqrt", KB_SQRT), ("floor", KB_FLOOR), ("ceil", KB_CEIL), ("trunc", KB_TRUNC), ("round", KB_ROUND), ("min", KB_MIN), ("max", KB_MAX),
+        ("imul", KB_IMUL), ("pow", KB_POW), ("sin", KB_FLOAT + FLOAT_SIN.to_u32()), ("cos", KB_FLOAT + FLOAT_COS.to_u32()), ("tan", KB_FLOAT + FLOAT_TAN.to_u32()),
+        ("exp", KB_FLOAT + FLOAT_EXP.to_u32()), ("log", KB_FLOAT + FLOAT_LOG.to_u32()), ("atan", KB_FLOAT + FLOAT_ATAN.to_u32()), ("atan2", KB_FLOAT + FLOAT_ATAN2.to_u32()),
+    ] { mark_builtin(iso, math, name, id) }
+    let string = get_data_property(iso, global, intern(iso, "String"))
+    mark_builtin(iso, string, "fromCharCode", KB_FROM_CHAR_CODE)
+    let p = get_data_property(iso, string, intern(iso, "prototype"))
+    mark_builtin(iso, p, "charCodeAt", KB_CHAR_CODE_AT)
+    mark_builtin(iso, p, "charAt", KB_CHAR_AT)
+    let a = ctx_get(native, NC_INITIAL_ARRAY_PROTOTYPE)
+    mark_builtin(iso, a, "push", KB_PUSH)
+    mark_builtin(iso, a, "pop", KB_POP)
+    mark_builtin(iso, ctx_get(native, NC_FUNCTION_PROTOTYPE), "call", KB_CALL)
+}
+fn mark_builtin(iso: Iso, o: Val, name: str, id: u32) needs { Rt } {
+    let f = get_data_property(iso, o, intern(iso, name))
+    v8.base.check(is_js_function(f) && sfi_has_builtin_id(function_shared(f)), "no builtin of this name")
+    function_shared(f).set_u32(SHARED_FUNCTION_INFO_FUNCTION_LITERAL_ID, KNOWN_BUILTIN | id)
+}
+/// KB_* of a function, or 0
+fn known_builtin(iso: Iso, f: Val) -> u32 needs { std.Unsafe } {
+    let s = function_shared(f)
+    if !sfi_has_builtin_id(s) { return 0 }
+    if sfi_data(s).usmi() == iso.g(ISO_TYPED_ARRAY_LENGTH_BUILTIN) { return KB_TYPED_ARRAY_LENGTH }
+    let id = s.u32_at(SHARED_FUNCTION_INFO_FUNCTION_LITERAL_ID)
+    if id >> 16 == KNOWN_BUILTIN >> 16 { id & 0xffff } else { 0 }
+}
+/// From here on, checks of this bytecode that fail say that the compiler should leave the builtins alone.
+fn Builder.speculate_on_builtin(mut b: Builder) {
+    let s = b.g.states[b.state().to_u64()]
+    s.avoid = JIT_NO_BUILTINS
+    b.g.states.push(s)
+    b.before = (b.g.states.len() - 1).to_u32()
+}
+
+/// TryReduceBuiltin: whether the call is in the graph. The result is in the accumulator then. `args` has the receiver first.
+fn Builder.reduce_builtin(mut b: Builder, f: Val, args: Vec<u32>) -> bool needs { Rt } {
+    if b.avoid & JIT_NO_BUILTINS != 0 { return false }
+    let id = known_builtin(b.iso, f)
+    let n = args.len() - 1
+    if id == 0 || n == 0 && id < KB_PUSH { return false }
+    if id == KB_CALL { return b.reduce_function_call(args) }
+    // A constant that is not a number, or something that never is one
+    if id < KB_CHAR_CODE_AT { for k in 1..args.len() { if b.kind_of(args[k]) & TY_NUMBER == 0 { return false } } }
+    if id >= KB_FLOAT && id < KB_CHAR_CODE_AT {
+        let op = (id - KB_FLOAT).to_i32()
+        if op == FLOAT_ATAN2 && n < 2 { return false }
+        b.speculate_on_builtin()
+        let x = b.float64(args[1])
+        let y = if op == FLOAT_ATAN2 { b.float64(args[2]) } else { NO_NODE }
+        let r = b.emit(Nd { op: J_CALL_F64, rep: JR_F64, ty: TY_NUMBER, a: x, b: y, x: op })
+        b.set_acc(r)
+        return true
+    }
+    match id {
+        KB_ABS | KB_SQRT | KB_FLOOR | KB_CEIL | KB_TRUNC | KB_ROUND => {
+            b.speculate_on_builtin()
+            let r = b.reduce_rounding(id, args[1])
+            b.set_acc(r)
+        }
+        KB_MIN | KB_MAX => {
+            b.speculate_on_builtin()
+            let r = args[1]
+            r = if b.is_int(r) { b.int32(r) } else { b.float64(r) }
+            for k in 2..args.len() {
+                if b.is_int(r) && b.is_int(args[k]) {
+                    let x = b.int32(r)
+                    let y = b.int32(args[k])
+                    r = b.op2(if id == KB_MIN { J_MIN_I32 } else { J_MAX_I32 }, JR_I32, x, y)
+                } else {
+                    let x = b.float64(r)
+                    let y = b.float64(args[k])
+                    r = b.op2(if id == KB_MIN { J_MIN_F64 } else { J_MAX_F64 }, JR_F64, x, y)
+                }
+            }
+            b.set_acc(r)
+        }
+        KB_IMUL => {
+            if n < 2 { return false }
+            b.speculate_on_builtin()
+            let x = b.truncated(args[1], false)
+            let y = b.truncated(args[2], false)
+            let r = b.int32_op(J_MUL_WRAP, x, y)
+            b.set_acc(r)
+        }
+        KB_POW => {
+            if n < 2 { return false }
+            b.speculate_on_builtin()
+            let x = b.float64(args[1])
+            let y = b.float64(args[2])
+            let r = b.emit(Nd { op: J_CALL_F64, rep: JR_F64, ty: TY_NUMBER, a: x, b: y, x: FLOAT_POW })
+            b.set_acc(r)
+        }
+        KB_CHAR_CODE_AT | KB_CHAR_AT => {
+            if b.kind_of(args[1]) & TY_NUMBER == 0 || b.kind_of(args[0]) & TY_STRING == 0 { return false }
+            b.speculate_on_builtin()
+            b.check_string(args[0], false)
+            let i = b.int32(args[1])
+            let s = b.tagged(args[0])
+            let length = b.string_length(s)
+            b.check_bounds(i, length)
+            let r = b.character(s, i, id == KB_CHAR_AT)
+            b.set_acc(r)
+        }
+        KB_FROM_CHAR_CODE => {
+            if n != 1 || b.kind_of(args[1]) & TY_NUMBER == 0 { return false }
+            b.speculate_on_builtin()
+            let x = b.truncated(args[1], false)
+            let mask = b.g.const_i32(0xffff)
+            let c = b.int32_op(J_AND_I32, x, mask)
+            let r = b.emit(Nd { op: J_CHAR_TO_STRING, rep: JR_TAG, ty: TY_STRING, a: c })
+            b.set_acc(r)
+        }
+        KB_PUSH => return n == 1 && b.reduce_push(f, args)
+        KB_POP => return n == 0 && b.reduce_pop(args[0])
+        KB_TYPED_ARRAY_LENGTH => return b.reduce_typed_array_length(args[0])
+        _ => return false
+    }
+    true
+}
+/// Whether the value is an int32 already, or a Smi
+fn Builder.is_int(b: Builder, v0: u32) -> bool needs { Rt } {
+    let v = b.plain(v0)
+    let n = b.g.n(v)
+    n.rep == JR_I32 || n.rep == JR_TAG && b.type_of_node(v) & TY_ANY == TY_SMI || b.fact_node(v, FACT_I32) != NO_NODE
+}
+fn Builder.reduce_rounding(mut b: Builder, id: u32, v: u32) -> u32 needs { Rt } {
+    if b.is_int(v) && id != KB_SQRT {
+        let i = b.int32(v)
+        if id != KB_ABS { return i }
+        let fs = b.state()
+        return b.emit(Nd { op: J_ABS_I32, rep: JR_I32, ty: TY_SMI, a: i, fs })
+    }
+    let x = b.float64(v)
+    match id {
+        KB_ABS => b.op1(J_ABS_F64, JR_F64, x)
+        KB_SQRT => b.op1(J_SQRT_F64, JR_F64, x)
+        KB_ROUND => b.op1(J_ROUND_HALF_UP, JR_F64, x)
+        _ => b.emit(Nd { op: J_ROUND_F64, rep: JR_F64, ty: TY_NUMBER, a: x, x: if id == KB_FLOOR { 9 } else if id == KB_CEIL { 10 } else { 11 } })
+    }
+}
+/// f.call(receiver, ...) for a function that is known
+fn Builder.reduce_function_call(mut b: Builder, args: Vec<u32>) -> bool needs { Rt } {
+    let f = b.constant_of(b.plain(args[0]))
+    if f == NO_VAL || !is_callable_js_function(f) || is_class_constructor(sfi_kind(function_shared(f))) { return false }
+    let rest: Vec<u32> = []
+    for k in 1..args.len() { rest.push(args[k]) }
+    if rest.len() == 0 { rest.push(b.undefined()) }
+    if known_builtin(b.iso, f) == KB_CALL { return false }
+    b.call_known(b.const_tagged(f), f, rest)
+    true
+}
+fn Builder.reduce_typed_array_length(mut b: Builder, o: u32) -> bool needs { Rt } {
+    let m = b.known_map(o)
+    if m == NO_MAP || !is_typed_array_kind(map_elements_kind(m)) { return false }
+    b.speculate_on_builtin()
+    let fs = b.state()
+    let n = b.emit(Nd { op: J_LOAD_LENGTH, rep: JR_I32, ty: TY_SMI, a: o, x: (JS_TYPED_ARRAY_RAW_LENGTH - 1).to_i32(), fs, reads: FX_TYPED_ARRAY })
+    b.set_acc(n)
+    true
+}
+
+/// The maps that an object is known to have here, or none
+fn Builder.known_maps(b: Builder, o: u32) -> Vec<Val> needs { std.Unsafe } {
+    let m = b.known_map(o)
+    if m != NO_MAP { return [m] }
+    let r: Vec<Val> = []
+    match b.fact(o, FACT_MAPS) {
+        .Some(f) => {
+            let n = b.g.n(f.x.to_u32())
+            for k in n.list..n.list + n.count { r.push(Val { bits: b.g.n(b.g.lists[k.to_u64()]).imm }) }
+        }
+        .None => ()
+    }
+    r
+}
+/// Whether push and pop can change the elements of arrays with these maps in place
+fn Builder.are_plain_arrays(mut b: Builder, maps: Vec<Val>) -> bool needs { Rt } {
+    if maps.len() == 0 { return false }
+    if common_kind(maps) is .None { return false }
+    for m in maps {
+        if map_type(m) != JS_ARRAY_TYPE || !is_fast_kind(map_elements_kind(m)) || may_have_read_only_length(m) || !map_is_extensible(m) || is_in_array_prototype_chain(m) || should_check_for_read_only_elements(b.iso, m) { return false }
+    }
+    b.hole_is_undefined(maps)
+}
+/// TryReduceArrayPrototypePush: in place if there is room, and the builtin otherwise.
+fn Builder.reduce_push(mut b: Builder, f: Val, args: Vec<u32>) -> bool needs { Rt } {
+    let o = args[0]
+    let maps = b.known_maps(o)
+    if !b.are_plain_arrays(maps) { return false }
+    let kind = common_kind(maps) ?? 255
+    let smis = false
+    for m in maps { if map_elements_kind(m) <= HOLEY_SMI_ELEMENTS { smis = true } }
+    if kind == MEM_F64 && b.kind_of(args[1]) & TY_ANY & ~TY_NUMBER != 0 { return false }
+    if smis && b.kind_of(args[1]) & TY_SMI == 0 { return false }
+    let w = b.begin_ways()
+    let others: Vec<u32> = []
+    let x = if kind == MEM_F64 { b.float64(args[1]) } else { b.tagged(args[1]) }
+    if smis && !b.is_int(args[1]) {
+        let c = b.op1(J_IS_SMI, JR_BOOL, x)
+        let (yes, no) = b.branch(c)
+        b.block = yes
+        b.learn_type(x, TY_SMI)
+        others.push(no)
+    }
+    let elements = b.elements_of(o)
+    let n = b.array_length(o)
+    let room = b.emit(Nd { op: J_LOAD_I32, rep: JR_I32, ty: TY_SMI, a: elements, x: (FIXED_ARRAY_BASE_LENGTH - 1).to_i32() })
+    let fits = b.emit(Nd { op: J_CMP_U32, rep: JR_BOOL, ty: TY_BOOLEAN, a: n, b: room, x: CC_B.to_i32() })
+    let (inside, full) = b.branch(fits)
+    others.push(full)
+    b.block = inside
+    let e = if kind == MEM_F64 { elements } else { b.writable_elements(o, elements, kind, STORE_GROW_AND_HANDLE_COW) }
+    b.put_element(e, n, x, kind)
+    let one = b.g.const_i32(1)
+    let longer = b.op2(J_ADD_WRAP, JR_I32, n, one)
+    let _ = b.emit(Nd { op: J_STORE_I32, a: o, b: longer, x: (JS_ARRAY_LENGTH + 3).to_i32(), writes: FX_ARRAY_LENGTH })
+    b.set_acc(longer)
+    b.end_way(mut w)
+    for rest in others {
+        b.next_way(w, rest)
+        b.g.blocks[rest.to_u64()].cold = true
+        let r = b.call_function(b.const_tagged(f), f, args)
+        if r != NO_NODE { b.set_acc(r) }
+        b.end_way(mut w)
+    }
+    b.join_ways(w)
+    true
+}
+/// TryReduceArrayPrototypePop
+fn Builder.reduce_pop(mut b: Builder, o: u32) -> bool needs { Rt } {
+    let maps = b.known_maps(o)
+    if !b.are_plain_arrays(maps) { return false }
+    let kind = common_kind(maps) ?? 255
+    let holey = false
+    for m in maps { if is_holey_kind(map_elements_kind(m)) { holey = true } }
+    let w = b.begin_ways()
+    let n = b.array_length(o)
+    let zero = b.g.const_i32(0)
+    let some = b.emit(Nd { op: J_CMP_I32, rep: JR_BOOL, ty: TY_BOOLEAN, a: n, b: zero, x: CC_NE.to_i32() })
+    let (yes, no) = b.branch(some)
+    b.block = yes
+    let one = b.g.const_i32(1)
+    let i = b.op2(J_SUB_WRAP, JR_I32, n, one)
+    let elements = b.elements_of(o)
+    let r = b.fast_load(elements, i, kind, holey, true)
+    if kind == MEM_F64 {
+        let hole = b.g.const_f64(std.f64.from_bits(HOLE_NAN_BITS))
+        let _ = b.emit(Nd { op: J_STORE_ELEMENT, a: elements, b: i, c: hole, x: (FIXED_ARRAY_BASE_SIZE - 1).to_i32(), imm: MEM_F64 | MEM_ANY_NAN, writes: FX_DOUBLE_ELEMENTS })
+    } else {
+        let e = b.writable_elements(o, elements, kind, STORE_GROW_AND_HANDLE_COW)
+        let hole = b.const_tagged(b.iso.the_hole())
+        let _ = b.emit(Nd { op: J_STORE_ELEMENT, a: e, b: i, c: hole, x: (FIXED_ARRAY_BASE_SIZE - 1).to_i32(), imm: kind, writes: FX_TAGGED_ELEMENTS })
+    }
+    let _ = b.emit(Nd { op: J_STORE_I32, a: o, b: i, x: (JS_ARRAY_LENGTH + 3).to_i32(), writes: FX_ARRAY_LENGTH })
+    b.set_acc(r)
+    b.end_way(mut w)
+    b.next_way(w, no)
+    let u = b.undefined()
+    b.set_acc(u)
+    b.end_way(mut w)
+    b.join_ways(w)
+    true
+}
