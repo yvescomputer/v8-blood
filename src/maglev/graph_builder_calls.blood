@@ -50,6 +50,7 @@ fn Builder.visit_call(mut b: Builder, x: Insn) needs { Rt } {
     let seen = feedback_get(b.units[b.cur].vector, slot)
     if seen == b.iso.root(R_UNINITIALIZED_SYMBOL).strong() { return b.deopt(1) }
     let target = b.call_target(f, seen, slot)
+    if target == NO_VAL && b.inline_closure(f, seen, args) { return }
     b.call_known(f, target, args)
 }
 /// The call of `target`, or of an unknown function if it is NO_VAL. The result is in the accumulator.
@@ -60,6 +61,33 @@ fn Builder.call_known(mut b: Builder, f: u32, target: Val, args: Vec<u32>) needs
     }
     let r = b.call_function(f, target, args)
     if r != NO_NODE { b.set_acc(r) }
+}
+/// A call of a function that is new every time, but always has the same code: one that was made here, or one with a certain feedback cell.
+/// Whether it is in the graph.
+fn Builder.inline_closure(mut b: Builder, f: u32, seen: MaybeVal, args: Vec<u32>) -> bool needs { Rt } {
+    let iso = b.iso
+    let n = b.g.n(f)
+    let made_here = n.op == J_NEW && n.count.to_u64() * 8 >= JS_FUNCTION_SIZE && is_js_function_type(map_type(b.constant_of(b.g.lists[n.list.to_u64()])))
+    let cell = if made_here { b.constant_of(b.g.lists[n.list.to_u64() + JS_FUNCTION_FEEDBACK_CELL / 8]) } else if seen.is_weak() && has_type(seen.val(), FEEDBACK_CELL_TYPE) { seen.val() } else { return false }
+    let vector = cell.f(FEEDBACK_CELL_VALUE)
+    if !has_type(vector, FEEDBACK_VECTOR_TYPE) { return false }
+    let shared = vector.f(FEEDBACK_VECTOR_SHARED_FUNCTION_INFO)
+    let m = ctx_get(native_context(iso), sfi_function_map_slot(shared))
+    // A function that stands for all of them here. Its context is not theirs.
+    let any = new_js_function_with_map(iso, shared, native_context(iso), m, NO_VAL)
+    store_init(any, JS_FUNCTION_FEEDBACK_CELL, cell)
+    if !b.can_inline(any, args, NO_VAL) { return false }
+    let context = NO_NODE
+    if made_here { context = b.g.lists[n.list.to_u64() + JS_FUNCTION_CONTEXT / 8] } else {
+        let o = b.tagged(f)
+        b.check_maps(o, [m])
+        let c = b.emit(Nd { op: J_LOAD, rep: JR_TAG, ty: TY_OTHER, a: o, x: (JS_FUNCTION_FEEDBACK_CELL - 1).to_i32(), reads: FX_ANY })
+        let fs = b.state()
+        let _ = b.emit(Nd { op: J_CHECK_VALUE, a: c, imm: cell.bits, fs })
+        context = b.emit(Nd { op: J_LOAD, rep: JR_TAG, ty: TY_OTHER, a: o, x: (JS_FUNCTION_CONTEXT - 1).to_i32(), reads: FX_ANY })
+    }
+    b.inline_call(any, args, NO_NODE, f, context)
+    true
 }
 /// A function of so many bytes always goes into its caller.
 const SMALL_FUNCTION: u64 = 27
@@ -99,8 +127,8 @@ fn Builder.can_inline(mut b: Builder, f: Val, args: Vec<u32>, new_target: Val) -
     b.can_inline_super(f, a, new_target)
 }
 /// BuildInlineFunction: the body of `f` in place of the call. The accumulator gets what it returns.
-/// `new_target`: NO_NODE for a call without new. The caller of a constructor looks at the result.
-fn Builder.inline_call(mut b: Builder, f: Val, args0: Vec<u32>, new_target: u32) needs { Rt } {
+/// `closure` and `context0`: the function and its context, if they are not those of `f`. `new_target`: NO_NODE for a call without new. The caller of a constructor looks at the result.
+fn Builder.inline_call(mut b: Builder, f: Val, args0: Vec<u32>, new_target: u32, closure: u32 = NO_NODE, context0: u32 = NO_NODE) needs { Rt } {
     let iso = b.iso
     let shared = function_shared(f)
     let bytecode = sfi_data(shared)
@@ -110,13 +138,14 @@ fn Builder.inline_call(mut b: Builder, f: Val, args0: Vec<u32>, new_target: u32)
     let handles = b.is_caught()
     let args = args0.clone()
     if wants_object_receiver(shared) && b.g.n(args[0]).op == J_CONST && b.g.n(args[0]).imm == iso.undefined().bits { args[0] = b.const_tagged(ctx_get(context_native_context(function_context(f)), NC_GLOBAL_PROXY)) }
-    let closure = b.const_tagged(f)
-    let context = b.const_tagged(function_context(f))
+    let constant = if closure == NO_NODE { b.const_tagged(f) } else { NO_NODE }
+    let context = if closure == NO_NODE { b.const_tagged(function_context(f)) } else { context0 }
+    let sloppy = sfi_flags(shared) & (SFI_NATIVE | SFI_STRICT) == 0
     let caller = b.cur
     let at = b.units[caller].a.code[b.units[caller].insn]
     // The interpreter returns behind this bytecode, if it has to finish the function.
     let flags = (if new_target == NO_NODE { FRAME_FROM_JS } else { FRAME_FROM_JS | FRAME_CONSTRUCT }).to_u64() | (at.next - at.offset).to_u64() << FRAME_RETURN_SIZE_SHIFT
-    b.g.units.push(UnitInfo { shared: shared.bits, closure, bytecode: bytecode.bits, vector: vector.bits, parameters: a.parameters.to_u32(), registers: a.registers.to_u32(), argc: (args.len() - 1).to_u32(), flags, new_target })
+    b.g.units.push(UnitInfo { shared: shared.bits, closure: constant, sloppy, bytecode: bytecode.bits, vector: vector.bits, parameters: a.parameters.to_u32(), registers: a.registers.to_u32(), argc: (args.len() - 1).to_u32(), flags, new_target })
     b.g.keep(bytecode.bits)
     b.g.keep(vector.bits)
     b.g.keep(shared.bits)
@@ -132,7 +161,7 @@ fn Builder.inline_call(mut b: Builder, f: Val, args0: Vec<u32>, new_target: u32)
     for i in 1..args.len() { all.push(args[i]) }
     let n = a.code.len()
     let id = (b.g.units.len() - 1).to_u32()
-    b.units.push(Unit { id, bytecode, vector, shared, peeled: Vec.filled<u8>(a.loops.len(), 0), waiting: no_edges(n), a, env, open: [], returns: [], parent, parent_handles: handles, depth, sloppy: sfi_flags(shared) & (SFI_NATIVE | SFI_STRICT) == 0, insn: 0, args: all })
+    b.units.push(Unit { id, bytecode, vector, shared, peeled: Vec.filled<u8>(a.loops.len(), 0), waiting: no_edges(n), a, env, open: [], returns: [], parent, parent_handles: handles, closure, depth, sloppy: sfi_flags(shared) & (SFI_NATIVE | SFI_STRICT) == 0, insn: 0, args: all })
     let unit = b.units.len() - 1
     b.cur = unit
     b.build_body(0)
@@ -226,6 +255,17 @@ fn Builder.create_closure_here(mut b: Builder, x: Insn) needs { Rt } {
     let s = b.const_tagged(b.constant_at(x.a))
     let c = b.units[b.cur].env.context
     let cell = b.const_tagged(fa_get(cells, x.b.to_u32().to_u64()))
+    // Closures don't have to be counted any more when there are many.
+    let shared = b.constant_at(x.a)
+    let m = ctx_get(native_context(b.iso), sfi_function_map_slot(shared))
+    if fa_get(cells, x.b.to_u32().to_u64()).map() == b.iso.root(R_MANY_CLOSURES_CELL_MAP) && map_instance_size(m) <= 96 {
+        let empty = b.const_tagged(b.iso.empty_fixed_array())
+        let words: Vec<u32> = [b.const_tagged(m), empty, empty, b.const_tagged(SMI_ZERO), s, c, cell]
+        if map_type(m) != JS_FUNCTION_WITHOUT_PROTOTYPE_TYPE { words.push(b.const_tagged(b.iso.the_hole())) }
+        while words.len() < map_instance_size(m) / 8 { words.push(b.undefined()) }
+        let o = b.new_js_object(m, words)
+        return b.set_acc(o)
+    }
     let r = b.call_runtime_quiet(JH_NEW_CLOSURE, [s, c, cell], TY_RECEIVER)
     b.set_acc(r)
 }

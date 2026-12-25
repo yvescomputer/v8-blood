@@ -22,7 +22,7 @@ pub const AT_NOTHING: u32 = 0
 pub const AT_REGISTER: u32 = 1
 pub const AT_XMM: u32 = 2
 pub const AT_SLOT: u32 = 3
-/// The number is the distance from fp + 0x8000
+/// The number is the distance from fp + FRAME_PLACE_BIAS
 pub const AT_FRAME: u32 = 4
 /// The number is an index in the objects of the code
 pub const AT_OBJECT: u32 = 5
@@ -272,7 +272,7 @@ fn Gen.finish_code(mut c: Gen, g: Graph) {
 // ---- places
 
 @inline fn Gen.slot_mem(c: Gen, place: u32) -> Mem {
-    if place >> 16 == 1 { mem(RSP, ((place & 0xffff) * 8).to_i32() + c.shift) } else { mem(RBX, (place & 0xffff).to_i32() - 0x8000) }
+    if place >> 24 == 1 { mem(RSP, ((place & 0xff_ffff) * 8).to_i32() + c.shift) } else { mem(RBX, (place & 0xff_ffff).to_i32() - FRAME_PLACE_BIAS) }
 }
 fn Gen.place(c: Gen, v: u32) -> u32 { c.l.place_at(v, c.at * 2) }
 /// The general register that has the value of `v`; `scratch` gets it if it is in none.
@@ -328,7 +328,7 @@ fn Gen.done(mut c: Gen, g: Graph, v: u32, r: u8) {
         if double { c.a.fmov((p & 0xff).to_u8(), r) } else { c.a.mov((p & 0xff).to_u8(), r) }
     } else if double { c.a.fstore(c.slot_mem(p), r) } else { c.a.store(c.slot_mem(p), r) }
     let home = c.l.home[v.to_u64()]
-    if home != NO_PLACE && home != p && home >> 16 == 1 { if double { c.a.fstore(c.slot_mem(home), r) } else { c.a.store(c.slot_mem(home), r) } }
+    if home != NO_PLACE && home != p && home >> 24 == 1 { if double { c.a.fstore(c.slot_mem(home), r) } else { c.a.store(c.slot_mem(home), r) } }
 }
 /// The constant as an immediate of 32 bits with a sign
 fn small_constant(g: Graph, v: u32) -> Option<i32> {
@@ -551,7 +551,7 @@ fn Gen.describe(mut c: Gen, g: Graph, fs: u32, kind: u32, at: u32, call: u32) {
         let u = g.units[state.unit.to_u64()]
         c.meta.push(state.unit)
         c.meta.push(state.offset)
-        c.describe_value(g, if state.parent == NO_NODE { NO_NODE } else { u.closure }, at, call)
+        c.describe_value(g, if state.parent == NO_NODE { NO_NODE } else if u.closure != NO_NODE { u.closure } else { state.closure }, at, call)
         c.describe_value(g, if state.parent == NO_NODE { NO_NODE } else { u.new_target }, at, call)
         c.describe_value(g, state.receiver, at, call)
         c.meta.push(state.count)
@@ -600,8 +600,8 @@ fn Gen.describe_value(mut c: Gen, g: Graph, v: u32, at: u32, call: u32, raw: boo
         _ => ()
     }
     let p = c.l.place_at(v, at)
-    let kind = if is_gp_place(p) { AT_REGISTER } else if is_xmm_place(p) { AT_XMM } else if p >> 16 == 1 { AT_SLOT } else { AT_FRAME }
-    c.meta.push((kind << 28) | rep | (if is_register_place(p) { p & 0xff } else { p & 0xffff }))
+    let kind = if is_gp_place(p) { AT_REGISTER } else if is_xmm_place(p) { AT_XMM } else if p >> 24 == 1 { AT_SLOT } else { AT_FRAME }
+    c.meta.push((kind << 28) | rep | (if is_register_place(p) { p & 0xff } else { p & 0xff_ffff }))
 }
 
 // ---- calls of C functions
@@ -647,7 +647,7 @@ fn Gen.write_frames(mut c: Gen, g: Graph, fs: u32) -> (u64, u64) needs { Rt } {
     let fp = end + slots * 8 + FRAME_ARGUMENTS
     let base = 0 - fp.to_i32()
     for i in 0..slots {
-        let v = if i < u.parameters.to_u64() { g.lists[state.list.to_u64() + i] } else { NO_NODE }
+        let v = if i < u.parameters.to_u64() && (i == 0 || u.sloppy) { g.lists[state.list.to_u64() + i] } else { NO_NODE }
         let r = if v == NO_NODE {
             c.a.load(R10, root_slot(R_UNDEFINED_VALUE))
             R10
@@ -660,7 +660,7 @@ fn Gen.write_frames(mut c: Gen, g: Graph, fs: u32) -> (u64, u64) needs { Rt } {
     c.a.store(mem(RBX, base), R10)
     let context = c.gp(g, g.lists[(state.list + u.parameters).to_u64()], R10)
     c.a.store(mem(RBX, base - FRAME_CONTEXT.to_i32()), context)
-    let f = c.gp(g, u.closure, R10)
+    let f = c.gp(g, if u.closure != NO_NODE { u.closure } else { state.closure }, R10)
     c.a.store(mem(RBX, base - FRAME_FUNCTION.to_i32()), f)
     c.a.mov_imm(R10, u.argc.to_u64() << 32)
     c.a.store(mem(RBX, base - FRAME_ARGC.to_i32()), R10)
