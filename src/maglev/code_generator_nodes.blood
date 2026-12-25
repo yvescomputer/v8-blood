@@ -296,6 +296,18 @@ fn Gen.box(mut c: Gen, x: u8) {
 }
 fn Gen.float_to_tagged(mut c: Gen, g: Graph, v: u32, n: Nd) {
     let x = c.xm(g, n.a, 14)
+    c.float_in_rax(x)
+    c.done(g, v, RAX)
+}
+/// Equal after this if the element of an array of doubles stands for a hole or undefined
+fn Gen.special_double(mut c: Gen, x: u8) {
+    // 0xfff7ffff_fff7ffff and 0xfff6ffff_fff6ffff. No other NaN in an array is like them, since stores make NaNs canonical.
+    c.a.f_bits_to(R10, x)
+    c.a.shift_imm(1, SH_SHR, R10, 49)
+    c.a.alu_imm(0, ALU_CMP, R10, 0x7ffb)
+}
+/// RAX gets the number in `x` as a Smi or a box.
+fn Gen.float_in_rax(mut c: Gen, x: u8) {
     let not_int = c.a.label()
     let zero = c.a.label()
     let small = c.a.label()
@@ -318,7 +330,6 @@ fn Gen.float_to_tagged(mut c: Gen, g: Graph, v: u32, n: Nd) {
     c.a.bind(not_int)
     c.box(x)
     c.a.bind(end)
-    c.done(g, v, RAX)
 }
 /// The barrier for a store of the value in RAX into the object in `host`: nothing to do for a Smi, or if the object is young. Changes R10 and R11,
 /// of which one can be `host`.
@@ -666,6 +677,17 @@ fn Gen.check_node(mut c: Gen, g: Graph, v: u32, n: Nd) needs { Rt } {
             c.cmp_map(r, n.imm)
             c.exit_if(g, n, CC_NE)
         }
+        J_CHECK_MAPS => {
+            let r = c.gp(g, n.a, RAX)
+            let end = c.a.label()
+            c.a.load(R10, mem(r, -1))
+            for k in n.list..n.list + n.count {
+                c.load_object(R11, g.n(g.lists[k.to_u64()]).imm)
+                c.a.alu(1, ALU_CMP, R10, R11)
+                if k + 1 == n.list + n.count { c.exit_if(g, n, CC_NE) } else { c.a.jcc(CC_E, end) }
+            }
+            c.a.bind(end)
+        }
         J_CHECK_VALUE | J_CHECK_NOT_VALUE => {
             let r = c.gp(g, n.a, RAX)
             c.cmp_word(r, n.imm)
@@ -702,9 +724,7 @@ fn Gen.check_node(mut c: Gen, g: Graph, v: u32, n: Nd) needs { Rt } {
         }
         J_CHECK_NOT_HOLE_F64 => {
             let x = c.xm(g, n.a, 14)
-            c.a.f_bits_to(R10, x)
-            c.a.mov_imm(R11, HOLE_NAN_BITS)
-            c.a.alu(1, ALU_CMP, R10, R11)
+            c.special_double(x)
             c.exit_if(g, n, CC_E)
         }
         J_DEOPT => {
@@ -1056,6 +1076,88 @@ fn Gen.memory_node(mut c: Gen, g: Graph, v: u32, n: Nd) {
             let d = c.dst(g, v, 14)
             c.a.fload(d, mem(r, n.x))
             c.done(g, v, d)
+        }
+        J_ELEMENT_F64_TO_TAG => {
+            let x = c.xm(g, n.a, 14)
+            let special = c.a.label()
+            let done = c.a.label()
+            c.special_double(x)
+            c.a.jcc(CC_E, special)
+            c.float_in_rax(x)
+            c.a.bind(done)
+            c.a.switch_section()
+            c.a.bind(special)
+            if n.x == 0 {
+                c.a.f_bits_to(R10, x)
+                c.a.mov_imm(R11, HOLE_NAN_BITS)
+                c.a.alu(1, ALU_CMP, R10, R11)
+                c.exit_if(g, n, CC_E)
+            }
+            c.a.load(RAX, root_slot(R_UNDEFINED_VALUE))
+            c.a.jmp(done)
+            c.a.switch_section()
+            c.done(g, v, RAX)
+        }
+        J_LOAD_LENGTH => {
+            let r = c.gp(g, n.a, R10)
+            c.a.load(RAX, mem(r, n.x))
+            c.a.mov(R10, RAX)
+            c.a.shift_imm(1, SH_SHR, R10, 31)
+            c.exit_if(g, n, CC_NE)
+            c.done(g, v, RAX)
+        }
+        J_DATA_POINTER => {
+            let r = c.gp(g, n.a, R10)
+            c.a.load(RAX, mem(r, (JS_TYPED_ARRAY_EXTERNAL_POINTER - 1).to_i32()))
+            c.a.alu_mem(1, ALU_ADD, RAX, mem(r, (JS_TYPED_ARRAY_BASE_POINTER - 1).to_i32()))
+            c.done(g, v, RAX)
+        }
+        J_HOLE_TO_UNDEFINED => {
+            let r = c.gp(g, n.a, RAX)
+            c.a.mov(RAX, r)
+            let hole = c.a.label()
+            let end = c.a.label()
+            c.a.alu_mem(1, ALU_CMP, RAX, root_slot(R_THE_HOLE_VALUE))
+            c.a.jcc(CC_E, hole)
+            c.a.bind(end)
+            c.a.switch_section()
+            c.a.bind(hole)
+            c.a.load(RAX, root_slot(R_UNDEFINED_VALUE))
+            c.a.jmp(end)
+            c.a.switch_section()
+            c.done(g, v, RAX)
+        }
+        J_CHAR_TO_STRING => {
+            let r = c.gp(g, n.a, RAX)
+            c.a.mov(RAX, r)
+            let slow = c.a.label()
+            let end = c.a.label()
+            c.a.alu_imm(0, ALU_CMP, RAX, 0xff)
+            c.a.jcc(CC_A, slow)
+            c.a.load(RAX, mem_index(R13, RAX, 3, root_slot(R_SINGLE_CHARACTER_STRINGS).disp))
+            c.a.bind(end)
+            c.a.switch_section()
+            c.a.bind(slow)
+            c.slow_call_word(JH_CHAR_TO_STRING)
+            c.a.jmp(end)
+            c.a.switch_section()
+            c.done(g, v, RAX)
+        }
+        J_WRITABLE_ELEMENTS => {
+            let e = c.gp(g, n.b, RAX)
+            c.a.mov(RAX, e)
+            let slow = c.a.label()
+            let end = c.a.label()
+            c.a.load(R10, root_slot(R_FIXED_ARRAY_MAP))
+            c.a.alu_to_mem(1, ALU_CMP, mem(RAX, -1), R10)
+            c.a.jcc(CC_NE, slow)
+            c.a.bind(end)
+            c.a.switch_section()
+            c.a.bind(slow)
+            c.slow_call(g, JH_WRITABLE_ELEMENTS, [n.a])
+            c.a.jmp(end)
+            c.a.switch_section()
+            c.done(g, v, RAX)
         }
         J_LOAD_ABSOLUTE => {
             let d = c.dst(g, v, RAX)

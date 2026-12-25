@@ -1,0 +1,684 @@
+/// Properties and elements by the maps that the feedback has seen.
+/// Port of the parts of V8 src/compiler/access-info.cc and src/maglev/maglev-graph-builder.cc about ComputePropertyAccessInfo, TryBuildNamedAccess,
+/// TryBuildPolymorphicPropertyAccess and TryBuildElementAccess
+namespace v8
+
+// What an access does for objects with one map: Access.kind
+const AC_UNKNOWN: u8 = 0
+/// The value is known. NO_VAL: undefined, since there is no such property
+const AC_CONSTANT: u8 = 1
+const AC_FIELD: u8 = 2
+/// `value` is the function
+const AC_ACCESSOR: u8 = 3
+const AC_STRING_LENGTH: u8 = 4
+const AC_ARRAY_LENGTH: u8 = 5
+/// A store that adds the property. `map` is the map behind it.
+const AC_ADD: u8 = 6
+
+@derive(Copy)
+struct Access {
+    kind: u8
+    /// The object with the field if it is not the receiver, or NO_VAL
+    holder: Val = Val { bits: 0 }
+    value: Val = Val { bits: 0 }
+    /// In bytes, from the object or its property array
+    offset: u64 = 0
+    in_object: bool = true
+    rep: u32 = 0
+    /// The map of all values of the field, or NO_MAP
+    field_map: Val = Val { bits: 0 }
+    /// The map whose descriptor says what the field is, and which descriptor
+    owner: Val = Val { bits: 0 }
+    constant: bool = false
+    map: Val = Val { bits: 0 }
+}
+const NO_ACCESS: Access = Access { kind: AC_UNKNOWN }
+
+fn same_field(x: Access, y: Access) -> bool {
+    x.kind == y.kind && x.kind != AC_ADD && x.holder == y.holder && x.value == y.value && x.offset == y.offset && x.in_object == y.in_object && x.rep == y.rep && x.field_map == y.field_map
+}
+/// The maps of the feedback that objects can still have
+fn Builder.seen_maps(b: Builder, slot: u64) -> Vec<Val> needs { Rt } {
+    let r: Vec<Val> = []
+    for x in feedback_maps(b.iso, b.units[b.cur].vector, slot) {
+        let m = map_try_update(b.iso, x.map)
+        if m != NO_MAP && !r.contains(m) { r.push(m) }
+    }
+    r
+}
+/// The field that descriptor `i` of `m` is, with the dependencies on what it says
+fn Builder.field_access(mut b: Builder, m: Val, i: u64) -> Access needs { Rt } {
+    let d = map_descriptors(m)
+    let x = da_details(d, i)
+    if x.location() != LOCATION_FIELD || x.is_accessor() { return NO_ACCESS }
+    let ty = da_field_type(d, i)
+    if ty == FIELD_TYPE_NONE && x.representation() == REP_HEAP_OBJECT || x.representation() == REP_NONE { return NO_ACCESS }
+    Access {
+        kind: AC_FIELD, offset: x.offset_in_words() * 8, in_object: x.is_in_object(), rep: x.representation(),
+        field_map: if ty.is_heap() && x.representation() == REP_HEAP_OBJECT { ty } else { NO_MAP }, owner: map_find_field_owner(m, i), constant: x.constness() == CONST,
+    }
+}
+fn Builder.depend_on_field(mut b: Builder, a: Access) {
+    if a.rep != REP_TAGGED { b.depend(a.owner, MAP_DEPENDENT_CODE, DEP_FIELD_REPRESENTATION) }
+    if a.field_map != NO_MAP { b.depend(a.owner, MAP_DEPENDENT_CODE, DEP_FIELD_TYPE) }
+}
+fn Builder.depend_on_chain(mut b: Builder, m: Val) needs { Rt } {
+    let cell = get_or_create_validity_cell(b.iso, m)
+    if cell != NO_VALIDITY_CELL { b.depend(cell, 0, 0) }
+}
+/// ComputePropertyAccessInfo for loads. `known`: the receiver, if it is a constant
+fn Builder.find_load(mut b: Builder, m: Val, name: Val, known: Val) -> Access needs { Rt } {
+    let iso = b.iso
+    let t = map_type(m)
+    let start = m
+    if t < FIRST_NONSTRING_TYPE {
+        if name == iso.root(R_LENGTH_STRING) { return Access { kind: AC_STRING_LENGTH } }
+    } else if !is_js_object_type(t) && t != HEAP_NUMBER_TYPE && t != SYMBOL_TYPE { return NO_ACCESS }
+    let own = is_js_receiver_type(t)
+    if !own { start = prototype_chain_root_map(iso, m) }
+    let x = start
+    let holder = NO_VAL
+    if !own {
+        holder = map_prototype(start)
+        if !holder.is_heap() || holder == iso.null() { return NO_ACCESS }
+        x = holder.map()
+    }
+    while true {
+        if is_special_receiver_type(map_type(x)) || map_is_dictionary(x) || map_bits1(x, MAP_IS_ACCESS_CHECK_NEEDED) || !is_js_object_type(map_type(x)) { return NO_ACCESS }
+        // Names like "Infinity" are elements of typed arrays.
+        if is_typed_array_or_rab_gsab_kind(map_elements_kind(x)) && is_string(name) && str_len(name) != 0 && (char_at(name, 0) < 0x61 || char_at(name, 0) > 0x7a) { return NO_ACCESS }
+        let i = map_find_descriptor(iso, x, name)
+        if i != NOT_FOUND {
+            let d = da_details(map_descriptors(x), i)
+            if holder != NO_VAL { b.depend_on_chain(m) }
+            if d.is_accessor() {
+                let a = da_strong_value(map_descriptors(x), i)
+                if holder == NO_VAL && map_type(x) == JS_ARRAY_TYPE && name == iso.root(R_LENGTH_STRING) && is_fast_or_frozen(map_elements_kind(x)) { return Access { kind: AC_ARRAY_LENGTH } }
+                if !has_type(a, ACCESSOR_PAIR_TYPE) { return NO_ACCESS }
+                let getter = a.f(ACCESSOR_PAIR_GETTER)
+                if !is_callable_js_function(getter) || is_error_stack_getter(getter) { return NO_ACCESS }
+                return Access { kind: AC_ACCESSOR, value: getter }
+            }
+            if d.location() != LOCATION_FIELD { return Access { kind: AC_CONSTANT, value: da_strong_value(map_descriptors(x), i) } }
+            let a = b.field_access(x, i)
+            if a.kind == AC_UNKNOWN { return a }
+            a.holder = holder
+            let o = if holder != NO_VAL { holder } else { known }
+            if a.constant && o != NO_VAL && o.map() == x && (holder != NO_VAL || map_is_stable(x)) {
+                let v = raw_field(iso, o, d)
+                if a.rep != REP_DOUBLE && v != iso.root(R_UNINITIALIZED_VALUE) {
+                    b.depend(a.owner, MAP_DEPENDENT_CODE, DEP_FIELD_CONST)
+                    if holder == NO_VAL { let _ = b.depend_on_stable_map(x) }
+                    return Access { kind: AC_CONSTANT, value: v }
+                }
+            }
+            b.depend_on_field(a)
+            return a
+        }
+        let next = map_prototype(x)
+        if next == iso.null() {
+            b.depend_on_chain(m)
+            return Access { kind: AC_CONSTANT, value: iso.undefined() }
+        }
+        holder = next
+        x = next.map()
+    }
+    NO_ACCESS
+}
+fn is_fast_or_frozen(kind: u8) -> bool { kind <= HOLEY_FROZEN_ELEMENTS }
+
+/// Leaves the code unless `o` has one of the maps. Nothing is left to do if that is known.
+fn Builder.check_maps(mut b: Builder, o: u32, maps: Vec<Val>) needs { Rt } {
+    let known = b.known_map(o)
+    if known != NO_MAP && maps.contains(known) { return }
+    let n = b.g.n(o)
+    if n.op == J_CONST && n.imm & 1 != 0 {
+        let m = Val { bits: n.imm }.map()
+        if maps.contains(m) && b.depend_on_stable_map(m) { return }
+    }
+    b.check_heap(o)
+    let fs = b.state()
+    if maps.len() == 1 {
+        let m = maps[0]
+        let _ = b.emit(Nd { op: J_CHECK_MAP, a: o, imm: m.bits, fs, reads: FX_MAP })
+        b.learn(o, FACT_MAP, m.bits, b.depend_on_stable_map(m))
+    } else {
+        let list: Vec<u32> = []
+        for m in maps { list.push(b.const_tagged(m)) }
+        let at = b.g.add_list(list)
+        let _ = b.emit(Nd { op: J_CHECK_MAPS, a: o, list: at, count: list.len().to_u32(), fs, reads: FX_MAP })
+    }
+    let ty: u16 = 0
+    for m in maps { ty = ty | type_of_map(m) }
+    b.learn_type(o, ty)
+}
+fn type_of_map(m: Val) -> u16 needs { std.Unsafe } {
+    let t = map_type(m)
+    if t < FIRST_NONSTRING_TYPE { TY_STRING } else if is_js_receiver_type(t) { TY_RECEIVER } else if t == HEAP_NUMBER_TYPE { TY_HEAP_NUMBER } else if t == ODDBALL_TYPE { TY_BOOLEAN | TY_NULL | TY_UNDEFINED | TY_OTHER } else { TY_OTHER }
+}
+/// The checks that make a receiver one of those that the maps are for, or false if there is no short check
+fn Builder.check_receiver_maps(mut b: Builder, o: u32, maps: Vec<Val>) -> bool needs { Rt } {
+    let strings = true
+    for m in maps {
+        if map_type(m) == HEAP_NUMBER_TYPE { return false }
+        if map_type(m) >= FIRST_NONSTRING_TYPE { strings = false }
+    }
+    if strings { b.check_string(o, false) } else { b.check_maps(o, maps) }
+    true
+}
+
+/// The value of a field
+fn Builder.load_field(mut b: Builder, o: u32, a: Access) -> u32 needs { Rt } {
+    let base = if a.holder == NO_VAL { o } else { b.const_tagged(a.holder) }
+    let effect = if a.in_object { fx_field(a.offset) } else { FX_PROPERTIES }
+    if !a.in_object { base = b.emit(Nd { op: J_LOAD, rep: JR_TAG, ty: TY_OTHER, a: base, x: (JS_RECEIVER_PROPERTIES_OR_HASH - 1).to_i32(), reads: FX_PROPERTIES_POINTER }) }
+    let x = (a.offset - 1).to_i32()
+    if a.rep == REP_DOUBLE {
+        let box = b.emit(Nd { op: J_LOAD, rep: JR_TAG, ty: TY_OTHER, a: base, x, reads: effect })
+        return b.emit(Nd { op: J_LOAD_F64, rep: JR_F64, ty: TY_NUMBER, a: box, x: (HEAP_NUMBER_VALUE - 1).to_i32(), reads: FX_BOX })
+    }
+    let ty = if a.rep == REP_SMI { TY_SMI } else if a.rep == REP_HEAP_OBJECT { TY_ANY & ~TY_SMI } else { TY_ANY }
+    if a.field_map != NO_MAP { ty = type_of_map(a.field_map) }
+    let r = b.emit(Nd { op: J_LOAD, rep: JR_TAG, ty, a: base, x, reads: effect })
+    if a.field_map != NO_MAP && map_is_stable(a.field_map) && b.depend_on_stable_map(a.field_map) { b.learn(r, FACT_MAP, a.field_map.bits, true) }
+    r
+}
+/// What a load gives for an object that has been checked
+fn Builder.do_load(mut b: Builder, o: u32, a: Access) -> u32 needs { Rt } {
+    match a.kind {
+        AC_CONSTANT => b.const_value(a.value)
+        AC_FIELD => b.load_field(o, a)
+        AC_STRING_LENGTH => b.string_length(o)
+        AC_ARRAY_LENGTH => b.array_length(o)
+        _ => b.call_function(b.const_tagged(a.value), a.value, [o])
+    }
+}
+fn Builder.string_length(mut b: Builder, s: u32) -> u32 needs { Rt } {
+    let n = b.g.n(s)
+    if n.op == J_CONST { return b.g.const_i32(str_len(Val { bits: n.imm }).to_i32()) }
+    b.emit(Nd { op: J_STRING_LENGTH, rep: JR_I32, ty: TY_SMI, a: s })
+}
+/// The length of an array with fast elements: the upper half of the Smi
+fn Builder.array_length(mut b: Builder, o: u32) -> u32 { b.emit(Nd { op: J_LOAD_I32, rep: JR_I32, ty: TY_SMI, a: o, x: (JS_ARRAY_LENGTH + 3).to_i32(), reads: FX_ARRAY_LENGTH }) }
+
+/// One way for each kind of receiver. `todo` gets the index of the access.
+struct Ways { edges: Vec<Edge>, saved: Env }
+fn Builder.begin_ways(mut b: Builder) -> Ways {
+    // All checks in the branches go back to the start of the bytecode.
+    let _ = b.state()
+    Ways { edges: [], saved: b.units[b.cur].env.clone() }
+}
+/// The end of one of the ways, whose result is in the accumulator
+fn Builder.end_way(mut b: Builder, mut w: Ways) {
+    b.settle()
+    if b.block != NO_NODE { w.edges.push(Edge { block: b.block, env: b.units[b.cur].env.clone() }) }
+    b.block = NO_NODE
+}
+fn Builder.next_way(mut b: Builder, w: Ways, block: u32) {
+    let c = b.cur
+    b.units[c].env = w.saved.clone()
+    b.block = block
+}
+fn Builder.join_ways(mut b: Builder, move w: Ways) needs { Rt } {
+    if w.edges.len() == 0 { return }
+    let at = b.units[b.cur].insn + 1
+    b.join_edges(w.edges, at)
+}
+/// Whether `o` has one of the maps, as a condition
+fn Builder.has_one_of(mut b: Builder, o: u32, m: Val) -> u32 needs { std.Unsafe } {
+    if map_is_string(m) { return b.emit(Nd { op: J_HAS_TYPE, rep: JR_BOOL, ty: TY_BOOLEAN, a: o, x: 0, imm: (FIRST_NONSTRING_TYPE - 1).to_u64(), reads: FX_MAP }) }
+    b.emit(Nd { op: J_HAS_MAP, rep: JR_BOOL, ty: TY_BOOLEAN, a: o, imm: m.bits, reads: FX_MAP })
+}
+fn map_is_string(m: Val) -> bool needs { std.Unsafe } { map_type(m) < FIRST_NONSTRING_TYPE }
+
+/// TryBuildNamedAccess: whether the load is in the graph. The result is in the accumulator then.
+fn Builder.try_load(mut b: Builder, o: u32, name: Val, slot: u64) -> bool needs { Rt } {
+    let maps = b.seen_maps(slot)
+    let known = b.known_map(o)
+    if known != NO_MAP { maps = [known] }
+    if maps.len() == 0 { return false }
+    let n = b.g.n(o)
+    let constant = if n.op == J_CONST && n.imm & 1 != 0 { Val { bits: n.imm } } else { NO_VAL }
+    if constant != NO_VAL && maps.contains(constant.map()) { maps = [constant.map()] }
+    let all: Vec<Access> = []
+    for m in maps {
+        let a = b.find_load(m, name, constant)
+        if a.kind == AC_UNKNOWN { return false }
+        all.push(a)
+    }
+    let same = true
+    for a in all { if !same_field(a, all[0]) { same = false } }
+    if same {
+        if !b.check_receiver_maps(o, maps) { return false }
+        let r = b.do_load(o, all[0])
+        b.set_acc(r)
+        return true
+    }
+    for m in maps { if map_type(m) == HEAP_NUMBER_TYPE { return false } }
+    let w = b.begin_ways()
+    for k in 0..maps.len() {
+        // Strings have many maps, and one way.
+        let done = false
+        if map_is_string(maps[k]) { for h in 0..k { if map_is_string(maps[h]) { done = true } } }
+        if done { continue }
+        let last = k + 1 == maps.len()
+        let rest = NO_NODE
+        if last { if map_is_string(maps[k]) { b.check_string(o, false) } else { b.check_maps(o, [maps[k]]) } } else {
+            let c = b.has_one_of(o, maps[k])
+            let (yes, no) = b.branch(c)
+            rest = no
+            b.block = yes
+            if !map_is_string(maps[k]) { b.learn(o, FACT_MAP, maps[k].bits, b.depend_on_stable_map(maps[k])) }
+            b.learn_type(o, type_of_map(maps[k]))
+        }
+        let r = b.do_load(o, all[k])
+        b.set_acc(r)
+        b.end_way(mut w)
+        if rest != NO_NODE { b.next_way(w, rest) }
+    }
+    if b.block != NO_NODE { b.deopt(0) }
+    b.join_ways(w)
+    true
+}
+
+/// ComputePropertyAccessInfo for stores. `own`: the property is defined on the object, whatever its prototypes have
+fn Builder.find_store(mut b: Builder, m: Val, name: Val, own: bool) -> Access needs { Rt } {
+    let iso = b.iso
+    if !is_js_object_type(map_type(m)) || is_special_receiver_type(map_type(m)) || map_is_dictionary(m) || map_bits1(m, MAP_IS_ACCESS_CHECK_NEEDED) || is_typed_array_or_rab_gsab_kind(map_elements_kind(m)) { return NO_ACCESS }
+    let i = map_find_descriptor(iso, m, name)
+    if i != NOT_FOUND {
+        let x = da_details(map_descriptors(m), i)
+        if x.is_accessor() {
+            let a = da_strong_value(map_descriptors(m), i)
+            if own || !has_type(a, ACCESSOR_PAIR_TYPE) || !is_callable_js_function(a.f(ACCESSOR_PAIR_SETTER)) { return NO_ACCESS }
+            return Access { kind: AC_ACCESSOR, value: a.f(ACCESSOR_PAIR_SETTER) }
+        }
+        if x.is_read_only() || own && x.attributes() != NONE { return NO_ACCESS }
+        let a = b.field_access(m, i)
+        // A constant field that gets another value makes this code invalid; the inline cache does that.
+        if a.kind == AC_UNKNOWN || a.constant && !own { return NO_ACCESS }
+        b.depend_on_field(a)
+        return a
+    }
+    if !own {
+        // A setter or a property that is read-only, further up
+        let p = map_prototype(m)
+        while p != iso.null() {
+            let x = p.map()
+            if is_special_receiver_type(map_type(x)) || map_is_dictionary(x) || !is_js_object_type(map_type(x)) { return NO_ACCESS }
+            let k = map_find_descriptor(iso, x, name)
+            if k != NOT_FOUND {
+                let d = da_details(map_descriptors(x), k)
+                if d.is_accessor() {
+                    let a = da_strong_value(map_descriptors(x), k)
+                    if !has_type(a, ACCESSOR_PAIR_TYPE) || !is_callable_js_function(a.f(ACCESSOR_PAIR_SETTER)) { return NO_ACCESS }
+                    b.depend_on_chain(m)
+                    return Access { kind: AC_ACCESSOR, value: a.f(ACCESSOR_PAIR_SETTER) }
+                }
+                if d.is_read_only() { return NO_ACCESS }
+                break
+            }
+            p = map_prototype(x)
+        }
+    }
+    let t = search_transition(iso, m, name, KIND_DATA, NONE)
+    if t == NO_MAP || map_is_deprecated(t) || map_is_dictionary(t) || map_is_prototype(m) || map_back_pointer(t) != m { return NO_ACCESS }
+    let last = map_own_descriptors(t) - 1
+    let a = b.field_access(t, last)
+    if a.kind == AC_UNKNOWN || !a.in_object && map_unused_property_fields(m) == 0 || map_instance_size(m) != map_instance_size(t) { return NO_ACCESS }
+    if !own { b.depend_on_chain(m) }
+    b.depend_on_field(a)
+    b.depend(t, MAP_DEPENDENT_CODE, DEP_TRANSITION)
+    a.kind = AC_ADD
+    a.map = t
+    a
+}
+/// The value as the field wants it, after the checks that it fits
+fn Builder.value_for_field(mut b: Builder, a: Access, v: u32) -> u32 needs { Rt } {
+    match a.rep {
+        REP_DOUBLE => b.float64(v)
+        REP_SMI => {
+            let i = b.int32(v)
+            b.tagged(i)
+        }
+        REP_HEAP_OBJECT => {
+            let t = b.tagged(v)
+            b.check_heap(t)
+            if a.field_map != NO_MAP { b.check_maps(t, [a.field_map]) }
+            t
+        }
+        _ => b.tagged(v)
+    }
+}
+/// Stores a value that `value_for_field` made
+fn Builder.do_store(mut b: Builder, o: u32, a: Access, v: u32) needs { Rt } {
+    let base = o
+    let effect = if a.in_object { fx_field(a.offset) } else { FX_PROPERTIES }
+    if !a.in_object { base = b.emit(Nd { op: J_LOAD, rep: JR_TAG, ty: TY_OTHER, a: o, x: (JS_RECEIVER_PROPERTIES_OR_HASH - 1).to_i32(), reads: FX_PROPERTIES_POINTER }) }
+    let x = (a.offset - 1).to_i32()
+    if a.rep == REP_DOUBLE && a.kind == AC_FIELD {
+        let box = b.emit(Nd { op: J_LOAD, rep: JR_TAG, ty: TY_OTHER, a: base, x, reads: effect })
+        let _ = b.emit(Nd { op: J_STORE_F64, a: box, b: v, x: (HEAP_NUMBER_VALUE - 1).to_i32(), writes: FX_BOX })
+        return
+    }
+    let value = if a.rep == REP_DOUBLE { b.emit(Nd { op: J_NEW_BOX, rep: JR_TAG, ty: TY_OTHER, a: v }) } else { v }
+    let _ = b.emit(Nd { op: J_STORE, a: base, b: value, x, imm: if b.type_of_node(value) & TY_ANY == TY_SMI { 0 } else { 1 }, writes: effect })
+    if a.kind == AC_ADD {
+        let _ = b.emit(Nd { op: J_STORE_MAP, a: o, imm: a.map.bits, writes: FX_MAP })
+        b.forget()
+        b.learn(o, FACT_MAP, a.map.bits, false)
+    }
+}
+fn Builder.store_one(mut b: Builder, o: u32, a: Access, v: u32) needs { Rt } {
+    if a.kind == AC_ACCESSOR {
+        let _ = b.call_function(b.const_tagged(a.value), a.value, [o, v])
+        return
+    }
+    let x = b.value_for_field(a, v)
+    b.do_store(o, a, x)
+}
+/// The same for a store of `v`
+fn Builder.try_store(mut b: Builder, o: u32, name: Val, v: u32, slot: u64, own: bool) -> bool needs { Rt } {
+    let maps = b.seen_maps(slot)
+    let known = b.known_map(o)
+    if known != NO_MAP { maps = [known] }
+    if maps.len() == 0 { return false }
+    let all: Vec<Access> = []
+    for m in maps {
+        let a = b.find_store(m, name, own)
+        if a.kind == AC_UNKNOWN { return false }
+        all.push(a)
+    }
+    let same = true
+    for a in all { if !same_field(a, all[0]) { same = false } }
+    if same || maps.len() == 1 {
+        b.check_maps(o, maps)
+        b.store_one(o, all[0], v)
+        return true
+    }
+    let w = b.begin_ways()
+    for k in 0..maps.len() {
+        let rest = NO_NODE
+        if k + 1 == maps.len() { b.check_maps(o, [maps[k]]) } else {
+            let c = b.has_one_of(o, maps[k])
+            let (yes, no) = b.branch(c)
+            rest = no
+            b.block = yes
+            b.learn(o, FACT_MAP, maps[k].bits, b.depend_on_stable_map(maps[k]))
+            b.learn_type(o, TY_RECEIVER)
+        }
+        b.store_one(o, all[k], v)
+        b.end_way(mut w)
+        if rest != NO_NODE { b.next_way(w, rest) }
+    }
+    b.join_ways(w)
+    true
+}
+
+// ---- elements
+
+/// The MEM_* kind of an elements kind, or 255 for one that has no short way
+fn memory_kind(kind: u8) -> u64 {
+    match kind {
+        UINT8_ELEMENTS => MEM_U8
+        INT8_ELEMENTS => MEM_I8
+        UINT16_ELEMENTS => MEM_U16
+        INT16_ELEMENTS => MEM_I16
+        UINT32_ELEMENTS => MEM_U32
+        INT32_ELEMENTS => MEM_I32
+        UINT8_CLAMPED_ELEMENTS => MEM_U8_CLAMPED
+        FLOAT32_ELEMENTS => MEM_F32
+        FLOAT64_ELEMENTS => MEM_F64
+        PACKED_DOUBLE_ELEMENTS | HOLEY_DOUBLE_ELEMENTS => MEM_F64
+        _ => if kind <= HOLEY_FROZEN_ELEMENTS { MEM_TAG } else { 255 }
+    }
+}
+fn is_external_kind(kind: u8) -> bool { kind >= UINT8_ELEMENTS && kind <= FLOAT16_ELEMENTS }
+/// CanTreatHoleAsUndefined
+fn Builder.hole_is_undefined(mut b: Builder, maps: Vec<Val>) -> bool needs { std.Unsafe } {
+    for m in maps { if map_prototype(m) != nc(b.iso, NC_INITIAL_ARRAY_PROTOTYPE) && map_prototype(m) != nc(b.iso, NC_INITIAL_OBJECT_PROTOTYPE) { return false } }
+    b.depend_on_protector(R_NO_ELEMENTS_PROTECTOR)
+}
+fn Builder.elements_of(mut b: Builder, o: u32) -> u32 { b.emit(Nd { op: J_LOAD, rep: JR_TAG, ty: TY_OTHER, a: o, x: (JS_OBJECT_ELEMENTS - 1).to_i32(), reads: FX_ELEMENTS_POINTER }) }
+/// The number of elements that `o` can have. An array's is its length, that of others the size of their elements.
+fn Builder.elements_length(mut b: Builder, o: u32, elements: u32, arrays: bool) -> u32 {
+    if arrays { b.array_length(o) } else { b.emit(Nd { op: J_LOAD_I32, rep: JR_I32, ty: TY_SMI, a: elements, x: (FIXED_ARRAY_BASE_LENGTH + 3).to_i32() }) }
+}
+fn Builder.check_bounds(mut b: Builder, i: u32, n: u32) {
+    let fs = b.state()
+    let _ = b.emit(Nd { op: J_CHECK_BOUNDS, a: i, b: n, fs })
+}
+/// The parts of a typed array: where its data is, and how many elements it has
+fn Builder.typed_array_parts(mut b: Builder, o: u32) -> (u32, u32) {
+    let fs = b.state()
+    let n = b.emit(Nd { op: J_LOAD_LENGTH, rep: JR_I32, ty: TY_SMI, a: o, x: (JS_TYPED_ARRAY_RAW_LENGTH - 1).to_i32(), fs, reads: FX_TYPED_ARRAY })
+    let p = b.emit(Nd { op: J_DATA_POINTER, rep: JR_WORD, a: o, reads: FX_TYPED_ARRAY })
+    (p, n)
+}
+/// Whether the maps can share one way for their elements: the MEM_* kind, and whether they are typed arrays and all or none are arrays
+fn common_kind(maps: Vec<Val>) -> Option<u64> needs { std.Unsafe } {
+    let kind = memory_kind(map_elements_kind(maps[0]))
+    if kind == 255 { return .None }
+    for m in maps {
+        let k = map_elements_kind(m)
+        if memory_kind(k) != kind || is_external_kind(k) != is_external_kind(map_elements_kind(maps[0])) || is_external_kind(k) && k != map_elements_kind(maps[0]) { return .None }
+        if (map_type(m) == JS_ARRAY_TYPE) != (map_type(maps[0]) == JS_ARRAY_TYPE) || !is_js_object_type(map_type(m)) || is_custom_elements_receiver_type(map_type(m)) || map_bits1(m, MAP_IS_ACCESS_CHECK_NEEDED) { return .None }
+    }
+    .Some(kind)
+}
+fn Builder.try_load_element(mut b: Builder, o: u32, key: u32, slot: u64) -> bool needs { Rt } {
+    let maps = b.seen_maps(slot)
+    let mode: u32 = 0
+    for x in feedback_maps(b.iso, b.units[b.cur].vector, slot) { mode |= handler_load_mode(x.handler) }
+    let known = b.known_map(o)
+    if known != NO_MAP { maps = [known] }
+    if maps.len() == 0 { return false }
+    let strings = true
+    for m in maps { if !map_is_string(m) { strings = false } }
+    if strings { return b.load_character(o, key, mode) }
+    let kind = 0u64
+    match common_kind(maps) {
+        .Some(k) => { kind = k }
+        .None => return false
+    }
+    // A key that is not a number so far leaves the code.
+    if b.kind_of(key) & TY_NUMBER == 0 { return false }
+    b.check_maps(o, maps)
+    let first = map_elements_kind(maps[0])
+    let i = b.int32(key)
+    let outside = mode & LH_ALLOW_OUT_OF_BOUNDS != 0
+    if is_external_kind(first) {
+        let (p, n) = b.typed_array_parts(o)
+        return b.load_in_bounds(i, n, outside, ElementLoad { how: LOAD_TYPED, base: p, kind })
+    }
+    let holey = false
+    for m in maps { if is_holey_kind(map_elements_kind(m)) { holey = true } }
+    let arrays = map_type(maps[0]) == JS_ARRAY_TYPE
+    let plain = false
+    if holey && mode & LH_ALLOW_HOLE != 0 || outside { plain = b.hole_is_undefined(maps) }
+    if outside && !plain { return false }
+    let elements = b.elements_of(o)
+    let n = b.elements_length(o, elements, arrays)
+    b.load_in_bounds(i, n, outside, ElementLoad { how: LOAD_FAST, base: elements, kind, holey: holey || !arrays, plain: plain && mode & LH_ALLOW_HOLE != 0 })
+}
+/// The load behind a check of the index, or undefined where it is outside if that has been seen
+fn Builder.load_in_bounds(mut b: Builder, i: u32, n: u32, outside: bool, l: ElementLoad) -> bool needs { Rt } {
+    if !outside {
+        b.check_bounds(i, n)
+        let r = b.element(i, l)
+        b.set_acc(r)
+        return true
+    }
+    let w = b.begin_ways()
+    let c = b.emit(Nd { op: J_CMP_U32, rep: JR_BOOL, ty: TY_BOOLEAN, a: i, b: n, x: CC_B.to_i32() })
+    let (yes, no) = b.branch(c)
+    b.block = yes
+    let r = b.element(i, l)
+    b.set_acc(r)
+    b.end_way(mut w)
+    b.next_way(w, no)
+    let u = b.undefined()
+    b.set_acc(u)
+    b.end_way(mut w)
+    b.join_ways(w)
+    true
+}
+const LOAD_TYPED: u8 = 0
+const LOAD_FAST: u8 = 1
+const LOAD_CHARACTER: u8 = 2
+/// `base`: the elements, the data of the typed array, or the string. `plain`: holes are undefined
+@derive(Copy)
+struct ElementLoad { how: u8, base: u32, kind: u64 = 0, holey: bool = false, plain: bool = false }
+fn Builder.element(mut b: Builder, i: u32, l: ElementLoad) -> u32 needs { Rt } { match l.how { LOAD_TYPED => b.typed_load(l.base, i, l.kind), LOAD_FAST => b.fast_load(l.base, i, l.kind, l.holey, l.plain), _ => b.character(l.base, i) } }
+fn Builder.typed_load(mut b: Builder, p: u32, i: u32, kind: u64) -> u32 needs { Rt } {
+    let double = kind == MEM_F64 || kind == MEM_F32
+    let rep = if double { JR_F64 } else if kind == MEM_U32 { JR_I64 } else { JR_I32 }
+    b.emit(Nd { op: J_LOAD_ELEMENT, rep, ty: if rep == JR_I32 { TY_SMI } else { TY_NUMBER }, a: p, b: i, imm: kind, reads: FX_RAW_ELEMENTS })
+}
+fn Builder.fast_load(mut b: Builder, elements: u32, i: u32, kind: u64, holey: bool, plain: bool) -> u32 needs { Rt } {
+    let x = (FIXED_ARRAY_BASE_SIZE - 1).to_i32()
+    if kind == MEM_F64 {
+        let r = b.emit(Nd { op: J_LOAD_ELEMENT, rep: JR_F64, ty: TY_NUMBER, a: elements, b: i, x, imm: MEM_F64, reads: FX_DOUBLE_ELEMENTS })
+        if holey && (plain || b.avoid & JIT_NO_PLAIN_DOUBLES != 0) {
+            let fs = b.state()
+            return b.emit(Nd { op: J_ELEMENT_F64_TO_TAG, rep: JR_TAG, ty: TY_NUMBER | TY_UNDEFINED, a: r, x: if plain { 1 } else { 0 }, fs })
+        }
+        if holey {
+            let fs = b.state()
+            let _ = b.emit(Nd { op: J_CHECK_NOT_HOLE_F64, a: r, fs })
+        }
+        return r
+    }
+    let r = b.emit(Nd { op: J_LOAD_ELEMENT, rep: JR_TAG, a: elements, b: i, x, imm: MEM_TAG, reads: FX_TAGGED_ELEMENTS })
+    if !holey { return r }
+    if plain { return b.emit(Nd { op: J_HOLE_TO_UNDEFINED, rep: JR_TAG, a: r }) }
+    let fs = b.state()
+    let _ = b.emit(Nd { op: J_CHECK_NOT_VALUE, a: r, imm: b.iso.the_hole().bits, fs })
+    r
+}
+/// A character of a string, as a string
+fn Builder.load_character(mut b: Builder, o: u32, key: u32, mode: u32) -> bool needs { Rt } {
+    if b.kind_of(key) & TY_NUMBER == 0 { return false }
+    let outside = mode & LH_ALLOW_OUT_OF_BOUNDS != 0
+    if outside {
+        // The prototypes of strings have no elements.
+        if !b.depend_on_protector(R_NO_ELEMENTS_PROTECTOR) { return false }
+    }
+    b.check_string(o, false)
+    let i = b.int32(key)
+    let n = b.string_length(o)
+    b.load_in_bounds(i, n, outside, ElementLoad { how: LOAD_CHARACTER, base: o })
+}
+fn Builder.character(mut b: Builder, s: u32, i: u32) -> u32 {
+    let c = b.emit(Nd { op: J_CHAR_CODE_AT, rep: JR_I32, ty: TY_SMI, a: s, b: i })
+    b.emit(Nd { op: J_CHAR_TO_STRING, rep: JR_TAG, ty: TY_STRING, a: c })
+}
+
+fn Builder.try_store_element(mut b: Builder, o: u32, key: u32, v: u32, slot: u64, literal: bool) -> bool needs { Rt } {
+    let iso = b.iso
+    let maps = b.seen_maps(slot)
+    let mode: u32 = STORE_IN_BOUNDS
+    for x in feedback_maps(iso, b.units[b.cur].vector, slot) {
+        let h = if x.handler.is_strong() { x.handler.val().f(LOAD_HANDLER_SMI_HANDLER) } else if x.handler.is_smi() { x.handler.val() } else { return false }
+        let config = h.usmi().to_u32()
+        // A store that changes the kind of the elements, or something slower
+        if config & H_KIND_MASK != SH_ELEMENT { return false }
+        if (config >> 6) & 3 != STORE_IN_BOUNDS { mode = (config >> 6) & 3 }
+    }
+    let known = b.known_map(o)
+    if known != NO_MAP { maps = [known] }
+    if maps.len() == 0 || b.kind_of(key) & TY_NUMBER == 0 { return false }
+    let kind = 0u64
+    match common_kind(maps) {
+        .Some(k) => { kind = k }
+        .None => return false
+    }
+    let first = map_elements_kind(maps[0])
+    if is_external_kind(first) {
+        if mode != STORE_IN_BOUNDS { return false }
+        b.check_maps(o, maps)
+        let i = b.int32(key)
+        let (p, n) = b.typed_array_parts(o)
+        let x = if kind == MEM_F32 || kind == MEM_F64 { b.float64(v) } else if kind == MEM_U8_CLAMPED { b.clamped(v) } else { b.truncated(v, false) }
+        b.check_bounds(i, n)
+        let _ = b.emit(Nd { op: J_STORE_ELEMENT, a: p, b: i, c: x, imm: if kind == MEM_U8_CLAMPED { MEM_U8 } else { kind }, writes: FX_RAW_ELEMENTS })
+        return true
+    }
+    let smis = false
+    for m in maps {
+        let k = map_elements_kind(m)
+        if !is_fast_kind(k) || should_check_for_read_only_elements(iso, m) || is_in_array_prototype_chain(m) { return false }
+        if k <= HOLEY_SMI_ELEMENTS { smis = true }
+        if map_type(m) == JS_ARRAY_TYPE && may_have_read_only_length(m) { return false }
+        b.depend_on_chain(m)
+    }
+    b.check_maps(o, maps)
+    let i = b.int32(key)
+    let x = if kind == MEM_F64 { b.float64(v) } else if smis {
+        let s = b.int32(v)
+        b.tagged(s)
+    } else { b.tagged(v) }
+    let arrays = map_type(maps[0]) == JS_ARRAY_TYPE
+    let elements = b.elements_of(o)
+    let grow = arrays && mode == STORE_GROW_AND_HANDLE_COW || literal
+    if !grow {
+        let n = b.elements_length(o, elements, arrays)
+        b.check_bounds(i, n)
+        elements = b.writable_elements(o, elements, kind, mode)
+        b.put_element(elements, i, x, kind)
+        return true
+    }
+    let w = b.begin_ways()
+    let n = b.elements_length(o, elements, arrays)
+    let c = b.emit(Nd { op: J_CMP_U32, rep: JR_BOOL, ty: TY_BOOLEAN, a: i, b: n, x: CC_B.to_i32() })
+    let (yes, no) = b.branch(c)
+    b.block = yes
+    let e = b.writable_elements(o, elements, kind, mode)
+    b.put_element(e, i, x, kind)
+    b.end_way(mut w)
+    b.next_way(w, no)
+    // Right behind the end, where there is room: the array gets longer.
+    let end = b.emit(Nd { op: J_CMP_I32, rep: JR_BOOL, ty: TY_BOOLEAN, a: i, b: n, x: CC_E.to_i32() })
+    let (append, elsewhere) = b.branch(end)
+    b.block = append
+    let room = b.emit(Nd { op: J_LOAD_I32, rep: JR_I32, ty: TY_SMI, a: elements, x: (FIXED_ARRAY_BASE_LENGTH + 3).to_i32() })
+    let fits = b.emit(Nd { op: J_CMP_U32, rep: JR_BOOL, ty: TY_BOOLEAN, a: i, b: room, x: CC_B.to_i32() })
+    let (inside, full) = b.branch(fits)
+    b.block = inside
+    let e2 = b.writable_elements(o, elements, kind, mode)
+    b.put_element(e2, i, x, kind)
+    let one = b.g.const_i32(1)
+    let longer = b.op2(J_ADD_WRAP, JR_I32, i, one)
+    let _ = b.emit(Nd { op: J_STORE_I32, a: o, b: longer, x: (JS_ARRAY_LENGTH + 3).to_i32(), writes: FX_ARRAY_LENGTH })
+    b.end_way(mut w)
+    for rest in [elsewhere, full] {
+        b.next_way(w, rest)
+        b.g.blocks[rest.to_u64()].cold = true
+        b.slow_store_element(o, key, v, slot, literal)
+        b.end_way(mut w)
+    }
+    b.join_ways(w)
+    true
+}
+fn Builder.put_element(mut b: Builder, elements: u32, i: u32, x: u32, kind: u64) {
+    let barrier = kind == MEM_TAG && b.type_of_node(x) & TY_ANY != TY_SMI
+    let _ = b.emit(Nd { op: J_STORE_ELEMENT, a: elements, b: i, c: x, x: (FIXED_ARRAY_BASE_SIZE - 1).to_i32(), imm: if barrier { kind | MEM_BARRIER } else { kind }, writes: if kind == MEM_F64 { FX_DOUBLE_ELEMENTS } else { FX_TAGGED_ELEMENTS } })
+}
+/// Elements of literals are shared until somebody writes to them.
+fn Builder.writable_elements(mut b: Builder, o: u32, elements: u32, kind: u64, mode: u32) -> u32 needs { Rt } {
+    if kind == MEM_F64 { return elements }
+    if mode == STORE_IN_BOUNDS {
+        let fs = b.state()
+        let _ = b.emit(Nd { op: J_CHECK_MAP, a: elements, imm: b.iso.root(R_FIXED_ARRAY_MAP).bits, fs, reads: FX_ELEMENTS_POINTER })
+        return elements
+    }
+    b.emit(Nd { op: J_WRITABLE_ELEMENTS, rep: JR_TAG, ty: TY_OTHER, a: o, b: elements, reads: FX_ELEMENTS_POINTER, writes: FX_ELEMENTS_POINTER })
+}
+fn Builder.clamped(mut b: Builder, v: u32) -> u32 needs { Rt } {
+    if b.kind_of(v) & TY_ANY == TY_SMI {
+        let i = b.int32(v)
+        return b.op1(J_CLAMP_U8, JR_I32, i)
+    }
+    let d = b.float64(v)
+    b.op1(J_CLAMP_F64, JR_I32, d)
+}
