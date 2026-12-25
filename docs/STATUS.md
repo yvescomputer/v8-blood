@@ -1,11 +1,10 @@
 # Status
 
-What runs today: d8 with the parser, the bytecode compiler, the Ignition interpreter with inline caches, the builtins of ECMAScript, the regexp
-engines as interpreters, workers and the collector. There is no Intl, no WebAssembly, no native code from regexps, Sparkplug, Maglev or Turbofan,
-no debugger, no snapshot and no public API. `docs/LEDGER.tsv` has the state of every file of V8, `docs/DEPARTURES.md` says where the port does things
-in another way.
+What runs today: d8 with the parser, the bytecode compiler, the Ignition interpreter with inline caches, an optimizing compiler for x64, the builtins of
+ECMAScript, the regexp engines with machine code, workers and the collector. There is no Intl, no WebAssembly, no Sparkplug or Turbofan, no debugger, no snapshot
+and no public API. `docs/LEDGER.tsv` has the state of every file of V8, `docs/DEPARTURES.md` says where the port does things in another way.
 
-Measured on 2026-12-25 with commit 85e6e4c, `python3 tools/build/release.py --pgo -o out/d8`, V8 9fc97780 and test262 3bdf15a6e2.
+Measured on 2026-12-25 on branch `jit`, `python3 tools/build/release.py --pgo -o out/d8`, V8 9fc97780 and test262 3bdf15a6e2.
 
 ## Building d8, and speed
 
@@ -19,25 +18,59 @@ This is the way to build a d8 for suites and timings. It needs clang and llvm-li
 without them and is 1.8 times slower. `docs/BLOOD_NOTES.md` says what each step brings. All runners take `out/d8` by default. Best of three runs, on a
 Ryzen 9 9950X3D:
 
-| `tools/bench` | d8 | node --jitless | node | d8 / jitless |
-|---|---:|---:|---:|---:|
-| arrays | 14.9 ms | 15.6 ms | 8.4 ms | 0.96 |
-| binarytrees | 35.8 ms | 29.9 ms | 6.0 ms | 1.20 |
-| crypto | 21.9 ms | 17.2 ms | 0.4 ms | 1.27 |
-| deltablue | 19.7 ms | 16.8 ms | 1.3 ms | 1.17 |
-| fannkuch | 8.5 ms | 12.2 ms | 1.5 ms | 0.70 |
-| fib | 9.3 ms | 9.3 ms | 1.0 ms | 1.00 |
-| json | 3.7 ms | 2.8 ms | 2.9 ms | 1.32 |
-| nbody | 43.8 ms | 40.3 ms | 0.9 ms | 1.09 |
-| raytrace | 10.8 ms | 9.6 ms | 0.8 ms | 1.13 |
-| regexp | 3.4 ms | 7.7 ms | 1.5 ms | 0.44 |
-| richards | 10.6 ms | 11.0 ms | 0.6 ms | 0.96 |
-| spectral | 14.6 ms | 14.8 ms | 0.5 ms | 0.99 |
-| splay | 56.0 ms | 43.0 ms | 11.8 ms | 1.30 |
-| strings | 20.5 ms | 17.7 ms | 12.2 ms | 1.16 |
-| geometric mean | | | | **1.01** |
+| `tools/bench` | d8 | the interpreter alone, before | node --jitless | node | d8 / node |
+|---|---:|---:|---:|---:|---:|
+| arrays | 9.6 ms | 14.9 ms | 16.0 ms | 9.0 ms | 1.07 |
+| binarytrees | 5.6 ms | 36.0 ms | 30.2 ms | 6.0 ms | 0.93 |
+| crypto | 0.6 ms | 22.2 ms | 17.3 ms | 0.4 ms | 1.50 |
+| deltablue | 1.3 ms | 18.2 ms | 16.7 ms | 1.4 ms | 0.93 |
+| fannkuch | 1.2 ms | 8.6 ms | 12.1 ms | 1.5 ms | 0.80 |
+| fib | 0.8 ms | 9.2 ms | 9.6 ms | 1.1 ms | 0.73 |
+| json | 2.2 ms | 3.7 ms | 2.9 ms | 2.9 ms | 0.76 |
+| nbody | 1.0 ms | 43.5 ms | 41.3 ms | 0.8 ms | 1.25 |
+| raytrace | 0.6 ms | 10.9 ms | 9.6 ms | 0.8 ms | 0.75 |
+| regexp | 1.2 ms | 3.3 ms | 7.6 ms | 1.4 ms | 0.86 |
+| richards | 0.6 ms | 10.7 ms | 11.4 ms | 0.6 ms | 1.00 |
+| spectral | 0.3 ms | 14.5 ms | 15.1 ms | 0.4 ms | 0.75 |
+| splay | 17.2 ms | 55.9 ms | 44.0 ms | 11.8 ms | 1.46 |
+| strings | 8.0 ms | 20.7 ms | 17.7 ms | 12.4 ms | 0.65 |
+| geometric mean of x / node | **0.93** | 7.93 | 7.97 | 1 | |
 
-There is no machine code yet, so `node --jitless` is the fair comparison. Plain `node`, which has its compilers, is 8 times faster.
+These programs are small and hot. `python3 tools/bench/warm.py` lets them run for a while first: 0.99. Real programs are slower than in node, whose second
+compiler and whose builtins in machine code pay off there:
+
+| `tools/libraries/run.py`, ms a round | first d8 | node | | warm d8 | node | |
+|---|---:|---:|---:|---:|---:|---:|
+| typescript | 1124 | 418 | 2.69 | 496 | 207 | 2.39 |
+| acorn | 176 | 123 | 1.42 | 78.2 | 76.2 | 1.03 |
+| esprima | 154 | 103 | 1.49 | 77.2 | 65.3 | 1.18 |
+| prettier | 192 | 86.5 | 2.22 | 40.7 | 19.9 | 2.05 |
+| lodash | 45.5 | 31.3 | 1.45 | 21.0 | 14.4 | 1.46 |
+| marked | 84.6 | 82.1 | 1.03 | 17.9 | 11.0 | 1.62 |
+| immutable | 54.5 | 24.4 | 2.23 | 17.1 | 5.65 | 3.02 |
+| ramda | 10.5 | 8.9 | 1.17 | 1.67 | 0.68 | 2.46 |
+| handlebars | 18.0 | 12.9 | 1.40 | 2.21 | 0.64 | 3.46 |
+| yaml | 34.6 | 18.6 | 1.86 | 10.5 | 4.21 | 2.49 |
+| underscore | 6.5 | 5.7 | 1.15 | 0.74 | 0.36 | 2.05 |
+| bignumber | 6.0 | 6.9 | 0.88 | 0.53 | 0.32 | 1.64 |
+| geometric mean of d8 / node | | | **1.50** | | | **1.95** |
+
+With the interpreter alone the means were 3.2 and 10.6. Slow compared with node are still BigInts, `instanceof`, classes with private members, typed arrays, `await`
+and `Math.sin` in small loops (2 to 5 times), and warm code that spends its time in the runtime rather than in compiled code.
+
+## Tests of the compiler and the collector
+
+```
+python3 tools/compiler/run.py                 # 37 programs in 6 modes; see docs/ARCHITECTURE.md
+python3 tools/libraries/run.py --check        # the 12 libraries in 6 modes, against node
+python3 tools/fuzz/fuzz.py 1 200 -- --invocation-count-for-feedback-allocation=1 --invocation-count-for-maglev=2
+python3 tools/webkit/run.py --v8 CHECKOUT     # V8's test/webkit
+```
+
+All of the first two agree. 650 random programs, 250 of them compiled at once and 150 more with a verified heap, differ from node only in what they print of the
+global object. test/webkit passes with 544 of 544 tests interpreted, with the usual thresholds and compiled at once. test262 gives the numbers below
+both interpreted and with everything compiled after two calls. mjsunit: with everything compiled at once 3 tests more fail than with the usual thresholds
+(`osr-elements-kind`, `regress-4578`, `turbolev/regress-567177599`: the elements kind or the moment of an exit is another).
 
 ## test262
 
@@ -249,7 +282,7 @@ The 47 tests that fail or crash, without those about tiers:
 
 ## Unit tests
 
-`blood test` and `blood test --release` pass on the measured commit: 1063 tests each. `globals script under GC stress` needs more than the default 30 s: `--timeout 300`.
+`blood test` and `blood test --release` pass on the measured commit: 1094 tests each. `globals script under GC stress` needs more than the default 30 s: `--timeout 300`.
 
 ## Audit of the ledger
 
