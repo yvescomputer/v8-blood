@@ -31,7 +31,8 @@
   again after `Object.defineProperty(sealed, 0, {writable: false})`, which the specification forbids.
 - Strings: search is a plain scan, a young string is internalized in place, `hash_combine` and the map cache's hash are
   other functions than V8's, external strings have no finalizer, the table of the first 100 number strings is not made in
-  advance, and the double string cache stores the halves of a double as Smis.
+  advance, and the double string cache stores the halves of a double as Smis. A thin string stays where it is referenced, as nothing
+  moves, so the keyed ICs and compiled code compare the string behind it.
 - Hash tables: rehashing copies. SmallOrderedHashMap/Set and OrderedNameDictionary are left out.
 - Optimized code: dependent code marks a flag in the Code object. There is no JS dispatch table (the slot is 0), no
   bytecode flushing and no bytecode wrapper object. LoadHandler has a fixed size.
