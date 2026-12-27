@@ -61,7 +61,7 @@ and `Math.sin` in small loops (2 to 5 times), and warm code that spends its time
 ## Tests of the compiler and the collector
 
 ```
-python3 tools/compiler/run.py                 # 37 programs in 6 modes; see docs/ARCHITECTURE.md
+python3 tools/compiler/run.py                 # 38 programs in 6 modes; see docs/ARCHITECTURE.md
 python3 tools/libraries/run.py --check        # the 12 libraries in 6 modes, against node
 python3 tools/fuzz/fuzz.py 1 200 -- --invocation-count-for-feedback-allocation=1 --invocation-count-for-maglev=2
 python3 tools/webkit/run.py --v8 CHECKOUT     # V8's test/webkit
